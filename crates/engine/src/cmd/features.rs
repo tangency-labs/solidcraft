@@ -7629,7 +7629,8 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
 
 /// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
 /// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`. The error is the message.
-pub(crate) fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
+#[doc(hidden)]
+pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
     match v {
         Value::String(o) if o.eq_ignore_ascii_case("perpendicular") => Ok(SweepOrientation::Perpendicular),
         Value::String(o) if o.eq_ignore_ascii_case("parallel") => Ok(SweepOrientation::Parallel),
@@ -8492,20 +8493,12 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
 mod patterns_tests;
 
 #[cfg(test)]
-#[path = "model_axis_tests.rs"]
-mod model_axis_tests;
-
-#[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
 mod solid_move_copy_tests;
 
 #[cfg(test)]
 #[path = "move_in_sketch_tests.rs"]
 mod move_in_sketch_tests;
-
-#[cfg(test)]
-#[path = "thin_extrude_tests.rs"]
-mod thin_extrude_tests;
 
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]

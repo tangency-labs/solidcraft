@@ -168,7 +168,7 @@ fn lists_the_handler_ignores_are_not_warned_about() {
 
 /// A design with a sketch extruded into a body, a second box and an offset plane.
 fn part() -> Session {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -180,7 +180,7 @@ fn part() -> Session {
 
 /// Three components, A grounded, with a joint from A to each of the others.
 fn joint_assembly() -> Session {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for (name, x) in [("A", 0), ("B", 30), ("C", 60)] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name}));
@@ -305,7 +305,7 @@ fn projection_preservation_is_an_optional_boolean_and_invalid_values_are_atomic(
         }
     }
     for level in [ParamCheck::Off, ParamCheck::Strict] {
-        let mut s = Session { param_check: level, ..Default::default() };
+        let mut s = crate::schema::tests::session_at(level);
         run(&mut s, "sketch.create", json!({"plane":"XY"}));
         let line = run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}))["curves"][0].clone();
         for command in ["sketch.delete", "selection.delete"] {

@@ -6464,6 +6464,7 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
@@ -6619,7 +6620,6 @@ version = "0.59.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore-record",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -6697,6 +6697,7 @@ dependencies = [
 name = "solidcraft-feature-route"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-math",
 ]
