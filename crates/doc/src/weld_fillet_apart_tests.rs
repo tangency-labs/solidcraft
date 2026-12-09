@@ -141,6 +141,26 @@ fn a_leg_off_its_face_is_refused() {
 }
 
 #[test]
+fn a_leg_past_its_face_s_oblique_end_is_trimmed_along_it() {
+    // a plate turned 30° stands across the 60 mm base and past it, so the joint meets the base's
+    // sides obliquely and at one end the leg on the base (6) runs 3 mm past its side (Test_Frame:
+    // a mitred tube on a rounded tube's flat): that end is cut along the side, a wedge of
+    // tan 30° × legs² / 2 × the section's reach from the plate (legs / 3) less
+    let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 30f64.to_radians()).unwrap();
+    let plate = transform_matrix(&cuboid([-4.0, -60.0, 0.0], [4.0, 60.0, 40.0]), turn).unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), plate];
+    let j = joint(&p, DEFAULT_REACH_MM);
+    let length = 60.0 / 30f64.to_radians().cos();
+    assert!((Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) - length).abs() < 1e-6, "{:?}", j.path);
+    let w = weld(&p, &j, &iso()).unwrap();
+    let v = validity(&w.body);
+    assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{v:?}");
+    let want = 18.0 * length - 30f64.to_radians().tan() * 18.0 * 2.0;
+    let got = w.body.volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
+}
+
+#[test]
 fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
     // the plate leans 34° and its foot is cut flat on the base (a mitred tube end): on its far
     // side the corner opens to 124° and the plate's material at the root is a 56° wedge (Test_Frame)

@@ -14,7 +14,9 @@
 //! - past the limit: refused, naming the gap and how far to close it.
 //!
 //! An overlap (the edge inside the other part) builds on the outer faces, legs from where they
-//! meet, with a notice past the silent band. A leg that runs off its face is refused.
+//! meet, with a notice past the silent band. A leg that runs off its face is refused, except
+//! where the face the edge lies on ends across the joint's end (a mitred tube on a rounded
+//! tube's flat): the weld is trimmed along that end.
 //!
 //! | Rust                     | What it is                                   |
 //! |--------------------------|----------------------------------------------|
@@ -31,7 +33,10 @@
 //! ends). Corners between welds, spans and shaped ends are not built here.
 
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, FillFailure, FillOptions, KernelError, affine, boolean, extrude_planar_regions, fill_channel, profiles};
+use solidcraft_kernel::{
+    Body, BoolOp, FillFailure, FillOptions, KernelError, affine, boolean, datum, extrude_planar_regions, face_edge_indices, fill_channel, half_space,
+    profiles,
+};
 
 use crate::weld::WeldSettings;
 use crate::weld_groove::{ALLOWANCE, MARK_HEIGHT};
@@ -179,12 +184,15 @@ pub fn fillet_weld_between(
     let start = largest.max(0.0) / rise;
     let web_from = Vec2::new(on_web.x * start / size, on_web.y * start / size);
     let into = |v: [f64; 3]| in_frame(affine::parallelogram_point(o, v, o, -1.0, 0.0));
+    // where the base face ends across a joint's end (a mitred tube on a rounded tube's flat), the
+    // weld is trimmed along that end, not refused
+    let ends = face_ends(base, on.face, n, c, affine::parallelogram_point(o, x, o, away * size, 0.0), zone)?;
     // the rising part stands on the other face: its slab is kept above that face's plane
-    for (part, body, from, toe, leg, inward, above) in [
-        (0, base, Vec2::new(0.0, 0.0), on_base, size, into(n), None),
-        (1, web, web_from, on_web, size - start, into(m), Some(web_from.y)),
+    for (part, body, from, toe, leg, inward, above, trims) in [
+        (0, base, Vec2::new(0.0, 0.0), on_base, size, into(n), None, ends.as_slice()),
+        (1, web, web_from, on_web, size - start, into(m), Some(web_from.y), &[][..]),
     ] {
-        if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, above, zone)? {
+        if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, above, trims, zone)? {
             return Err(FilletRefusal::LegPastFace { part, legs: size });
         }
     }
@@ -198,8 +206,44 @@ pub fn fillet_weld_between(
         Ok(fill) => fill,
         Err(refusal) => return Err(FilletRefusal::Fill { why: refusal.why, fit: refusal.fit }),
     };
-    let body = extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), 0.0, length)?;
+    let mut body = extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), 0.0, length)?;
+    for end in &ends {
+        body = half_space(&body, end, true)?.0.ok_or(FilletRefusal::LegPastFace { part: 0, legs: size })?;
+    }
     Ok(FilletBetween { body, legs: size, notices })
+}
+
+/// The planes square to the base face (normal `n`) along its straight edges through the joint's
+/// ends `c` where the base leg's toe (`toe` from the end) runs past them, each facing the joint's
+/// other end: the face ends across the joint there.
+fn face_ends(body: &Body, face: usize, n: [f64; 3], c: [[f64; 3]; 2], toe: [f64; 3], zone: f64) -> Result<Vec<Plane>> {
+    let o = [0.0; 3];
+    let tol = zone * ALLOWANCE;
+    let mut ends = Vec::new();
+    for (i, &at) in c.iter().enumerate() {
+        let to_other = affine::parallelogram_point(c[1 - i], at, o, -1.0, 0.0);
+        for edge in face_edge_indices(body, face) {
+            // shortcut: the edge's line through the end, not its stretch; upgrade if a face's
+            // edge lines meet at a joint's end on another edge
+            let Ok((origin, along)) = datum::edge_line(body, edge) else { continue };
+            let e = [along.x, along.y, along.z];
+            let r = affine::parallelogram_point(at, [origin.x, origin.y, origin.z], o, -1.0, 0.0);
+            let off = affine::parallelogram_point(r, e, o, -affine::distance_along(o, e, r), 0.0);
+            if affine::distance_along(o, off, off) > tol * tol {
+                continue;
+            }
+            // square to the edge in the face, towards the other end; a joint along the edge has none
+            let w = affine::parallelogram_point(to_other, e, n, -affine::distance_along(o, e, to_other), -affine::distance_along(o, n, to_other));
+            let Some(w) = affine::directed_unit(w) else { continue };
+            if affine::distance_along(o, w, to_other) <= tol || affine::distance_along(o, w, toe) >= -tol {
+                continue;
+            }
+            let [x, y] = affine::frame_axes(w, n).map_err(|e| KernelError::Failed(format!("face end: {e:?}")))?;
+            ends.push(Plane { origin: Vec3::from(at), x: Vec3::from(x), y: Vec3::from(y) });
+            break;
+        }
+    }
+    Ok(ends)
 }
 
 /// Whether `body` is whole under a leg `leg` long from `from` to `toe` (in the section's frame,
@@ -208,7 +252,8 @@ pub fn fillet_weld_between(
 /// `weld_groove`'s `whole_under`). A part standing on the other face (`above`: that face's height
 /// in the frame under the leg's start) holds no material below it, so near the root of an obtuse
 /// corner (a mitred tube's end, the material a thin wedge) the slab starts further up the leg,
-/// where it is `gap` above that plane.
+/// where it is `gap` above that plane. The slab is cut back to the faces' ends `trims` (each
+/// keeping its positive side) as the weld is.
 #[allow(clippy::too_many_arguments)]
 fn whole_under(
     body: &Body,
@@ -218,6 +263,7 @@ fn whole_under(
     leg: f64,
     inward: Vec2,
     above: Option<f64>,
+    trims: &[Plane],
     zone: f64,
 ) -> Result<bool> {
     let gap = zone * ALLOWANCE;
@@ -243,7 +289,11 @@ fn whole_under(
         corners.reverse();
     }
     let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
-    let under = extrude_planar_regions(frame, &[region], gap, length - gap)?;
+    let mut under = extrude_planar_regions(frame, &[region], gap, length - gap)?;
+    for trim in trims {
+        let Some(kept) = half_space(&under, trim, true)?.0 else { return Ok(true) };
+        under = kept;
+    }
     Ok(boolean(&under, body, BoolOp::Cut)?.is_none())
 }
 
