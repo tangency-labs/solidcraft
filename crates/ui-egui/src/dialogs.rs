@@ -5191,6 +5191,8 @@ struct PickEvents {
     /// A row of an edited Fillet's saved edges that no longer exist ([`Dialog::remove_missing_edge`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
+    /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
+    turn: Option<(PickAt, Sel, f64)>,
 }
 
 impl PickEvents {
@@ -5224,6 +5226,11 @@ impl PickEvents {
         }
         if let Some(item) = outcome.hovered.and_then(&item_at) {
             self.hovered = Some((at, item));
+        }
+        if let Some((row, degrees)) = outcome.turned
+            && let Some(item) = row.checked_sub(gone).and_then(|_| item_at(row))
+        {
+            self.turn = Some((at, item, degrees));
         }
         match outcome.removed {
             Some(row) if row < gone => self.remove_missing = Some(row),
@@ -5269,6 +5276,12 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     }
     if let Some(row) = events.remove_missing {
         d.remove_missing_edge(row);
+    }
+    if let Some((input, item, degrees)) = events.turn
+        && let Some(input) = pick_index(d, input)
+    {
+        crate::dialogs_frame::set_row_turn(&mut d.kind, input, &item, degrees);
+        repaint = true;
     }
     if let Some((input, on)) = events.chain_set
         && let Some(input) = pick_index(d, input)
@@ -5363,6 +5376,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
+        let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
             label: inp.label,
@@ -5374,7 +5388,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone }),
+            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5404,6 +5418,8 @@ struct PickSlot {
     single: Option<Sel>,
     listed: Vec<Sel>,
     list_label: Box<dyn Fn(usize) -> String>,
+    /// Each listed row's own turn, where it has one (`dialogs_frame::row_turn`).
+    list_turn: Box<dyn Fn(usize) -> Option<f64>>,
 }
 
 impl PickSlot {
@@ -5422,6 +5438,7 @@ impl PickSlot {
                 count: self.listed.len(),
                 label: &*self.list_label,
                 missing: 0,
+                turn: Some(&*self.list_turn),
             }),
         }
     }
@@ -5494,6 +5511,7 @@ impl PickSlots {
             let labels: Vec<String> = listing.as_ref().map_or_else(Vec::new, |l| {
                 (0..rows).map(|row| l.label(row, &inp.items, |item: &Sel| selection_label(s, names, d, inp, item))).collect()
             });
+            let turns: Vec<Option<f64>> = listed.iter().map(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item)).collect();
             slots.push(PickSlot {
                 at: (i, inp.label),
                 id: format!("pick_{}", inp.label),
@@ -5504,6 +5522,7 @@ impl PickSlots {
                 expanded: inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i))),
                 chain: inp.chain,
                 single: if inp.multi { None } else { inp.items.first().cloned() },
+                list_turn: Box::new(move |row| turns.get(row).copied().flatten()),
                 listed,
                 list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
             });
@@ -11140,7 +11159,7 @@ pub(crate) fn curves_sketch(app: &SolveApp, ids: &[String], not: Option<u64>) ->
     curves_sketch_in(&app.session, ids, not)
 }
 
-fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
+pub(crate) fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
     let st = crate::open_meshing::session_world(s);
     let has =
         |sid: u64| st.sketch(sid).is_some_and(|ss| ids.iter().all(|id| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some()));
