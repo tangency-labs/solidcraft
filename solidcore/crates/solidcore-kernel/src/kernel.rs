@@ -1248,6 +1248,21 @@ impl WorkCounters {
             .set(self.mass_closure_evaluations.get().saturating_add(1));
     }
 
+    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
+    /// caller's kernel) to this kernel's.
+    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
+        self.mass_iso_evaluations.set(
+            self.mass_iso_evaluations
+                .get()
+                .saturating_add(other.mass_iso_evaluations.get()),
+        );
+        self.mass_closure_evaluations.set(
+            self.mass_closure_evaluations
+                .get()
+                .saturating_add(other.mass_closure_evaluations.get()),
+        );
+    }
+
     /// Counts `n` series coefficients a feet Taylor model computed.
     pub(crate) fn add_feet_tm_coefficients(&self, n: u64) {
         self.feet_tm_coefficients
@@ -1646,6 +1661,16 @@ impl CancelToken {
             (p.fuel && made >= p.from).then(|| (made, p.from.saturating_sub(1)))
         });
         own.or_else(|| self.also.as_deref().and_then(CancelToken::out_of_fuel))
+    }
+
+    /// Whether a poll of this token is counted or observed (a poll count or a fuel tank,
+    /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
+    /// it was joined with: work polled on several threads at once would count its polls in
+    /// another order, so such work runs on one thread.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.polls.is_some()
+            || self.proof_observer.is_some()
+            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
