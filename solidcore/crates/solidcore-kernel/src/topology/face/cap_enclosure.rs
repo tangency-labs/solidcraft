@@ -626,7 +626,7 @@ fn edge_curve_strictly_outside_ball(
         if has_valid_edge_ivl && (t_hi < e_lo || t_lo > e_hi) {
             continue;
         }
-        let mut pts = Vec::with_capacity(seg.cpts().len());
+        let mut pts = Vec::new();
         for c in seg.cpts() {
             let w_raw = if c.w == NOW { 1.0 } else { c.w };
             let x = Ivl::checked(c.x - slack_xyz, c.x + slack_xyz);
@@ -1283,7 +1283,7 @@ fn build_closed_uv_loop(nurb: &NurbCurve) -> Option<ClosedUvLoop> {
         return None;
     }
 
-    let mut spans = Vec::with_capacity(bez_segs.len().saturating_add(1));
+    let mut spans = Vec::new();
     let mut loop_u: Option<Ivl> = None;
     let mut loop_v: Option<Ivl> = None;
     let mut first_pt: Option<(f64, f64)> = None;
@@ -1294,7 +1294,7 @@ fn build_closed_uv_loop(nurb: &NurbCurve) -> Option<ClosedUvLoop> {
         if cpts.len() < 2 {
             return None;
         }
-        let mut pts = Vec::with_capacity(cpts.len());
+        let mut pts = Vec::new();
         let mut u_box: Option<Ivl> = None;
         let mut v_box: Option<Ivl> = None;
         for (idx, c) in cpts.iter().enumerate() {
@@ -1397,7 +1397,7 @@ fn split_bernstein_1d(poly: &[Ivl], t: f64) -> Option<(Vec<Ivl>, Vec<Ivl>)> {
     let t_ivl = Ivl::from(t);
     let omt = Ivl::from(1.0) - t_ivl;
     let mut work = poly.to_vec();
-    let mut left = Vec::with_capacity(n);
+    let mut left = Vec::new();
     let mut right = vec![Ivl::from(0.0); n];
     left.push(*work.first()?);
     if let Some(slot) = right.last_mut() {
@@ -1442,8 +1442,8 @@ fn classify_uv_point(spans: &[UvBezierSpan], u0: f64, v0: f64) -> UvClass {
         let mut crossings = 0usize;
 
         for span in spans {
-            let mut q = Vec::with_capacity(span.pts.len());
-            let mut p = Vec::with_capacity(span.pts.len());
+            let mut q = Vec::new();
+            let mut p = Vec::new();
             for &(x, y, w) in &span.pts {
                 let dx = x - u0_ivl * w;
                 let dy = y - v0_ivl * w;
@@ -1557,7 +1557,7 @@ fn split_homog_1d(pts: &[HomogPt], t: Ivl) -> Option<(Vec<HomogPt>, Vec<HomogPt>
     }
     let omt = Ivl::from(1.0) - t;
     let mut work = pts.to_vec();
-    let mut left = Vec::with_capacity(n);
+    let mut left = Vec::new();
     let mut right = vec![
         (
             Ivl::from(0.0),
@@ -1604,8 +1604,8 @@ fn split_homog_1d(pts: &[HomogPt], t: Ivl) -> Option<(Vec<HomogPt>, Vec<HomogPt>
 impl IvlBezierPatch {
     /// Split patch in `v` (columns) at local parameter `t` in `(0, 1)`.
     fn split_v(&self, t: Ivl, v_split: f64, next_depth: usize) -> Option<(Self, Self)> {
-        let mut left_rows = Vec::with_capacity(self.rows.len());
-        let mut right_rows = Vec::with_capacity(self.rows.len());
+        let mut left_rows = Vec::new();
+        let mut right_rows = Vec::new();
         for row in &self.rows {
             let (l, r) = split_homog_1d(row, t)?;
             left_rows.push(l);
@@ -1635,9 +1635,9 @@ impl IvlBezierPatch {
     fn split_u(&self, t: Ivl, u_split: f64, next_depth: usize) -> Option<(Self, Self)> {
         let n_u = self.rows.len();
         let n_v = self.rows.first()?.len();
-        let mut left_rows = vec![Vec::with_capacity(n_v); n_u];
-        let mut right_rows = vec![Vec::with_capacity(n_v); n_u];
-        let mut col = Vec::with_capacity(n_u);
+        let mut left_rows = vec![Vec::new(); n_u];
+        let mut right_rows = vec![Vec::new(); n_u];
+        let mut col = Vec::new();
         for j in 0..n_v {
             col.clear();
             for row in &self.rows {
@@ -1779,7 +1779,7 @@ impl IvlBezierPatch {
         if !tu.is_finite() || !tv.is_finite() {
             return None;
         }
-        let mut col = Vec::with_capacity(self.rows.len());
+        let mut col = Vec::new();
         for row in &self.rows {
             col.push(eval_homog_1d(row, tv)?);
         }
@@ -2087,7 +2087,7 @@ fn enclose_plane_bspline(
             }
             let mut rows = Vec::new();
             for row in patch.rows() {
-                let mut ivl_row = Vec::with_capacity(row.len());
+                let mut ivl_row = Vec::new();
                 for c in row {
                     let w_raw = if c.w == NOW { 1.0 } else { c.w };
                     let x = Ivl::checked(c.x - slack_xyz, c.x + slack_xyz);
