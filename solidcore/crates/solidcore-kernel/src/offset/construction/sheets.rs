@@ -1037,9 +1037,11 @@ pub struct CertifiedOffset {
     /// from the construction's own last round ([`record_bound`]). `None` for a sampled net, or
     /// where that round could not give it (the record's writer then proves it).
     pub record_bound: Option<f64>,
-    /// (#28775) Whether the net is the base's circles turned ([`revolution`]): its every joint
-    /// of full multiplicity is one of the base's circles, across which its normal turns exactly
-    /// as the base's does. A general net's normal can turn within its bound at such a joint.
+    /// (#28775) Whether the net is the base's circles turned ([`revolution`]): across its every
+    /// joint of full multiplicity its normal turns exactly as the base's does. Such a joint is
+    /// one of the base's circles, or a knot of the profile where the net holds the offset's
+    /// one-sided derivatives (tangent continuous where the profile is, a crease only where the
+    /// base's is). A general net's normal can turn within its bound at such a joint.
     pub circle_joints: bool,
 }
 

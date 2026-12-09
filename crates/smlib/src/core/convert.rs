@@ -764,8 +764,9 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
 /// face as creased, though the face is smooth. A net that is its base's circles turned (#28775:
 /// the offset of a surface of revolution, built as one) is written: its every such knot is one of
-/// the base's circles, across which its normal turns exactly as the base's does, and the base's
-/// own face is written with those knots too.
+/// the base's circles or a profile knot where the net holds the offset's one-sided derivatives,
+/// and across each its normal turns exactly as the base's does (a crease only where the base's
+/// face has one). The base's own face is written with those knots too.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
     match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
         Ok(Some((net, bound, circle_joints)))
