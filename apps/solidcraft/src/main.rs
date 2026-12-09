@@ -1831,6 +1831,8 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
 }
 
 fn main() -> eframe::Result {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
     // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
     // crates, so a new commit rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
@@ -2380,7 +2382,7 @@ fn main() -> eframe::Result {
     let make = move |cc: &eframe::CreationContext<'_>,
                      native_window: Option<std::sync::Arc<winit::window::Window>>|
           -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let creation_window: &dyn raw_window_handle::HasWindowHandle = match &native_window {
             Some(window) => window.as_ref(),
             None => cc,
@@ -2428,9 +2430,10 @@ fn main() -> eframe::Result {
                 solidcraft_engine::note!("SolidCraft window: no native resize border; egui edge zones instead");
             }
         }
-        // macOS: AppKit must not move the window from a press on a tab or a bar button.
+        // macOS: AppKit must not move the window from a press on a tab or a bar button. On our
+        // own runner the `CreationContext` has no window, so this takes the runner's (#13005).
         #[cfg(target_os = "macos")]
-        if !native_titlebar_macos::install(cc) {
+        if !native_titlebar_macos::install(creation_window) {
             solidcraft_engine::note!("SolidCraft window: could not stop native title bar drags; tabs may move the window");
         }
         app.integrated_titlebar = cfg!(target_os = "macos");

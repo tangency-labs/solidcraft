@@ -1259,7 +1259,12 @@ impl Document {
     pub fn param_defs(&self) -> Vec<ParamDef> {
         let mut v: Vec<ParamDef> =
             self.params.iter().map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }).collect();
-        let design_unit = expr::unit_info(self.units.trim()).is_some_and(|(k, _)| k == Kind::Length).then(|| self.units.trim());
+        // In a design in mm a length input is in mm whether or not it is a bare number, so its
+        // expression is not read to tell: every command builds this list for every named input.
+        let design_unit = expr::unit_info(self.units.trim())
+            .is_some_and(|(k, _)| k == Kind::Length)
+            .then(|| self.units.trim())
+            .filter(|u| *u != Kind::Length.default_unit());
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;

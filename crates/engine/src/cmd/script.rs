@@ -55,14 +55,21 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // cage in a field of its own named `definition`, beside its other fields, as the design file and
     // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
-    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
-        Ok(f) => f,
-        Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
-            Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
-            _ => return Err(e),
-        },
+    let (mut feature, step_raw) = {
+        let unwrapped = step_feature(raw, true, &s.doc);
+        match recorded_feature(cmd, &unwrapped) {
+            Ok(f) => (f, unwrapped),
+            Err(e) => {
+                let verbatim = step_feature(raw, false, &s.doc);
+                match recorded_feature(cmd, &verbatim) {
+                    Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => (f, verbatim),
+                    _ => return Err(e),
+                }
+            }
+        }
     };
     let params = step_params(cmd, p.get("params"))?;
+    capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -177,6 +184,126 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
     f.param_names = inputs;
     Ok(f)
+}
+
+fn has_edge_picks(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Fillet { edges, .. }
+        | FeatureKind::Chamfer { edges, .. }
+        | FeatureKind::Dogbone { edges, .. }
+        | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
+        FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
+        FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
+            !references.is_empty()
+        }
+        FeatureKind::SheetConvert { bends, .. } | FeatureKind::SheetSurfaceConvert { bends, .. } | FeatureKind::SheetRecognize { bends, .. } => {
+            !bends.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Capture persistent face and edge names from the current model state when a `timeline.add`
+/// definition omits them (`timeline.inspect` strips `face_names`/`edge_names`/`edge_refs` as
+/// non-editable metadata, and hand-written definitions supply only coordinates; #28744).
+/// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
+/// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
+fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
+    let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
+    let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
+    let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
+    let has_edge_picks = has_edge_picks(&f.kind);
+    if !need_face_names && !(has_edge_picks && (need_edge_names || need_edge_refs)) {
+        return;
+    }
+    s.flush_deferred_edits();
+    let st = s.model.state();
+    if has_edge_picks {
+        match &f.kind {
+            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
+                if need_edge_refs {
+                    let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
+                    if !refs.is_empty() {
+                        f.edge_refs = refs;
+                    }
+                }
+                if need_edge_names {
+                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
+                    if names.iter().any(|n| !n.is_empty()) {
+                        f.edge_names = names;
+                    }
+                }
+            }
+            FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
+                let points: Vec<_> = edges.iter().map(|e| e.point).collect();
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::SheetHem { edges, body, .. } if need_edge_names => {
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(edges));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::Hole { position, references, .. } if need_edge_names => {
+                let edges: Vec<_> = references.iter().map(|r| r.edge.0).collect();
+                let names = solidcraft_doc::hole_reference::reference_edge_names(&st, position.0, &edges);
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if need_edge_names => {
+                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&st, base, references);
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::SheetConvert { body, bends, .. }
+            | FeatureKind::SheetSurfaceConvert { body, bends, .. }
+            | FeatureKind::SheetRecognize { body, bends, .. }
+                if need_edge_names =>
+            {
+                let names = solidcraft_doc::sheet::bend_edge_names(&st, body, &solidcraft_doc::plain(bends));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            _ => {}
+        }
+    }
+    if need_face_names {
+        let names = match &f.kind {
+            FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. } => None,
+            FeatureKind::Hole { .. } => solidcraft_doc::face_point_names(&s.doc, &st, &f.kind, f.component).ok().map(|all| {
+                if f.participants.is_empty() || f.participants.iter().any(|b| b == "*") {
+                    return all;
+                }
+                let mut scoped = solidcraft_doc::ModelState::default();
+                scoped.bodies = st.bodies.iter().filter(|b| f.participants.contains(&b.name)).cloned().collect();
+                match solidcraft_doc::face_point_names(&s.doc, &scoped, &f.kind, f.component) {
+                    Ok(own) => own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect(),
+                    Err(_) => all,
+                }
+            }),
+            FeatureKind::Emboss { face: Some(face), .. } => st.body(&face.body).and_then(|body| {
+                let frame = face.body_frame(&s.doc, body).ok()?;
+                let inverse = solidcraft_doc::mat_inverse(&frame)?;
+                let author_frame = solidcraft_doc::EmbossFace::component_frame(&s.doc, f.component, &face.author_path).ok()?;
+                let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, &author_frame), face.at.0);
+                let mut scoped = solidcraft_doc::ModelState::default();
+                scoped.bodies.push(body.clone());
+                Some(solidcraft_doc::naming::face_names_at(&scoped, &[at]))
+            }),
+            _ => solidcraft_doc::face_point_names(&s.doc, &st, &f.kind, f.component).ok(),
+        };
+        if let Some(names) = names
+            && names.iter().any(|n| !n.is_empty())
+        {
+            f.face_names = names;
+        }
+    }
 }
 
 /// The model parameters of a `timeline.add` step. The reader the command's contract uses too.
@@ -456,6 +583,21 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+                // Preserve explicitly empty saved pick lists so replaying a script exported from
+                // an older design does not synthesize names that were absent in the original (#28744).
+                if let Some(o) = feature.as_object_mut() {
+                    if has_edge_picks(&f.kind) {
+                        if f.edge_names.is_empty() {
+                            o.insert("edge_names".into(), Value::Array(Vec::new()));
+                        }
+                        if f.edge_refs.is_empty() {
+                            o.insert("edge_refs".into(), Value::Array(Vec::new()));
+                        }
+                    }
+                    if !f.kind.face_points().is_empty() && !f.plain_face_names && f.face_names.is_empty() {
+                        o.insert("face_names".into(), Value::Array(Vec::new()));
+                    }
+                }
                 remap_replay_refs(&mut feature, &comp_map, &occ_map)?;
                 let mut params = json!({"feature": feature});
                 if let (Some(list), Some(o)) = (brings.get(&f.id), params.as_object_mut()) {
