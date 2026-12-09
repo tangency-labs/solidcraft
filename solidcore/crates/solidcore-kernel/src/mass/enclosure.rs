@@ -3983,12 +3983,16 @@ impl<'a> Work<'a> {
         zcap: &mut [f64; 3],
     ) -> Result<()> {
         let ([s, su, sv], base) = {
-            let [s, su, sv] =
-                self.partials_over_lk1(face, end.x, end.y)?
-                    .ok_or(SolidError::Unsupported {
-                        operation: OP,
-                        reason: "a surface whose weights are not proved positive at a point",
-                    })?;
+            let [s, su, sv] = self.partials_over_lk1(face, end.x, end.y)?.ok_or_else(|| {
+                SolidError::Unsupported {
+                    operation: OP,
+                    reason: if self.definition(face).is_some() {
+                        "a definition not enclosed over a point's box"
+                    } else {
+                        "a surface whose weights are not proved positive at a point"
+                    },
+                }
+            })?;
             let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
             let base = fg.levels.first().copied().unwrap_or(end.y.lo);
             ([s, su, sv], base)

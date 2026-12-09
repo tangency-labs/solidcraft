@@ -168,6 +168,12 @@ impl<'a> RowFace<'a> {
             if leaf.s.lo > s.hi {
                 break;
             }
+            if leaf.s.hi < s.lo {
+                // the left half of a leaf just halved
+                i += 1;
+                continue;
+            }
+            k.check_cancelled(OP)?;
             let (lo, hi, m) = (leaf.s.lo, leaf.s.hi, leaf.s.mid());
             let halve = leaf.rows.is_some()
                 && !leaf.firm
@@ -312,7 +318,8 @@ pub fn rows_partials(
 /// multiply-add, exact where that error is a normal float) and the sum's (Knuth's two-sum).
 fn exact_image(a: f64, b: f64, p: f64) -> Option<f64> {
     let prod = b * p;
-    let normal = prod == 0.0 || prod.abs() >= f64::MIN_POSITIVE / f64::EPSILON;
+    let zero = b == 0.0 || p == 0.0;
+    let normal = zero || prod.abs() >= f64::MIN_POSITIVE / f64::EPSILON;
     if !normal || b.mul_add(p, -prod) != 0.0 {
         return None;
     }
@@ -759,14 +766,24 @@ fn crosses(knots: &[f64], p: usize, n: usize, x: Ivl, continues: bool) -> bool {
     crosses_a_knot(knots, p, n, lo, hi)
 }
 
+/// Whether `x` lies in the piece `k` of `knots`, closed, its part past an end of the
+/// knots left out in a direction the support's kind `continues` (as [`crosses`]).
+fn on_piece(knots: &[f64], p: usize, n: usize, k: isize, x: Ivl, continues: bool) -> bool {
+    if x.lo.is_nan() || x.hi.is_nan() || x.lo > x.hi {
+        return false;
+    }
+    let (a, b) = (knot(knots, k), knot(knots, k + 1));
+    let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+    (x.lo >= a || (continues && a <= first)) && (x.hi <= b || (continues && b >= last))
+}
+
 /// The feet over `at` on the faces' pieces the net's piece `kk`'s middle station holds,
-/// continued: the definition as [`super::on_the_held_pieces`] reads it across a knot line
-/// (T-4812, there below `C^2` only; here every line, since Taylor's theorem to order
-/// `MAX_S` takes the definition smooth to that order). Between two of the net's knots the
-/// feet stay on those pieces (the station invariant), so they are roots of the continued
-/// system, whose root Krawczyk's operator proves unique in the box. `None` where it is not
-/// proved, the part's middle is outside the net's piece, or a foot's box misses its own
-/// piece (a root off the piece is not on the face).
+/// continued, for a part whose piecewise feet's box ([`feet`]) is too wide to stay off a
+/// knot line: the continued system's root, which Krawczyk's operator proves unique in the
+/// box, is the definition's foot where it lies on its own piece, closed (there the piece
+/// is the face). So no station invariant is assumed. `None` where it is not proved, the
+/// part's middle is outside the net's piece, or a foot's box is not inside its own piece
+/// (past a face's end only in a direction its kind continues, as [`crosses`]).
 #[allow(clippy::too_many_arguments)]
 fn held(
     k: &Kernel,
@@ -809,15 +826,17 @@ fn held(
     let Some(e) = proving(got)?.flatten() else {
         return Ok(None);
     };
-    let own = d.sup_n.iter().enumerate().all(|(f, n)| {
-        let x = |i: usize| e.x.get(i).map_or_else(Ivl::whole, |x| x.at(0, 0));
-        let (xu, xv) = (x(2 * f), x(2 * f + 1));
-        let ku = at.ku.get(f).copied().unwrap_or(0) as isize;
-        let kv = at.kv.get(f).copied().unwrap_or(0) as isize;
-        xu.lo <= knot(&n.u, ku + 1)
-            && xu.hi >= knot(&n.u, ku)
-            && xv.lo <= knot(&n.v, kv + 1)
-            && xv.hi >= knot(&n.v, kv)
-    });
+    let own = d
+        .sup_n
+        .iter()
+        .zip(d.ends)
+        .enumerate()
+        .all(|(f, (n, ends))| {
+            let x = |i: usize| e.x.get(i).map_or_else(Ivl::whole, |x| x.at(0, 0));
+            let ku = at.ku.get(f).copied().unwrap_or(0) as isize;
+            let kv = at.kv.get(f).copied().unwrap_or(0) as isize;
+            on_piece(&n.u, n.p, n.nu, ku, x(2 * f), ends.u)
+                && on_piece(&n.v, n.q, n.nv, kv, x(2 * f + 1), ends.v)
+        });
     Ok(own.then_some(e))
 }

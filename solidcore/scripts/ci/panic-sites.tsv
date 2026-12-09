@@ -375,6 +375,7 @@ crates/solidcore-kernel/src/blend/fillet_section/certificate.rs	gn_certify_span	
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	bern_taylor	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	evaluate_definition	int-rem	1	proven	(memo.next + 1) % STATION_MEMO	divisor is the non-zero constant STATION_MEMO
 crates/solidcore-kernel/src/blend/fillet_section/definition_box.rs	bern_taylor_over	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/blend/fillet_section/definition_box/rows.rs	RowFace::sharpen	Vec::insert	1	proven	insert(i + 1, leaf(m, hi, b))	list.get_mut(i) matched Some just above, so i < len and i + 1 <= len
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	2	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/recertify.rs	pieces	swap	1	open	swap(0, 1)	
