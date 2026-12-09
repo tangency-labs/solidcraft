@@ -574,7 +574,7 @@ pub fn face_centroid(body: &ModelBody, indices: &[usize]) -> Option<Vec3> {
     for index in indices {
         let (a, c) = body.body.face_centroid(*index).ok().flatten().filter(|(a, c)| *a > 0.0 && c.is_finite())?;
         area += a;
-        moment = moment + c * a;
+        moment += c * a;
     }
     (area > 0.0).then(|| moment * (1.0 / area)).filter(|c| c.is_finite())
 }
