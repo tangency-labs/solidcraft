@@ -23,7 +23,7 @@
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
-//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]
+//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode]
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
@@ -112,7 +112,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -315,6 +315,8 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
 pub fn run() -> ExitCode {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -857,14 +859,37 @@ fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec
     run_script_noting(s, path, script, &mut Vec::new())
 }
 
+/// Whether a command id might read or restore undo/redo step evaluations.
+fn command_may_undo(id: &str) -> bool {
+    matches!(id, "edit.undo" | "edit.redo" | "edit.checkpoint" | "edit.restore_checkpoint" | "engine.batch") || id.starts_with("plugin.")
+}
+
+/// Whether a CLI script contains any command that might undo, redo, or restore a checkpoint.
+/// Scripts without one never consume kept step evaluations, so disabling them avoids pinning
+/// superseded model states across an edit's evaluation (#29271).
+fn script_may_undo(script: &Value) -> bool {
+    let steps = script.as_array().or_else(|| script.get("commands").and_then(Value::as_array));
+    let Some(list) = steps else {
+        return true;
+    };
+    list.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).is_none_or(command_may_undo))
+}
+
 /// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
 fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
-    s.run_script_each(script, &mut |step, r| {
-        print_param_warnings(path, step, r);
-        note_lost_references(r, lost);
-    })
-    .map_err(|e| e.to_string())
+    let prev = s.keep_step_evaluations();
+    if !script_may_undo(script) {
+        s.set_keep_step_evaluations(false);
+    }
+    let result = s
+        .run_script_each(script, &mut |step, r| {
+            print_param_warnings(path, step, r);
+            note_lost_references(r, lost);
+        })
+        .map_err(|e| e.to_string());
+    s.set_keep_step_evaluations(prev);
+    result
 }
 
 /// The warnings of a `component.update_links` result that updated something, added to `lost`.
@@ -1078,12 +1103,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let script = path.ok_or(needs)?;
         let mut v = script_of(read_script_json(script)?)?;
         override_script("run", &mut v, &for_script, base.is_some())?;
+        let prev_keep = s.keep_step_evaluations();
+        if !script_may_undo(&v) {
+            s.set_keep_step_evaluations(false);
+        }
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
                 print_param_warnings(script, step, r);
                 note_lost_references(r, &mut lost);
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        s.set_keep_step_evaluations(prev_keep);
+        let run = run?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -2031,6 +2062,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(path) => load(path)?,
         None => Session::default(),
     };
+    if !command_may_undo(id) {
+        s.set_keep_step_evaluations(false);
+    }
     let v = s.execute(id, &p).map_err(|e| e.to_string())?;
     if let Some(path) = save {
         settle_import_checks(&mut s);
@@ -2042,10 +2076,14 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `mcp setup`: add the server to each installed AI client, with this program's own path.
+/// `mcp setup`: add the server to each installed AI client, with the path that runs this CLI
+/// again ([`program`]): under a package's launcher (`solidcraft --cli`) that is the launcher, not
+/// the app's executable, which would open the window (#29089).
 fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
     use solidcraft_engine::agent_setup as setup;
-    let exe = setup::lasting_cli(&setup::current_exe()?).ok_or(setup::NO_LASTING_CLI)?;
+    let program = program()?;
+    let cli = setup::plain_path(&program.canonicalize().unwrap_or(program));
+    let exe = setup::lasting_cli(&cli).ok_or(setup::NO_LASTING_CLI)?;
     let (lines, ok) = setup::setup(args, &setup::Env::from_process(), &exe)?;
     for l in lines {
         println!("{l}");
@@ -2064,6 +2102,7 @@ const MCP_SWITCH_FLAGS: &[&str] = &[
     solidcraft_mcp::COMPACT_FLAG,
     solidcraft_mcp::STRUCTURED_FLAG,
     solidcraft_mcp::ALL_TOOLS_FLAG,
+    solidcraft_mcp::STEP_MODE_FLAG,
 ];
 
 struct McpHttpArgs {
@@ -2561,7 +2600,7 @@ mod tests {
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap();
         built.execute("file.save_as", &json!({"path": path.0.to_string_lossy()})).unwrap();
@@ -2592,7 +2631,7 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-load-step-{}.step", std::process::id())));
         // A cached import would come back checked: this read must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
         // The check is held open while the load runs on another thread.
@@ -2618,7 +2657,7 @@ mod tests {
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-measure-step-{}.step", std::process::id())));
         // A cached import would come back checked: this read must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         built.execute("file.export", &json!({"path": path.0.to_string_lossy()})).unwrap();
         let file = path.0.to_string_lossy().into_owned();
@@ -2658,7 +2697,7 @@ mod tests {
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
-        let mut built = Session::default();
+        let mut built = solidcraft_engine_app::session();
         built.execute("solid.box", &json!({"length": 11, "width": 21, "height": 31})).unwrap();
         built.execute("file.export", &json!({"path": step.0.to_string_lossy()})).unwrap();
         // The check is held open while the insert and the save run on another thread.
@@ -2666,7 +2705,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (file, out) = (step.0.to_string_lossy().into_owned(), design.0.to_string_lossy().into_owned());
         let saving = std::thread::spawn(move || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("file.insert_step", &json!({"path": file})).unwrap();
             super::settle_import_checks(&mut s);
             tx.send(s.execute("file.save_as", &json!({"path": out})).unwrap()).unwrap();
@@ -2722,7 +2761,7 @@ mod tests {
     fn a_failing_feature_and_an_unmeasurable_body_are_both_named() {
         // The box is made while its length is a real size and broken by the parameter after it: a
         // failed feature is a rebuild result, not a rejected command.
-        let mut broken = Session::default();
+        let mut broken = solidcraft_engine_app::session();
         broken.execute("parameters.add", &json!({"name": "Size", "expression": "10 mm"})).unwrap();
         broken.execute("solid.box", &json!({"length": "Size", "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         broken.execute("parameters.change", &json!({"name": "Size", "expression": "0 mm"})).unwrap();
@@ -2735,7 +2774,7 @@ mod tests {
         assert!(both[0].starts_with("1 timeline feature(s) failed") && both[0].contains("Box1"), "{both:?}");
         assert!(both[1].starts_with("1 body(s) could not be measured") && both[1].contains("BrokenSliver"), "{both:?}");
         assert_eq!(eval_problems(&broken, &json!({"body_count": 2})), both[..1].to_vec());
-        let mut whole = Session::default();
+        let mut whole = solidcraft_engine_app::session();
         whole.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
         assert!(eval_problems(&whole, &json!({"body_count": 1, "total": {"volume_mm3": 6000.0}})).is_empty());
     }
@@ -2766,6 +2805,7 @@ mod tests {
             "--compact",
             "--structured",
             "--all-tools",
+            "--step-mode",
             "--http",
             "127.0.0.1:0",
             "--http-token-file",
@@ -2867,5 +2907,29 @@ mod dispatch_tests {
         assert!(!is_cli_name(OsStr::new("solidcraft")));
         assert!(!is_cli_name(OsStr::new("SolidCraft")));
         assert!(!is_cli_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn script_may_undo_inspects_array_and_commands_wrapper() {
+        use super::script_may_undo;
+        use serde_json::json;
+
+        let renames = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "body.rename", "params": {"body": "Box2", "name": "B"}},
+        ]);
+        assert!(!script_may_undo(&renames));
+        assert!(!script_may_undo(&json!({"commands": renames})));
+
+        let with_undo = json!([
+            {"command": "body.rename", "params": {"body": "Box1", "name": "A"}},
+            {"command": "edit.undo", "params": {}},
+        ]);
+        assert!(script_may_undo(&with_undo));
+        assert!(script_may_undo(&json!({"commands": with_undo})));
+
+        // Unsupported script forms fall back conservatively to keeping step evaluations.
+        assert!(script_may_undo(&json!({"other": []})));
+        assert!(script_may_undo(&json!("not-a-script")));
     }
 }
