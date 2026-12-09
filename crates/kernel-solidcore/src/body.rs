@@ -4515,7 +4515,7 @@ impl Body {
 
     /// A box for each edge that encloses its exact curve (the kernel's edge box, never a display
     /// mesh), `None` for an edge with none ([`solidcore_ops::Body::edge_boxes`]). The body does
-    /// not change, so the boxes serve every [`Body::nearest_edge`] on it.
+    /// not change, so the boxes serve every [`Body::nearest_edge_by_boxes`] on it.
     ///
     /// # Errors
     /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
@@ -4534,7 +4534,7 @@ impl Body {
     /// # Errors
     /// [`KernelError::Invalid`] for boxes that are not one per edge or a point that is not
     /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn nearest_edge(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
+    pub fn nearest_edge_by_boxes(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
         let form = self.exact_form("nearest edge")?;
         let (body, order) = &*form;
         body.nearest_edge(order, boxes, p, solves).map_err(|e| ops_failure("nearest edge", e))

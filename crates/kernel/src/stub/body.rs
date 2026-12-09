@@ -355,7 +355,7 @@ impl Body {
     ///
     /// # Errors
     /// Always, in the stub build.
-    pub fn nearest_edge(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
+    pub fn nearest_edge_by_boxes(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
         refused("nearest edge")
     }
 

@@ -24177,7 +24177,7 @@ fn count_edge_solves(n: usize) {
 /// solving the far ones. `boxes` are the body's `edge_boxes`, made once per body.
 fn nearest_edge_exact(body: &kernel::Body, boxes: &[kernel::EdgeBox], point: Vec3) -> Result<Option<(usize, f64)>> {
     let mut solves = 0usize;
-    let found = body.nearest_edge(boxes, point.into(), &mut solves);
+    let found = body.nearest_edge_by_boxes(boxes, point.into(), &mut solves);
     count_edge_solves(solves);
     Ok(found?)
 }
