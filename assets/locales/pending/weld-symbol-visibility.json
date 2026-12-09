@@ -1,0 +1,11 @@
+{
+  "de": {
+    "cmd.weld.symbol.visibility": "Schweißsymbole ein- oder ausblenden"
+  },
+  "en": {
+    "cmd.weld.symbol.visibility": "Show or Hide Weld Symbols"
+  },
+  "fr": {
+    "cmd.weld.symbol.visibility": "Afficher ou masquer les symboles de soudure"
+  }
+}

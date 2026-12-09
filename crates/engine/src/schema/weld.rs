@@ -256,6 +256,35 @@ mod tests {
             assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
         }
     }
+    /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
+    /// what is already so adds none; the flag is saved only while hidden; bad lists are refused.
+    #[test]
+    fn weld_symbol_visibility() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let weld = |s: &mut Session| s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap();
+        let (a, b) = (weld(&mut s), weld(&mut s));
+        let shown = |s: &Session| s.doc.welds.iter().map(|w| !w.symbol_hidden).collect::<Vec<_>>();
+        assert_eq!(shown(&s), [true, true], "a new weld's symbol shows");
+        let schema = serde_json::to_value(output_schema_for::<WeldSymbolVisibility>()).unwrap();
+        let reply = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert_eq!(reply["changed"], json!([b]));
+        assert_eq!(shown(&s), [true, false], "only that weld's symbol hides");
+        assert!(s.doc.to_json().contains("symbol_hidden"), "a hidden symbol is saved");
+        let undo_depth = s.undo.len();
+        let again = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        assert_eq!(again["changed"], json!([]));
+        assert_eq!(s.undo.len(), undo_depth, "nothing changed: no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown(&s), [true, true], "one undo step");
+        s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":false})).unwrap();
+        s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":true})).unwrap();
+        assert_eq!(shown(&s), [true, true]);
+        assert!(!s.doc.to_json().contains("symbol_hidden"), "a shown symbol saves nothing");
+        for bad in [json!({"ids":[],"visible":true}), json!({"ids":[a, a],"visible":true}), json!({"ids":[b + 1000],"visible":true}), json!({"ids":[a]}), json!({"ids":[a],"visible":true,"spin":1})] {
+            assert!(s.execute("weld.symbol.visibility", &bad).is_err(), "{bad}");
+        }
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -589,6 +618,23 @@ pub struct WeldSymbolPlaced {
     pub offset: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Show or hide welds' symbols in the 3D view, each on its own (#24180, W18).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSymbolVisibilityParams {
+    /// Weld identities returned by weld.create: 1 to 10000, each once.
+    pub ids: Vec<u64>,
+    /// True shows their symbols, false hides them.
+    pub visible: bool,
+}
+/// The welds whose symbol changed; one already as asked is left out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSymbolVisibility {
+    pub changed: Vec<u64>,
+    pub visible: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

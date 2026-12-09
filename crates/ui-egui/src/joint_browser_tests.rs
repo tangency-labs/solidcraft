@@ -1377,6 +1377,34 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// #24180 W18: each weld's row under Weld Symbols has its own eye. It hides that weld's symbol
+/// only, one undo step, and the row stays (faded) so the symbol comes back from it.
+#[test]
+fn a_weld_rows_eye_hides_only_its_own_symbol() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let weld = |h: &mut Harness, at: [f64; 3]| {
+        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (first, second) = (weld(&mut h, [40.0, 0.0, 30.0]), weld(&mut h, [40.0, 40.0, 30.0]));
+    h.frames(3);
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(h.app.session.doc.welds.iter().any(|w| w.id == second && w.symbol_hidden), "W2's own symbol is hidden");
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_none(), "W2's symbol is not drawn");
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some(), "W1's still is");
+    assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    assert!(crate::scenario::handle_at("row:W2").is_some(), "its row stays, to bring it back");
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.
