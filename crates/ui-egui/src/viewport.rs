@@ -4842,8 +4842,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // Its curves are sampled before its profiles, which share their budget: past it a fill
         // goes missing rather than a curve.
         let mut typed_curves: std::collections::HashMap<usize, Vec<Vec<Vec3>>> = if here {
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             (0..ss.sketch.curves.len())
-                .filter(|i| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, *i))
+                .filter(|i| shown.get(*i).copied().unwrap_or(false))
                 .map(|i| (i, uncached.curve(&ss.sketch, i, &ss.plane, proj, ppp)))
                 .collect()
         } else {
@@ -6602,8 +6603,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
         let mut mids = Near::new(all);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, curve) in ss.sketch.curves.iter().enumerate() {
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+            if !shown.get(i).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(at) = crate::selection::line_midpoint(&ss.sketch, i)
@@ -6807,9 +6809,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         });
         let (selected_splines, _) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -13434,6 +13437,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // What the selection filter lets through (window: wholly inside; crossing: touching).
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
         let (selected_splines, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
             if accepts
                 .is_some_and(|a| a & crate::selection::CURVES == 0 && (a & crate::selection::AXES == 0 || !matches!(c.kind, CurveKind::Line { .. })))
@@ -13441,7 +13445,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 continue;
             }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
@@ -13671,8 +13675,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let active = crate::sketch_view::active_sketch(app);
         for sid in visible_sketches(app) {
             let Some(ss) = st.sketch(sid) else { continue };
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             for (i, c) in ss.sketch.curves.iter().enumerate() {
-                if solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                if shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                     out.push(crate::selection::curve_pick(&c.id, sid, active));
                 }
             }
@@ -13697,10 +13702,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             let Some(ss) = st.sketch(sid) else { continue };
             if pick_curves {
+                let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
                 for (i, c) in ss.sketch.curves.iter().enumerate() {
                     // Frame Member's Lines take only the lines a member is laid on.
                     let takes = !frame || solidcraft_engine::doc::frame::is_member_line(&ss.sketch, i);
-                    if takes && solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                    if takes && shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                         out.push(Sel::ExternalSketchCurve { sketch: sid, id: c.id.clone() });
                     }
                 }

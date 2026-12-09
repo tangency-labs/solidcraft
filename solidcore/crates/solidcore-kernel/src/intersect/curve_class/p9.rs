@@ -782,7 +782,11 @@ impl<O: ClassObject> CurveClassification<O> {
         // Not upstream: a seam is where the face's parametrisation ends, not a boundary of
         // material, so its tolerance adds nothing; a curve meets a seam edge only within
         // its own reach (docs/booleans.md, "Seams and poles").
-        let summed = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let unwidened = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let summed = match self.source_edge_zone {
+            Some(z) if z > source_zone => xsect_tol_3d_from_zones(k, edge_zone, z),
+            _ => unwidened,
+        };
         let reach = if edge.seam.is_some() {
             self.source_reach_in(k, geometry, working)?
         } else {
@@ -950,6 +954,31 @@ impl<O: ClassObject> CurveClassification<O> {
                 let mut s = *s;
                 collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
                 solutions.push(named(&s, source_handle, edge.curve));
+            }
+            // Not upstream (#13645): the copied edge's own tolerance finds where it crosses
+            // the face's edges along it. Its ends are its face's vertices, which meet those
+            // edges within the faces' tolerance as before: a point there met only in the
+            // wider band is a neighbouring edge passing the vertex, not a crossing.
+            if summed > unwidened && tolerance <= summed {
+                let ivl = self.interval();
+                let ends = [
+                    working.evaluate_point(k, ivl.min())?,
+                    working.evaluate_point(k, ivl.max())?,
+                ];
+                let mut kept = Vec::new();
+                for s in solutions {
+                    if s.solution_type == SolutionType::SingleValue {
+                        let at = working.evaluate_point(k, s.start.param(0)?)?;
+                        let on_edge = target.evaluate_point(k, s.start.param(1)?)?;
+                        if at.distance(on_edge) > unwidened
+                            && ends.iter().any(|end| end.distance(at) <= unwidened)
+                        {
+                            continue;
+                        }
+                    }
+                    kept.push(s);
+                }
+                solutions = kept;
             }
             if reach.has_region() {
                 // A point the intersector found within the reach across the curve is a

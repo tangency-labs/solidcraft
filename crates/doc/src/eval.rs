@@ -14069,6 +14069,12 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
+    // A body whose (kept) box is out of reach has no edge that near: its edges are not sampled.
+    if !Body::outline_may_reach(b.outline_bounds(), p, blend_edge_reach(size)) {
+        return None;
+    }
+    #[cfg(test)]
+    cost_tests::count(|c| c.edge_searches += 1);
     let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
     (d <= blend_edge_reach(size)).then_some(d)
 }
@@ -14382,8 +14388,14 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
+    let reach = (size * 2e-3).max(1e-3);
+    if !Body::outline_may_reach(b.outline_bounds(), p, reach) {
+        return None;
+    }
+    #[cfg(test)]
+    cost_tests::count(|c| c.edge_searches += 1);
     let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
-    (d <= (size * 2e-3).max(1e-3)).then_some(d)
+    (d <= reach).then_some(d)
 }
 
 /// Where one edge pick of a blend resolves at the body level.
@@ -14565,8 +14577,10 @@ pub(crate) fn blend_edges_on(
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
-    // The edges lost names were moved to (see `replaced_blend_edge`).
+    // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
+    // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
+    let mut found_by_name: Option<Vec<Option<usize>>> = None;
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -14634,7 +14648,7 @@ pub(crate) fn blend_edges_on(
                     }
                 }
                 // Both faces are still there but no longer meet: the edge that took its place.
-                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name) {
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
@@ -14706,6 +14720,17 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     Ok(lost)
 }
 
+/// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
+/// name, in the order of `idx`; `None` where the edge has no trusted name or its name finds nothing.
+fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize]) -> Vec<Option<usize>> {
+    idx.iter()
+        .map(|&j| {
+            let q = edges.get(j)?.0;
+            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, j, q)?, q).ok().map(|h| h.edge)
+        })
+        .collect()
+}
+
 /// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
 /// on body `mb` when its stored name finds nothing although both its faces are still there (see
 /// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
@@ -14717,19 +14742,16 @@ fn replaced_blend_edge(
     idx: &[usize],
     i: usize,
     replaced: &[usize],
+    named: &mut Option<Vec<Option<usize>>>,
 ) -> Option<crate::naming::EdgeHit> {
-    let pick = |j: usize| edges.get(j).map(|p| p.0);
-    let p = pick(i)?;
+    let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
     let dir = f.edge_refs.get(i)?.dir;
-    let mut taken: Vec<usize> = idx
-        .iter()
-        .filter(|j| **j != i)
-        .filter_map(|j| {
-            let q = pick(*j)?;
-            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
-        })
-        .collect();
+    // What the names find does not change while the lost ones take their places, so it is worked
+    // out once per blend, not once per lost name. Edge `i` itself finds nothing, or this is not
+    // called for it.
+    let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx));
+    let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     crate::naming::successor_edge(mb, name, p, dir, &taken)
 }
@@ -14747,14 +14769,16 @@ pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]
     // Lost names before this one take their replacements first, as evaluating the blend does.
     let all: Vec<usize> = (0..edges.len()).collect();
     let mut replaced = Vec::new();
+    let found = named_blend_edges(mb, f, edges, &all);
+    let mut named = Some(found.clone());
     for j in 0..i {
-        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
-        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
-        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+        // A name that is trusted and finds nothing.
+        let lost = edges.get(j).is_some_and(|q| trusted_edge_name(f, j, q.0).is_some()) && found.get(j).is_some_and(Option::is_none);
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced, &mut named) {
             replaced.push(hit.edge);
         }
     }
-    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced, &mut named)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
@@ -16329,15 +16353,22 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
         }
         #[cfg(test)]
         cost_tests::count(|c| c.tapped_wall += 1);
-        let mesh = body.mesh();
+        let mut mesh = None;
         for face in 0..body.body.face_count() {
-            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
-            let offset = entry - c.axis_point;
-            if !c.internal
-                || (c.radius - radius).abs() > tol
-                || c.axis.dot(inward).abs() < 1.0 - 1e-8
-                || (offset - c.axis * offset.dot(c.axis)).len() > tol
-            {
+            // The face's radius and axis are its own cylinder's, the ones `cylinder_face` gives
+            // unchanged: a face not of this radius on the hole's axis is left before its extent
+            // and side are read from the mesh, which scans every triangle of the body for each
+            // face (#28618).
+            let Some(kernel::FaceSurface::Cylinder { origin, axis, radius: r }) = kernel::face_surface(&body.body, face) else { continue };
+            let offset = entry - origin;
+            if (r - radius).abs() > tol || axis.dot(inward).abs() < 1.0 - 1e-8 || (offset - axis * offset.dot(axis)).len() > tol {
+                continue;
+            }
+            #[cfg(test)]
+            cost_tests::count(|c| c.tapped_wall_faces += 1);
+            let mesh: &Mesh = mesh.get_or_insert_with(|| body.mesh());
+            let Some(c) = kernel::cylinder_face(&body.body, mesh, face) else { continue };
+            if !c.internal {
                 continue;
             }
             let a = (c.axis_point + c.axis * c.start - entry).dot(inward);
@@ -33155,6 +33186,90 @@ mod blend_reference_hardening_tests {
         assert_eq!(edge_maker_ids("F5:blend(F2:side:l1|F2:top)|F4:top"), vec![2, 4, 5]);
         assert_eq!(edge_maker_ids("F2:side:l1@F7.1|F2:top@F7.1"), vec![2, 7]);
         assert_eq!(edge_maker_ids("F3:inner(F2:side:l1)|F3:inner(F2:top)"), vec![2, 3]);
+    }
+
+    /// The edge searches before #29324, on every body: the reference the box test must match.
+    fn edge_distance_unboxed(b: &ModelBody, p: Vec3, reach: fn(f64) -> f64) -> Option<f64> {
+        if b.body.is_mesh() {
+            return None;
+        }
+        let size = b.body.size();
+        let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
+        (d <= reach(size)).then_some(d)
+    }
+
+    fn through_reach(size: f64) -> f64 {
+        (size * 2e-3).max(1e-3)
+    }
+
+    /// #29324: a body whose box is out of reach is skipped, and the searches give what they gave
+    /// on every body: boxes and cylinders (some tilted, so their rims are not in the box's
+    /// planes), picks on, near and far from their edges, and points that are not finite.
+    #[test]
+    fn edge_searches_skip_bodies_out_of_reach_with_the_same_answers() {
+        let mut seed = 29324u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut st = ModelState::default();
+        for i in 0..24 {
+            let at = Vec3::new(rnd() * 300.0, rnd() * 300.0, rnd() * 60.0);
+            let s = 0.5 + rnd() * 40.0;
+            let body = if i % 2 == 0 {
+                kernel::box_solid(at, at + Vec3::new(s, s * (0.2 + rnd()), s * (0.2 + rnd()))).unwrap()
+            } else {
+                let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.2 + rnd()).normalized().unwrap();
+                kernel::cylinder(at, axis, s * 0.5, s * (0.1 + rnd())).unwrap()
+            };
+            st.bodies.push(ModelBody::new(format!("B{i}"), body, i + 1));
+        }
+        let mut picks = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 1.0)];
+        for _ in 0..300 {
+            let b = &st.bodies[(rnd() * st.bodies.len() as f64) as usize];
+            let lines = b.blend_edge_lines().unwrap();
+            let line = &lines[(rnd() * lines.len() as f64) as usize].points;
+            let on = line[(rnd() * line.len() as f64) as usize];
+            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
+            // From a ten-thousandth of the body's size to thirty times it.
+            picks.push(on + dir * (b.body.size() * 10f64.powf(rnd() * 5.5 - 4.0)));
+        }
+        let bits = |d: Option<f64>| d.map(f64::to_bits);
+        for p in &picks {
+            let mut best: Option<(usize, f64)> = None;
+            for (i, b) in st.bodies.iter().enumerate() {
+                let near = edge_distance_unboxed(b, *p, blend_edge_reach);
+                assert_eq!(bits(edge_within_reach(b, *p)), bits(near), "within reach of {} at {p}", b.name);
+                assert_eq!(bits(edge_through(b, *p)), bits(edge_distance_unboxed(b, *p, through_reach)), "through {} at {p}", b.name);
+                if let Some(d) = near
+                    && best.is_none_or(|(_, bd)| d < bd)
+                {
+                    best = Some((i, d));
+                }
+            }
+            assert_eq!(blend_target(&st, &None, std::slice::from_ref(p)).ok(), best.map(|(i, _)| i), "at {p}");
+        }
+    }
+
+    /// #29324: a blend over edges of two bodies among 400 measures its picks against the edges
+    /// of those two bodies only, where it measured each pick against all 400 bodies for its
+    /// references and again for its names (1,600 searches).
+    #[test]
+    fn blend_picks_on_two_of_many_bodies_search_only_those_bodies() {
+        let mut st = ModelState::default();
+        for i in 0..400u32 {
+            let at = Vec3::new(f64::from(i % 20) * 20.0, f64::from(i / 20) * 20.0, 0.0);
+            st.bodies.push(ModelBody::new(format!("Cube {i}"), kernel::box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap(), u64::from(i) + 1));
+        }
+        let picks = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(385.0, 380.0, 10.0)];
+        let counts = cost_tests::counted(|| {
+            let refs = edge_refs(&st, &None, &picks);
+            assert_eq!(refs.iter().map(|r| r.min).collect::<Vec<_>>(), vec![Vec3::ZERO, Vec3::new(380.0, 380.0, 0.0)]);
+            assert!(edge_names_for(&st, &None, &picks).iter().all(|n| !n.is_empty()));
+        });
+        assert_eq!(counts.edge_searches, 4, "{counts:?}");
     }
 }
 
