@@ -1002,9 +1002,12 @@ mod tests {
         h.frames(3);
         assert!(h.app.session.annotating());
         assert!(finish_shown(&h), "in the mode, Finish and Cancel show");
+        // The ribbon as drawn, not only its list: the cached tab follows the mode.
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_some(), "the drawn ribbon shows them");
         h.app.run("annotation.cancel", json!({})).unwrap();
         h.frames(3);
         assert!(!finish_shown(&h));
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none(), "and drops them again");
     }
 
     /// A refused add takes the plane it made away again and leaves no undo step.
