@@ -837,6 +837,12 @@ pub struct ThinWall {
     /// piece, unnamed, so their stored face names resolve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole_curves: bool,
+    /// The wall follows the outline of the extrude's `profiles` (#29484): only the pieces of
+    /// `curves` that bound the picked areas, not each whole curve, which runs past an area's
+    /// corners where curves cross. `curves` then lists the curves of that outline, which name
+    /// the wall's sides. False for a wall along picked curves, and for walls saved before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,

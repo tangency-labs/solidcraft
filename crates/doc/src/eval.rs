@@ -18371,16 +18371,33 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
         .collect()
 }
 
+/// What a thin extrude's wall runs along, as chains of exact segments: each of its curves whole,
+/// or with [`crate::ThinWall::outline`] each loop (outer, then holes) of the picked `profiles`
+/// merged, so the wall follows the pieces of the curves that bound them and stops at the areas'
+/// corners (#29484).
+pub fn thin_wall_paths(ss: &SolvedSketch, thin: &crate::ThinWall, profiles: &ProfileSel) -> Result<Vec<Vec<cad_values::Seg2>>> {
+    if !thin.outline {
+        return thin_curves(ss, thin);
+    }
+    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    Ok(regions.iter().flat_map(|r| r.loops().map(|l| l.segs.clone())).collect())
+}
+
 /// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
 /// one closed chain of curves that no other curve meets
 /// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
 /// one hole the chain's inner side.
-fn thin_regions_closed(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(Region2, bool)>> {
+fn thin_regions_closed(
+    vals: &BTreeMap<String, Value>,
+    ss: &SolvedSketch,
+    thin: &crate::ThinWall,
+    profiles: &ProfileSel,
+) -> Result<Vec<(Region2, bool)>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
-    let curves = thin_curves(ss, thin)?;
+    let curves = thin_wall_paths(ss, thin, profiles)?;
     solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
@@ -18673,7 +18690,7 @@ fn feature_tools_with_constructor(
             let mut closed_walls: Vec<bool> = Vec::new();
             let regions = match thin {
                 Some(thin) => {
-                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin)?.into_iter().unzip();
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
                     closed_walls = closed;
                     regions
                 }
