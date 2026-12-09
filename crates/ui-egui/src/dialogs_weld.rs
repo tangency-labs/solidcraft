@@ -63,7 +63,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     // each half's height and the second half's face (W23): only while the switch is on, on a fillet
     let halves = p.different_halves && p.weld_type == crate::weld_panel::WeldType::Fillet;
     if halves {
-        size.insert("h".into(), json!(Some(p.size.h.trim()).filter(|h| !h.is_empty()).unwrap_or("1")));
+        size.insert("h".into(), json!(p.first_height()));
         size.insert("h2".into(), json!(p.second_height()));
     }
     let face = crate::weld_panel::symbol::face_name;

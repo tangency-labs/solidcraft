@@ -12,8 +12,8 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 /// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
 /// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
-/// `h2` is the second half's face height of a fillet, read only when `different_halves` is on
-/// ([`WeldSettings::face2`]).
+/// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
+/// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
@@ -239,8 +239,10 @@ pub struct WeldSettings {
     pub size: BTreeMap<String, f64>,
     pub face: String,
     /// The second half's face (flat, convex or concave) of a fillet weld whose `different_halves`
-    /// is on, its height the size `h2` (W23); none: the first half's. Read only when
-    /// `different_halves` is on for a fillet. Left out of the file when none.
+    /// is on, its height the size `h2` (W23); none: the first half's. The halves are built only
+    /// for a fillet with `different_halves` on and `face2` or `h2` saved (`h2` none: the first
+    /// half's `h`; neither saved: 0.5 mm each); `different_halves` alone builds the one arc. Left
+    /// out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face2: Option<String>,
     pub size_by_leg: bool,

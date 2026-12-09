@@ -227,6 +227,21 @@ pub enum FilletRefusal {
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// The kernel's refusal of two beads of two halves meeting at an outside corner with
+    /// different halves on a face they share (its `WeldGap::HalvesDifferAtCorner`): each half is
+    /// its own face's, and the joints' faces were picked in other orders.
+    #[error("{0}: pick each joint's faces in the same order")]
+    HalvesDifferAtCorner(KernelError),
+}
+
+/// The words the kernel's refusal of halves differing at a corner reaches this layer in (as text
+/// only, inside [`KernelError::Failed`]).
+const HALVES_DIFFER: &str = "with different halves on a face they share";
+
+/// The kernel's refusal `e` of a bead, with the hint on picking where the halves differ at a
+/// corner.
+fn bead_refusal(e: KernelError) -> FilletRefusal {
+    if e.to_string().contains(HALVES_DIFFER) { FilletRefusal::HalvesDifferAtCorner(e) } else { FilletRefusal::Kernel(e) }
 }
 
 type Result<T> = std::result::Result<T, FilletRefusal>;
@@ -276,9 +291,13 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         FilletFace::Concave { depth } if positive(depth) => Ok(-depth),
         _ => Err(FilletRefusal::Invalid("a fillet weld face height that is not finite and positive")),
     };
+    // two flat halves are the chord: one arc, with no ridge where they meet
     let face = match weld.second {
         None => BeadFace::Arc(sagitta(weld.face)?),
-        Some(second) => BeadFace::Halves([sagitta(weld.face)?, sagitta(second)?]),
+        Some(second) => match [sagitta(weld.face)?, sagitta(second)?] {
+            [0.0, 0.0] => BeadFace::Arc(0.0),
+            halves => BeadFace::Halves(halves),
+        },
     };
     if !weld.spans.iter().all(|&[from, to]| from.is_finite() && to.is_finite() && from < to) {
         return Err(FilletRefusal::Invalid("a fillet weld span whose ends are not finite and in order"));
@@ -346,7 +365,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld, &[weld.part], spans, ends)?
         }
     };
-    let body = bead::weld(weld.part, &runs, face, &spans, weld.ends)?;
+    let body = bead::weld(weld.part, &runs, face, &spans, weld.ends).map_err(bead_refusal)?;
     Ok(Fillet { body, notices, start })
 }
 
@@ -796,7 +815,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    let body = bead::weld_among(&parts, &joints, face, &spans, weld.ends)?;
+    let body = bead::weld_among(&parts, &joints, face, &spans, weld.ends).map_err(bead_refusal)?;
     Ok(Fillet { body, notices, start })
 }
 
@@ -952,6 +971,29 @@ mod tests {
         let convex = FilletFace::Convex { height: 1.0 };
         let (flat, arc, halves) = (volume(FilletFace::Flat, None), volume(convex, None), volume(convex, Some(FilletFace::Flat)));
         assert!(flat < halves && halves < arc, "flat {flat}, halves {halves}, arc {arc}");
+    }
+
+    /// W23: the kernel's refusal of halves differing at a corner says how to pick; its other
+    /// refusals pass as they are.
+    #[test]
+    fn halves_differing_at_a_corner_are_told_how_to_pick() {
+        let kernel = format!("weld bead: the blend failed (status 1001): two beads of two halves meet here {HALVES_DIFFER}");
+        let told = bead_refusal(KernelError::Failed(kernel.clone())).to_string();
+        assert!(told.contains(&kernel) && told.ends_with("pick each joint's faces in the same order"), "{told}");
+        let other = KernelError::Failed("weld bead: something else".into());
+        assert_eq!(bead_refusal(other.clone()), FilletRefusal::Kernel(other));
+    }
+
+    /// W23: two flat halves build the flat face's body, the chord with no ridge between them.
+    #[test]
+    fn two_flat_halves_build_the_flat_face() {
+        let part = tee();
+        let mut w = weld(&part, vec![FilletPick::Edge([45.0, 50.0, 10.0])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        let flat = fillet_weld(&w).unwrap().body;
+        w.second = Some(FilletFace::Flat);
+        let halves = fillet_weld(&w).unwrap().body;
+        assert_eq!(halves.volume_at(1e-9).unwrap(), flat.volume_at(1e-9).unwrap());
+        assert_eq!(halves.face_count(), flat.face_count());
     }
 
     /// W23: each convex half is held to the whole face's limit on its own, the notice naming the

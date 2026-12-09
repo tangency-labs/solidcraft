@@ -74,6 +74,10 @@ pub struct Picks {
     pub area: Vec<String>,
 }
 
+/// A half's face height when none is typed, with "Different shape per half" on (design owner,
+/// #29353).
+pub const HALF_HEIGHT: &str = "0.5";
+
 #[derive(Clone, Debug)]
 pub struct SizeValues {
     pub a: String,
@@ -81,7 +85,11 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
-    /// The second half's face height (fillet, "Different shape per half"): empty takes h, else 1.
+    /// The first half's face height (fillet, "Different shape per half"), as typed in this panel:
+    /// empty is [`HALF_HEIGHT`].
+    pub h1: String,
+    /// The second half's face height (fillet, "Different shape per half"), as typed: empty takes
+    /// the first half's.
     pub h2: String,
     pub s: String,
     pub d: String,
@@ -99,6 +107,7 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h1: String::new(),
             h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
@@ -277,9 +286,14 @@ impl WeldPanelState {
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
-    /// The second half's height: the one typed (the last used in this panel), else h, else 1 mm.
+    /// The first half's height: the one typed (the last used in this panel), else [`HALF_HEIGHT`].
+    pub fn first_height(&self) -> &str {
+        Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
+    }
+    /// The second half's height: the one typed (the last used in this panel), else the first
+    /// half's.
     pub fn second_height(&self) -> &str {
-        [&self.size.h2, &self.size.h].into_iter().map(|v| v.trim()).find(|v| !v.is_empty()).unwrap_or("1")
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.first_height())
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {

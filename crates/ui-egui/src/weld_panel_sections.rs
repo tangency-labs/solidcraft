@@ -493,7 +493,8 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     if !was_on {
         state.face2 = state.face;
     }
-    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h, "1");
+    // a flat half has no height: its field is greyed
+    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, HALF_HEIGHT, state.face != Face::Flat);
     let faces = [Face::Flat, Face::Convex, Face::Concave];
     // every Face is listed, so the picked index always maps back to one
     let mut selected = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
@@ -513,18 +514,21 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     if let Some(face) = faces.get(selected) {
         state.face2 = *face;
     }
-    let placeholder = state.second_height().to_owned();
-    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder);
+    // an empty second half takes the first half's height
+    let placeholder = state.first_height().to_owned();
+    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, state.face2 != Face::Flat);
 }
 
-/// A half's face height; empty, it takes the height shown greyed in the field.
-fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str) {
+/// A half's face height, greyed out unless `enabled`; empty, it takes the height shown greyed in
+/// the field.
+fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool) {
     render(
         sink,
         [Field::accessory(
             key,
             crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false },
-        )],
+        )
+        .enabled(enabled)],
     );
 }
 
