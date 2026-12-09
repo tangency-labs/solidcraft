@@ -2183,7 +2183,7 @@ fn insert_configuration_identity_accepts_the_same_row_after_a_rename() {
         let file = dir.join("family.sc");
         let (mut source, _, row) = configured_part(&file);
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
             run(&mut source, "file.save", json!({"path": file}));
         }
         let identity = source.doc.configs.row_identity(row);
@@ -2213,7 +2213,7 @@ fn insert_configuration_identity_refuses_a_recycled_row_before_new_or_reused_ins
         run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
         let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
         }
         let identity = source.doc.configs.row_identity(row);
         run(&mut source, "file.save", json!({"path": file}));
