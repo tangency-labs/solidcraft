@@ -50,6 +50,74 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+#[test]
+#[allow(clippy::disallowed_methods)] // analytical test geometry
+fn a_tilted_frustum_joins_a_disc_beside_its_rounded_rim() {
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let disc = revolve(
+        &[
+            line([0.0, 0.0, 0.0], [0.0, 20.0, 0.0]),
+            Curve::Arc {
+                center: [0.0, 20.0, 2.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 2.0,
+                start: 0.0,
+                end: TAU / 4.0,
+            },
+            line([0.0, 22.0, 2.0], [0.0, 22.0, 9.0]),
+            line([0.0, 22.0, 9.0], [0.0, 0.0, 9.0]),
+            line([0.0, 0.0, 9.0], [0.0, 0.0, 0.0]),
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+
+    // At station 6 the frustum seam crosses z = 0 just beyond the disc's radius-20 rim.
+    let (sin, cos) = (TAU / 3.0).sin_cos();
+    let cos_tilt = 3.0_f64.sqrt() / 2.0;
+    let axis = [0.5 * cos, 0.5 * sin, -cos_tilt];
+    let radial = [cos_tilt * cos, cos_tilt * sin, 0.5];
+    let seam_radius = 20.0 + 1e-10;
+    let point = |station: f64, radius: f64| {
+        [
+            seam_radius * cos + (station - 6.0) * axis[0] + (radius - 3.5) * radial[0],
+            seam_radius * sin + (station - 6.0) * axis[1] + (radius - 3.5) * radial[1],
+            (station - 6.0) * axis[2] + (radius - 3.5) * radial[2],
+        ]
+    };
+    let top = point(0.0, 0.0);
+    let top_rim = point(0.0, 4.0);
+    let bottom_rim = point(12.0, 3.0);
+    let bottom = point(12.0, 0.0);
+    let frustum = revolve(
+        &[
+            line(top, top_rim),
+            line(top_rim, bottom_rim),
+            line(bottom_rim, bottom),
+            line(bottom, top),
+        ],
+        top,
+        axis,
+        TAU,
+        true,
+    )
+    .unwrap();
+
+    let joined = union_copies(&disc, &frustum).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // These centres are strictly inside the respective operands and outside the other operand.
+    for inside in [[0.0, 0.0, 4.0], point(10.0, 0.0)] {
+        assert_eq!(joined.classify_point(inside).unwrap(), PointClass::Inside);
+    }
+}
+
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
 #[test]
 fn a_union_of_overlapping_collars_keeps_both_input_bodies() {
