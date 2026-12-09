@@ -382,3 +382,50 @@ fn pick_only_in_this_sketch_keeps_picks_to_the_edited_sketch() {
     h.frames(1);
     assert_eq!(keep_inside(&h.app, None, vec![axis("X"), top]), Vec::<Hit>::new());
 }
+
+/// Pick only in this sketch (#29459): Include 3D Geometry still picks another sketch's point when
+/// its click is handled (the tool is then out of `app.tool`), and an idle click takes the edited
+/// sketch's own point even where another sketch's point lies nearer.
+#[test]
+fn pick_only_in_this_sketch_lets_include_3d_reach_out_and_keeps_the_own_point() {
+    let mut h = Harness::new();
+    let src = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let theirs = h.app.run("sketch.point", json!({"point": [25, 15]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let dst = h.app.run("sketch.create", json!({"plane": "XY", "offset": 60})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.preferences.sketch_picks_inside_only = true;
+    h.app.cam.yaw = 0.6;
+    h.app.cam.pitch = 0.5;
+    h.app.cam.target = Vec3::new(25.0, 15.0, 30.0);
+    h.app.cam.distance = 180.0;
+    h.app.start("sketch.include_3d");
+    h.frames(2);
+    let at = h.at(&json!({"world": [25, 15, 0]})).unwrap();
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    let wires = |h: &Harness| crate::open_meshing::session_world(&h.app.session).sketch(dst).unwrap().sketch.wires.len();
+    assert_eq!(wires(&h), 1, "Include 3D Geometry takes the other sketch's point with the option on");
+    h.app.tool = None;
+
+    // Another sketch's point nearer the pointer than the edited sketch's own one.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own_sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let own = h.app.run("sketch.point", json!({"point": [25.8, 15]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |p: Vec3| proj.to_screen(p).unwrap();
+    let (s_theirs, s_own) = (screen(Vec3::new(25.0, 15.0, 0.0)), screen(Vec3::new(25.8, 15.0, 0.0)));
+    let apart = s_theirs.distance(s_own);
+    assert!((3.0..6.0).contains(&apart), "the two points are {apart} px apart");
+    let pos = s_theirs + (s_theirs - s_own).normalized() * 1.0;
+    let first = |h: &Harness| {
+        crate::viewport::pick(&h.app, &proj, pos).into_iter().find_map(|hit| match hit {
+            Hit::SketchPoint { sketch, id, .. } => Some((sketch, id)),
+            _ => None,
+        })
+    };
+    h.app.preferences.sketch_picks_inside_only = false;
+    assert_eq!(first(&h), Some((src, theirs)), "off: the nearer point of the other sketch");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(first(&h), Some((own_sketch, own)), "on: the sketch's own point");
+}
