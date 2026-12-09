@@ -1045,7 +1045,6 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
             FitMeasure::SagittaSecondHalf => Some(FitKind::SagittaSecondHalf),
             _ => None,
         };
-
         if let Some(kind) = kind {
             let site = e.site();
             let edge = fit.edge.or_else(|| site.and_then(|s| s.edge));

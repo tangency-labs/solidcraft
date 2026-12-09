@@ -7936,6 +7936,133 @@ mod among {
         }
     }
 
+    /// The four joints of [`l_joints`], the faces along the L's second arm (`x = 0`) named floor
+    /// first where `floor_first` (so the plate's top takes those beads' first half), the sheet's
+    /// face first otherwise, as [`l_joints`] names them all.
+    fn l_joints_ordered(k: &Kernel, parts: &[Brep], floor_first: bool) -> Vec<BeadJoint> {
+        let mut joints = l_joints(k, parts);
+        if floor_first {
+            for (i, j) in joints.iter_mut().enumerate() {
+                if let (1 | 3, BeadJoint::Faces { bodies, faces, .. }) = (i, j) {
+                    bodies.reverse();
+                    faces.reverse();
+                }
+            }
+        }
+        joints
+    }
+
+    /// Whether `p` lies in `b`'s material.
+    fn inside_of(k: &Kernel, b: &Brep, p: Point3) -> bool {
+        use solidcore::query::brep::BrepClassifier;
+        let c = BrepClassifier::of_brep(b)
+            .point_3d_classify(k, p, 1e-6, false)
+            .unwrap();
+        match c.object() {
+            Some(EntityRef::Region(r)) => b.region(r).unwrap().is_void() == 0,
+            _ => false,
+        }
+    }
+
+    /// Probes of the L's beads of two halves: in the section at `(x, y, 0)` on the plate whose
+    /// floor's toe lies along `out` (a unit vector on the plate, away from the sheet), the wall's
+    /// half's middle `off_wall` and the floor's half's middle `off_floor` out from their chords
+    /// (toward the bead's outside, the legs `L`).
+    fn l_probes(at: [f64; 2], out: [f64; 2], off_wall: f64, off_floor: f64) -> [Point3; 2] {
+        let n = 0.5_f64.sqrt();
+        let point = |along: f64, up: f64, off: f64| {
+            Point3::new(
+                at[0] + out[0] * (along + off * n),
+                at[1] + out[1] * (along + off * n),
+                up + off * n,
+            )
+        };
+        [
+            point(L / 4.0, 3.0 * L / 4.0, off_wall),
+            point(3.0 * L / 4.0, L / 4.0, off_floor),
+        ]
+    }
+
+    /// Beads of two halves (`BeadFace::Halves`) on the L of sheets welded on both sides: the
+    /// outside pair mitred at the corner, each half on its own face. Every joint names the
+    /// sheet's face first, so every bead's first half (convex 0.5) is on the sheet and its second
+    /// (concave, 0.3) on the plate. Sound; at the middle of each arm on both sides, and in each
+    /// outside bead's part carried past the corner (in its own cell), the sheet's half bulges
+    /// (a point 0.25 out from its chord is in the bead) and the plate's dips (its chord's middle
+    /// is not).
+    #[test]
+    fn an_l_of_sheets_welded_with_two_halves_mitres_each_half_on_its_own_face() {
+        let mut k = kernel();
+        let mut parts = l_of_sheets(&mut k);
+        let joints = l_joints_ordered(&k, &parts, false);
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let face = BeadFace::Halves([0.5, -0.3]);
+        let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, face, &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_sound(&mut k, &mut body, "the L welded with two halves");
+        // each section: where it lies and the way its floor's toe lies
+        for (at, out) in [
+            ([-12.0, 0.0], [0.0, -1.0]),
+            ([-12.0, 0.0], [0.0, 1.0]),
+            ([0.0, 12.0], [1.0, 0.0]),
+            ([0.0, 12.0], [-1.0, 0.0]),
+            // the outside pair past the corner, each in its own cell
+            ([1.0, 0.0], [0.0, -1.0]),
+            ([0.0, -1.0], [1.0, 0.0]),
+        ] {
+            let [wall, floor] = l_probes(at, out, 0.25, 0.0);
+            assert!(
+                inside_of(&k, &body, wall),
+                "{at:?} {out:?}: the sheet's half"
+            );
+            assert!(
+                !inside_of(&k, &body, floor),
+                "{at:?} {out:?}: the plate's half"
+            );
+        }
+    }
+
+    /// The L of two halves with the second arm's faces named floor first: the halves are each
+    /// their own face's, so at the mitre the outside pair have different halves on the plate.
+    /// Two equal halves agree on every face and the corner builds (sound, both halves bulging on
+    /// every bead); two that differ are refused, naming the halves
+    /// ([`WeldGap::HalvesDifferAtCorner`]), not as a corner not built.
+    #[test]
+    fn an_l_of_sheets_with_faces_named_in_other_orders_mitres_only_halves_that_agree() {
+        let mut k = kernel();
+        let mut parts = l_of_sheets(&mut k);
+        let joints = l_joints_ordered(&k, &parts, true);
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let same = BeadFace::Halves([0.4, 0.4]);
+        let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, same, &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_sound(&mut k, &mut body, "the L welded with two equal halves");
+        for (at, out) in [
+            ([-12.0, 0.0], [0.0, -1.0]),
+            ([0.0, 12.0], [1.0, 0.0]),
+            ([1.0, 0.0], [0.0, -1.0]),
+            ([0.0, -1.0], [1.0, 0.0]),
+        ] {
+            for p in l_probes(at, out, 0.2, 0.2) {
+                assert!(inside_of(&k, &body, p), "{at:?} {out:?}: {p:?}");
+            }
+        }
+        let differ = BeadFace::Halves([0.5, -0.3]);
+        let got = beads_among(&mut k, &mut refs, &joints, &sizes, differ, &[], SQUARE);
+        let Err(e) = got else {
+            panic!("halves that differ on the plate were mitred")
+        };
+        assert!(
+            matches!(
+                e.blend_failure(),
+                Some(BlendFailure::WeldNotBuilt(WeldGap::HalvesDifferAtCorner))
+            ),
+            "{e:?}"
+        );
+    }
+
     /// `p` turned 37 degrees about `(1, 2, 3)` and moved by `(10, -20, 5)`, and the matrix that
     /// does it (`transform_matrix`'s: its rows the images of x, y and z, then the move).
     fn moved(p: [f64; 3]) -> [f64; 3] {

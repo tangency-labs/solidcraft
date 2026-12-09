@@ -46,4 +46,9 @@ pub enum WeldGap {
     /// neither proved on the face nor proved off it. The failure's site names the point where
     /// the proof stopped.
     StripNotProved,
+    /// Two beads of two halves (`BeadFace::Halves`) mitred at an outside corner with different
+    /// halves on a face both lie on: each half is its own face's (the face named first takes
+    /// the first half), and the beads' faces are named in other orders, so the halves that
+    /// would meet at the mitre differ. The failure's site names the corner.
+    HalvesDifferAtCorner,
 }

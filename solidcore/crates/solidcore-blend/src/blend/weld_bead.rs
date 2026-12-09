@@ -913,7 +913,9 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// faces without running on, and a bead no longer than the bound on its part behind the
 /// other's wall (with the beads it runs on into smoothly along material that runs on: the bound
 /// is a plane's, so a bead against a cylinder can be refused although its cut would leave some
-/// of it); the same naming the edge for a concave bead on a
+/// of it); [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
+/// two halves with different halves on the floor (their faces named in other orders); the same
+/// naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
 /// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
 /// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
@@ -3308,7 +3310,10 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 ///   over the root along that normal (a wall square to the floor where the bead meets it;
 ///   the two feet's offsets together within the weld's fit tolerance), the first bead's end
 ///   profile turned onto the second's within that tolerance, the gap bounded over the whole
-///   profile ([`turned_gap`]), and each joint straight between two planes;
+///   profile ([`turned_gap`]), and each joint straight between two planes; of two halves
+///   ([`BeadFace::Halves`]), the same half on the floor for both beads (each half is its own
+///   face's: [`WeldGap::HalvesDifferAtCorner`] where the faces are named in other orders and
+///   the halves differ);
 /// - an inside corner below 90°: each wall a plane (the bead is cut in it; a curved bead's
 ///   block kept ahead of the vertex along the wall) or the outside of a cylinder, a tube's
 ///   (the bead is cut at that cylinder itself, T29), each square to the floor in the same
@@ -3633,6 +3638,15 @@ fn corner_beads(
                 // outside pair is mitred, two beads of the same legs
                 if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
                     return Err(refuse());
+                }
+                // and, of two halves, the same half on the floor (so on the wall too): each
+                // half is its own face's (support i's foot takes half i), and with the faces
+                // named in other orders the floor's half differs unless both halves are the
+                // same. The profiles below run floor to wall, so the halves meet face by face
+                if let BeadFace::Halves(halves) = face {
+                    if halves.get(ja) != halves.get(jb) {
+                        return Err(not_built(WeldGap::HalvesDifferAtCorner, c.site));
+                    }
                 }
                 // each wall's foot over the root along the floor's normal, the two feet's
                 // offsets from it together within the weld's fit tolerance: the wall's rung

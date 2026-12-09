@@ -2834,6 +2834,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: a weld bead between two bodies is built only where its strip from the root to the toe is proved on the face; here the proof did not finish",
                 self.class()
             ),
+            Self::WeldNotBuilt(WeldGap::HalvesDifferAtCorner) => write!(
+                f,
+                "{}: two beads of two halves meet at this sharp outside corner with different halves on a face they share (their faces are named in other orders, and each half is its own face's); the corner joins them only where each face has the same half on both",
+                self.class()
+            ),
         }
     }
 }
@@ -3241,6 +3246,10 @@ mod tests {
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::StripNotProved),
+                ErrorKind::Unsupported,
+            ),
+            (
+                BlendFailure::WeldNotBuilt(WeldGap::HalvesDifferAtCorner),
                 ErrorKind::Unsupported,
             ),
             (
