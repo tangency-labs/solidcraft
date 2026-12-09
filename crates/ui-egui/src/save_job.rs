@@ -2116,10 +2116,15 @@ mod tests {
             h.app.session.execute(&id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
         let bodies = h.app.session.world_state().unwrap().bodies.len();
+        let mut differing_designs = Vec::new();
         for round in 0..3 {
+            // Each save to a file of the same name, in a folder of its own: a design named after
+            // its file would otherwise be renamed by each save, and its file say so.
             let mut files = Vec::new();
-            for (label, off_thread) in [("window thread", false), ("save worker", true)] {
-                let path = h.dir.join(format!("robot-{round}-{}.sc", label.replace(' ', "-")));
+            for (label, off_thread) in [("window thread", false), ("save worker", true), ("window thread", false), ("save worker", true)] {
+                let dir = h.dir.join(format!("round-{round}-{}", files.len()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("robot.sc");
                 h.app.apply_off_thread = off_thread.then_some(std::time::Duration::ZERO);
                 let (request, reply) =
                     crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save", "params": {"path": path}}));
@@ -2134,14 +2139,27 @@ mod tests {
                 eprintln!("AGENT_SAVE bodies={bodies} round={round} path={label:?} held_ms={held:.1} total_ms={total:.1} bytes={size}");
                 files.push(path);
             }
-            let manifest = |path: &std::path::Path| entries(path).get("cache/model.json").map(Vec::len);
-            let differing = entries_differing(&files[0], &files[1]);
-            eprintln!(
-                "AGENT_SAVE_ENTRIES round={round} entries={} differing_besides_model_json={differing:?} model_json_bytes={:?}/{:?}",
-                entries(&files[0]).len(),
-                manifest(&files[0]),
-                manifest(&files[1])
-            );
+            // The window thread against the worker, and each path against itself.
+            for (pair, a, b) in [("window/worker", 0, 1), ("window/worker", 2, 3), ("window/window", 0, 2), ("worker/worker", 1, 3)] {
+                let (ea, eb) = (entries(&files[a]), entries(&files[b]));
+                let differing: Vec<_> = ea
+                    .iter()
+                    .filter(|(name, bytes)| eb.get(*name) != Some(*bytes))
+                    .map(|(name, bytes)| (name.as_str(), bytes.len(), eb.get(name).map(Vec::len)))
+                    .collect();
+                eprintln!("AGENT_SAVE_ENTRIES round={round} {pair} entries={}/{} differing={differing:?}", ea.len(), eb.len());
+                if let (Some(da), Some(db)) = (ea.get("document.json"), eb.get("document.json"))
+                    && da != db
+                {
+                    let at = da.iter().zip(db).position(|(x, y)| x != y).unwrap_or(da.len().min(db.len()));
+                    let around = |d: &[u8]| String::from_utf8_lossy(&d[at.saturating_sub(120)..(at + 120).min(d.len())]).into_owned();
+                    eprintln!("AGENT_SAVE_DOCUMENT round={round} {pair} first_difference_at={at}\n  a: {:?}\n  b: {:?}", around(da), around(db));
+                    if pair == "window/worker" {
+                        differing_designs.push(format!("round {round}"));
+                    }
+                }
+            }
         }
+        assert!(differing_designs.is_empty(), "document.json differs between the window thread and the worker: {differing_designs:?}");
     }
 }
