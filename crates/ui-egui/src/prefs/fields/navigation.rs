@@ -19,8 +19,9 @@ macro_rules! navigation_preferences {
             browser_arrow_keys: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys");
             /// With `browser_arrow_keys`, the arrows stop on every Browser row, folders and rows that are
             /// no item included, which take the keyboard and select nothing (#27402 follow-up). Off: they
-            /// pass over those rows, as before.
-            browser_arrow_keys_every_row: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys_every_row");
+            /// pass over those rows, as before. Kept in the settings file and the control channel only,
+            /// with no control on the page.
+            browser_arrow_keys_every_row: bool = true, PAGE_NAVIGATION;
             /// Browser-only wheel classification; native platforms keep their scroll phases.
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
