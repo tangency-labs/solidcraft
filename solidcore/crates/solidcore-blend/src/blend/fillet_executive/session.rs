@@ -489,6 +489,9 @@ struct SessionObjects<'target> {
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
     narrowing_vertex: Option<crate::math::Point3>,
+    /// Not upstream (T-5606): the corners step asked the blend corner for a swept Turn where
+    /// the choice was Auto ([`FilletSession::auto_turn_asked`]).
+    auto_turn_asked: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2188,6 +2191,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
+                auto_turn_asked: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -2772,6 +2776,7 @@ impl<'target> FilletSession<'target> {
             roll_overs,
             roll_over_ends,
             narrowing_vertex,
+            auto_turn_asked,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -3207,7 +3212,15 @@ impl<'target> FilletSession<'target> {
                         corner.all_eus.as_deref().unwrap_or_default(),
                         crate::math::rad_to_deg(corner.tangency_tol_radians),
                         &lookup,
-                    )?;
+                    );
+                    // T-5606: Auto made this corner other than the Mitre would (swept, or
+                    // failing the swept construction), unless it fell back to the Mitre
+                    if corner_turn == crate::blend::blend_corner::TurnChoice::Auto
+                        && !matches!(refusal, Ok(Some(_)))
+                    {
+                        *auto_turn_asked = true;
+                    }
+                    let refusal = refusal?;
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
@@ -3667,6 +3680,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn narrowing_vertex(&self) -> Option<crate::math::Point3> {
         self.objects.narrowing_vertex
+    }
+
+    /// Not upstream (T-5606): whether the corners step built a Turn corner whose choice was
+    /// Auto other than as the Mitre: swept, or stopped by the swept construction's failure.
+    /// `false` where every such corner fell back to the Mitre, or there was none: the session
+    /// with those turns mitred is this one.
+    #[must_use]
+    pub fn auto_turn_asked(&self) -> bool {
+        self.objects.auto_turn_asked
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step

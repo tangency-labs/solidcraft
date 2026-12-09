@@ -2401,14 +2401,18 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]
 fn edited_extrude_to_a_reference_shows_it_and_keeps_it() {
-    for (to, shown) in [
-        (json!({"plane":"Ceiling"}), solidcraft_engine::Sel::Plane { name: "Ceiling".into() }),
-        (json!({"construct_point":"Tip"}), solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into() }),
-    ] {
+    for to in [json!({"plane":"Ceiling"}), json!({"construct_point":"Tip"})] {
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
         h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"Ceiling"})).unwrap();
         h.app.run("construct.point.vertex", json!({"point":{"point":[5,5,25]},"name":"Tip"})).unwrap();
+        // A plane is saved by its feature id, so it shows with it; a point is saved by its name.
+        let ceiling = h.app.session.doc.find_feature("Ceiling").unwrap().id;
+        let shown = if to.get("plane").is_some() {
+            solidcraft_engine::Sel::Plane { name: "Ceiling".into(), feature: Some(ceiling) }
+        } else {
+            solidcraft_engine::Sel::ConstructionPoint { name: "Tip".into(), feature: None }
+        };
         let mut h = make_in(h, json!({"to": to}));
         let stored = extent(&h).to_ref;
         assert!(stored.is_some());
@@ -2615,7 +2619,7 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
         let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
         if command == "solid.mirror" {
             d.inputs[0].items = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
-            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+            d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
         h.frames(2);
