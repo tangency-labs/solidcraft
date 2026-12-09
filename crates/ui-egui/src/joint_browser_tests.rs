@@ -1386,7 +1386,9 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     h.app.ui.show_browser = true;
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
     let weld = |h: &mut Harness, at: [f64; 3]| {
-        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"].as_u64().unwrap()
+        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"]
+            .as_u64()
+            .unwrap()
     };
     let (first, second) = (weld(&mut h, [40.0, 0.0, 30.0]), weld(&mut h, [40.0, 40.0, 30.0]));
     h.frames(3);

@@ -813,7 +813,8 @@ fn an_intermittent_fillet_on_one_part_builds_and_its_lengths_stop_at_the_joint_s
 #[test]
 fn an_intermittent_fillet_saves_where_its_lengths_start_and_keeps_it_when_the_parts_move() {
     let spans = WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 };
-    let record = |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None, symbol_hidden: false };
+    let record =
+        |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None, symbol_hidden: false };
     let [web, base] = web_on_base(false);
     let mut here = record(intermittent(&web, &base, ["web", "base"], spans.clone(), false));
     let first = super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));

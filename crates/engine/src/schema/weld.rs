@@ -261,7 +261,9 @@ mod tests {
     #[test]
     fn weld_symbol_visibility() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
-        let weld = |s: &mut Session| s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap();
+        let weld = |s: &mut Session| {
+            s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap()
+        };
         let (a, b) = (weld(&mut s), weld(&mut s));
         let shown = |s: &Session| s.doc.welds.iter().map(|w| !w.symbol_hidden).collect::<Vec<_>>();
         assert_eq!(shown(&s), [true, true], "a new weld's symbol shows");
@@ -281,7 +283,13 @@ mod tests {
         s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":true})).unwrap();
         assert_eq!(shown(&s), [true, true]);
         assert!(!s.doc.to_json().contains("symbol_hidden"), "a shown symbol saves nothing");
-        for bad in [json!({"ids":[],"visible":true}), json!({"ids":[a, a],"visible":true}), json!({"ids":[b + 1000],"visible":true}), json!({"ids":[a]}), json!({"ids":[a],"visible":true,"spin":1})] {
+        for bad in [
+            json!({"ids":[],"visible":true}),
+            json!({"ids":[a, a],"visible":true}),
+            json!({"ids":[b + 1000],"visible":true}),
+            json!({"ids":[a]}),
+            json!({"ids":[a],"visible":true,"spin":1}),
+        ] {
             assert!(s.execute("weld.symbol.visibility", &bad).is_err(), "{bad}");
         }
     }

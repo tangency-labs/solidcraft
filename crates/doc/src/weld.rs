@@ -601,7 +601,15 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(place) = &r.symbol_place {
             place.validate()?;
         }
-        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place, symbol_hidden: r.symbol_hidden })
+        Ok(Self {
+            id: r.id,
+            number: r.number,
+            label: r.label,
+            settings: r.settings,
+            symbol: r.symbol,
+            symbol_place: r.symbol_place,
+            symbol_hidden: r.symbol_hidden,
+        })
     }
 }
 impl WeldRecord {
