@@ -816,6 +816,9 @@ fn replies_keep_their_shape() {
         serde_json::to_value(&side).unwrap_or_default(),
         json!({"distance": 1.5, "curves": ["l1"], "param": null, "instance": 1, "association": "o1"})
     );
-    let trimmed = TrimOutcome::Trimmed { trimmed: "l1".into(), offset_released: Vec::new() }.released(vec!["l9".into()]);
+    let trimmed = TrimOutcome::Trimmed { trimmed: "l1".into(), offset_released: Vec::new(), follows: None }.released(vec!["l9".into()]);
     assert_eq!(serde_json::to_value(&trimmed).unwrap_or_default(), json!({"trimmed": "l1", "offset_released": ["l9"]}));
+    // A piece cut from a projected edge names the edge it follows (#8979).
+    let live = TrimOutcome::Trimmed { trimmed: "l7".into(), offset_released: Vec::new(), follows: None }.following(Some("l2".into()));
+    assert_eq!(serde_json::to_value(&live).unwrap_or_default(), json!({"trimmed": "l7", "follows": "l2"}));
 }
