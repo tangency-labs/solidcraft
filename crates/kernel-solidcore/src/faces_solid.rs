@@ -19,7 +19,7 @@ use crate::{KernelError, Result};
 /// not accept as one body.
 pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
     let step = crate::guard("building a solid from its faces", || step_text(solid))?;
-    fits_the_reader(step.len())?;
+    fits_the_reader(step.len(), crate::step_max_bytes())?;
     let read = crate::step_in::step_import(&step)?;
     let mut bodies = read.bodies.into_iter();
     match (bodies.next(), bodies.next()) {
@@ -30,14 +30,12 @@ pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
     }
 }
 
-/// The faces written out (`bytes` of STEP text) must fit what the STEP reader takes, [`MAX_BYTES`].
-/// A dense mesh's Reconstruct can fit more faces than that (#29105): the refusal says so in Convert
-/// Mesh's terms, with the way round, rather than the reader's "STEP file too large", since the user
+/// The faces written out (`bytes` of STEP text) must fit what the STEP reader takes now, `limit`
+/// ([`crate::step_max_bytes`]: the parser's default, or the larger Largest file to open). A dense
+/// mesh's Reconstruct can fit more faces than that (#29105): the refusal says so in Convert Mesh's
+/// terms, with the way round, rather than the reader's "STEP file too large", since the user
 /// opened no STEP file. The reader's limit is kept: it bounds the memory the read takes.
-///
-/// [`MAX_BYTES`]: solidcore_step::p21::MAX_BYTES
-fn fits_the_reader(bytes: usize) -> Result<()> {
-    let limit = solidcore_step::p21::MAX_BYTES;
+fn fits_the_reader(bytes: usize, limit: usize) -> Result<()> {
     if bytes <= limit {
         return Ok(());
     }
