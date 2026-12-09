@@ -5925,17 +5925,15 @@ pub(crate) enum PieceTarget<'a> {
 /// The NURBS data a curve evaluates over `[lo, hi]`, with the error bound of its points
 /// against the curve's own: the B-spline a B-spline, ellipse, circle, hyperbola or parabola
 /// evaluates (no error: it is that B-spline), and for a line the segment between its two
-/// computed end points, each within `e` per coordinate of the line's (so every point of the
-/// line over `[lo, hi]`, a convex combination of the exact ends, is within `sqrt(3) e <= 2 e`
-/// of the segment's point at that parameter). `None` for other kinds, a NURB that is not
+/// computed end points, within the bound of [`Line::segment_gap_over`] of the line at equal
+/// parameters. `None` for other kinds, a NURB that is not
 /// well formed, and a range outside the curve's domain.
 fn piece_nurbs(curve: &Curve, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
     use crate::curve::curve::p2::CurveKind;
     let (cn, err) = match curve.kind() {
         CurveKind::Line(l) => {
-            let [(p0, e0), (p1, e1)] =
-                l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
-            let err = 2.0 * e0.max(e1);
+            let ([p0, p1], err) =
+                l.segment_gap_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
             (
                 NurbsCurve {
                     p: 1,

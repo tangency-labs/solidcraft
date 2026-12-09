@@ -1,1 +1,1 @@
-exchange: a STEP edge's tolerance covers its pcurve's proved gap, not one sampled at 17 points, and a spline arc's end a rounding off a quarter line moves onto it (#17740)
+exchange: a STEP edge's tolerance covers its pcurve's gap as the kernel proves it, where it can, not as sampled at 17 points, and a spline arc's end a rounding off a quarter line moves onto it (#17740)

@@ -2028,7 +2028,10 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
             .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
             .unwrap()
             .unwrap();
-        assert!((1.0..1.01).contains(&bound), "a seam 1 mm off (r = {r}): {bound}");
+        assert!(
+            (1.0..1.01).contains(&bound),
+            "a seam 1 mm off (r = {r}): {bound}"
+        );
     }
 }
 

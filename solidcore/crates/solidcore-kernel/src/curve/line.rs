@@ -974,13 +974,12 @@ impl Line {
     /// the line and that segment at equal parameters over `interval` (the segment taken
     /// linear in the NURB parameter from its first end to its second). Both are affine in
     /// the parameter, so their difference is, and each coordinate of it stays within the
-    /// larger of the ends' coordinate bounds; the distance within `√3` times that, with the
-    /// product rounded up (the factor is the double above `√3`). `None` for numbers not
-    /// finite (#17740).
+    /// larger of the ends' coordinate bounds `e`: the distance within `sqrt(3) e <= 2 e`
+    /// (doubling is exact). `None` for numbers not finite.
     #[must_use]
     pub fn segment_gap_over(&self, interval: &Extent1d) -> Option<([Point3; 2], f64)> {
         let [(p, e), (q, f)] = self.segment_over(interval)?;
-        let gap = (e.max(f) * 1.732_050_807_568_877_4).next_up().next_up();
+        let gap = 2.0 * e.max(f);
         gap.is_finite().then_some(([p, q], gap))
     }
 

@@ -232,7 +232,11 @@ impl GapFace {
             let shift = |x: f64, by: f64| {
                 if slack > 0.0 && x.is_finite() {
                     let x = Ivl::from(x) + Ivl::from(by);
-                    if by < 0.0 { x.lo.max(0.0) } else { x.hi }
+                    if by < 0.0 {
+                        x.lo.max(0.0)
+                    } else {
+                        x.hi
+                    }
                 } else {
                     x
                 }
