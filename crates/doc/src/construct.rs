@@ -1255,7 +1255,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
         // A construction point of another component, where that component puts it, as for a plane.
         g @ GeoRef::ConstructPoint { feature } => {
             let p = point(ctx, g)?;
-            let owner = construct_owner(ctx, *feature);
+            let owner = construct_owner(ctx, feature.0);
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }

@@ -4556,7 +4556,7 @@ fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it(
     f.component = part;
     let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
     extent.to = Some(crate::FacePick(Vec3::new(50.0, 50.0, 25.0)));
-    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { feature: point }));
+    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { feature: point.into() }));
 
     let mut model = Model::new();
     model.evaluate(&doc);
