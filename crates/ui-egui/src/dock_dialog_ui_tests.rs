@@ -338,7 +338,8 @@ fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
     let docked = drop_dialog_at(&mut h, egui::pos2(bar.left() - rest.width() - 20.0, bar.bottom() - rest.height() - 10.0));
     let level = |r: egui::Rect| (r.bottom() - bar.bottom()).abs() < 1.0 && (r.right() - (bar.left() - 8.0)).abs() < 1.0;
     assert!(level(docked), "docked left of the bar {bar:?}: {docked:?}");
-    for tapped in [true, false, true] {
+    let mut heights = Vec::new();
+    for tapped in [true, false] {
         if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
             *kind = usize::from(tapped);
             opts.tapped = tapped;
@@ -348,8 +349,9 @@ fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
         h.frames(if tapped { 1 } else { 2 });
         let now = h.app.viewport.dialog_rect.unwrap();
         assert!(level(now), "tapped={tapped}: level with the bar {bar:?} after it resized: {now:?} (was {docked:?})");
+        heights.push(now.height());
     }
-    assert_ne!(h.app.viewport.dialog_rect.unwrap().height(), docked.height(), "the form changed height");
+    assert!(heights[0] > docked.height() + 20.0 && heights[1] < heights[0] - 20.0, "the form grew, then shrank: {docked:?}, {heights:?}");
 }
 
 /// Redefine Sketch's dialog docks beside the navigation bar like a tool's, and opens there again.
