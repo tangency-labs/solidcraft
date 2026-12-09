@@ -397,9 +397,9 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
 
 /// The `kind` outline picks make. A curved face seen side on is measured by its outline, by the
 /// surface the face lies on ([`Picked::round`]): one of its outline lines, or both, is a
-/// cylinder's Ø or a cone's included angle (#24658). One outline of only part of a cylinder (a
-/// fillet's quarter round) has no Ø, and one of any other surface (a sphere, a torus) no size
-/// read here: either measures nothing until a second line is picked (#27328). Two
+/// cylinder's Ø, a cone's included angle (#24658) or a sphere's SØ or SR. One outline of only part
+/// of a cylinder (a fillet's quarter round) has no Ø, and one of any other surface (a torus) no
+/// size the engine reads: either measures nothing until a second line is picked (#27328). Two
 /// outlines of different cylinders, parallel on paper, are the distance across them, each by the
 /// silhouette it is ([`DrawingOutline::sides`]). An outline with an edge measures nothing.
 fn outline_kind(picks: &[Picked]) -> Option<Value> {
@@ -408,7 +408,7 @@ fn outline_kind(picks: &[Picked]) -> Option<Value> {
         match p.round? {
             RoundFace::Cylinder => (!p.is_part_of_cylinder()).then(|| json!({"cylinder": face})),
             RoundFace::Cone => Some(json!({"cone": face})),
-            RoundFace::Sphere => None,
+            RoundFace::Sphere => Some(json!({"sphere": face})),
         }
     };
     match picks {

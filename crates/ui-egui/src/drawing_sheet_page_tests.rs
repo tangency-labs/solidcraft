@@ -1359,6 +1359,30 @@ fn dimension_tool_waits_for_a_second_line_after_a_torus_outline() {
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.second")));
 }
 
+/// A sphere seen in a view is dimensioned by its outline: a whole ball's gives SØ20, the dome on the
+/// end of a Ø16 rod (part of a sphere of radius 10) SR10 (#24658).
+#[test]
+fn dimension_tool_dimensions_a_sphere_from_its_outline() {
+    use crate::drawing_workspace::dimension::refusal;
+    let ball = [("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}))];
+    // The rod runs x 0 to 30 and the ball x -10 to 10, so the view centres x = 10 at 140: the dome's
+    // far left is at x = 140 + (-10 - 10) / 2 = 130 on paper.
+    let dome = [
+        ("solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"})),
+        ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
+    ];
+    for (make, outline, kind, text) in [(&ball[..], (135.0, 180.0), "sphere", "SØ20.00"), (&dome[..], (130.0, 180.0), "sphere", "SR10.00")] {
+        let mut h = side_on_dimensioning(make, &[outline]);
+        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        click_paper(&mut h, outline.0 as f32, outline.1 as f32);
+        assert_eq!(refusal(&h.app), None, "{text}");
+        click_paper(&mut h, 100.0, 200.0);
+        let read = added_dimension(&mut h, &before);
+        assert!(read["record"]["kind"][kind].is_object(), "{read}");
+        assert_eq!(read["text"], text, "{read}");
+    }
+}
+
 /// Both outline lines of one cylinder, picked one after the other, are its diameter: one Ø12, not a
 /// distance between two lines.
 #[test]
