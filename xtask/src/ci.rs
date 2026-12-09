@@ -32,6 +32,7 @@ pub struct Gate {
 ///   scripts/ci/kernel_rig_plan.py matches (the command registry or the cases).
 /// - `plugin-examples`: ci.yml's `wasm` job, for the plugin guide and its examples.
 /// - `scripts/test-format-pending.sh`: ci.yml's `repo-checks` job (and lists.yml).
+/// - `scripts/test-result-versions-pending.sh`: ci.yml's `repo-checks` job (and lists.yml).
 pub const PATH_GATES: &[Gate] = &[
     Gate {
         check: "i18n --check",
@@ -58,6 +59,17 @@ pub const PATH_GATES: &[Gate] = &[
             "scripts/test-format-pending.sh",
         ],
         what: "design-format change files",
+    },
+    Gate {
+        check: "scripts/test-result-versions-pending.sh",
+        globs: &[
+            "crates/kernel/src/result_versions.rs",
+            "crates/kernel/src/result_versions/**",
+            "crates/kernel/build.rs",
+            "scripts/fold-result-versions-pending.sh",
+            "scripts/test-result-versions-pending.sh",
+        ],
+        what: "kernel result change files",
     },
 ];
 
@@ -166,6 +178,12 @@ fn format_pending(root: &Path) -> Result<(), String> {
     crate::run(c, "bash scripts/test-format-pending.sh")
 }
 
+fn result_versions_pending(root: &Path) -> Result<(), String> {
+    let mut c = Command::new("bash");
+    c.arg("scripts/test-result-versions-pending.sh").current_dir(root);
+    crate::run(c, "bash scripts/test-result-versions-pending.sh")
+}
+
 /// A path gate's check, run from the repository root.
 type Runner = fn(&Path) -> Result<(), String>;
 
@@ -176,6 +194,7 @@ fn runner(check: &str) -> Option<Runner> {
         "kernel-cases --coverage" => Some(kernel_coverage),
         "plugin-examples" => Some(plugin_examples),
         "scripts/test-format-pending.sh" => Some(format_pending),
+        "scripts/test-result-versions-pending.sh" => Some(result_versions_pending),
         _ => None,
     }
 }
@@ -276,6 +295,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("lists", || crate::lists::run(root, false))?;
     p.step("skills", || crate::skills::run(root))?;
     gate(&mut p, "scripts/test-format-pending.sh")?;
+    gate(&mut p, "scripts/test-result-versions-pending.sh")?;
     // The same base again (#22688): the kernel-coupling ratchet judges what this branch adds to it.
     p.step("layers", || crate::cmd_layers(o.base.as_deref()))?;
     p.step("package-includes", || crate::package_includes::run(root))?;
