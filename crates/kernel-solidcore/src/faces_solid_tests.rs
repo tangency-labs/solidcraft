@@ -71,3 +71,23 @@ fn faces_naming_what_is_not_there_are_refused_not_panicked_on() {
     assert!(solid_from_faces(&open).is_err());
     assert!(solid_from_faces(&faces::Solid::default()).is_err());
 }
+
+/// #29105: faces whose STEP text would pass the reader's limit are refused before the read, in
+/// Convert Mesh's terms with Reduce Mesh as the way round, not as a "STEP file too large". The
+/// limit is the reader's own, so a raised Largest file to open lets the same faces through.
+#[test]
+fn faces_too_large_for_the_round_trip_are_refused_in_convert_mesh_terms() {
+    let limit = solidcore_step::p21::MAX_BYTES;
+    assert!(fits_the_reader(limit, limit).is_ok());
+    assert!(fits_the_reader(1000, limit).is_ok());
+    let Err(KernelError::Failed(why)) = fits_the_reader(817 << 20, limit) else { panic!("817 MB of faces is refused") };
+    assert!(why.contains("817 MB") && why.contains("512 MB"), "{why}");
+    assert!(why.contains("Reduce Mesh"), "{why}");
+    assert!(!why.contains("STEP"), "{why}");
+    // Largest file to open raised to 1024 MB: the reader takes 817 MB, so the faces build.
+    assert!(fits_the_reader(817 << 20, 1024 << 20).is_ok());
+    // The limit in use is at least the parser's default.
+    assert!(crate::step_max_bytes() >= limit);
+    // A box is far below it and builds as before.
+    assert!(solid_from_faces(&box_solid(10.0)).is_ok());
+}
