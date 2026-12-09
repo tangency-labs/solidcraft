@@ -265,30 +265,66 @@ fn whole_preview_of_a_fillet_in_a_turned_component_is_drawn_where_the_view_shows
     assert_drawn_within(&built, [0.0, -9.0, -10.0], [200.0, 9.0, 10.0], "the fillet preview");
 }
 
-/// Review of #29480: the whole preview draws world meshes, so a move given in a body's own frame
-/// (a placed Combine's tool, `combine_tool_move`) is applied to the world mesh as `F m F⁻¹`. In
-/// the turned rail's component (90° about Y), a quarter turn about the body's own Z must take
-/// each point of the world mesh to where the turned body's point lies in the world; the move as
-/// given turns it about the world's Z instead, which does not commute with the placement.
+/// Reviews of #29480: the whole preview draws world meshes, so a placed Combine's tool move,
+/// given in the tool's own frame (`combine_tool_move`), goes from the tool as the view shows it
+/// to where the cut is. In the turned rail's component (90° about Y), a quarter turn about the
+/// tool's own Z must take each point of the shown mesh to where the moved tool lies (the move as
+/// given turns it about the world's Z, which does not commute with the placement). With the
+/// rail's occurrence moved 100 mm along X and not captured, the tool is shown moved but the cut
+/// is evaluated at the design's placement, so the ghost must land there, not 100 mm off.
 #[test]
-fn a_move_in_a_placed_bodys_frame_moves_its_world_mesh_alike() {
-    let s = turned_rail();
-    let probe = vec![("solid.box".to_string(), json!({"length": 1, "width": 1, "height": 1, "corner": [50, 50, 50], "body_name": "Probe"}))];
-    let p = s.preview_world(&probe).unwrap();
+fn a_placed_tools_ghost_goes_from_the_tool_as_shown_to_where_the_cut_is() {
+    use solidcraft_engine::doc::apply_point;
+    let mut s = turned_rail();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0], "body_name": "Plate"}));
     let st = s.model.state();
-    let frame = crate::preview::world_frame(&p, &st, "Rail").expect("the rail is placed");
     // a quarter turn about the rail's own z axis, and 5 mm along its own x
     let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 0.0, 0.0, 1.0]];
-    let world = crate::preview::in_world(&p, &st, "Rail", m);
-    use solidcraft_engine::doc::apply_point;
-    for own in [Vec3::new(10.0, 9.0, 200.0), Vec3::new(-10.0, -9.0, 0.0), Vec3::new(3.0, -2.0, 50.0)] {
-        let want = apply_point(&frame, apply_point(&m, own));
-        let got = apply_point(&world, apply_point(&frame, own));
-        assert!((got - want).len() < 1e-9, "{own:?}: moved to {got:?}, want {want:?}");
-    }
+    let own = [Vec3::new(10.0, 9.0, 200.0), Vec3::new(-10.0, -9.0, 0.0), Vec3::new(3.0, -2.0, 50.0)];
+    let check = |s: &Session, what: &str| {
+        let shown = s.placed_document();
+        let frames = crate::preview::Frames { shown: &shown, evaluated: &s.doc, st: &st };
+        let tool_shown = crate::preview::world_frame(&shown, &st, "Rail").expect("the rail is placed");
+        let tool_doc = crate::preview::world_frame(&s.doc, &st, "Rail").expect("the rail is placed");
+        let ghost = frames.placed_move("Plate", "Rail", m).expect("a ghost move");
+        for p in own {
+            let want = apply_point(&tool_doc, apply_point(&m, p));
+            let got = apply_point(&ghost, apply_point(&tool_shown, p));
+            assert!((got - want).len() < 1e-9, "{what}, {p:?}: moved to {got:?}, want {want:?}");
+        }
+    };
+    check(&s, "placed");
+    let occurrence = s.doc.occurrences[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "capture": false, "translate": [100, 0, 0]}));
+    assert!(!s.pending_moves.is_empty(), "the move is not captured");
+    check(&s, "moved and not captured");
     // without occurrences the world is the model: the move is as given
     let mut plain = solidcraft_engine_app::session();
     run(&mut plain, "solid.box", json!({"length": 20, "width": 18, "height": 200, "body_name": "Rail"}));
-    let q = plain.preview_world(&probe).unwrap();
-    assert_eq!(crate::preview::in_world(&q, &plain.model.state(), "Rail", m), m);
+    let st = plain.model.state();
+    let frames = crate::preview::Frames { shown: &plain.doc, evaluated: &plain.doc, st: &st };
+    assert_eq!(frames.placed_move("Rail", "Rail", m), Some(m));
+}
+
+/// Review of #29480: with occurrences the world state the preview draws holds the bodies placed,
+/// not what a feature reports of its result, so the radius a fillet reduced to fit (and with it
+/// its tapers and Delete Face's grown faces, read the same way) must come from the feature's own
+/// result, as the command's reply reads it. A design whose component sits where it was made is
+/// previewed whole (one moved away takes the assembly's world preview), so the rail stays in
+/// place here: a fillet of radius 12 on its four long edges, 20 × 18 in section, fits at 9 at
+/// most, and the preview says what it used.
+#[test]
+fn a_fillet_reduced_in_a_component_reports_the_radius_it_used() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let mut s = solidcraft_engine_app::session();
+    run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 18, "height": 200, "corner": [-10, -9, 0], "body_name": "Rail"}));
+    assert!(!s.doc.occurrences.is_empty() && !solidcraft_engine::frames::placed(&s), "the rail's occurrence is where it was made");
+    let edges = json!([[10.0, 9.0, 100.0], [-10.0, 9.0, 100.0], [10.0, -9.0, 100.0], [-10.0, -9.0, 100.0]]);
+    let commands = vec![("solid.fillet".to_string(), json!({"edges": edges, "radius": 12, "fit": "reduce"}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert_eq!(built.error, None);
+    let (lo, hi) = built.applied.expect("the preview reports the radius the fillet used");
+    assert!(lo > 0.0 && hi <= 9.0 + 1e-9, "applied {lo} … {hi}");
 }

@@ -1435,10 +1435,13 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     let mut combine = combine_of(cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
+    // The design as the view shows it: with occurrence moves not captured yet.
+    let shown = s.placed_document();
     if let Some(k) = combine.as_mut() {
         k.placed = combine_feature(cmds, &p).and_then(|id| {
-            let tool = combine_tool(&p, id)?;
-            Some(in_world(&p, &p.model.state_before(id), &tool, p.model.combine_tool_move(&p.doc, id)?))
+            let (target, tool) = combine_bodies(&p, id)?;
+            let frames = Frames { shown: &shown, evaluated: &p.doc, st: &p.model.state_before(id) };
+            frames.placed_move(&target, &tool, p.model.combine_tool_move(&p.doc, id)?)
         });
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
@@ -1458,15 +1461,25 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     b.bounds = state_bounds(&p.after);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
+    // What a feature reports of its result is in its own result's state, as the command's reply
+    // reads it: the world state the preview draws holds the bodies placed and not these (review
+    // of #29480). Its points are placed as the view shows the feature's component.
+    let result = |id: u64| p.model.result(id).map(|r| &r.state);
     let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
-    b.applied = features().find_map(|id| p.after.fitted_range(id));
+    b.applied = features().find_map(|id| result(id)?.fitted_range(id));
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
-    b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
-    if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+    b.tapered = features()
+        .find_map(|id| Some((id, result(id)?.tapered(id)?)))
+        .map(|(id, tapers)| {
+            let frame = feature_frame(&shown, &p.doc, id);
+            tapers.iter().map(|(at, taper)| (frame.as_ref().map_or(*at, |m| solidcraft_engine::doc::apply_point(m, *at)), taper.clone())).collect()
+        })
+        .unwrap_or_default();
+    if let Some((id, grown)) = features().find_map(|id| Some((id, result(id)?.grown_faces(id)?))) {
         let before = p.model.state_before(id);
-        mark_grown(&mut b.scene, &before, grown, colors, world_frame(&p, &before, &grown.body));
+        mark_grown(&mut b.scene, &before, grown, colors, world_frame(&shown, &before, &grown.body));
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
@@ -2224,31 +2237,62 @@ fn mark_grown(
     crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(place(p, true), place(n, false), colour));
 }
 
-/// The first tool of Combine `id`, the body its placement moves.
-fn combine_tool(p: &solidcraft_engine::Preview, id: u64) -> Option<String> {
+/// Combine `id`'s target and first tool, the body its placement moves.
+fn combine_bodies(p: &solidcraft_engine::Preview, id: u64) -> Option<(String, String)> {
     let f = p.doc.features.iter().find(|f| f.id == id)?;
-    let solidcraft_engine::doc::FeatureKind::Combine { tools, .. } = &f.kind else { return None };
-    tools.first().map(|t| t.to_string())
+    let solidcraft_engine::doc::FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+    Some((target.to_string(), tools.first()?.to_string()))
 }
 
-/// The frame `body`'s geometry in `st` is in, placed in the world as the whole preview draws it
-/// (#29475): its component's occurrence and its own offset. `None` without occurrences, where the
-/// world is the model and the geometry is drawn as it is.
-pub(crate) fn world_frame(p: &solidcraft_engine::Preview, st: &ModelState, body: &str) -> Option<solidcraft_engine::doc::Mat> {
-    if p.doc.occurrences.is_empty() {
+/// The frame `body`'s geometry in `st` is in, placed in the world by `doc` (#29475): its
+/// component's occurrence and its own offset. `None` without occurrences, where the world is the
+/// model and the geometry is drawn as it is.
+pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelState, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+    if doc.occurrences.is_empty() {
         return None;
     }
-    p.doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+    doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
 }
 
-/// A move `m` of `body`'s own coordinates as a move of the world mesh the whole preview draws:
-/// `F m F⁻¹` for the body's world frame `F` (review of #29480; a placed Combine's tool, whose
-/// move [`Model::combine_tool_move`] gives in the tool's frame). The move as given where the
-/// world is the model.
-pub(crate) fn in_world(p: &solidcraft_engine::Preview, st: &ModelState, body: &str, m: solidcraft_engine::doc::Mat) -> solidcraft_engine::doc::Mat {
-    match world_frame(p, st, body).and_then(|f| Some((f, solidcraft_engine::doc::mat_inverse(&f)?))) {
-        Some((f, inverse)) => solidcraft_engine::doc::mat_mul(&f, &solidcraft_engine::doc::mat_mul(&m, &inverse)),
-        None => m,
+/// Where feature `id` of `evaluated` is drawn in the world as `shown` places its component.
+/// `None` without occurrences.
+fn feature_frame(
+    shown: &solidcraft_engine::doc::Document,
+    evaluated: &solidcraft_engine::doc::Document,
+    id: u64,
+) -> Option<solidcraft_engine::doc::Mat> {
+    if shown.occurrences.is_empty() {
+        return None;
+    }
+    let component = evaluated.features.iter().find(|f| f.id == id)?.component;
+    Some(shown.component_transform(component))
+}
+
+/// The world frames of the bodies of `st`: as the view shows them (`shown`, with occurrence moves
+/// not captured yet) and as evaluation places them (`evaluated`, the design's placements).
+pub(crate) struct Frames<'a> {
+    pub(crate) shown: &'a solidcraft_engine::doc::Document,
+    pub(crate) evaluated: &'a solidcraft_engine::doc::Document,
+    pub(crate) st: &'a ModelState,
+}
+
+impl Frames<'_> {
+    fn frame(&self, doc: &solidcraft_engine::doc::Document, body: &str) -> solidcraft_engine::doc::Mat {
+        world_frame(doc, self.st, body).unwrap_or(solidcraft_engine::doc::IDENTITY)
+    }
+
+    /// A placed Combine's move `m` of its tool, given in the tool's own frame
+    /// ([`Model::combine_tool_move`]), as a move of the tool's mesh as the view shows it onto
+    /// where the cut is (reviews of #29480): out of the tool as shown, the move, into the target
+    /// as evaluated places them, and out to the target as shown. Without occurrence moves not
+    /// captured, `F m F⁻¹` for the tool's frame `F`; without occurrences, `m` as given.
+    pub(crate) fn placed_move(&self, target: &str, tool: &str, m: solidcraft_engine::doc::Mat) -> Option<solidcraft_engine::doc::Mat> {
+        use solidcraft_engine::doc::{mat_inverse, mat_mul};
+        let (s_doc, s_shown) = (self.frame(self.evaluated, tool), self.frame(self.shown, tool));
+        let (t_doc, t_shown) = (self.frame(self.evaluated, target), self.frame(self.shown, target));
+        // shown target · into the target as evaluated · the move · out of the tool as shown
+        let into = mat_mul(&mat_inverse(&t_doc)?, &s_doc);
+        Some(mat_mul(&t_shown, &mat_mul(&into, &mat_mul(&m, &mat_inverse(&s_shown)?))))
     }
 }
 
