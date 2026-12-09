@@ -110,6 +110,20 @@ pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     }
 }
 
+/// Run `id` for a test fixture. A command Assemble mode refuses (one that builds geometry) runs
+/// with the mode left for it and entered again after, so a fixture can add a part between drags.
+pub(crate) fn run_around_assemble(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    use solidcraft_engine::cmd::mode::{Verdict, verdict};
+    let blocked = solidcraft_engine::find_command(id).is_some_and(|spec| verdict(&app.session, spec) == Verdict::Blocked);
+    if !blocked || !app.session.assembling() {
+        return app.run(id, params);
+    }
+    app.run("assemble.finish", json!({}))?;
+    let reply = app.run(id, params);
+    app.run("assemble.begin", json!({}))?;
+    reply
+}
+
 pub(crate) fn play(h: &mut Harness) {
     while !h.app.synthetic.is_empty() {
         h.frame();
