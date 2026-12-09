@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -425,9 +425,10 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
             .iter()
             .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - p[2]).abs() < 1e-9 && ([q.x, q.y][fixed] - p[fixed]).abs() < 1e-9))
             .unwrap();
-        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None }
+        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None, source: None }
     };
-    let vertex = |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let vertex =
+        |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
     let near = |r: Result<f64, WeldBuildRefusal>, want: f64| matches!(r, Ok(v) if (v - want).abs() < 1e-9);
     let plate_edge = edge("base", &base, [12.0, 0.0, 8.0], 0);
     let plate_end = [12.0, 0.0, 4.0];

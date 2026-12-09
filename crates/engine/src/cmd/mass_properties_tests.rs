@@ -164,7 +164,7 @@ fn a_turned_box_has_every_entry_of_its_tensor_from_either_source() {
     let triangles: [[u32; 3]; 12] =
         [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
     let mesh = solidcraft_kernel::mesh_body(&positions, &triangles).expect("a closed box mesh");
-    let unit = crate::cmd::mass_properties::inertia_properties(&mesh).expect("measured").expect("a closed mesh has a tensor");
+    let unit = solidcraft_io::inertia_properties(&mesh).expect("measured").expect("a closed mesh has a tensor");
     near(unit.volume, 60000.0, 1e-9);
     // At unit density the tensor is in mm⁵: the hand values per kilogram times the volume.
     tensors_near(&unit.inertia, &at(unit.volume), 1e-9);

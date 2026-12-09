@@ -6750,6 +6750,34 @@ fn a_hole_on_a_flange_panel_unfolds_with_the_flange() {
     assert!(!contains(&flat_first, [30.0, 1.25, 12.0]) && contains(&flat_first, [33.0, 1.25, 12.0]));
 }
 
+/// #15271: a drilled hole (Ø5, 10 deep, 118° point) on a sheet with a flange was refused, "this
+/// sheet machining cannot be preserved in its flat material". The sheet is 2.5 thick, so the
+/// drill passes through it before its point and each hole takes π · 2.5² · 2.5 out of the panel
+/// it is on, base or flange. Both holes are cut-outs of radius 2.5 in the flat pattern, the base
+/// one where it was drilled, the flange one 7 mm up the panel at y = 5 − BA − 7, and the unfolded
+/// sheet is its flat pattern (70 + BA) x 100 x 2.5 less the two holes.
+#[test]
+fn a_drilled_hole_with_a_point_cuts_a_folded_sheet_and_unfolds() {
+    let ba = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    let v0 = volume(&mut s);
+    let drill = |position: [f64; 3]| json!({"type": "drilled", "depth": "10 mm", "diameter": "5 mm", "tip_angle": "118 deg", "position": position});
+    run(&mut s, "solid.hole", drill([50.0, 30.0, 2.5]));
+    let one = PI * 2.5 * 2.5 * 2.5;
+    assert!((v0 - volume(&mut s) - one).abs() < 0.05, "{}", v0 - volume(&mut s));
+    run(&mut s, "solid.hole", drill([30.0, 2.5, 12.0]));
+    assert!((v0 - volume(&mut s) - 2.0 * one).abs() < 0.05, "{}", v0 - volume(&mut s));
+    assert!(!contains(&s, [50.0, 30.0, 1.25]) && !contains(&s, [30.0, 1.25, 12.0]) && contains(&s, [34.0, 1.25, 12.0]));
+    let f = flat(&mut s);
+    assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(2));
+    for centre in [[50.0, 30.0], [30.0, 5.0 - ba - 7.0]] {
+        assert!(has_round_cutout(&f, centre, 2.5), "{centre:?}: {}", f["cutouts"]);
+    }
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!((volume(&mut s) - ((70.0 + ba) * 250.0 - 2.0 * one)).abs() < 0.05, "{}", volume(&mut s));
+}
+
 /// A hole drilled into a block under a sheet's panel 0.1 above it leaves the panel whole: the
 /// panel is material over the hole's entry face nearer than 0.2, left out of the hole's tool
 /// (#10695), so the tool holds its cylinder whole only up to the panel, and sheet metal reads no

@@ -110,6 +110,153 @@ impl HeldCell {
     }
 }
 
+/// A body brought into a kernel the route asks for an operation on it, a kernel that did not make
+/// it ([`solidcraft_kernel_api::HeldKernel::import`]): the body as that kernel holds it, and the
+/// operand's own index (its record's, as the router numbers it) of each of that kernel's face and
+/// edge ids, so an operation's history renumbers over the operand exactly.
+#[derive(Debug)]
+pub(crate) struct Exchanged {
+    pub(crate) cell: HeldCell,
+    pub(crate) numbering: crate::topology::Numbering,
+}
+
+impl Exchanged {
+    /// `imported` (what the kernel gave for `record`), checked: one id per face and edge of the
+    /// record, none twice, each one the imported body's topology has. An error says what does
+    /// not hold; a face is never matched by guessing.
+    pub(crate) fn of(imported: solidcraft_kernel_api::Imported, record: &Brep) -> crate::Result<Exchanged> {
+        let bad = |why: String| crate::KernelError::Invalid(format!("the kernel {} imported a body {why}", imported.body.backend()));
+        let cell = HeldCell::new(imported.body.clone());
+        let Some(own) = cell.numbering() else { return Err(bad("whose topology it does not give".into())) };
+        let index = |ids: &[u64], count: usize, has: &std::collections::HashMap<u64, u32>, what: &str| {
+            if ids.len() != count {
+                return Err(bad(format!("with {} {what} ids for the record's {count}", ids.len())));
+            }
+            let mut map = std::collections::HashMap::with_capacity(ids.len());
+            for (i, &id) in ids.iter().enumerate() {
+                if !has.contains_key(&id) {
+                    return Err(bad(format!("giving {what} {i} the id {id}, which its topology does not have")));
+                }
+                let i = u32::try_from(i).map_err(|_| bad(format!("with more {what}s than 32 bits number")))?;
+                if map.insert(id, i).is_some() {
+                    return Err(bad(format!("giving two {what}s the id {id}")));
+                }
+            }
+            Ok(map)
+        };
+        let faces = index(&imported.faces, record.faces.len(), &own.faces, "face")?;
+        let edges = index(&imported.edges, record.edges.len(), &own.edges, "edge")?;
+        let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
+        Ok(Exchanged { cell, numbering })
+    }
+}
+
+/// The bodies records were imported as ([`Exchanged`]), by record and kernel: solidcore's
+/// records, and the held cells of bodies another kernel holds. A body (with every clone of it,
+/// which shares its record) is imported into a kernel once, whatever number of operations then
+/// ask that kernel for it. Kept by the record's identity, never its contents, and only while the
+/// record lives: a body whose record was replaced imports its own. Builds that register no
+/// kernel never come here.
+pub(crate) mod imports {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+    use super::Exchanged;
+    use crate::body::{LazyMove, RecordCell};
+
+    /// What one kernel made of one record: `None` where it imports nothing; an error where it
+    /// failed, kept too so it is not asked again.
+    pub(crate) type Imported = Result<Option<Arc<Exchanged>>, String>;
+
+    /// A record, held weakly so the store keeps nothing alive.
+    enum Record {
+        Ready(Weak<solidcore_record::brep::Brep>),
+        Moved(Weak<LazyMove>),
+        Held(Weak<super::HeldCell>),
+    }
+
+    impl Record {
+        fn of(record: &RecordCell) -> (usize, Record) {
+            match record {
+                RecordCell::Ready(r) => (Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r))),
+                RecordCell::Moved(m) => (Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m))),
+                RecordCell::Held(h) => (Arc::as_ptr(h) as usize, Record::Held(Arc::downgrade(h))),
+            }
+        }
+
+        /// Whether this is `record` (alive, and the very same one).
+        fn is(&self, record: &RecordCell) -> bool {
+            match (self, record) {
+                (Record::Ready(w), RecordCell::Ready(r)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r)),
+                (Record::Moved(w), RecordCell::Moved(m)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, m)),
+                (Record::Held(w), RecordCell::Held(h)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, h)),
+                _ => false,
+            }
+        }
+
+        fn alive(&self) -> bool {
+            match self {
+                Record::Ready(w) => w.strong_count() > 0,
+                Record::Moved(w) => w.strong_count() > 0,
+                Record::Held(w) => w.strong_count() > 0,
+            }
+        }
+    }
+
+    /// Per record (by address), each kernel's import of it, made once ([`imported`]).
+    type Store = HashMap<usize, Vec<(Record, &'static str, Arc<OnceLock<Imported>>)>>;
+
+    static KEPT: Mutex<Option<Store>> = Mutex::new(None);
+
+    /// What `kernel` made of `record`, made by `import` the first time it is asked (once, even
+    /// when two threads ask at once: the second waits for the first's), and whether this call
+    /// made it.
+    pub(crate) fn imported(kernel: &'static str, record: &RecordCell, import: impl FnOnce() -> Imported) -> (Imported, bool) {
+        let (at, weak) = Record::of(record);
+        let cell = {
+            let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+            let store = kept.get_or_insert_with(HashMap::new);
+            // Each time the store doubles, forget the records that are gone.
+            if store.len().is_power_of_two() {
+                store.retain(|_, v| {
+                    v.retain(|(r, _, _)| r.alive());
+                    !v.is_empty()
+                });
+            }
+            let here = store.entry(at).or_default();
+            here.retain(|(r, _, _)| r.alive());
+            match here.iter().find(|(r, k, _)| *k == kernel && r.is(record)) {
+                Some((_, _, cell)) => cell.clone(),
+                None => {
+                    let cell = Arc::new(OnceLock::new());
+                    here.push((weak, kernel, cell.clone()));
+                    cell
+                }
+            }
+        };
+        let mut made = false;
+        let got = cell
+            .get_or_init(|| {
+                made = true;
+                import()
+            })
+            .clone();
+        (got, made)
+    }
+
+    /// What `kernel` made of `record` before, if it was asked.
+    pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
+        let (at, _) = Record::of(record);
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).and_then(|(_, _, got)| got.get().cloned())
+    }
+
+    /// The body `kernel` imported `record` as, when it did.
+    pub(crate) fn of(kernel: &str, record: &RecordCell) -> Option<Arc<Exchanged>> {
+        get(kernel, record)?.ok().flatten()
+    }
+}
+
 /// A held body's triangles as the mesh a viewport draws: positions and edges as points, the
 /// seams, tangent joins and kept creases it names (none, where it names none), its faces and
 /// edges numbered into the record's order through `numbering` (the kernel's ids, when it gives

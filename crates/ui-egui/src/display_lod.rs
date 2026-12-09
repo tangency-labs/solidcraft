@@ -23,7 +23,8 @@ use cad_values::Vec3;
 use solidcraft_engine::doc::ModelBody;
 use solidcraft_engine::doc::display_quality::{DisplayQuality, MAX_REFINE, refinement_for};
 use solidcraft_engine::geom::{Aabb3, Mesh};
-use solidcraft_kernel::services::tess::TessPlan;
+use solidcraft_kernel::api::DisplayPlan as _;
+use solidcraft_kernel::api::TessPlan;
 
 /// Most triangles all refined bodies may draw together (on top of the rest of the model).
 pub(crate) const TRIANGLE_BUDGET: usize = 6_000_000;
@@ -605,7 +606,7 @@ mod tests {
     #[test]
     fn a_part_turned_by_a_motion_study_is_refined_once() {
         use serde_json::json;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let run = |s: &mut solidcraft_engine::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -20], "body_name": "Base", "name": "Base"}));
         run(

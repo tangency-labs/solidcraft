@@ -870,6 +870,8 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
 
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
 pub fn is_literal(s: &str) -> bool {
+    #[cfg(test)]
+    crate::eval::cost_tests::count_literal_read();
     // A definition names its value: it is not just a number, whatever it defines (#4071).
     if definition(s).is_some() {
         return false;
