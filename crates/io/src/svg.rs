@@ -170,6 +170,27 @@ fn reference_char(r: &BytesRef) -> Option<char> {
     quick_xml::escape::resolve_predefined_entity(&r.decode().ok()?)?.chars().next()
 }
 
+/// The characters read so far for a `text` element.
+#[derive(Default)]
+struct TextRun {
+    /// The characters, from the first one that is not space.
+    characters: String,
+}
+
+impl TextRun {
+    /// Add a piece of the element's character data. Space before the first other character is no
+    /// part of the text and is not kept, so a run holds nothing until it has something to draw.
+    fn add(&mut self, piece: &str) {
+        if !self.characters.is_empty() || !piece.trim().is_empty() {
+            self.characters.push_str(piece);
+        }
+    }
+    /// Whether there is anything to draw yet.
+    fn has_text(&self) -> bool {
+        !self.characters.is_empty()
+    }
+}
+
 fn attrs(e: &BytesStart) -> Vec<(String, String)> {
     e.attributes()
         .flatten()
@@ -728,7 +749,7 @@ impl SvgReader<'_> {
         let mut pending_text: Option<(Tf, Vec2, f64)> = None;
         // The characters read so far for that `text` element, and how deep the element stands: it
         // has ended when the reading is back at that depth.
-        let mut text_run = String::new();
+        let mut text_run = TextRun::default();
         let mut text_depth = 0;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
@@ -746,34 +767,36 @@ impl SvgReader<'_> {
                     }
                     // The `text` element's own end ends its text, and so does the end of an
                     // element in it once there are characters.
-                    if (stack.len() <= text_depth || !text_run.trim().is_empty())
+                    if (stack.len() <= text_depth || text_run.has_text())
                         && let Some(place) = pending_text.take()
                     {
-                        self.out.text(&text_run, place)?;
-                        text_run.clear();
+                        self.out.text(&text_run.characters, place)?;
+                        text_run = TextRun::default();
                     }
                     buf.clear();
                     continue;
                 }
                 // A `text` element's characters: plain text, a CDATA section, and the references
-                // between them, which the reader hands over one piece at a time.
+                // between them, which the reader hands over one piece at a time. What an element
+                // that is not drawn holds is no part of them.
                 Event::Text(tx) => {
-                    if pending_text.is_some() {
-                        text_run.push_str(&String::from_utf8_lossy(tx.as_ref()));
+                    if pending_text.is_some() && skip_from.is_none() {
+                        text_run.add(&String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::CData(tx) => {
-                    if pending_text.is_some() {
-                        text_run.push_str(&String::from_utf8_lossy(tx.as_ref()));
+                    if pending_text.is_some() && skip_from.is_none() {
+                        text_run.add(&String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::GeneralRef(r) => {
                     if pending_text.is_some()
+                        && skip_from.is_none()
                         && let Some(ch) = reference_char(r)
                     {
-                        text_run.push(ch);
+                        text_run.add(ch.encode_utf8(&mut [0; 4]));
                     }
                     (None, false)
                 }
@@ -786,11 +809,11 @@ impl SvgReader<'_> {
             };
             // An element in a `text` ends its text once there are characters: what follows the
             // element is not read.
-            if !text_run.trim().is_empty()
+            if text_run.has_text()
                 && let Some(place) = pending_text.take()
             {
-                self.out.text(&text_run, place)?;
-                text_run.clear();
+                self.out.text(&text_run.characters, place)?;
+                text_run = TextRun::default();
             }
             let a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
@@ -911,7 +934,7 @@ impl SvgReader<'_> {
             if name == "text" {
                 // Its characters are what comes before it ends: an element with no contents has
                 // none, and is not left waiting for the text of another element.
-                text_run.clear();
+                text_run = TextRun::default();
                 text_depth = stack.len();
                 if empty {
                     pending_text = None;
@@ -927,7 +950,7 @@ impl SvgReader<'_> {
         }
         // A `text` element the file never closes still has the characters it was given.
         if let Some(place) = pending_text.take() {
-            self.out.text(&text_run, place)?;
+            self.out.text(&text_run.characters, place)?;
         }
         Ok(())
     }
@@ -1379,6 +1402,21 @@ mod tests {
         assert_eq!(texts(r#"<text x="5" y="5"></text><desc>made by hand</desc>"#), Vec::<String>::new());
         assert_eq!(texts(r#"<text x="5" y="5"/><g><title>a group</title></g>"#), Vec::<String>::new());
         assert_eq!(texts(r#"<text x="5" y="5"> </text><text x="9" y="9">second</text>"#), ["second"]);
+        // What a hidden element holds is no part of the text, and does not end it.
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan display="none">&amp;</tspan>shown</text>"#), ["shown"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan display="none">hidden</tspan>shown &amp; read</text>"#), ["shown & read"]);
+        // Space before the first character is not kept, so a long run of it is not gone through
+        // again at every element that follows.
+        let mut run = TextRun::default();
+        for piece in [" ", "\n\t ", "  "] {
+            run.add(piece);
+            assert!(!run.has_text() && run.characters.is_empty());
+        }
+        run.add(" a ");
+        run.add(" ");
+        assert!(run.has_text() && run.characters == " a  ");
+        let spaced = format!(r#"<text x="0" y="0">{}{}late</text>"#, " ".repeat(200_000), "<tspan/>".repeat(20_000));
+        assert_eq!(texts(&spaced), ["late"]);
         // A text with a reference in it stands where its element puts it, like any other.
         let g = read_svg(r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="2" y="3" font-size="1">&gt;</text></svg>"#).unwrap();
         assert!(matches!(&g[..], [Geom2::Text { text, at, .. }] if text == ">" && at.dist(Vec2::new(2.0, -3.0)) < 1e-9), "{g:?}");
