@@ -294,6 +294,10 @@ fn capture_impl(
             return Err(bad(cmd, message));
         }
         if curved {
+            // A decal takes a face only, no plane to fall back on.
+            if cmd == "canvas.decal" {
+                return Err(bad(cmd, "Decal needs a flat face: the selected face is curved or is not an exact plane; choose a flat face"));
+            }
             return Err(bad(cmd, "the selected face is curved or is not an exact plane; choose a flat face or an explicit fixed plane"));
         }
         if let Some(why) = unread {
