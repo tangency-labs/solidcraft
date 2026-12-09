@@ -1114,6 +1114,13 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// Leave the subtract's check for the feature, preserving its target identity.
+    pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        unchecked.cut_target = Some(target_id);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// The body of a schema 4 record (a solid, or a surface body of open shells): checked for
     /// structure (references, loops, regions, canonical order; a record from a file is checked
     /// against the file budgets where it is read). Its faces face as the
@@ -1720,6 +1727,26 @@ impl Body {
     /// Share this immutable record with a query that outlives the body handle.
     pub fn shared_record(&self) -> std::sync::Arc<Brep> {
         self.record.arc().clone()
+    }
+
+    /// Whether `other` has the same content: the same topology and the same geometry, item for
+    /// item in canonical order, whatever its colour, paint or history. [`Body::same_shape`] is
+    /// the quick yes; otherwise the two records are compared (read, and counted, for a body
+    /// another kernel holds).
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same_shape(other) || *self.record() == *other.record()
+    }
+
+    /// Whether an open edge of the body (a sheet's rim) is a circle lying whole within `tol` of
+    /// the plane through `point` with normal `outward`: solidcore's exact bound
+    /// (`mid_joint::rim_on_plane`), no points sampled.
+    ///
+    /// # Errors
+    /// The kernel's refusal of a plane that is not finite, a normal of zero length, or a
+    /// tolerance that is not finite or is negative.
+    pub fn rim_on_plane(&self, point: Vec3, outward: Vec3, tol: f64) -> Result<bool> {
+        let on = solidcore_ops::face_pair::OutwardPlane { point: point.into(), outward: outward.into() };
+        solidcore_ops::mid_joint::rim_on_plane(self.record(), &on, tol).map_err(|e| ops_failure("a rim on a plane", e))
     }
 
     /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).

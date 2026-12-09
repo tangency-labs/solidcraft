@@ -22,6 +22,9 @@
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of the
 //! dispatch moves up family by family.
 //!
+//! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
+//! version stays the one implementation: the closest point on a body, [`point_closest`].
+//!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
 //! solidcore crate is in the build, [`which`] answers [`Which::Stub`], and only the registration
@@ -67,6 +70,10 @@ pub use blends::{
     chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
     fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
 };
+#[cfg(feature = "solidcore")]
+mod closest;
+#[cfg(feature = "solidcore")]
+pub use closest::point_closest;
 pub mod continuity;
 pub mod curves;
 pub mod developables;
@@ -127,7 +134,7 @@ pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
 pub mod record_eval;
-pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_eval};
+pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_curve, record_eval, record_surface};
 #[cfg(feature = "solidcore")]
 mod report;
 pub mod result_versions;
