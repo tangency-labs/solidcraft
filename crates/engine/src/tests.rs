@@ -8,6 +8,48 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// A spot weld's point keeps its source id through weld.create, a save and an undo (#24180); a
+    /// second weld with that id is refused and the design's welds stay as they were.
+    #[test]
+    fn weld_create_keeps_a_point_s_source_id_and_refuses_it_twice() {
+        let mut s = Session::default();
+        let spot = |id: &str, system: Option<&str>, x: f64| {
+            let mut source = json!({"id": id});
+            if let Some(system) = system {
+                source["system"] = json!(system);
+            }
+            json!({"weld_type":"spot","process":"21","size":{"d":5},"picks":{"point":[{"point":[x,0,2],"source":source}]}})
+        };
+        s.execute("weld.create", &spot("SP001", Some("BIW"), 0.)).unwrap();
+        s.execute("weld.create", &spot("SP001", None, 20.)).unwrap();
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        let ids = |s: &Session| s.doc.welds.iter().flat_map(|w| w.settings.sources().map(ToString::to_string)).collect::<Vec<_>>();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`", "`SP001` of `Fixture`"]);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        let before = s.doc.welds.clone();
+        for (again, why) in [
+            (spot("SP001", Some("BIW"), 60.), "`SP001` of `BIW` is already on a point of weld W1"),
+            (spot("SP001", None, 60.), "`SP001` is already on a point of weld W2"),
+        ] {
+            let error = s.execute("weld.create", &again).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(s.doc.welds, before);
+        }
+        for invalid in [
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":""}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A","path":"C:/x.csv"}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}},{"point":[9,0,0],"source":{"id":"A"}}]}}),
+            json!({"weld_type":"stud","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}}]}}),
+        ] {
+            assert!(s.execute("weld.create", &invalid).is_err(), "{invalid}");
+            assert_eq!(s.doc.welds, before);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`"]);
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        assert_eq!(s.doc.welds.len(), 3, "an id is free again once its weld is gone");
+    }
     #[test]
     fn weld_review_choices_evaluate_and_reject_hostile_values_atomically() {
         let mut s = Session::default();
@@ -846,6 +888,49 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[q[0], q[1], 5]], "radius": 13}}));
     let (v, expect) = (volume(&mut s), (profile + round_gap(c1, r1, c2, r2, q, 13.0)) * 10.0);
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
+}
+
+/// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
+/// circle round to it again, with an opening of radius 11 about the same centre, which touches the
+/// post's circle at (34, 0). Extruded 10 mm, the region between the arc, the post's circle and
+/// the opening failed (or filled the opening), unless the opening stood off the post. It is the
+/// arc's disc less its lens with the post (two circles' overlap in closed form) and the opening,
+/// alone or joined to the post as one closed body.
+#[test]
+fn a_hook_whose_opening_touches_the_post_extrudes_around_the_opening() {
+    let (post, arc, opening, d): (f64, f64, f64, f64) = (34.0, 23.0, 11.0, 45.0);
+    let lens = arc * arc * ((d * d + arc * arc - post * post) / (2.0 * d * arc)).acos()
+        + post * post * ((d * d + post * post - arc * arc) / (2.0 * d * post)).acos()
+        - 0.5 * ((-d + arc + post) * (d + arc - post) * (d - arc + post) * (d + arc + post)).sqrt();
+    let hook = 10.0 * (PI * arc * arc - lens - PI * opening * opening);
+    // where the arc meets the post's circle
+    let x = (d * d + post * post - arc * arc) / (2.0 * d);
+    let y = (post * post - x * x).sqrt();
+    for joined in [false, true] {
+        let mut s = Session::default();
+        if joined {
+            run(&mut s, "solid.cylinder", json!({"radius": post, "height": 10, "body_name": "Post"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hook"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": post}));
+        run(&mut s, "sketch.circle.center", json!({"center": [d, 0], "radius": opening}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [d, 0], "start": [x, -y], "end": [x, y]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "Hook", "profiles": [{"point": [62, 0]}], "exact_regions": true, "distance": 10});
+        if joined {
+            p["operation"] = json!("join");
+            p["targets"] = json!(["Post"]);
+        }
+        if let Err(e) = s.execute("solid.extrude", &p) {
+            panic!("joined {joined}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "joined {joined}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "joined {joined}: {m}");
+        let want = hook + if joined { PI * post * post * 10.0 } else { 0.0 };
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-9, "joined {joined}: {v} vs {want}");
+    }
 }
 
 /// A bar 40 long, 16 wide and 10 tall whose far end is a half disc of radius 8 about (40, 8),
@@ -1829,8 +1914,9 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
                                         ))
+                                    || (id == "diagnostics.profile" && k == "trace")
                                 {
-                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export, package and trace files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
@@ -10394,6 +10480,38 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     let (a0, p, k) = (7.4 * 9.2 + PI * 4.6 * 4.6 / 2.0, 2.0 * 7.4 + 9.2 + PI * 4.6, 2.0 + PI / 2.0);
     let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.powi(3) / 3.0;
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
+}
+
+/// #18978: a knob, a disc of radius 15 and 8 thick, with a decagon inscribed in its top's circle
+/// (a corner at 90 deg) sketched on its top, and the ten slivers between the circle and the
+/// decagon cut 10.2 mm into it with a taper of -1 deg, was refused ("tapered profiles where an
+/// arc meets another edge at a corner"). Inward, each sliver at depth `h` is the segment of the
+/// circle of radius `15 - h tan 1°` cut off by the chord moved in to `15 cos 18° + h tan 1°`
+/// from the centre: the cut takes ten of them through the knob's 8 mm.
+#[test]
+fn a_tapered_cut_of_slivers_between_an_arc_and_a_chord_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 8, "body_name": "Knob"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 8]}, "name": "Flats"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 15, "sides": 10, "angle": 90}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slivers: Vec<Value> = (0..10).map(|k| (36.0 * k as f64).to_radians()).map(|a| json!({"point": [14.5 * a.cos(), 14.5 * a.sin()]})).collect();
+    let before = volume(&mut s);
+    let p = json!({"sketch": "Flats", "profiles": slivers, "distance": "-10.2 mm", "direction": "positive", "taper": "-1 deg", "exact_regions": true, "operation": "cut"});
+    if let Err(e) = s.execute("solid.extrude", &p) {
+        panic!("{e}");
+    }
+    let (t, d0) = (1f64.to_radians().tan(), 15.0 * 18f64.to_radians().cos());
+    let segment = |h: f64| {
+        let (r, d) = (15.0 - h * t, d0 + h * t);
+        r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+    };
+    let want = 10.0 * simpson(segment, 0.0, 8.0, 2000);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let removed = before - volume(&mut s);
+    assert!(rel(removed, want) < 1e-6, "{removed} vs {want}");
 }
 
 /// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.
