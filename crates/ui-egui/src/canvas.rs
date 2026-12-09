@@ -4702,7 +4702,7 @@ mod tests {
         crate::dialogs::cancel(&mut h.app);
         h.frames(4);
         let st = h.app.session.world_state().unwrap();
-        let p = solidcore_record::Vec3::new(20.0, 0.0, 20.0);
+        let p = Vec3::new(20.0, 0.0, 20.0);
         let index =
             st.body("Body1").unwrap().mesh().edges.iter().position(|e| e.windows(2).any(|w| p.dist_to_segment(w[0], w[1]) < 1e-9)).expect("an edge");
         h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index, point: p }];
