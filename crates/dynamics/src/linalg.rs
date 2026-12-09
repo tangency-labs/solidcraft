@@ -5,6 +5,12 @@
 //! right-hand side is then consistent. A Cholesky factorisation with diagonal pivoting stops at
 //! the numerical rank and sets the multipliers of the dependent rows to zero, which solves such
 //! a system exactly.
+//!
+//! Each row and column is first scaled by one over the square root of its diagonal, so that the
+//! rank test measures every equation against its own size. The sizes of the rows differ by the
+//! masses and inertias of the bodies they hold: without the scaling, the equations of a heavy
+//! body beside a light one fall under the tolerance and are dropped as repeats, and the heavy
+//! body leaves its joint.
 
 /// A square row-major matrix.
 #[derive(Clone, Debug)]
@@ -48,15 +54,31 @@ pub(crate) struct PsdFactor {
     /// Row `k` of the factorisation is row `perm[k]` of `A`.
     perm: Vec<usize>,
     rank: usize,
+    /// Row `i` of `A` was scaled by `scale[i]` (one over the square root of its diagonal).
+    scale: Vec<f64>,
 }
 
 impl PsdFactor {
-    /// Factorise `a`, dropping the directions whose pivot falls below `rel_tol` times the largest
-    /// diagonal. `None` when `a` is not finite or not square.
+    /// Factorise `a`, dropping the directions whose pivot falls below `rel_tol` times the
+    /// diagonal of its own row (see the module's docs). `None` when `a` is not finite or not
+    /// square.
     pub(crate) fn new(mut a: Sym, rel_tol: f64) -> Option<PsdFactor> {
         let n = a.n;
         if a.data.len() != n.checked_mul(n)? || !a.data.iter().all(|x| x.is_finite()) {
             return None;
+        }
+        // A row with no diagonal is all zeros (the matrix is semi-definite): it stays as it is.
+        let scale: Vec<f64> = (0..n)
+            .map(|i| {
+                let d = a.get(i, i);
+                let s = 1.0 / d.sqrt();
+                if d > 0.0 && s.is_finite() { s } else { 1.0 }
+            })
+            .collect();
+        for (r, sr) in scale.iter().enumerate() {
+            for (c, sc) in scale.iter().enumerate() {
+                a.set(r, c, a.get(r, c) * sr * sc);
+            }
         }
         let mut perm: Vec<usize> = (0..n).collect();
         let max_diag = (0..n).map(|i| a.get(i, i)).fold(0.0_f64, f64::max);
@@ -91,7 +113,7 @@ impl PsdFactor {
             }
             rank = k + 1;
         }
-        Some(PsdFactor { l: a, perm, rank })
+        Some(PsdFactor { l: a, perm, rank, scale })
     }
 
     pub(crate) fn rank(&self) -> usize {
@@ -106,8 +128,9 @@ impl PsdFactor {
             return None;
         }
         let (a, rank) = (&self.l, self.rank);
-        // The right-hand side in the pivots' order.
-        let rhs: Vec<f64> = self.perm.iter().map(|&p| b.get(p).copied().unwrap_or(0.0)).collect();
+        // The right-hand side, scaled as the rows were, in the pivots' order.
+        let scaled = |i: usize| self.scale.get(i).copied().unwrap_or(1.0);
+        let rhs: Vec<f64> = self.perm.iter().map(|&p| b.get(p).copied().unwrap_or(0.0) * scaled(p)).collect();
         // L y = rhs (first `rank` rows), then Lᵀ x = y; the dependent unknowns stay 0.
         let mut y = vec![0.0; n];
         for i in 0..rank {
@@ -126,7 +149,7 @@ impl PsdFactor {
         let mut out = vec![0.0; n];
         for (k, p) in self.perm.iter().enumerate() {
             if let (Some(o), Some(v)) = (out.get_mut(*p), x.get(k)) {
-                *o = *v;
+                *o = *v * scaled(*p);
             }
         }
         out.iter().all(|v| v.is_finite()).then_some(out)
