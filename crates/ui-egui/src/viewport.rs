@@ -629,6 +629,9 @@ pub struct ViewportState {
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
     pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// In Assemble mode the left button was pressed on a part that can't move: the status line
+    /// says why, and the press draws no selection box until the button goes up.
+    pub(crate) refused_press: bool,
     /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
@@ -12447,6 +12450,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
         {
@@ -12491,6 +12495,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
+    let refused_press = app.viewport.refused_press;
+    if refused_press && (resp.drag_stopped() || !primary_down) {
+        app.viewport.refused_press = false;
+    }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
     // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
     // is already running: the release never starts one.
@@ -12530,6 +12538,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()

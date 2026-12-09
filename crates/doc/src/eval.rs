@@ -5176,11 +5176,68 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
-fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>) -> kernel::Result<()> {
-    for (name, check) in checks {
-        check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
+///
+/// Each check owns what it checks, so when the batch's check threads have some free (`pool`,
+/// [`overlap::Threads`]) the checks run side by side on them and this one
+/// ([`kernel::map_on_threads`]), and their verdicts are read in order: the error is still the
+/// first failing body's, a panic is the first panicking check's (resumed here, for the caller's
+/// guard), and no check after the first that failed or panicked is started, as the loop in order
+/// never reached it. With none free they run in order here.
+fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>, pool: &overlap::Threads) -> kernel::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Slot = std::sync::Mutex<Option<kernel::KeptCheck>>;
+    // The threads beside this one, held until the checks end (given back on a panic too).
+    let more = pool.take(checks.len().saturating_sub(1));
+    let threads = 1 + more.count();
+    #[cfg(test)]
+    KEPT_THREADS.with(|c| c.set(threads));
+    if threads <= 1 {
+        for (name, check) in checks {
+            check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
+        }
+        return Ok(());
+    }
+    // Each check is taken by the thread that runs it.
+    let take = |slot: &Slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let (names, slots): (Vec<String>, Vec<(usize, Slot)>) =
+        checks.into_iter().enumerate().map(|(i, (name, check))| (name, (i, Slot::new(Some(check))))).unzip();
+    // The first check that failed or panicked so far: none after it is started.
+    let first_bad = AtomicUsize::new(usize::MAX);
+    let verdicts = kernel::map_on_threads(&slots, threads, |(i, slot)| {
+        if *i > first_bad.load(Ordering::Relaxed) {
+            return None;
+        }
+        let check = take(slot)?;
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check.run()));
+        if !matches!(verdict, Ok(Ok(()))) {
+            first_bad.fetch_min(*i, Ordering::Relaxed);
+        }
+        Some(verdict)
+    });
+    // The threads are done with: the batch's other checks may take them.
+    drop(more);
+    for ((name, (_, slot)), verdict) in names.iter().zip(&slots).zip(verdicts) {
+        let verdict = match verdict.flatten() {
+            Some(verdict) => verdict,
+            // Not started (only a check after one that failed is not): it runs here, as in the loop.
+            None => Ok(match take(slot) {
+                Some(check) => check.run(),
+                None => Err(kernel::KernelError::Internal(format!("body `{name}`: its check did not end"))),
+            }),
+        };
+        match verdict {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(kept_refused_with_faces(name, e, &inputs)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The threads this thread's last [`run_kept`] ran its checks on: one when in order.
+    static KEPT_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bodies of `before` a feature that made `after` replaced or used up: its inputs, whose own
@@ -10053,9 +10110,10 @@ impl Model {
                                 ms: r.ms,
                             };
                             let name = f.name.clone();
+                            let pool = checks.threads();
                             // (a check that could not start beside the evaluation ran here: the
                             // feature is built and checked as usual instead)
-                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs))).is_ok()
+                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool))).is_ok()
                         }
                         None => !build.deferred,
                     };
@@ -10392,8 +10450,9 @@ impl Model {
                         ms: t0.elapsed().as_secs_f64() * 1000.0,
                     };
                     let name = f.name.clone();
+                    let pool = checks.threads();
                     let (after, inputs) = after;
-                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs)));
+                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
                 }
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
@@ -26252,6 +26311,7 @@ fn hole_threads(
             && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &own.ons);
             return Ok(0);
         }
     }
@@ -26262,7 +26322,12 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls).and_then(|t| match t {
-            Tapped::Cut(on) => on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None)).map(drop)),
+            Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
+                let info = o.info.clone();
+                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                st.modelled_threads.entry(id).or_default().push(info);
+                Ok(())
+            }),
             Tapped::Listed(threads) => {
                 st.threads.extend(threads);
                 Ok(())
@@ -26282,6 +26347,12 @@ struct TapBatch {
     ons: Vec<thread::ThreadOn>,
     /// A spot could not be planned: the copies go one by one, as before.
     failed: bool,
+}
+
+/// Lists the modelled taps `ons` just cut as feature `id`'s modelled threads, as a Thread feature
+/// lists its own (`model.threads`, thread engagement).
+fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
+    st.modelled_threads.entry(id).or_default().extend(ons.iter().map(|o| o.info.clone()));
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
@@ -26307,6 +26378,7 @@ fn hole_threads_copies(
             && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &batch.ons);
             return Ok(0);
         }
     }
