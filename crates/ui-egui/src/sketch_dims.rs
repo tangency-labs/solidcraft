@@ -275,6 +275,11 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
     {
         return p.clone();
     }
+    // A line end on a point-cloud sample's projection goes there: the axis snap would move it
+    // off the sample the view marks (#14352).
+    if line && p.1.is_none() && crate::sketch_tools::is_cloud_snap_point(p.0) {
+        return p.clone();
+    }
     if line && p.1.is_none() {
         return (effective(app, t, p.0), None);
     }
