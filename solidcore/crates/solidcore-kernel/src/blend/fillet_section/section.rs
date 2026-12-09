@@ -384,6 +384,9 @@ const GN_W_MEMO: usize = 65536;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThumbweightMemo {
     roots: BTreeMap<(usize, u64), f64>,
+    /// The area integral's series in w at a thumbweight ([`gn_area_series`]), by order and
+    /// w's bits: not the fork's, which sums it again at every station.
+    series: BTreeMap<(usize, u64), Tay<f64>>,
 }
 
 impl ThumbweightMemo {
@@ -448,6 +451,27 @@ pub(crate) fn gn_equal_area_w(k: &Kernel, order: usize, u: f64) -> Result<f64> {
     Ok(w)
 }
 
+/// `sm_GnAreaSum(n, sm_TayOf(w, 1))`: `I(w + x)`'s Taylor series in x (`d_m = I^(m)(w) / m!`),
+/// each order and w summed once in an operation and kept in the kernel's
+/// [`ThumbweightMemo`] (the fork sums it again at every station). The sum is a pure
+/// function of exactly the key (the order and w's bits), so a kept series is the series a
+/// new sum gives: the memo cannot change a result. A station's w is a root the memo keeps
+/// ([`gn_equal_area_w`]), so stations on a wedge of one angle (a boss's or a hole's rim)
+/// share one sum.
+pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
+    let key = (order, w.to_bits());
+    if let Some(&d) = k.blend_w_memo.borrow().series.get(&key) {
+        return d;
+    }
+    let d = gn_area_sum(order, Tay::of_terms(w, 1.0));
+    let mut memo = k.blend_w_memo.borrow_mut();
+    if memo.series.len() >= GN_W_MEMO {
+        memo.series.clear();
+    }
+    memo.series.insert(key, d);
+    d
+}
+
 /// `sm_GnEqualAreaWSolve`: the thumbweight at which the order-n section takes off what
 /// the ball's circle does, for half the angle u between the ball's radii
 /// ([`GnSectionFsg::equal_area_thumbweight`]): the root of `I(w) = target(u)`.
@@ -490,7 +514,7 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
 fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> Result<()> {
     let u = gn_half_angle(&gn_wedge_cos::<f64>(&st.f, &st.v, rr, 1));
     let w = gn_equal_area_w(k, n, u.at(0))?;
-    let d = gn_area_sum(n, Tay::of_terms(w, 1.0));
+    let d = gn_area_series(k, n, w);
     let falls = d.at(1) < 0.0;
     if !falls {
         // "the section's area does not fall with its thumbweight"

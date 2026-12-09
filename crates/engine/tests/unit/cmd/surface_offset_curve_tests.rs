@@ -5,7 +5,6 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::brep::eval::CurveEval;
 
 use crate::Session;
 
@@ -18,6 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// The exact pieces of the wire the reply names: their points, `n` steps each.
 fn wire_points(s: &Session, reply: &Value, n: usize) -> Vec<Vec<Vec3>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let st = s.model.state();
     let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
     let wires = reply["wires"].as_array().unwrap();
@@ -27,7 +27,7 @@ fn wire_points(s: &Session, reply: &Value, n: usize) -> Vec<Vec<Vec3>> {
         let w = &sk.wires[sk.wire_index(id.as_str().unwrap()).unwrap()];
         assert!(!w.exact.is_empty(), "the wire keeps its exact curve");
         for piece in &w.exact {
-            let e = CurveEval::new(&piece.curve).unwrap();
+            let e = solidcraft_kernel::record_curve(&piece.curve).unwrap();
             let [a, b] = piece.interval;
             out.push((0..=n).map(|k| e.point(a + (b - a) * k as f64 / n as f64).unwrap()).collect());
         }

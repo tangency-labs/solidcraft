@@ -187,6 +187,9 @@ pub(crate) struct Field {
     hook: Option<solidcraft_engine::plugin::dialog::FieldPatch>,
     hook_baseline: Option<Input>,
     pub(crate) layout: Layout,
+    /// A length field's design units per millimetre, as the dialog last drew it: a length typed
+    /// into it while it has no number reads bare numbers in them.
+    pub(crate) length_scale: Option<f64>,
 }
 
 /// How a field sits in the dialog, from the layout annotations of `craft_plugin::layout`.
@@ -512,6 +515,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         input,
     ))
@@ -597,6 +601,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         Input::Selection(Vec::new()),
     ))
@@ -673,6 +678,15 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
+/// A number typed into a field that has none yet: a length in the design's units (millimetres
+/// for the plugin), else a plain number.
+fn typed_number(field: &Field, text: &str) -> Option<f64> {
+    match field.length_scale {
+        Some(scale) => crate::prefs::parse_length_mm(text, scale),
+        None => ui_kit::parse_number(text).filter(|n| n.is_finite()),
+    }
+}
+
 /// A scalar's current value, including partially filled forms, for sibling conditions.
 fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
     match input {
@@ -682,7 +696,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
-            _ => ui_kit::parse_number(s).filter(|n| n.is_finite()).map(|n| json!(n)),
+            _ => typed_number(field, s).map(|n| json!(n)),
         },
         Input::Choice(Some(i)) => {
             if let Kind::Choice { values, .. } = &field.kind {
@@ -797,7 +811,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
             (Kind::Integer { .. }, Input::Integer(n)) => Some(json!(n)),
             (Kind::Number { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
-                t => Some(json!(ui_kit::parse_number(t).filter(|n| n.is_finite()).ok_or_else(invalid)?)),
+                t => Some(json!(typed_number(field, t).ok_or_else(invalid)?)),
             },
             (Kind::Integer { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
@@ -2172,8 +2186,15 @@ impl EntryDialog {
                         tr!(app, "ui.plugin_start_failed").to_owned()
                     }
                     solidcraft_engine::schema::plugin::FormFieldError::InvalidValue { .. } => {
-                        let label = fields.iter().find(|(field, _)| field.key == key).map(|(field, _)| field.label.as_str()).unwrap_or(&key);
-                        tr!("ui.plugin_dialog_invalid", field = label)
+                        let field = fields.iter().find(|(field, _)| field.key == key);
+                        let label = field.map(|(field, _)| field.label.as_str()).unwrap_or(&key);
+                        // A required text left empty is refused by its `minLength`: it still
+                        // needs filling in, rather than being out of range.
+                        if field.is_some_and(|(field, input)| field.required && matches!(input, Input::Text(text) if text.trim().is_empty())) {
+                            tr!("ui.plugin_dialog_missing", field = label)
+                        } else {
+                            tr!("ui.plugin_dialog_invalid", field = label)
+                        }
                     }
                 };
                 (key, text)
@@ -3260,6 +3281,36 @@ fn follow_units(fields: &mut [(Field, Input)]) {
     }
 }
 
+/// Give each length field the design's units, which a length typed into it is read in.
+fn follow_length_units(fields: &mut [(Field, Input)], units: &str) {
+    let (scale, _) = crate::prefs::unit_scale(units);
+    for (field, _) in fields.iter_mut() {
+        field.length_scale = form_fields::is_length(field).then_some(scale);
+    }
+}
+
+/// What the host's own checks find wrong in a run form, at the field it is about, as the
+/// built-in dialogs say it: every value its schema refuses (`true`: drawn as an error), and the
+/// first required field still empty, the one Run waits for (`false`: drawn as a status). Hidden
+/// fields send nothing and say nothing.
+fn run_field_messages(fields: &[(Field, Input)]) -> std::collections::BTreeMap<String, (String, bool)> {
+    let mut messages = std::collections::BTreeMap::new();
+    let mut waits = false;
+    for (field, input) in fields.iter().filter(|(f, _)| f.visible) {
+        match params(&[(field.clone(), input.clone())]) {
+            Err(Problem::Invalid(label)) => {
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_invalid", field = &label), true));
+            }
+            Err(Problem::Missing(label)) if !waits => {
+                waits = true;
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_missing", field = &label), false));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn body(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -3268,7 +3319,10 @@ fn body(
     picker: &mut Option<crate::dialogs::Dialog>,
     claim: &mut Claim,
 ) -> Option<String> {
-    let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
+    let field_errors: std::collections::BTreeMap<String, (String, bool)> = match dialog.form_guard {
+        Some(_) => dialog.field_errors(app).into_iter().map(|(key, error)| (key, (error, true))).collect(),
+        None => dialog.fields.as_deref().map(run_field_messages).unwrap_or_default(),
+    };
     let id = dialog.id;
     let plugin = &dialog.plugin;
     // What this command is for, when its schema says so; the plugin's own name, version and
@@ -3301,6 +3355,7 @@ fn body(
         }
         Some(fields) => {
             follow_units(fields);
+            follow_length_units(fields, &app.session.doc.units);
             ui.add_enabled_ui(editable, |ui| {
                 let mut picks = 0;
                 // Whether the fields under the last collapsible heading are folded away.
@@ -3365,8 +3420,9 @@ fn body(
                     if let Some(hint) = &field.hint {
                         render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
                     }
-                    if let Some(error) = field_errors.get(&field.key) {
-                        render(ui, [ToolField::error_status(&format!("error:{}", field.key), error)]);
+                    if let Some((message, error)) = field_errors.get(&field.key) {
+                        let row = format!("error:{}", field.key);
+                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
                     }
                     if field.grant_read {
                         render(
@@ -3414,6 +3470,11 @@ fn body(
         render(ui, [ToolField::error_status("plugin_error", error)]);
     } else if let Some(why) = why_not
         && dialog.fields.is_some()
+        // Said at its field already; a message for no drawn field (an edit form's check of
+        // the whole input) still goes here.
+        && !field_errors.iter().any(|(key, (message, _))| {
+            message == why && dialog.fields.iter().flatten().any(|(field, _)| field.visible && &field.key == key)
+        })
         && shown(app, plugin)
         && !other_design
         && missing.is_empty()
