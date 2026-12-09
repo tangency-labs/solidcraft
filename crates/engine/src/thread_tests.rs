@@ -5660,3 +5660,28 @@ fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
     run(&mut s, "solid.scale", json!({"bodies": ["A"], "factor": 2, "origin": null}));
     run(&mut s, "sketch.insert_svg", json!({"text": svg, "at": null}));
 }
+
+/// A cosmetic taper thread in a hole drilled at the pipe's outside diameter is listed as asked but
+/// says what the hole should be: a 1/2-14 NPT is tapped in a hole near its 17.473 mm tap drill,
+/// not 21.336 mm (0.840 in). A hole near the drill, and a modelled thread (which sets its face to
+/// the drill), say nothing.
+#[test]
+fn a_cosmetic_taper_thread_in_a_pipe_od_hole_names_its_tap_drill() {
+    let hole_in_plate = |diameter: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": diameter / 2.0, "height": 22, "body_name": "Bore"}));
+        run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Bore"], "operation": "cut"}));
+        s
+    };
+    let thread = |s: &mut Session, r: f64, modeled: bool| {
+        let id = run(s, "solid.thread", json!({"face": [r, 0.0, 10.0], "designation": "1/2-14 NPT", "modeled": modeled, "from": [r, 0, 20], "length": 12}))["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default()
+    };
+    let mut wide = hole_in_plate(21.336);
+    let warning = thread(&mut wide, 21.336 / 2.0, false);
+    assert!(warning.contains("17.473") && warning.contains("1/2-14 NPT"), "{warning:?}");
+    assert_eq!(wide.model.state().threads.len(), 1, "the cosmetic thread is still listed");
+    let mut drilled = hole_in_plate(17.5);
+    assert_eq!(thread(&mut drilled, 17.5 / 2.0, false), "");
+}
