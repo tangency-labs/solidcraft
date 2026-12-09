@@ -36,6 +36,15 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-7 * b.abs().max(1.0)
 }
 
+/// The body in a gzipped `.smb` file.
+fn smb_gz(gz: &[u8]) -> Body {
+    let mut smb = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut smb)
+        .unwrap();
+    Body::from_smb(smb, false).unwrap()
+}
+
 #[test]
 fn two_overlapping_boxes() {
     all_fixes();
@@ -93,6 +102,61 @@ fn a_list_unions_level_by_level() {
     let u = union_all(boxes).unwrap();
     assert!(near(volume(&u), 5.5), "{}", volume(&u));
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
+}
+
+/// #26689: the join of 40 patterned thread coils. Its first 12 bodies meet at the last level
+/// of `union_all` as these two bodies (96 and 36 faces), whose coils cross. `boolean` unites
+/// them; `union_all` refused them with "the end vertex given has no shell in the region given".
+/// Both must build the same body. The list in the other order copies faces the other way and
+/// builds other faces, so it must enclose the same volume; that volume lies between the larger
+/// body's and the sum of both, as the coils overlap.
+#[test]
+fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
+    all_fixes();
+    let pair = || {
+        [
+            smb_gz(include_bytes!("data/issue_26689_coils_a.smb.gz")),
+            smb_gz(include_bytes!("data/issue_26689_coils_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let (va, vb) = (volume(&a), volume(&b));
+    let by_boolean = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let by_list = union_all(pair().into()).unwrap_or_else(|e| panic!("union_all: {e:?}"));
+    assert_eq!(by_list.solid_count().unwrap(), 1);
+    let report = by_list.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(by_list.counts().unwrap(), by_boolean.counts().unwrap());
+    assert!(near(volume(&by_list), volume(&by_boolean)));
+    let v = volume(&by_list);
+    assert!(va.max(vb) < v && v < va + vb, "{v} against {va} and {vb}");
+    let [a, b] = pair();
+    let reversed = union_all(vec![b, a]).unwrap_or_else(|e| panic!("union_all b, a: {e:?}"));
+    assert_eq!(reversed.solid_count().unwrap(), 1);
+    assert!(near(volume(&reversed), v));
+}
+
+/// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
+/// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
+/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (`Bad CurveCusp`), a failure despite
+/// the word "Warning" in its text (`labels.rs`, `WARNINGS`). `union_all` must give a valid
+/// body or refuse with the test the result fails, never return a body the check refuses.
+#[test]
+fn union_all_never_returns_a_union_the_check_refuses() {
+    all_fixes();
+    let a = smb_gz(include_bytes!("data/issue_26689_coils14_a.smb.gz"));
+    let b = smb_gz(include_bytes!("data/issue_26689_coils14_b.smb.gz"));
+    for operand in [&a, &b] {
+        let report = operand.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+    match union_all(vec![a, b]) {
+        Ok(united) => {
+            let report = united.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        }
+        Err(e) => assert!(e.not_solid_test().is_some(), "{e:?}"),
+    }
 }
 
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
