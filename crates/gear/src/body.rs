@@ -567,13 +567,19 @@ pub(crate) struct Built {
 
 /// Whether the shaft is built: there is one and the bore leaves a wall. Warns otherwise, and
 /// when it is hollow or bigger than `limit` (the root circle).
+/// Whether shaft `sh` is built through `bore`: it exists, and the bore leaves it a wall
+/// ([`usable`] leaves out the rest, saying so).
+pub(crate) fn shaft_built(sh: &Shaft, bore: &Bore) -> bool {
+    sh.exists() && !(bore.outline().is_some() && bore.reach() >= 0.9 * sh.min_diameter() / 2.0)
+}
+
 fn usable(sh: &Shaft, bore: &Bore, limit: f64, p: &mut Plan, who: &str, side: &str) -> Option<Shaft> {
     if !sh.exists() {
         return None;
     }
     if bore.outline().is_some() {
         let reach = bore.reach();
-        if reach >= 0.9 * sh.min_diameter() / 2.0 {
+        if !shaft_built(sh, bore) {
             p.warn(format!(
                 "{who}: the bore (reaching Ø{}) leaves no wall in the {side} shaft (Ø{}); the shaft is left out",
                 num(2.0 * reach),
@@ -696,7 +702,9 @@ fn shaft_end(sh: &Shaft, base: f64, dir: f64, buried: f64, reach: f64, steps: &m
         }
         ShaftEnd::CentreHole => {
             let dc = if sh.end_size > 0.0 { sh.end_size } else { 0.3 * d };
-            let depth = (if sh.end_length > 0.0 { sh.end_length } else { 1.5 * dc }).min(total);
+            // (Within the end's own section, as the other ends: deeper, it would cut through a
+            // narrower section under it.)
+            let depth = (if sh.end_length > 0.0 { sh.end_length } else { 1.5 * dc }).min(free);
             if dc >= 0.8 * d || reach > 0.0 {
                 left_out(p, &format!("a Ø{} centre hole doesn't fit a Ø{} shaft{}", num(dc), num(d), if reach > 0.0 { " with a bore" } else { "" }));
             } else {

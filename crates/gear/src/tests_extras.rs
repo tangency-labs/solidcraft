@@ -740,10 +740,10 @@ fn spline_refusals_and_notes() {
 /// modules over two pinion pitches.
 fn face_mesh(fg: &FaceGear, r: f64) -> crate::mesh2d::Stat {
     use crate::mesh2d::{Member, Motion, run};
-    let m = fg.pinion.module;
+    let m = fg.pinion().module;
     let rw = r * fg.z1() / fg.z2();
     let rack = crate::geom::Region { outer: vec![fg.unrolled(r, 11, 2.0 * m)], holes: vec![] };
-    let pinion = crate::geom::Region { outer: vec![crate::involute::external_outline(&fg.pinion, -PI / 2.0 + PI / fg.z1()).0], holes: vec![] };
+    let pinion = crate::geom::Region { outer: vec![crate::involute::external_outline(fg.pinion(), -PI / 2.0 + PI / fg.z1()).0], holes: vec![] };
     let a = Member::new(&pinion, Motion::turning(V2::ZERO, 1.0), 0.2 * m, 2e-5 * m);
     let b = Member::new(&rack, Motion { center: V2::ZERO, speed: 0.0, slide: rw, orbit: 0.0 }, 0.2 * m, 2e-5 * m);
     let turn = std::f64::consts::TAU / fg.z1();
@@ -853,7 +853,7 @@ fn elliptical_teeth_with_a_hostile_tooth_count_stay_bounded() {
     };
     let circle: Vec<V2> = (0..360).map(|i| V2::polar(50.0, PI * 2.0 * f64::from(i) / 360.0)).collect();
     let o = e.teeth(&circle, 0.0);
-    assert!(o.segs.len() <= MOST_RAYS, "{}", o.segs.len());
+    assert!(!o.segs.is_empty() && o.segs.len() <= MOST_RAYS, "{}", o.segs.len());
     assert!(o.segs.iter().all(|s| s.start().x.is_finite() && s.start().y.is_finite()));
     // No pitch curve, no teeth (it used to divide by its zero length of points).
     assert!(e.teeth(&[], 0.0).segs.is_empty());

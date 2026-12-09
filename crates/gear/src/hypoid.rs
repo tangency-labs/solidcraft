@@ -298,7 +298,7 @@ pub fn design(s: &Spec) -> Result<Design, String> {
     // that keeps it, and whose pinion still has teeth (the offset that is named works).
     let fits = |e: f64| {
         let t = Spec { offset: e, ..s.clone() };
-        design_iso(&t).is_ok_and(|d| d.beta2 >= least && work_out_design(&t, d).map_or_else(|e| e.contains("twist too fast to loft"), |_| true))
+        design_iso(&t).is_ok_and(|d| d.beta2 >= least && work_out_design(&t, d).is_ok())
     };
     let (mut lo, mut hi) = (0.0, s.offset);
     for _ in 0..14 {
@@ -1575,30 +1575,12 @@ impl Set {
     }
 }
 
-/// Works the set out in the design frame; when its teeth twist too fast for the kernel to loft
-/// at the face width asked, at the widest face (in steps of a fifth) that lofts, with a warning.
+/// Works the set out in the design frame.
 pub(crate) fn work_out(s: &Spec) -> Result<Set, String> {
-    let first = work_out_at(s);
-    let Err(e) = &first else { return first };
-    if !e.contains("twist too fast to loft") {
-        return first;
-    }
-    let mut t = s.clone();
-    for _ in 0..8 {
-        t.face_width *= 0.8;
-        if let Ok(mut set) = work_out_at(&t) {
-            set.d.warnings.push(format!("face width cut to {} mm: wider teeth twist too fast to loft", num(set.d.b2)));
-            return Ok(set);
-        }
-    }
-    first
-}
-
-fn work_out_at(s: &Spec) -> Result<Set, String> {
     work_out_design(s, design(s)?)
 }
 
-/// [`work_out_at`] for a design already worked out (`design_iso`'s, when `design` checks an offset).
+/// [`work_out`] for a design already worked out (`design_iso`'s, when `design` checks an offset).
 fn work_out_design(s: &Spec, d: Design) -> Result<Set, String> {
     let form = Form::new(s, &d)?;
     // The pinion is cut by the ring gear without its backlash, so the backlash stays between

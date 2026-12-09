@@ -4,7 +4,7 @@
 //! [`crate::hypoid::slips`] copies that rule; this runs it on every kind's lofts, including the
 //! spiral tapers the engine lofts through [`crate::plan::taper_sections`] sections.
 
-use crate::geom::Outline;
+use crate::geom::{Outline, V2};
 use crate::plan::{Kind, Spec, Step, plan, taper_turn};
 
 /// The sections the engine lofts for a step, if it lofts it.
@@ -22,7 +22,8 @@ fn lofted(step: &Step) -> Option<Vec<Outline>> {
                 .collect()
         }),
         Step::Taper { outline, scale, .. } => Some(vec![outline.clone(), outline.scaled(*scale)]),
-        // Its rim circle is the same in every section: the toothed loop is what lines up.
+        // Its rim circle is the same in every section: the toothed loop is what lines up (the
+        // rim's curves are counted by `lofts`).
         Step::RingTaper { outline, twist, scale, z0, height, rim: _, op } => {
             lofted(&Step::Taper { outline: outline.clone(), z0: *z0, height: *height, twist: *twist, scale: *scale, op: *op })
         }
@@ -31,12 +32,14 @@ fn lofted(step: &Step) -> Option<Vec<Outline>> {
     }
 }
 
-/// Every loft in a step, the steps of a group included (a group's lofts were skipped).
-fn lofts(step: &Step) -> Vec<Vec<Outline>> {
+/// Every loft in a step, the steps of a group included (a group's lofts were skipped), each with
+/// the rim radius of a ring taper (whose every section also holds the rim circle).
+fn lofts(step: &Step) -> Vec<(Vec<Outline>, Option<f64>)> {
     match step {
         Step::Group { steps, .. } => steps.iter().flat_map(lofts).collect(),
         Step::Placed { step, .. } => lofts(step),
-        _ => lofted(step).into_iter().collect(),
+        Step::RingTaper { rim, .. } => lofted(step).into_iter().map(|l| (l, Some(*rim))).collect(),
+        _ => lofted(step).into_iter().map(|l| (l, None)).collect(),
     }
 }
 
@@ -73,20 +76,26 @@ fn check(s: &Spec, label: &str, bad: &mut Vec<String>) {
         for (i, st) in b.steps.iter().enumerate() {
             // The kernel's loft limit, counted as its spans (a 4-start z40 worm wheel once came
             // to 19200 and the kernel refused it).
-            for sections in lofts(st) {
-                if sections.iter().map(crate::plan::loft_curves).sum::<usize>() > crate::plan::LOFT_CURVE_LIMIT {
+            for (sections, rim) in lofts(st) {
+                // A ring taper's sections each hold its rim circle too, which the kernel counts.
+                let rim_curves = rim.map_or(0, |r| crate::plan::loft_curves(&Outline::circle(V2::ZERO, r)));
+                let curves = sections.iter().map(|o| crate::plan::loft_curves(o) + rim_curves).sum::<usize>();
+                if curves > crate::plan::LOFT_CURVE_LIMIT {
                     bad.push(format!(
-                        "{label}: {} step {} has {} curves in {} sections: over the kernel's loft limit of 16384",
+                        "{label}: {} step {} has {curves} curves in {} sections: over the kernel's loft limit of 16384",
                         b.name,
                         i + 1,
-                        sections.iter().map(crate::plan::loft_curves).sum::<usize>(),
                         sections.len()
                     ));
                 }
-                if sections.len() >= 2
-                    && sections.iter().all(|o| o.segs.len() == sections[0].segs.len())
-                    && crate::hypoid::slips(&sections, teeth_of(s, &sections, &b.name))
-                {
+                // Sections not made of the same segments make no loft (the checker's solid has
+                // none): a failure, not a loft to skip.
+                if sections.len() >= 2 && !sections.iter().all(|o| o.segs.len() == sections[0].segs.len()) {
+                    let counts: Vec<usize> = sections.iter().map(|o| o.segs.len()).collect();
+                    bad.push(format!("{label}: {} step {} lofts sections of unlike segment counts {counts:?}", b.name, i + 1));
+                    continue;
+                }
+                if sections.len() >= 2 && crate::hypoid::slips(&sections, teeth_of(s, &sections, &b.name)) {
                     bad.push(format!("{label}: {} step {} ({} sections)", b.name, i + 1, sections.len()));
                 }
             }
@@ -146,7 +155,6 @@ fn no_kernel_loft_slips_in_any_kind() {
             ("bevel planetary ring 60 24:12 x3 spiral 25", set(Ring, 60.0, 24, 12, 3, 25.0)),
             ("bevel planetary ring 30 20:10 x3 spiral -35", set(Ring, 30.0, 20, 10, 3, -35.0)),
         ] {
-            assert!(plan(&s).is_ok(), "{label}: {:?}", plan(&s).err());
             variants.push((label.to_string(), s));
         }
     }
@@ -167,7 +175,6 @@ fn no_kernel_loft_slips_in_any_kind() {
                         },
                         ..Spec::defaults_for(Kind::Differential)
                     };
-                    assert!(plan(&s).is_ok(), "{style:?} {drive:?} {mount:?}: {:?}", plan(&s).err());
                     variants.push((format!("differential {style:?} {drive:?} {mount:?}"), s));
                 }
             }

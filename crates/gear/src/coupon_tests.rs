@@ -117,6 +117,22 @@ fn a_pair_coupon_is_two_small_pieces_on_a_base() {
     assert_eq!(base.steps.len(), 2);
 }
 
+/// A placed set's coupon is placed as the set is: every piece and the base moved by the
+/// placement, the preview left in the set's own plane.
+#[test]
+fn a_coupon_is_placed_with_its_set() {
+    use crate::plan::Frame;
+    let s = coupon(Spec::defaults_for(Kind::Pair));
+    let here = plan(&s).unwrap();
+    let moved = plan(&Spec { placement: Some(Frame::at([100.0, 0.0, 0.0])), ..s }).unwrap();
+    assert_eq!(here.bodies.len(), moved.bodies.len());
+    for (a, b) in here.bodies.iter().zip(&moved.bodies) {
+        let d: Vec<f64> = (0..3).map(|i| b.frame.origin[i] - a.frame.origin[i]).collect();
+        assert!((d[0] - 100.0).abs() < 1e-9 && d[1].abs() < 1e-9 && d[2].abs() < 1e-9, "{}: moved by {d:?}", a.name);
+    }
+    assert_eq!(here.preview.iter().map(|g| g.center).collect::<Vec<_>>(), moved.preview.iter().map(|g| g.center).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_bore_becomes_the_coupons_centre_hole() {
     let s = Spec {

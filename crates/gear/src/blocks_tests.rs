@@ -4,7 +4,8 @@
 use crate::blocks::{block_settings, block_shafts, block_spec, chamfer_groups, expand_blocks, only_items, with_blocks};
 use crate::det;
 use crate::items::{
-    BlockSettings, Bore, FacePreset, FaceSides, GearItem, GearRef, GearSettings, ItemKind, ItemLink, ModuleBlock, ShaftMode, Thing, gear_geoms,
+    BlockSettings, Bore, FacePreset, FaceSides, GearItem, GearRef, GearSettings, ItemKind, ItemLink, LinkKind, ModuleBlock, ShaftMode, Thing,
+    gear_geoms,
 };
 use crate::plan::Spec;
 use crate::plan::system::{SystemPlan, plan_items};
@@ -195,6 +196,69 @@ fn a_gear_the_links_turn_at_another_speed_turns_free_on_its_blocks_shaft() {
     // Gears the links don't relate stay on the shaft (A and C with no link between them).
     let e = expand_blocks(&items, &[mesh(g(0, 0), g(1, 0))], &blocks);
     assert_eq!(e.shafts[0].gears, vec![g(0, 0), g(2, 0)]);
+}
+
+/// A Shaft item already on the axis keeps its own Ø: a free gear's bore clears that shaft, not
+/// the block's Ø. A Shaft link of the request's to it says which gears it carries (C), so A, at
+/// another speed, turns free on it instead of being joined to it too.
+#[test]
+fn a_reused_shaft_items_own_diameter_and_links_decide_its_gears() {
+    let blocks = [block(vec![0, 2], BlockSettings { shaft_diameter: Some(6.0), ..BlockSettings::default() })];
+    let (mut items, links) = back_round(15.0);
+    let mut sh = GearItem::new("S", ItemKind::Shaft).with(vec![Thing::line([0.0, 0.0, -20.0], [0.0, 0.0, 30.0])]);
+    sh.shaft_diameter = Some(8.0);
+    items.push(sh);
+    let e = expand_blocks(&items, &links, &blocks);
+    let s = &e.shafts[0];
+    assert_eq!((s.existing, s.gears.clone(), s.free.clone()), (Some(4), vec![g(0, 0)], vec![g(2, 0)]), "{s:?}");
+    assert_eq!(e.items[2].settings(0).bore, Bore::Diameter(8.0 + crate::blocks::FREE_FIT), "C's bore clears the Ø8 shaft");
+    // Linked to C by the request: C is the one on it, A turns free.
+    let mut linked = links.clone();
+    linked.push(crate::test_util::shaft(g(4, 0), g(2, 0)));
+    let e = expand_blocks(&items, &linked, &blocks);
+    let s = &e.shafts[0];
+    assert_eq!((s.gears.clone(), s.free.clone()), (vec![g(2, 0)], vec![g(0, 0)]), "{s:?}");
+    assert!(!e.links.iter().any(|l| l.kind == LinkKind::Shaft && (l.a == g(0, 0) || l.b == g(0, 0))), "A is not joined to the shaft: {:?}", e.links);
+}
+
+/// A free gear's own shaft line is no rigid anchor: C (drawn with a shaft line on A's axis)
+/// turns at 4/9 of A's speed, so the block's shaft is made on its own and C stays free of A.
+#[test]
+fn a_free_gears_own_shaft_line_is_not_the_blocks_shaft() {
+    let blocks = [block(vec![0, 2], BlockSettings { shaft_diameter: Some(6.0), ..BlockSettings::default() })];
+    let (mut items, links) = back_round(15.0);
+    items[2].things.push(Thing::line([0.0, 0.0, 6.0], [0.0, 0.0, 18.0]));
+    let e = expand_blocks(&items, &links, &blocks);
+    let s = &e.shafts[0];
+    assert_eq!((s.existing, s.gears.clone(), s.free.clone()), (None, vec![g(0, 0)], vec![g(2, 0)]), "{s:?}");
+    assert!(
+        !e.links.iter().any(|l| l.kind == LinkKind::Shaft && [l.a.item, l.b.item].contains(&0) && [l.a.item, l.b.item].contains(&2)),
+        "no rigid link between A and C: {:?}",
+        e.links
+    );
+}
+
+/// Two copies of the back-driven set on one block shaft, their links apart: in each, C turns
+/// at 4/9 of its A's speed, so both Cs turn free and both As are on the shaft.
+#[test]
+fn every_turning_group_on_a_shaft_keeps_its_own_lot() {
+    let (mut items, mut links) = back_round(15.0);
+    let (more, more_links) = back_round(15.0);
+    for mut it in more {
+        for t in &mut it.things {
+            if let Thing::Circle { centre, .. } = t {
+                centre[2] += 40.0;
+            }
+        }
+        items.push(it);
+    }
+    let shifted = |r: GearRef| GearRef::new(r.item + 4, r.gear);
+    links.extend(more_links.into_iter().map(|l| ItemLink { a: shifted(l.a), b: shifted(l.b), kind: l.kind }));
+    let blocks = [block(vec![0, 2, 4, 6], BlockSettings { shaft_diameter: Some(6.0), ..BlockSettings::default() })];
+    let e = expand_blocks(&items, &links, &blocks);
+    assert_eq!(e.shafts.len(), 1, "{:?}", e.shafts);
+    let s = &e.shafts[0];
+    assert_eq!((s.gears.clone(), s.free.clone()), (vec![g(0, 0), g(4, 0)], vec![g(2, 0), g(6, 0)]), "{s:?}");
 }
 
 /// A bevel pair drawn as a side view (two shaft lines meeting, no circle) in a block takes the

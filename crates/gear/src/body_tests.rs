@@ -194,6 +194,30 @@ fn every_shaft_end_is_cut_on_both_sides() {
     }
 }
 
+/// A centre hole stays in the end section it is drilled in: a Ø6 hole 8 mm deep in a Ø20 × 5
+/// end step on a Ø4 × 10 shaft would cut the Ø4 section through; it stops at the step.
+#[test]
+fn a_centre_hole_stays_in_its_end_section() {
+    let sh = Shaft {
+        diameter: 4.0,
+        length: 10.0,
+        step_diameter: 20.0,
+        step_length: 5.0,
+        end: ShaftEnd::CentreHole,
+        end_size: 6.0,
+        end_length: 8.0,
+        ..Shaft::default()
+    };
+    let s = Spec { shaft_front: sh, ..Spec::default() };
+    let p = planned(&s);
+    let hole = p.bodies[0]
+        .steps
+        .iter()
+        .find_map(|st| if let Step::Prism { z0, op: Op::Cut, .. } = st { Some(*z0) } else { None })
+        .unwrap_or_else(|| panic!("no centre hole: {:?}", p.warnings));
+    assert!(hole >= s.face_width + 10.0 - 1e-9, "the hole starts at {hole}, in the Ø4 section");
+}
+
 #[test]
 fn shafts_and_bores_are_told_apart() {
     // A bore through a shaft: a hollow shaft, the bore as long as the whole part.

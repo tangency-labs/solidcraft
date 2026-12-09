@@ -482,7 +482,10 @@ pub(crate) fn plan(s: &Spec) -> Result<Plan, String> {
         p.warn("the test coupon leaves off shafts, chamfers, hub hardware, bearing pockets and gear 2's own face width; the teeth keep their tuning");
     }
     p.preview_note = "test coupon: a few teeth of each member, at the true centre distance".into();
-    let origin = |c: V2| Frame::at(s.origin).shifted([c.x, c.y, 0.0]);
+    // The pieces and the base where the set's placement puts them (the preview stays in the
+    // set's own plane).
+    let placed = |f: Frame| s.placement.as_ref().map_or(f, |place| place.compose(&f));
+    let origin = |c: V2| placed(Frame::at(s.origin).shifted([c.x, c.y, 0.0]));
     for (k, (pc, src)) in pieces.iter().zip(&sources).enumerate() {
         if pc.whole {
             p.fact(format!("coupon {}: the whole gear, teeth", pc.who), f64::from(pc.teeth), Unit::None);
@@ -559,7 +562,7 @@ pub(crate) fn plan(s: &Spec) -> Result<Plan, String> {
         }
         p.fact("coupon base: thickness", thick, Unit::Mm);
         let base = if s.name.trim().is_empty() { "Coupon base".to_string() } else { format!("{} coupon base", s.name.trim()) };
-        p.bodies.push(Body { name: base, frame: Frame::at(s.origin), steps });
+        p.bodies.push(Body { name: base, frame: placed(Frame::at(s.origin)), steps });
     }
     if pieces.iter().all(|pc| pc.whole) {
         p.warn(format!("the gears are too small to cut a {}-tooth coupon from: the coupon is the whole set", num(f64::from(s.coupon_teeth))));

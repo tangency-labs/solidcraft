@@ -42,10 +42,18 @@ impl<F: Fn(usize, f64) -> (f64, f64)> Envelope<F> {
             let n = c.len().saturating_sub(1);
             for (i, (&a, &b)) in c.iter().zip(c.iter().skip(1)).enumerate() {
                 let (ra, rb) = (a.0, b.0);
-                if !(ra.is_finite() && rb.is_finite() && a.1.is_finite() && b.1.is_finite())
-                    || (ra - rr) * (rb - rr) > 0.0
-                    || (ra - rb).abs() <= 1e-12 * rr
-                {
+                if !(ra.is_finite() && rb.is_finite() && a.1.is_finite() && b.1.is_finite()) || (ra - rr) * (rb - rr) > 0.0 {
+                    continue;
+                }
+                if (ra - rb).abs() <= 1e-12 * rr {
+                    // A span round the radius itself: every point of it is at the radius, its
+                    // ends the furthest round (a span by it but not on it does not cross).
+                    if (ra - rr).abs() <= 1e-12 * rr {
+                        let angle = a.1.max(b.1);
+                        if best.is_none_or(|(b, _)| angle > b) {
+                            best = Some((angle, k));
+                        }
+                    }
                     continue;
                 }
                 let up = rb > ra;

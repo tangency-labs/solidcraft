@@ -22,8 +22,8 @@ use std::f64::consts::{PI, TAU};
 
 use crate::Error;
 use crate::geom::{Outline, Seg, V2};
-use solidcraft_feature_shaft_spline::TeethFailure;
 use solidcraft_feature_shaft_spline::{MAX_LENGTH, MAX_TEETH, in_range};
+use solidcraft_feature_shaft_spline::{TeethFailure, Why};
 
 /// A roller chain as plain numbers: what a sprocket for it is made from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,14 +86,34 @@ pub struct SprocketTeeth {
 impl Sprocket {
     /// The sprocket of `teeth` teeth for a chain of pitch `pitch` and roller diameter `roller`,
     /// every number checked: from 3 to [`MAX_TEETH`] teeth, the pitch above 0 and the roller above
-    /// 0 and smaller than the pitch.
+    /// 0 and smaller than the pitch, and roller seats that leave a tooth between them
+    /// ([`Sprocket::seats_leave_a_tooth`]).
     pub fn new(teeth: u32, pitch: f64, roller: f64) -> crate::Result<Sprocket> {
         let refuse = |f| Error::teeth("gear::sprocket::Sprocket::new", f);
         if !(3..=MAX_TEETH).contains(&teeth) {
             return Err(refuse(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 2.0, up_to: f64::from(MAX_TEETH) }));
         }
         let (pitch, roller) = check_chain(pitch, roller).map_err(refuse)?;
-        Ok(Sprocket { teeth, pitch, roller })
+        let s = Sprocket { teeth, pitch, roller };
+        if !s.seats_leave_a_tooth() {
+            return Err(refuse(TeethFailure::Invalid(Why::ToothThickness)));
+        }
+        Ok(s)
+    }
+    /// Whether the roller seats leave a tooth between them: at the end of a seat, the tooth is
+    /// still at least its land wide (a roller too big for the pitch and count of teeth takes the
+    /// seat past the half pitch, and the teeth would be no more than their seats' edges).
+    pub fn seats_leave_a_tooth(&self) -> bool {
+        let (_, e, _) = self.seat();
+        self.has_land(e.len())
+    }
+    /// The narrowest a tooth's top may be (mm).
+    fn land(&self) -> f64 {
+        0.04 * self.pitch
+    }
+    /// Whether the tooth at radius `r` is at least its land wide.
+    fn has_land(&self, r: f64) -> bool {
+        self.tooth_half_at(r).is_some_and(|h| h * r >= self.land() / 2.0)
     }
     fn z(&self) -> f64 {
         f64::from(self.teeth.max(3))
@@ -177,9 +197,8 @@ impl Sprocket {
     pub fn outline(&self, phase: f64, tip: f64) -> SprocketTeeth {
         let z = self.z();
         let pitch_angle = TAU / z;
-        let land = 0.04 * self.pitch;
         let mut ra = tip;
-        let ok = |r: f64| self.tooth_half_at(r).is_some_and(|h| h * r >= land / 2.0);
+        let ok = |r: f64| self.has_land(r);
         let mut pointed = false;
         if !ok(ra) {
             pointed = true;

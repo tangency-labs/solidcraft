@@ -146,7 +146,23 @@ fn a_hypoid_after_a_helical_pair() {
     let links = vec![mesh(g(0, 0), g(1, 0)), shaft(g(1, 0), g(2, 0))];
     let sp = planned(&items, &links, None);
     assert_eq!(sp.member_of.len(), 4);
-    // Helical teeth of opposite hands on the pair.
+    // Helical teeth of opposite hands on the pair: their teeth twist opposite ways about the
+    // world's z (each twist taken about its body's own axis).
+    let twist = |r: GearRef| {
+        let b = &sp.plan.bodies[sp.body(r).unwrap()];
+        let t = b
+            .steps
+            .iter()
+            .find_map(|st| match st {
+                crate::plan::Step::Prism { twist, .. } if *twist != 0.0 => Some(*twist),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{}: no twisted teeth", b.name));
+        t * b.frame.z[2]
+    };
+    let (tg, th) = (twist(g(0, 0)), twist(g(1, 0)));
+    assert!(tg * th < 0.0, "G twists {tg}, H {th}: the same hand");
+    // The hypoid's bodies are made.
     assert!(
         sp.plan
             .bodies
@@ -227,7 +243,8 @@ fn stages_that_collide_are_refused_naming_both() {
     let links = vec![mesh(g(0, 0), g(1, 0)), mesh(g(2, 0), g(3, 0))];
     let sp = plan_items(&items, &links, &[], None, &Spec::default()).unwrap();
     let e = sp.error.unwrap_or_default();
-    assert!(e.contains("collide") && e.contains("Gear C") && e.contains("move one"), "{e}");
+    // Both gears named: C, and A, the one it reaches (their pitch circles 1.2 mm apart).
+    assert!(e.contains("collide") && e.contains("Gear C") && e.contains("Gear A") && e.contains("move one"), "{e}");
     assert!(sp.plan.bodies.is_empty());
     // Moved clear along their shafts, they are made.
     let mut apart = items.clone();
@@ -676,7 +693,7 @@ fn a_tooth_chamfer_leaves_a_note_where_it_does_not_go() {
     let m = sp.gears.iter().map(|x| x.module).fold(f64::INFINITY, f64::min);
     tooth_chamfer(&compound, &mut sp, ToothChamfer { size: 0.3 * m, faces: ChamferFaces::Both }).unwrap_or_else(|e| panic!("{e}"));
     eprintln!("compound ends chamfered: {}", count(&sp) - before);
-    assert!(count(&sp) - before >= 3, "each layer's free ends");
+    assert_eq!(count(&sp) - before, 3, "each layer's free ends");
 }
 
 /// Crossed helical items build two helical gears whose helix angles add up to the shaft angle

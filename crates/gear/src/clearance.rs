@@ -33,7 +33,7 @@ use crate::det;
 use crate::geom::{Outline, Region, Seg, V2};
 use crate::hub::{Bore, BoreKind};
 use crate::mesh3d::Solid;
-use crate::plan::{Body, Frame, Kind, Op, Plan, PreviewGear, Spec, Step, Unit};
+use crate::plan::{AssemblyLink, Body, Frame, Kind, Op, Plan, PreviewGear, Spec, Step, Unit};
 use std::cmp::Ordering;
 
 /// A bearing's size in mm.
@@ -318,9 +318,10 @@ struct Member {
     motion: Motion,
     /// Points of its material, its own coordinates.
     pts: Vec<[f64; 3]>,
-    /// Its material's z range, and the middle of its teeth (the first step), own coordinates.
+    /// Its material's z range, own coordinates.
     z: (f64, f64),
-    /// The z range of its teeth (its first step), and their middle.
+    /// The z range of its teeth (its first step and the tooth prisms stacked on it, [`tooth_stack`]),
+    /// and their middle.
     teeth: (f64, f64),
     mid: f64,
     /// A planet on a carrier: no shaft through the housing, no seats.
@@ -443,7 +444,29 @@ pub fn clearance_body(s: &Spec, p: &mut Plan) -> Result<Body, String> {
     let follows = if s.only == 0 { member_follows(s, p, bodies) } else { vec![None; bodies.len()] };
     let mut placed = Vec::new();
     let built_shafts = if s.only == 0 { on_built_shaft(p) } else { vec![false; bodies.len()] };
-    let (body, follow) = build(s, &c, bodies, preview, &follows, &built_shafts, &mut facts, &mut warnings, &mut placed)?;
+    let mut moves = motions(s.kind, bodies);
+    if s.only == 0 {
+        // How the planner says the members move, whatever the kind the set was asked as (a set
+        // read from a sketch is planned on a spur's spec): the rings it recorded, and the rack
+        // and pinion of a rack-and-pinion link (the pinion turns; a rack alone still slides).
+        for m in &p.members {
+            if m.ring
+                && let Some(x) = m.body.and_then(|b| moves.get_mut(b))
+            {
+                *x = Motion::Ring;
+            }
+        }
+        for l in &p.assembly.links {
+            if let AssemblyLink::RackPinion { pinion, rack, .. } = l {
+                for (who, how) in [(*pinion, Motion::Turns), (*rack, Motion::Slides)] {
+                    if let Some(x) = p.assembly.members.get(who).and_then(|m| moves.get_mut(m.body)) {
+                        *x = how;
+                    }
+                }
+            }
+        }
+    }
+    let (body, follow) = build(s, &c, bodies, preview, &moves, &follows, &built_shafts, &mut facts, &mut warnings, &mut placed)?;
     p.clearance_follow = follow;
     p.bearings = placed;
     for (label, value, unit) in facts {
@@ -469,11 +492,16 @@ fn who_of(s: &Spec, body: &Body) -> String {
 /// section there (the front shaft past the teeth, the back one before them, each its base
 /// diameter and then its step); otherwise the member's one shaft diameter.
 fn shaft_d_at(s: &Spec, m: &Member, z: f64) -> Option<f64> {
-    let (front, back) = match m.role {
-        1 => (s.shaft_front, s.shaft_back),
-        2 => (s.shaft2_front, s.shaft2_back),
+    let (bore, front, back) = match m.role {
+        1 => (s.bore, s.shaft_front, s.shaft_back),
+        2 => (s.bore2, s.shaft2_front, s.shaft2_back),
         _ => return m.shaft_d,
     };
+    // (Only the shafts built: one the bore leaves no wall in is left out.)
+    let (front, back) = (
+        if crate::body::shaft_built(&front, &bore) { front } else { crate::hub::Shaft::default() },
+        if crate::body::shaft_built(&back, &bore) { back } else { crate::hub::Shaft::default() },
+    );
     let section = |sh: &crate::hub::Shaft, dist: f64| {
         if sh.stepped() && dist > sh.length { sh.step_diameter } else { sh.diameter }
     };
@@ -486,14 +514,58 @@ fn shaft_d_at(s: &Spec, m: &Member, z: f64) -> Option<f64> {
     }
 }
 
+/// The steps of a body's teeth: its first step, with the prisms joined on above it one after
+/// another that are teeth too (not a round hub or shaft): a stack such as the elephant-foot
+/// relief's first layers under the rest of the face, or a herringbone's two halves.
+fn tooth_stack(steps: &[Step]) -> Vec<Step> {
+    let mut out: Vec<Step> = steps.iter().take(1).cloned().collect();
+    let Some(Step::Prism { z0, height, .. }) = steps.first() else {
+        return out;
+    };
+    let mut end = z0 + height;
+    for st in steps.iter().skip(1) {
+        match st {
+            Step::Prism { region, z0, height, op: Op::Join, .. }
+                if (z0 - end).abs() <= 1e-9 * end.abs().max(1.0) && region.outer.iter().any(|o| !matches!(o.segs.as_slice(), [Seg::Circle(..)])) =>
+            {
+                end = z0 + height;
+                out.push(st.clone());
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The shaft diameters a seat from `lo` to `hi` (along the member's axis, its own coordinates)
+/// sits on: one for each section of the shaft it overlaps ([`shaft_d_at`]).
+fn shaft_ds_over(s: &Spec, m: &Member, lo: f64, hi: f64) -> Vec<f64> {
+    let (front, back) = match m.role {
+        1 => (s.shaft_front, s.shaft_back),
+        2 => (s.shaft2_front, s.shaft2_back),
+        _ => return m.shaft_d.into_iter().collect(),
+    };
+    // Where the sections change: the teeth's ends and the steps of the shafts past them.
+    let mut cuts: Vec<f64> =
+        [lo, hi, m.teeth.0, m.teeth.1, m.teeth.1 + front.length, m.teeth.0 - back.length].into_iter().filter(|z| *z >= lo && *z <= hi).collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    let mids: Vec<f64> = if cuts.len() < 2 { vec![0.5 * (lo + hi)] } else { cuts.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect() };
+    mids.into_iter().filter_map(|z| shaft_d_at(s, m, z)).collect()
+}
+
+/// A member's bore, whether it has an integral shaft, and that shaft's Ø: only a shaft the gear
+/// planner builds counts (one the bore leaves no wall in is left out of the gear,
+/// [`crate::body::shaft_built`]).
 fn bore_of(s: &Spec, role: u8) -> (Bore, bool, f64) {
     let (bore, front, back) = match role {
         1 => (s.bore, s.shaft_front, s.shaft_back),
         2 => (s.bore2, s.shaft2_front, s.shaft2_back),
         _ => return (Bore::default(), false, 0.0),
     };
-    let integral = front.exists() || back.exists();
-    let d = if front.exists() { front.diameter } else { back.diameter };
+    let (front_built, back_built) = (crate::body::shaft_built(&front, &bore), crate::body::shaft_built(&back, &bore));
+    let integral = front_built || back_built;
+    let d = if front_built { front.diameter } else { back.diameter };
     (bore, integral, d)
 }
 
@@ -531,6 +603,7 @@ fn build(
     c: &Clearance,
     bodies: &[Body],
     preview: &[PreviewGear],
+    motions: &[Motion],
     follows: &[Option<MemberFollow>],
     built_shafts: &[bool],
     facts: &mut Vec<(String, f64, Unit)>,
@@ -551,7 +624,6 @@ fn build(
         }
         b => b,
     };
-    let motions = motions(s.kind, bodies);
     let ext = if c.shaft_extension > 0.0 { c.shaft_extension } else { 2.0 * s.face_width };
     let (rad, ax) = (c.radial, c.axial);
 
@@ -572,11 +644,11 @@ fn build(
         Some((h, hz, pts, z))
     });
     let mut members: Vec<Member> = Vec::new();
-    for (i, ((b, motion), sample)) in bodies.iter().zip(&motions).zip(sampled).enumerate() {
+    for (i, ((b, motion), sample)) in bodies.iter().zip(motions).zip(sampled).enumerate() {
         let Some((h, hz, pts, z)) = sample else {
             continue;
         };
-        let first = Solid::new(&Body { name: String::new(), frame: b.frame, steps: b.steps.iter().take(1).cloned().collect() }, 1.0);
+        let first = Solid::new(&Body { name: String::new(), frame: b.frame, steps: tooth_stack(&b.steps) }, 1.0);
         let mid = 0.5 * (first.z.0 + first.z.1);
         let planet = matches!(motion, Motion::Orbits { .. }) && matches!(s.kind, Kind::Planetary | Kind::BevelPlanetary);
         let role = match motion {
@@ -875,9 +947,11 @@ fn build(
                     num(m.teeth.1 - m.mid)
                 ));
             }
+            // Every section of the shaft under the seat's width, not only its middle: a seat
+            // over a shoulder sits partly on the wider section.
             if b.bore > 0.0
-                && let Some(d) = shaft_d_at(s, m, m.mid + along)
-                && (d - b.bore).abs() > 1e-6
+                && let Some(d) =
+                    shaft_ds_over(s, m, m.mid + along - b.width / 2.0, m.mid + along + b.width / 2.0).into_iter().find(|d| (d - b.bore).abs() > 1e-6)
                 && !mismatched.contains(&mi)
             {
                 mismatched.push(mi);

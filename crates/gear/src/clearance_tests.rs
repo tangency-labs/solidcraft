@@ -29,9 +29,9 @@ fn turn_about(p: P3, o: P3, z: P3, a: f64) -> P3 {
 }
 
 /// Every member's material points (a few thousand of each), at several turns of each member
-/// (and of the carrier, and along a rack's travel), moved out by the radial clearance and along
-/// the axis by the axial one less `tol`: all must be inside the clearance body. Returns how many
-/// were tried.
+/// (and of the carrier, and along a rack's travel), moved out by the radial clearance, along
+/// the axis by the axial one, and by both at once, less `tol`: all must be inside the clearance
+/// body. Returns how many were tried.
 pub(crate) fn contains_every_member(s: &Spec, p: &Plan, tol: f64) -> usize {
     let c = s.clearance_body.clone().unwrap();
     let keep_body = p.clearance.as_ref().unwrap_or_else(|| panic!("{:?}: no clearance body", s.kind));
@@ -74,7 +74,8 @@ pub(crate) fn contains_every_member(s: &Spec, p: &Plan, tol: f64) -> usize {
                     let (ca, sa) = (det::cos(a), det::sin(a));
                     let (x, y) = (q[0] * ca - q[1] * sa, q[0] * sa + q[1] * ca);
                     let (ux, uy) = if r > 1e-9 { (x / r, y / r) } else { (0.0, 0.0) };
-                    for (out, dz) in [(0.0, 0.0), (dr, 0.0), (0.0, da), (0.0, -da)] {
+                    // Out and along at once too: the corner past a face's tips.
+                    for (out, dz) in [(0.0, 0.0), (dr, 0.0), (0.0, da), (0.0, -da), (dr, da), (dr, -da)] {
                         let w = b.frame.world([x + ux * out, y + uy * out, q[2] + dz]);
                         match m {
                             Motion::Orbits { about, .. } => tests.push(turn_about(w, about.origin, about.z, 0.9 * f64::from(k) + 0.21)),
@@ -788,4 +789,86 @@ fn a_bearing_is_checked_against_the_shaft_section_it_sits_on() {
     assert!(!mismatch(&on_step), "{:?}", on_step.warnings);
     let on_base = at(mid + 5.0);
     assert!(mismatch(&on_base) && on_base.warnings.iter().any(|w| w.contains("Ø10")), "{:?}", on_base.warnings);
+    // Centred on the Ø8 section 2 mm past the shoulder, a 608 (7 mm wide) still sits 1.5 mm on
+    // the Ø10 one.
+    let over = at(mid + 12.0);
+    assert!(mismatch(&over) && over.warnings.iter().any(|w| w.contains("Ø10")), "{:?}", over.warnings);
+}
+
+/// A seat's place is measured from the middle of the whole tooth stack: an elephant-foot
+/// relief's first layers (a prism of their own under the rest of the face) don't move it.
+#[test]
+fn a_seat_is_placed_from_the_middle_of_all_the_teeth() {
+    let bore = Bore { kind: BoreKind::Round, diameter: 8.0, ..Bore::default() };
+    let c = Clearance { bearing: Some("608".into()), seats: vec![Seat::Along { member: 1, along: -15.0 }], ..Clearance::default() };
+    let plain = Spec { bore, clearance_body: Some(c), ..Spec::defaults_for(Kind::Spur) };
+    let relieved = Spec { elephant_foot: 0.2, elephant_foot_height: 0.3, ..plain.clone() };
+    let (a, b) = (planned(&plain), planned(&relieved));
+    assert!(b.bodies[0].steps.len() > a.bodies[0].steps.len(), "the relief is a prism of its own");
+    let z = |p: &Plan| p.bearings[0].frame.origin[2];
+    assert!((z(&a) - (plain.face_width / 2.0 - 15.0)).abs() < 1e-9, "{}", z(&a));
+    assert!((z(&b) - z(&a)).abs() < 1e-9, "{} against {}", z(&b), z(&a));
+}
+
+/// A shaft the gear planner leaves out (a Ø9.5 bore leaves no wall in a Ø10 back shaft) is no
+/// integral shaft for the housing: the bore's shaft runs through it, past both faces.
+#[test]
+fn a_shaft_left_out_of_the_gear_is_not_taken_as_built() {
+    use crate::hub::Shaft;
+    let s = Spec {
+        bore: Bore { kind: BoreKind::Round, diameter: 9.5, ..Bore::default() },
+        shaft_back: Shaft { diameter: 10.0, length: 10.0, ..Shaft::default() },
+        clearance_body: Some(Clearance::default()),
+        ..Spec::defaults_for(Kind::Spur)
+    };
+    let p = planned(&s);
+    assert!(p.warnings.iter().any(|w| w.contains("left out")), "{:?}", p.warnings);
+    let keep = Solid::new(p.clearance.as_ref().unwrap(), 0.01);
+    let f = p.bodies[0].frame;
+    assert!(keep.contains(f.world([0.0, 0.0, -2.0])) && keep.contains(f.world([0.0, 0.0, s.face_width + 2.0])));
+}
+
+/// A rack and pinion planned from dimensions: the pinion turns in the housing (a revolved
+/// envelope round its axis), the rack slides in its slot.
+#[test]
+fn a_rack_and_pinions_pinion_turns_in_the_housing() {
+    let s = Spec { rack_pinion: true, clearance_body: Some(Clearance::default()), ..Spec::defaults_for(Kind::Rack) };
+    let p = planned(&s);
+    let keep = p.clearance.as_ref().unwrap();
+    let kinds: Vec<&str> = keep
+        .steps
+        .iter()
+        .map(|st| match st {
+            Step::Placed { step, .. } if matches!(step.as_ref(), Step::Revolve { .. }) => "revolve",
+            _ => "other",
+        })
+        .collect();
+    assert!(kinds.contains(&"revolve") && kinds.contains(&"other"), "{kinds:?}");
+}
+
+/// A ring in a set read from items (planned on a spur's spec) is still the ring: taken as part
+/// of the housing, its rim is not cleared.
+#[test]
+fn an_items_ring_can_be_part_of_the_housing() {
+    use crate::items::{GearItem, GearSettings, ItemKind, Thing};
+    use crate::test_util::{g, mesh};
+    const Z: P3 = [0.0, 0.0, 1.0];
+    let mut ring = GearItem::new("R", ItemKind::Internal).with(vec![Thing::circle([0.0; 3], Z, 50.0)]);
+    ring.gears = vec![GearSettings::default()];
+    let mut pinion = GearItem::new("S", ItemKind::Spur).with(vec![Thing::circle([30.0, 0.0, 0.0], Z, 20.0)]);
+    pinion.gears = vec![GearSettings::default()];
+    let sp =
+        crate::plan::system::plan_items(&[ring, pinion], &[mesh(g(1, 0), g(0, 0))], &[], None, &Spec::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sp.error.is_none(), "{:?}", sp.error);
+    let rb = sp.body(g(0, 0)).unwrap();
+    let rim = Solid::new(&sp.plan.bodies[rb], 0.2).material_points(1.0).iter().map(|q| det::hypot(q[0], q[1])).fold(0.0, f64::max);
+    let f = sp.plan.bodies[rb].frame;
+    let mid = 0.5 * Solid::new(&sp.plan.bodies[rb], 1.0).z.0 + 0.5 * Solid::new(&sp.plan.bodies[rb], 1.0).z.1;
+    let in_rim = f.world([-(rim - 0.5), 0.0, mid]);
+    for (housing, cleared) in [(false, true), (true, false)] {
+        let mut p = sp.plan.clone();
+        let s = Spec { clearance_body: Some(Clearance { ring_as_housing: housing, ..Clearance::default() }), ..Spec::default() };
+        let keep = crate::clearance::clearance_body(&s, &mut p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(Solid::new(&keep, 0.01).contains(in_rim), cleared, "ring as housing {housing}");
+    }
 }

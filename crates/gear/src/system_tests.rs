@@ -124,13 +124,25 @@ fn the_ten_gear_train_stays_in_mesh_as_the_assembly_turns_it() {
         p.preview[k].speed = r;
     }
     let results = check_mesh(&p);
-    assert_eq!(results.len(), 7, "seven meshes (the two shared shafts aren't meshes)");
+    // Seven meshes (the two shared shafts aren't meshes), each once.
+    assert_eq!(mesh_pairs(&results), vec![(0, 1), (2, 3), (3, 4), (5, 6), (6, 7), (7, 8), (8, 9)]);
     for m in &results {
         assert_eq!(m.verdict, Verdict::Ok, "{}", m.message);
     }
-    // Turned the wrong way, a gear jams: the checker sees it.
+    // Turned the wrong way, a gear jams: the checker sees it on a mesh of that gear.
     p.preview[3].speed = -p.preview[3].speed;
-    assert!(check_mesh(&p).iter().any(|m| m.verdict != Verdict::Ok), "a gear turned against its mate must interfere");
+    assert!(
+        check_mesh(&p).iter().any(|m| (m.a == 3 || m.b == 3) && m.verdict == Verdict::Interferes),
+        "a gear turned against its mate must interfere"
+    );
+}
+
+/// The meshes checked, as (lower, higher) preview members, in order: a mesh checked twice or
+/// left out shows.
+fn mesh_pairs(results: &[crate::mesh2d::MeshResult]) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = results.iter().map(|m| (m.a.min(m.b), m.a.max(m.b))).collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 fn member(i: usize) -> AssemblyMember {
@@ -359,8 +371,11 @@ fn the_gaerbox_drawn_as_circles_turns_and_meshes() {
         let got = a.ratio(input, body_of(&p, k)).unwrap();
         assert!(close(got, want), "gear {}: {got} vs {want}", k + 1);
     }
-    for m in &check_mesh(&p) {
+    let results = check_mesh(&p);
+    // Four meshes, each once: the input with both small countershaft gears, the output with both
+    // large ones (the last closes the loop the assembly tree leaves out).
+    assert_eq!(mesh_pairs(&results), vec![(0, 1), (0, 3), (2, 5), (4, 5)]);
+    for m in &results {
         assert_eq!(m.verdict, Verdict::Ok, "{}", m.message);
     }
-    assert_eq!(check_mesh(&p).len(), 4, "four meshes");
 }

@@ -32,6 +32,15 @@ pub(crate) fn prove(label: &str, s: &Spec) -> Plan {
     // there is one: none missing, or the checks below would prove nothing about it.
     let per_planet = if s.bevel_planet_mode == BevelPlanetMode::Single { 1 } else { 2 };
     assert_eq!(p.meshes3d.len(), s.planets.max(1) as usize * per_planet, "{label}: meshes");
+    // Each planet's meshes once each: with the sun, and with the far member (a duplicate of one
+    // planet's mesh in place of another's would keep the count).
+    let names: Vec<[String; 2]> = p.meshes3d.iter().map(|mp| mp.labels.clone().unwrap_or_else(|| panic!("{label}: a mesh without names"))).collect();
+    for k in 1..=s.planets.max(1) {
+        let planet = format!("planet {k}");
+        let with_sun = names.iter().filter(|[a, b]| a == "sun" && *b == planet).count();
+        let with_far = names.iter().filter(|[a, b]| *a == planet && b != "sun").count();
+        assert_eq!((with_sun, with_far), (1, per_planet - 1), "{label}: {planet}'s meshes in {names:?}");
+    }
     let m = s.module;
     let t = std::time::Instant::now();
     let (mut pen, mut gmin, mut gmax, mut off_min) = (0.0f64, f64::MAX, 0.0f64, f64::MAX);
@@ -426,6 +435,8 @@ fn bevel_planetary_on_a_face_gears_shafts_plans_quickly() {
     let (a1, a2) = sketch_rules::axes_for(&m, &sol.spec, &crate::plan::Frame::at([0.0; 3]), [0.0; 3]);
     let bp = Spec { bore: fg.bore, bore2: fg.bore2, ..Spec::defaults_for(Kind::BevelPlanetary) };
     let t = std::time::Instant::now();
+    // The work done, bounded: a runaway makes a mesh pair for every planet it can fit.
+    let mut pairs = 0;
     let solved = axes::solve(&a1, a2.as_ref(), Some(Kind::BevelPlanetary), &bp, &Drive::default());
     eprintln!(
         "solve: {:?} in {:?}",
@@ -444,9 +455,13 @@ fn bevel_planetary_on_a_face_gears_shafts_plans_quickly() {
             let t = std::time::Instant::now();
             let r = check_mesh(&p);
             eprintln!("check: {} results in {:?}", r.len(), t.elapsed());
+            assert_eq!(r.len(), p.meshes3d.len() + p.meshes.len());
+            pairs = p.meshes3d.len();
         }
     }
-    assert!(t.elapsed().as_secs_f64() < 10.0);
+    assert!(pairs <= 16, "{pairs} mesh pairs");
+    // The time itself is printed, and checked only where timing is (GEAR_TIMING set).
+    crate::test_util::assert_quick("bevel planetary on a face gear's shafts", t.elapsed().as_secs_f64() * 1e3, 10_000.0);
 }
 
 /// The whole set gets a carrier (as a planetary set does): a hub round the apex and a pin along

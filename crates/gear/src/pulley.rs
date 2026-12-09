@@ -104,8 +104,11 @@ fn check_groove(g: Groove) -> Result<Groove, TeethFailure> {
         Groove::Trapezoid { bottom_width, depth, half_angle, root_r, tip_r } => {
             in_range("groove bottom width", bottom_width, 0.0, MAX_LENGTH)?;
             let depth = in_range("groove depth", depth, 0.0, MAX_LENGTH)?;
-            zero_up_to("groove flank angle", half_angle, MOST_FLANK_ANGLE)?;
-            let root_r = zero_up_to("groove root radius", root_r, depth)?;
+            let half_angle = zero_up_to("groove flank angle", half_angle, MOST_FLANK_ANGLE)?;
+            // A root fillet stays on its own side of the groove's middle: its tangent point on
+            // the bottom, `bottom_width / 2 − root_r · (1 − sin φ) / cos φ` out, not past it.
+            let (s, c) = det::sin_cos(half_angle.to_radians());
+            let root_r = zero_up_to("groove root radius", root_r, depth.min(0.5 * bottom_width * c / (1.0 - s)))?;
             zero_up_to("groove tip radius", tip_r, depth - root_r)?;
         }
     }
@@ -117,7 +120,8 @@ impl Groove {
     /// 0; a curvilinear groove's bottom arc above 0 and at most the depth, its flank arcs larger
     /// than the depth (so that they reach the bottom arc) and its fillets above 0; a trapezoidal
     /// groove's bottom above 0 wide, its flanks from 0 to [`MOST_FLANK_ANGLE`] degrees, and its
-    /// root fillets and tip rounds at least 0 and together no deeper than the groove.
+    /// root fillets and tip rounds at least 0 and together no deeper than the groove, the root
+    /// fillets no wider than half the bottom leaves them (they don't cross the groove's middle).
     pub fn checked(self) -> crate::Result<Groove> {
         check_groove(self).map_err(|f| Error::teeth("gear::pulley::Groove::checked", f))
     }
@@ -204,7 +208,8 @@ pub struct Pulley {
 
 impl Pulley {
     /// The pulley of `teeth` grooves for `belt`, every number checked: the belt as [`Belt::new`]
-    /// checks it, from 3 to [`MAX_TEETH`] teeth, and grooves that stay outside the axis.
+    /// checks it, from 3 to [`MAX_TEETH`] teeth, and grooves that stay outside the axis and
+    /// don't overlap (a land of at least 0 between them).
     pub fn new(belt: Belt, teeth: u32) -> crate::Result<Pulley> {
         let refuse = |f| Error::teeth("gear::pulley::Pulley::new", f);
         let belt = check_belt(belt.pitch, belt.pld, belt.groove).map_err(refuse)?;
@@ -214,6 +219,11 @@ impl Pulley {
         let pulley = Pulley { belt, teeth };
         if pulley.outside_diameter() / 2.0 <= belt.groove.depth() {
             return Err(refuse(TeethFailure::Invalid(Why::RootInsideAxis)));
+        }
+        if !(pulley.land() >= 0.0) {
+            let room = TAU * pulley.outside_diameter() / 2.0 / f64::from(pulley.grooves());
+            let width = 2.0 * belt.groove.half_width();
+            return Err(refuse(TeethFailure::OutOfRange { what: "groove width at the outside circle", value: width, above: 0.0, up_to: room }));
         }
         Ok(pulley)
     }

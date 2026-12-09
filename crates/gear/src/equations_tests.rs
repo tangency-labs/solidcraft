@@ -309,14 +309,13 @@ fn a_flank_without_a_land_is_refused() {
     );
     let Form::External { f, .. } = &src.form else { unreachable!() };
     let f: &ToothFlank = f;
-    if f.pointed {
-        assert!(cell_of(&src, 0.0).is_err());
-    }
+    assert!(f.pointed, "the fixture's teeth come to a point");
+    assert!(cell_of(&src, 0.0).is_err());
 }
 
 /// Writes a command script that draws a set's teeth the way the engine's equation builder does
 /// (parametric), for trying on the kernel with the CLI: `GEAR_EQ_SCRIPT=out.json GEAR_EQ_KIND=internal
-/// cargo test --release -p solidcore --lib gear::equations_tests::script_for_the_kernel -- --ignored`.
+/// cargo test --release -p solidcraft-gear --lib equations_tests::script_for_the_kernel -- --ignored`.
 #[test]
 #[ignore = "writes a CLI script to GEAR_EQ_SCRIPT"]
 fn script_for_the_kernel() {
@@ -430,9 +429,27 @@ fn script_for_the_kernel() {
     cmds.push(cmd("parameters.change", &[("name", s_(&name(change.0))), ("expression", s_(change.1))]));
     cmds.push(cmd("inspect.measure", &[]));
     std::fs::write(path, format!("[\n{}\n]", cmds.join(",\n"))).unwrap();
-    // Expected volumes: the numeric outline's area times the face width, before and after.
-    let o = outlines.iter().find(|o| cell_for(&p.teeth, o).is_some()).unwrap();
-    eprintln!("area {} face {}", o.area(), s.face_width);
+    // Expected volumes, before and after: the first body's extruded region (its outer area less
+    // its holes: a ring's is the disc less the tooth spaces) times its height.
+    let volume = |p: &crate::plan::Plan| {
+        p.bodies[0]
+            .steps
+            .iter()
+            .find_map(|st| match st {
+                Step::Prism { region, height, .. } => {
+                    let area = |os: &[Outline]| os.iter().map(|o| o.area().abs()).sum::<f64>();
+                    Some((area(&region.outer) - area(&region.holes)) * height)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let edited = match kind {
+        Kind::Rack => Spec { rack_teeth: 11, ..s.clone() },
+        Kind::Internal => Spec { teeth: 54, ..s.clone() },
+        _ => Spec { teeth: 24, ..s.clone() },
+    };
+    eprintln!("volume {} then {}", volume(&p), volume(&plan(&edited).unwrap()));
 }
 
 /// Just enough JSON writing for the script above.

@@ -279,6 +279,10 @@ pub const FREE_FIT: f64 = 0.2;
 /// turn at another speed (or the other way) than the most of them are `free` on the shaft, not
 /// on it. Gears the links don't relate to those stay on it.
 pub fn block_shafts_linked(items: &[GearItem], links: &[ItemLink], blocks: &[ModuleBlock]) -> Vec<BlockShaft> {
+    // No block makes a shaft: nothing to work out how the gears turn for.
+    if !blocks.iter().any(|b| positive(b.settings.shaft_diameter).is_some() && b.settings.shaft == ShaftMode::Make) {
+        return Vec::new();
+    }
     let items = with_blocks(items, blocks);
     let turning = turnings(&items, links);
     let mut out = Vec::new();
@@ -360,16 +364,34 @@ pub fn block_shafts_linked(items: &[GearItem], links: &[ItemLink], blocks: &[Mod
             } else {
                 (bearings.iter().copied().fold(lo, f64::min), bearings.iter().copied().fold(hi, f64::max))
             };
-            let (gears, free) = on_and_free(&gears, u, &items, &turning);
-            out.push(BlockShaft {
-                block: k,
-                gears,
-                free,
-                a: add(o, mul(u, lo)),
-                b: add(o, mul(u, hi)),
-                diameter: d,
-                existing: line_on(&items, o, u, tol(d)),
-            });
+            let mut existing = line_on(&items, o, u, tol(d));
+            // The gears the links put on that shaft line already (a Shaft link to it): the ones
+            // it carries.
+            let pinned: Vec<GearRef> = existing
+                .map(|e| {
+                    links
+                        .iter()
+                        .filter(|l| l.kind == LinkKind::Shaft)
+                        .filter_map(|l| {
+                            if l.a.item == e {
+                                Some(l.b)
+                            } else if l.b.item == e {
+                                Some(l.a)
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|r| gears.contains(r))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (gears, free) = on_and_free(&gears, u, &items, &turning, &pinned);
+            // A gear's own shaft line is no anchor for the shaft when that gear turns free on it:
+            // the shaft is made on its own, the gear left to turn.
+            if existing.is_some_and(|e| items.get(e).is_some_and(|it| it.kind != ItemKind::Shaft) && free.iter().any(|r| Some(r.item) == existing)) {
+                existing = None;
+            }
+            out.push(BlockShaft { block: k, gears, free, a: add(o, mul(u, lo)), b: add(o, mul(u, hi)), diameter: d, existing });
         }
     }
     out
@@ -420,6 +442,8 @@ pub fn expand_blocks(items: &[GearItem], links: &[ItemLink], blocks: &[ModuleBlo
     let mut out = Expanded { items: with_blocks(items, blocks), links: links.to_vec(), shafts: Vec::new(), added: Vec::new() };
     let given = !links.is_empty();
     for (s, id) in shafts.iter().zip(shaft_ids(&shafts)) {
+        // The shaft as it is built: a shaft line already there keeps a Ø of its own.
+        let built = s.existing.and_then(|e| out.items.get(e)).and_then(|it| positive(it.shaft_diameter)).unwrap_or(s.diameter);
         // A free-turning gear's bore (where the gear left it on Auto) clears the shaft.
         for r in &s.free {
             if items.get(r.item).is_some_and(|it| it.settings(r.gear).bore == Bore::Auto) {
@@ -431,7 +455,7 @@ pub fn expand_blocks(items: &[GearItem], links: &[ItemLink], blocks: &[ModuleBlo
                     it.gears.push(next);
                 }
                 if let Some(g) = it.gears.get_mut(r.gear) {
-                    g.bore = Bore::Diameter(s.diameter + FREE_FIT);
+                    g.bore = Bore::Diameter(built + FREE_FIT);
                 }
             }
         }
@@ -524,6 +548,20 @@ fn turnings(items: &[GearItem], links: &[ItemLink]) -> Vec<(GearRef, usize, f64)
     for l in links {
         tie(l.a, l.b, l.kind);
     }
+    // A Shaft item has no gear of its own: the gears linked to one turn with it, so with each
+    // other.
+    let shaft_item = |r: GearRef| items.get(r.item).is_some_and(|it| it.kind == ItemKind::Shaft);
+    let mut on_shafts: Vec<(usize, GearRef)> = Vec::new();
+    for l in links.iter().filter(|l| l.kind == LinkKind::Shaft) {
+        for (s, r) in [(l.a, l.b), (l.b, l.a)] {
+            if shaft_item(s) && !shaft_item(r) {
+                match on_shafts.iter().find(|(item, _)| *item == s.item) {
+                    Some(&(_, first)) => tie(first, r, LinkKind::Shaft),
+                    None => on_shafts.push((s.item, r)),
+                }
+            }
+        }
+    }
     // Each group from its first gear, the speeds carried along the ties (a loop's last tie, which
     // a set that can turn agrees with, changes nothing).
     let mut speed: Vec<Option<(usize, f64)>> = vec![None; refs.len()];
@@ -615,10 +653,11 @@ fn mesh_ratio(a: &GearGeom, b: &GearGeom) -> Option<f64> {
 }
 
 /// An axis's gears (`u` its direction) parted into those on its shaft and those free on it: the
-/// gears the links make turn alike about `u` are one lot; the biggest lot (the first of equal
-/// ones) is on the shaft, with every gear the links don't relate to it; the others of its group
-/// turn free.
-fn on_and_free(gears: &[GearRef], u: V, items: &[GearItem], turning: &[(GearRef, usize, f64)]) -> (Vec<GearRef>, Vec<GearRef>) {
+/// gears the links make turn alike about `u` are one lot; in each group the links tie together,
+/// one lot is on the shaft (the one with a gear of `pinned`, the links' own to the shaft line
+/// there, else the biggest, the first of equal ones), and the group's other lots turn free.
+/// Every gear the links don't relate to another is on the shaft.
+fn on_and_free(gears: &[GearRef], u: V, items: &[GearItem], turning: &[(GearRef, usize, f64)], pinned: &[GearRef]) -> (Vec<GearRef>, Vec<GearRef>) {
     // A gear's group and its speed about `u`.
     let about = |r: GearRef| -> Option<(usize, f64)> {
         let (_, group, s) = turning.iter().find(|(x, ..)| *x == r)?;
@@ -627,23 +666,32 @@ fn on_and_free(gears: &[GearRef], u: V, items: &[GearItem], turning: &[(GearRef,
     };
     // (Within a part in a thousand: drawn circles in a loop can be a little off.)
     let alike = |a: (usize, f64), b: (usize, f64)| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-3 * a.1.abs().max(b.1.abs()).max(1e-12);
-    let mut lots: Vec<((usize, f64), usize)> = Vec::new();
+    // Each lot: how the gears turn, how many, and whether one is pinned to the shaft.
+    let mut lots: Vec<((usize, f64), usize, bool)> = Vec::new();
     for r in gears {
         let Some(t) = about(*r) else { continue };
-        match lots.iter_mut().find(|(k, _)| alike(*k, t)) {
-            Some((_, count)) => *count += 1,
-            None => lots.push((t, 1)),
+        let pin = pinned.contains(r);
+        match lots.iter_mut().find(|(k, ..)| alike(*k, t)) {
+            Some((_, count, p)) => {
+                *count += 1;
+                *p |= pin;
+            }
+            None => lots.push((t, 1, pin)),
         }
     }
-    let mut kept: Option<((usize, f64), usize)> = None;
+    // The lot kept in each group.
+    let mut kept: Vec<((usize, f64), usize, bool)> = Vec::new();
     for lot in &lots {
-        if kept.is_none_or(|k| lot.1 > k.1) {
-            kept = Some(*lot);
+        match kept.iter_mut().find(|k| k.0.0 == lot.0.0) {
+            Some(k) => {
+                if (lot.2 && !k.2) || (lot.2 == k.2 && lot.1 > k.1) {
+                    *k = *lot;
+                }
+            }
+            None => kept.push(*lot),
         }
     }
-    let Some((kept, _)) = kept else {
-        return (gears.to_vec(), Vec::new());
-    };
-    let free: Vec<GearRef> = gears.iter().copied().filter(|r| about(*r).is_some_and(|t| t.0 == kept.0 && !alike(t, kept))).collect();
+    let free: Vec<GearRef> =
+        gears.iter().copied().filter(|r| about(*r).is_some_and(|t| kept.iter().any(|k| k.0.0 == t.0 && !alike(t, k.0)))).collect();
     (gears.iter().copied().filter(|r| !free.contains(r)).collect(), free)
 }

@@ -683,17 +683,43 @@ impl Part {
             }
         }
     }
-    /// Whether a point of this part's own surface ([`Part::sheets`]) is kept by the part: a
-    /// group's sheets are its pieces' whole surfaces, of which its own trims keep only some.
-    /// Every other part keeps all of its surface.
-    fn keeps(&self, p: &P3) -> bool {
+    /// Whether a point of this part's own surface (on sheet `sheet` of [`Part::sheets`]) is kept
+    /// by the part: a group's sheets are its pieces' whole surfaces, of which the trims after
+    /// each piece keep only some (a trim takes away only from what was made before it, as the
+    /// group is built). Every other part keeps all of its surface.
+    fn keeps(&self, p: &P3, sheet: usize) -> bool {
         match self {
-            Part::Group { parts } => parts.iter().all(|(part, op)| match op {
-                Op::Intersect => part.contains(*p),
-                Op::Cut => !part.contains(*p),
-                Op::New | Op::Join => true,
-            }),
+            Part::Group { parts } => {
+                // The piece the sheet is one of: the group's sheets are its adding pieces' in order.
+                let mut first = 0;
+                let from = parts
+                    .iter()
+                    .position(|(part, op)| {
+                        if !matches!(op, Op::New | Op::Join) {
+                            return false;
+                        }
+                        first += part.sheet_count();
+                        sheet < first
+                    })
+                    .unwrap_or(parts.len());
+                parts.iter().skip(from + 1).all(|(part, op)| match op {
+                    Op::Intersect => part.contains(*p),
+                    Op::Cut => !part.contains(*p),
+                    Op::New | Op::Join => true,
+                })
+            }
             _ => true,
+        }
+    }
+    /// How many sheets [`Part::sheets`] makes of the part (whatever the band).
+    fn sheet_count(&self) -> usize {
+        match self {
+            Part::Prism { outer, holes, .. } => outer.len() + holes.len(),
+            Part::RingTaper { .. } => 2,
+            Part::Taper { .. } | Part::Revolve { .. } | Part::Coil { .. } => 1,
+            Part::Loft { slabs } => slabs.len(),
+            Part::Placed { inner, .. } => inner.sheet_count(),
+            Part::Group { parts } => parts.iter().filter(|(_, op)| matches!(op, Op::New | Op::Join)).map(|(part, _)| part.sheet_count()).sum(),
         }
     }
     /// [`Part::sheets`] with the sheets whose every row is one outline turned and scaled (a
@@ -933,16 +959,16 @@ impl Solid {
             if !adds && *op != Op::Intersect {
                 continue;
             }
-            for sheet in part.sheets(self.h, hz, (f64::MIN, f64::MAX)) {
+            for (k, sheet) in part.sheets(self.h, hz, (f64::MIN, f64::MAX)).into_iter().enumerate() {
                 // A trim's rows go round the axis: a few dozen of them show how far out its
                 // faces carry material (testing every one against the teeth is slow).
                 let stride = if adds { 1 } else { (sheet.len() / 96).max(1) };
                 for row in every(sheet.into_iter(), stride) {
                     if trims.is_empty() {
-                        out.extend(row.into_iter().filter(|p| part.keeps(p)));
+                        out.extend(row.into_iter().filter(|p| part.keeps(p, k)));
                         continue;
                     }
-                    out.extend(row.into_iter().filter(|p| part.keeps(p) && kept(p, i) && (adds || made_before(p, i))));
+                    out.extend(row.into_iter().filter(|p| part.keeps(p, k) && kept(p, i) && (adds || made_before(p, i))));
                 }
             }
         }
@@ -1023,21 +1049,23 @@ impl Solid {
                     for k in &order {
                         let q = k.rot(turn) * scale;
                         let p = [q.x, q.y, z];
-                        if part.keeps(&p) && (trims.is_empty() || (kept(&p, i) && (adds || made_before(&p, i)))) {
+                        // (Only a group's sheets are trimmed by the part itself, and a group's
+                        // rows are never turned.)
+                        if part.keeps(&p, 0) && (trims.is_empty() || (kept(&p, i) && (adds || made_before(&p, i)))) {
                             take(p);
                             break;
                         }
                     }
                 }
             }
-            for sheet in rest {
+            for (k, sheet) in rest.into_iter().enumerate() {
                 let stride = if adds { 1 } else { (sheet.len() / 96).max(1) };
                 for row in every(sheet.into_iter(), stride) {
                     if !row.iter().any(|p| in_band(p[2])) {
                         continue;
                     }
                     if trims.is_empty() {
-                        row.into_iter().filter(|p| part.keeps(p)).for_each(&mut take);
+                        row.into_iter().filter(|p| part.keeps(p, k)).for_each(&mut take);
                         continue;
                     }
                     // Farthest first (ties in the row's order); each z of the row done at its
@@ -1052,7 +1080,7 @@ impl Solid {
                         if done.contains(&key) {
                             continue;
                         }
-                        if part.keeps(&p) && kept(&p, i) && (adds || made_before(&p, i)) {
+                        if part.keeps(&p, k) && kept(&p, i) && (adds || made_before(&p, i)) {
                             take(p);
                             if one_z {
                                 break;
