@@ -1472,24 +1472,28 @@ pub fn boundary_properties(
         base_v,
     };
     // Not upstream: the pieces' integrals worked out beside each other (`pieces_beside`),
-    // taken here in order; else each worked out here as it comes. Either way each piece's
-    // integral is the same, and they are added in the same order.
-    let y = match pieces_beside(k, &iso, trims, &bands) {
-        Some(ahead) => {
-            let mut ahead = ahead.into_iter();
-            sum_pieces(k, &iso, trims, &bands, &mut |_, out| {
-                let (integral, counted) = ahead
-                    .next()
-                    .ok_or_else(|| defect("a piece was not worked out ahead"))?;
+    // taken here in order, each only for the very piece it was listed for; else (a piece
+    // that differs, or more pieces than were listed) worked out here as it comes, as is every
+    // piece where nothing was worked out ahead. Either way each piece's integral is the same,
+    // and they are added in the same order.
+    let mut ahead = pieces_beside(k, &iso, trims, &bands).map(Vec::into_iter);
+    let y = sum_pieces(k, &iso, trims, &bands, &mut |piece, out| {
+        match ahead.as_mut().and_then(Iterator::next) {
+            Some((listed, integral, counted)) if listed == *piece => {
                 out.copy_from_slice(&integral);
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 Ok(())
-            })?
+            }
+            // (the listing and the sum parted: what is left of the list is not taken)
+            Some(_) => {
+                ahead = None;
+                integrate_piece(k, &iso, trims, piece, out)
+            }
+            None => integrate_piece(k, &iso, trims, piece, out),
         }
-        None => sum_pieces(k, &iso, trims, &bands, &mut |piece, out| {
-            integrate_piece(k, &iso, trims, piece, out)
-        })?,
-    };
+    })?;
+    // (the listing is the sum's own walk, so every listed piece has been taken here; were an
+    // answer left over, it would be work not taken: neither added nor counted)
     let value = |index: usize| y.get(index.wrapping_sub(1)).copied().unwrap_or(0.0);
     let mut result = PreciseProperties::default();
     if layout.area != 0 {
@@ -1527,6 +1531,7 @@ struct Bands<'a> {
 /// One integral of [`boundary_properties`]: a trim piece's (the trim's index, its parameters'
 /// ends and the floor its iso-u integrals start from), or a band's full height under the
 /// pieces above it between two u (the band's floor and top, and the v knots inside it).
+/// Two pieces are equal when they are the same kind with the same numbers, bit for bit.
 #[derive(Clone, Debug)]
 enum Piece {
     Trim {
@@ -1542,6 +1547,42 @@ enum Piece {
         hi: f64,
         v_knots: Vec<f64>,
     },
+}
+
+impl PartialEq for Piece {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |xs: &[f64], ys: &[f64]| {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        match (self, other) {
+            (
+                &Self::Trim { index, a, b, base },
+                &Self::Trim {
+                    index: index2,
+                    a: a2,
+                    b: b2,
+                    base: base2,
+                },
+            ) => index == index2 && bits(&[a, b, base], &[a2, b2, base2]),
+            (
+                Self::Band {
+                    a,
+                    b,
+                    lo,
+                    hi,
+                    v_knots,
+                },
+                Self::Band {
+                    a: a2,
+                    b: b2,
+                    lo: lo2,
+                    hi: hi2,
+                    v_knots: v_knots2,
+                },
+            ) => bits(&[*a, *b, *lo, *hi], &[*a2, *b2, *lo2, *hi2]) && bits(v_knots, v_knots2),
+            _ => false,
+        }
+    }
 }
 
 /// [`boundary_properties`]' integral over `piece` into `out` (zeroed).
@@ -1771,8 +1812,10 @@ const PIECES_BESIDE: usize = 4;
 /// order the sum takes them: listed by the sum itself on a kernel of its own (its counts not
 /// kept), each integrated by [`integrate_piece`] as the sum would. A piece's integral reads
 /// the surface, the trims and the iso line's inputs only, so it is the same on any thread.
-/// `None` for a face integrated on a worker already (a body's faces beside each other), for
-/// fewer than [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
+/// `None`, before anything is listed, where the helper declines
+/// ([`crate::beside::declines`]: a face integrated on a worker already, as a body's faces
+/// beside each other are, a cancel token that counts its polls, one core); for fewer than
+/// [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
 /// piece each (a plane's: cheaper than a worker's start), where nothing is worked out beside
 /// each other, or where the listing or any piece fails: the caller then integrates every
 /// piece itself, one after another, and fails where it fails.
@@ -1781,8 +1824,10 @@ fn pieces_beside(
     iso: &IsoLine<'_>,
     trims: &[Curve],
     bands: &Bands<'_>,
-) -> Option<Vec<(Vec<f64>, crate::kernel::WorkCounters)>> {
-    if iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1 {
+) -> Option<Vec<(Piece, Vec<f64>, crate::kernel::Counted)>> {
+    if crate::beside::declines(k)
+        || (iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1)
+    {
         return None;
     }
     let mut pieces = Vec::new();
@@ -1796,14 +1841,16 @@ fn pieces_beside(
         return None;
     }
     let n = iso.layout.num_components;
-    crate::beside::work_beside(k, pieces.len(), |wk, i| {
+    let made = crate::beside::work_beside(k, pieces.len(), |wk, i| {
         let mut out = vec![0.0; n];
         integrate_piece(wk, iso, trims, pieces.get(i)?, &mut out).ok()?;
         Some(out)
-    })?
-    .into_iter()
-    .map(|(out, counted)| out.map(|out| (out, counted)))
-    .collect()
+    })?;
+    pieces
+        .into_iter()
+        .zip(made)
+        .map(|(piece, (out, counted))| out.map(|out| (piece, out, counted)))
+        .collect()
 }
 
 fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
@@ -2862,8 +2909,9 @@ const FACES_BESIDE: usize = 4;
 /// each other, where that is the same work as one face after another: on the body read only
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
 /// [`make_trims_in_face_order`]), so no face makes anything on it; no attribute of its own
-/// on any face; and a cancel token whose polls are not counted
-/// ([`CancelToken::counts_polls`](crate::kernel::CancelToken)). A face's integration reads
+/// on any face; and a helper that does not decline ([`crate::beside::declines`]: a cancel
+/// token whose polls are counted, one core, the browser build), asked before any trim is
+/// made. A face's integration reads
 /// the body and writes only its own surface's continuation flags ([`Unclamped`], each face
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
 /// what working them out gives; each worker has its own kernel ([`Kernel::metadata_view`]).
@@ -2893,9 +2941,7 @@ fn summands_beside(
     #[cfg(not(target_arch = "wasm32"))]
     {
         if faces.len() < FACES_BESIDE
-            || k.cancel
-                .as_ref()
-                .is_some_and(crate::kernel::CancelToken::counts_polls)
+            || crate::beside::declines(k)
             || faces
                 .iter()
                 .any(|&f| attributes.has_mass(EntityRef::Face(f)))
@@ -2940,7 +2986,7 @@ fn summands_beside(
         Some(
             made.into_iter()
                 .map(|(summands, counted)| {
-                    k.work_counters.add_all_of(&counted);
+                    k.work_counters.add_counted(&counted);
                     summands
                 })
                 .collect(),
@@ -5018,6 +5064,53 @@ mod tests {
             p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
             p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
         ]
+    }
+
+    /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
+    /// a sphere and a torus: what a measure works out beside each other (the box's edges and
+    /// faces, a body's faces, a face's pieces: `crate::beside`) is what it works out one
+    /// after another with a cancel token that counts its polls, which works nothing out
+    /// beside each other. The box and every mass property are the same bit for bit, and so is
+    /// every work count.
+    #[test]
+    fn measures_worked_out_side_by_side_are_the_serial_ones_bit_for_bit() {
+        use crate::primitive::api_primitives as p;
+        let bodies = |k: &mut Kernel| {
+            let mut plate = p::create_box(k, Point3::new(-1.0, 2.0, 0.5), 60.0, 40.0, 8.0).unwrap();
+            for (i, x) in [10.0, 22.0, 34.0, 46.0].into_iter().enumerate() {
+                let r = 2.0 + 0.5 * i as f64;
+                let hole = p::create_cylinder(k, Point3::new(x, 20.0, -1.0), r, 12.0).unwrap();
+                plate = crate::boolean::api_brep::boolean_difference(k, plate, hole).unwrap();
+            }
+            crate::topology::brep::p5::turn_to_nurbs_plain(k, &mut plate).unwrap();
+            vec![
+                plate,
+                p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
+                p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
+            ]
+        };
+        let measure = |serial: bool| {
+            let mut k = Kernel::default();
+            let made = bodies(&mut k);
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut out = Vec::new();
+            for mut b in made {
+                let bbox = crate::query::brep::calculate_tight_bounding_box(&k, &mut b).unwrap();
+                let corners = [bbox.min(), bbox.max()].map(|c| [c.x, c.y, c.z].map(f64::to_bits));
+                let m = estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+                out.push(format!("{corners:?} {m:?}"));
+            }
+            (out, format!("{:?}", k.work_counters))
+        };
+        let plate_faces = {
+            let mut k = Kernel::default();
+            faces(&bodies(&mut k)[0]).unwrap().len()
+        };
+        assert!(plate_faces >= 8, "{plate_faces} faces");
+        assert_eq!(measure(false), measure(true));
     }
 
     /// On a body whose UV trims exist, each `_prepared` form gives the `&mut` form's

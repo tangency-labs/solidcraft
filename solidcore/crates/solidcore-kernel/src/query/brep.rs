@@ -123,7 +123,7 @@ use crate::intersect::api_intersectors::{
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
-use crate::kernel::{Kernel, WorkCounters};
+use crate::kernel::{Counted, Kernel};
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::knots::Side;
@@ -294,14 +294,18 @@ fn take_ahead<T>(ahead: &mut Option<Vec<Option<T>>>, i: usize) -> Option<T> {
 }
 
 /// `work` for each of `items` that `may_need` picks, worked out beside each other
-/// ([`crate::beside::work_beside`]), laid out by item (`None` for the others): `None` for
-/// fewer than [`AHEAD_FROM`] such items, or where nothing is worked out beside each other.
+/// ([`crate::beside::work_beside`]), laid out by item (`None` for the others): `None`, before
+/// any item is picked, where the helper [`declines`](crate::beside::declines); for fewer
+/// than [`AHEAD_FROM`] such items; or where nothing is worked out beside each other.
 fn ahead_for<I: Copy + Sync, T: Send>(
     k: &Kernel,
     items: &[I],
     may_need: impl Fn(I) -> bool,
     work: impl Fn(&Kernel, I) -> Option<T> + Sync,
 ) -> Option<Vec<Option<T>>> {
+    if crate::beside::declines(k) {
+        return None;
+    }
     let picked: Vec<usize> = (0..items.len())
         .filter(|&i| items.get(i).is_some_and(|&item| may_need(item)))
         .collect();
@@ -333,7 +337,7 @@ fn edges_ahead(
     b: &Brep,
     edges: &[crate::topology::EdgeId],
     vertex_box: &Extent3d,
-) -> Option<Vec<Option<(Option<Extent3d>, WorkCounters)>>> {
+) -> Option<Vec<Option<(Option<Extent3d>, Counted)>>> {
     let curved = |e: crate::topology::EdgeId| {
         b.edge(e)
             .ok()
@@ -356,11 +360,8 @@ fn edges_ahead(
 }
 
 /// The counts `k` holds, taken from it (its counters left empty).
-fn taken_counts(k: &Kernel) -> WorkCounters {
-    let counted = WorkCounters::default();
-    counted.add_all_of(&k.work_counters);
-    k.work_counters.reset();
-    counted
+fn taken_counts(k: &Kernel) -> Counted {
+    k.work_counters.take_counted()
 }
 
 /// What [`faces_ahead`] reads besides the B-rep: the face pass's inputs as it starts.
@@ -379,9 +380,9 @@ struct FaceAheadInputs<'a> {
 #[derive(Default)]
 struct FaceAhead {
     /// [`qf3::adds_nothing_to_brep_box`]'s answer.
-    adds_nothing: Option<(bool, WorkCounters)>,
+    adds_nothing: Option<(bool, Counted)>,
     /// [`qf3::calculate_tight_bounding_box_into`]'s box, where the face adds something.
-    tight: Option<(Extent3d, WorkCounters)>,
+    tight: Option<(Extent3d, Counted)>,
 }
 
 /// [`calculate_tight_bounding_box`]'s face pass, its costly part worked out ahead, beside
@@ -518,7 +519,7 @@ pub fn calculate_tight_bounding_box<'a>(
         // (an edge without curve leaves the loose box)
         let tight = match take_ahead(&mut ahead, i) {
             Some((tight, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 tight
             }
             None => qe::calculate_tight_bounding_box(k, b, e)?,
@@ -631,7 +632,7 @@ pub fn calculate_tight_bounding_box<'a>(
         // and edges, which the box has already.
         let adds_nothing = match face_ahead.adds_nothing {
             Some((adds_nothing, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 adds_nothing
             }
             None => qf3::adds_nothing_to_brep_box(k, lb.get(), f, coords_checked)?,
@@ -641,7 +642,7 @@ pub fn calculate_tight_bounding_box<'a>(
         }
         match face_ahead.tight {
             Some((tight, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 face_bbox = tight;
             }
             None => qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?,
