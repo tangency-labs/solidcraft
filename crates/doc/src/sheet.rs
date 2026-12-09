@@ -691,8 +691,9 @@ pub struct SheetPerforation {
     pub margin: f64,
     pub square: bool,
     /// The grid runs from the flat's right edge instead of its left: the field of a mirrored
-    /// copy, whose holes are the mirror image of its source's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// copy, whose holes are the mirror image of its source's. A field saved without it runs
+    /// from the left: that is how every field is written while this is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_right: bool,
     /// The field's outline in the flat: holes only inside these regions, margin clear of their
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
