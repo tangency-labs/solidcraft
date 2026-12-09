@@ -11983,11 +11983,14 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_since().filter(|_| !panel);
     let agent_computing = app.agent_computing().is_some() && !panel;
+    // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
+    let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
     if placement_hint.is_none()
         && app.status.is_none()
         && computing_since.is_none()
+        && !welds_rebuilding
         && !agent_computing
         && crate::space_mouse_offer::offerable(app).is_none()
         && !crate::pen_offer::offerable(app)
@@ -12266,6 +12269,11 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
             shown.push(r);
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if welds_rebuilding && let Some(r) = paint_toast(ui, free, tr!("ui.weld.beads_rebuilding").to_string(), false, true) {
+        obstacles.push(r);
+        crate::scenario::publish_rect("toast:welds_rebuilding", r);
+        shown.push(r);
     }
     // The navigation bar is the chip's anchor, so it doesn't count as something to move past.
     let nav = app.viewport.layout.as_ref().map(|l| l.navigation);
