@@ -1,0 +1,6 @@
+{
+  "github_base": "bfba38a6ff6f338b2b4c577a4b314e7113389637",
+  "adapter_code": "f949a7da4bc98447940ea472dc535747074fce8c9bfe50cd958ac444b87125c5",
+  "source_restored": true,
+  "publication_note": "The published example removes one unused import from the tested code; no functional code changes."
+}

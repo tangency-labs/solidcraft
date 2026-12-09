@@ -36,6 +36,7 @@ fn noted() -> (Drawing, [u64; 3]) {
         settings: ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -53,6 +54,7 @@ fn noted() -> (Drawing, [u64; 3]) {
             align: None,
             branches: Vec::new(),
             hardware: None,
+            format: false,
         })]);
     }
     d.validate().unwrap();

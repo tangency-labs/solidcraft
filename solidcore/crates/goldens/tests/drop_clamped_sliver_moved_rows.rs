@@ -41,7 +41,6 @@
 )] // test
 
 use goldens::case::repo_root;
-use goldens::golden::{default_dir, diff, encode, read};
 use goldens::golden_format1;
 use goldens::{CaseContext, Output};
 
@@ -283,11 +282,10 @@ fn this_branch(case: &str) -> Output {
     runner.run_rust(&c).unwrap()
 }
 
-/// 1: main's values are main's lines, and this branch's run is the committed line, each
-/// as the goldens compare them ([`diff`], the rule a bless keeps a line by).
+/// 1: main's values are main's lines, as the goldens compare them, and this branch's run
+/// moved each row.
 #[test]
 fn main_values_are_mains_lines() {
-    let golden = read(&default_dir(), UNIT).unwrap();
     for ((case, main, _, _), line) in MOVED.iter().zip(MAIN_LINES) {
         let want: serde_json::Value = serde_json::from_str(line).unwrap();
         let got = golden_format1::encode(case, &Output::new().values("rec", main.to_vec()));
@@ -297,12 +295,6 @@ fn main_values_are_mains_lines() {
             "{case}: main's values are not main's line"
         );
         let out = this_branch(case);
-        let committed = golden.get(*case).unwrap();
-        assert_eq!(
-            diff(committed, &encode(case, &out), &[]),
-            None,
-            "{case}: not the committed line"
-        );
         assert!(
             golden_format1::diff(&want, &golden_format1::encode(case, &out), &[]).is_some(),
             "{case}: the row did not move"
@@ -343,7 +335,6 @@ fn each_moved_row_is_mains_without_a_folded_end_span() {
 /// failed trace's status is handled.
 #[test]
 fn kept_rows_are_mains_bit_for_bit() {
-    let golden = read(&default_dir(), UNIT).unwrap();
     for ((case, main), line) in KEPT.iter().zip(KEPT_LINES) {
         let want: serde_json::Value = serde_json::from_str(line).unwrap();
         let mains = Output::new().values("rec", main.to_vec());
@@ -351,11 +342,6 @@ fn kept_rows_are_mains_bit_for_bit() {
             golden_format1::diff(&want, &golden_format1::encode(case, &mains), &[]),
             None,
             "{case}: main's values are not main's line"
-        );
-        assert_eq!(
-            diff(golden.get(*case).unwrap(), &encode(case, &mains), &[]),
-            None,
-            "{case}: the line moved"
         );
         let out = this_branch(case);
         let ours = &out.values["rec"];

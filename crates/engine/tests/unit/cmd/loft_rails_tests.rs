@@ -32,7 +32,7 @@ fn root_integral() -> f64 {
 /// in `Rail` on XZ the arc `arc` from (10, 0, 0) to (10, 0, 40) bulging out to x = 15 halfway,
 /// and a straight `short` one that stops at z = 30.
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z) in [("Base", 0), ("Top", 40)] {
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
@@ -97,7 +97,7 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     assert_eq!(face_names(&mut s, "Plain"), face_names(&mut s, "Vase"));
 
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     assert!((measure(&reopened, "Vase").volume - m.volume).abs() < 1e-9 * volume);
 
     run(&mut s, "timeline.edit", json!({"feature": "Railed", "set": {"rail_fit": "stretch"}}));
@@ -140,7 +140,7 @@ fn a_surface_loft_follows_its_rail() {
 #[test]
 fn a_sections_sketch_facing_does_not_change_a_railed_loft() {
     let hull = |keel_plane: Value, dip: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let sketch = |s: &mut Session, name: &str, plane: Value, cmd: &str, p: Value| {
             run(s, "sketch.create", json!({"name": name, "plane": plane}));
             run(s, cmd, p);
@@ -182,7 +182,7 @@ fn a_sections_sketch_facing_does_not_change_a_railed_loft() {
 /// is followed from where it leaves the first section, along the inner arc.
 #[test]
 fn a_loft_through_a_quarter_turn_follows_rails_of_several_curves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // The same quadrilateral either side, its x the distance from the Z axis.
     let start = [[2, 0], [5, 0], [25, 8], [25, 10]];
     let end = [[-2, 0], [-5, 0], [-25, 8], [-25, 10]];
@@ -292,7 +292,7 @@ fn a_loft_to_a_point_follows_its_rail() {
     assert!((m.volume - cone).abs() < 1e-4 * cone, "volume {} vs {cone}", m.volume);
     assert!((m.bbox.max.z - 40.0).abs() < 1e-6, "{:?}", m.bbox);
     assert_eq!(face_names(&mut s, "Cone"), face_names(&mut s, "Railed"));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((measure(&reopened, "Railed").volume - m.volume).abs() < 1e-9 * cone);
 
     run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["bow"]}]), "Bowed"));
@@ -322,6 +322,37 @@ fn a_railed_loft_to_a_point_cuts_joins_and_takes_its_sections_either_way_round()
         run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": op, "rails": rails}));
         let v = measure(&s, "Stock").volume;
         assert!((v - want).abs() < 1e-4 * want, "{op}: volume {v} vs {want}");
+    }
+}
+
+/// A circle lofted to a sketch point along three and along four straight 3D-sketch rails from the
+/// circle to the apex is the cone, π · 10² · 40 / 3 (more than two rails were refused).
+#[test]
+fn a_loft_to_a_point_follows_three_or_four_rails() {
+    let cone = PI * 100.0 * 40.0 / 3.0;
+    for n in [3, 4] {
+        let mut s = setup();
+        apex_sketches(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails3d"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let rails: Vec<Value> = (0..n)
+            .map(|k| {
+                let a = f64::from(k) * 2.0 * PI / f64::from(n);
+                let pts: Vec<[f64; 3]> =
+                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.cos(), 10.0 * (1.0 - f) * a.sin(), 40.0 * f]).collect();
+                let id = run(&mut s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string();
+                json!({"sketch": "Rails3d", "curves": [id]})
+            })
+            .collect();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": "Railed", "rails": rails}),
+        );
+        let m = measure(&s, "Railed");
+        assert!((m.volume - cone).abs() < 1e-3 * cone, "{n} rails: volume {} vs {cone}", m.volume);
+        assert!((m.bbox.max.z - 40.0).abs() < 1e-6, "{n} rails: {:?}", m.bbox);
     }
 }
 
@@ -361,7 +392,7 @@ fn six_spline3d_rails_guide_a_solid_loft_and_seventeen_are_refused() {
 /// and edited to all four through timeline.edit; seventeen are refused there too.
 #[test]
 fn four_corner_rails_make_a_frustum_and_are_an_edit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z, lo, hi) in [("Big", 0, [500, 0], [510, 10]), ("Small", -20, [502, 2], [508, 8])] {
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": lo, "p1": hi}));
@@ -399,7 +430,7 @@ fn four_corner_rails_make_a_frustum_and_are_an_edit() {
 /// the offset to open.
 #[test]
 fn a_fuselage_lofted_along_four_rails_can_be_shelled() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Vec<Value> = serde_json::from_str(FUSELAGE).unwrap();
     for c in &script {
         run(&mut s, c["command"].as_str().unwrap(), c["params"].clone());
@@ -456,7 +487,7 @@ fn a_rail_of_curves_from_two_sketches_shapes_a_loft_as_one_sketchs_rail_does() {
     let v: Value = serde_json::from_str(&saved).unwrap();
     let chained = v["features"].as_array().unwrap().iter().find(|f| f["name"] == "Chained").unwrap();
     assert_eq!(chained["rails"][0]["curves"], json!(["lower", {"sketch": upper, "curve": "upper"}]), "{chained}");
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!((measure(&reopened, "Split").volume - m.volume).abs() < 1e-9 * volume);
 
     let backwards = json!([{"sketch": "UpperRail", "curves": ["upper", {"sketch": "LowerRail", "curve": "lower"}]}]);
@@ -508,7 +539,7 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
 #[test]
 fn a_hull_through_one_spline_a_section_is_one_face() {
     let script: Value = serde_json::from_str(include_str!("../../../../../tests/loft/hull-loft.json")).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&script).unwrap();
     assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
 }
@@ -523,7 +554,7 @@ fn a_hull_through_one_spline_a_section_is_one_face() {
 /// ellipses' near ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
 #[test]
 fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
     for (name, z, x_dir, half, minor) in
         [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]

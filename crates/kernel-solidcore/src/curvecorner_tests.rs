@@ -1,6 +1,6 @@
+use crate::services::tess::EvaluateMesh as _;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
 
 use crate::Body;
 

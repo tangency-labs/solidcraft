@@ -29,8 +29,8 @@ See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 Goals: no `unsafe` in the kernel, no panics on bad input, deterministic results, no
 global state (one `Kernel` per thread), builds for `wasm32-unknown-unknown`, and exact or
-certified geometry. The gate is its own tests, SolidCraft's operation cases and the goldens:
-every unit's cases checked against their committed expected outputs (AGENTS.md §1).
+certified geometry. The gate is its own tests and SolidCraft's operation cases (the kernel
+rig); every unit's cases run nightly against the night before's results (AGENTS.md §1).
 
 ## Status
 
@@ -60,7 +60,7 @@ schematics. Start with the first; each ends with "If you're stuck".
 | Path                    | Contents                                                     |
 |-------------------------|--------------------------------------------------------------|
 | `crates/solidcore`      | The kernel library                                           |
-| `crates/goldens`        | Every unit's cases, checked against their goldens            |
+| `crates/goldens`        | Every unit's cases, run nightly against the night before's   |
 | `crates/diagnostics`    | `solidcore-diag`: a shaded picture and a tolerance report of one `.smb` body |
 | `plan/`                 | Unit list, port order, status, findings                      |
 | `site/`                  | Generator for the GitHub Pages progress site                 |
@@ -99,21 +99,26 @@ rustflags = ["-C", "link-arg=-zstack-size=8388608"]   # 8 MiB, as a native main 
 ## Goldens
 
 Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, seeded generators) run on
-solidcore and are checked against the unit's golden, `crates/goldens/expected/<unit>.jsonl`:
-the outputs recorded when it was blessed. CI fails on any changed, added, missing or broken
-case. Many cases read upstream's test files, so clone `upstream/` first:
+solidcore in `crates/goldens`. Nothing is committed: SolidCraft's nightly runs every unit on
+main and compares the results with the night before's; a break, a body that turns unsound,
+or a new refusal or move no merged pull request declared fails it and opens an issue
+([crates/goldens/README.md](crates/goldens/README.md), "The nightly results check"). Many
+cases read upstream's test files, so clone `upstream/` first, then compare your branch's
+results with main's:
 
 ```sh
 git clone https://github.com/NVIDIA-Omniverse/usd-brep upstream
 git -C upstream checkout 3fd5b95   # v1.0.1; the pin is in scripts/upstream-pin.env
-cargo run --profile goldens -p goldens -- --all --goldens --jobs 0   # every unit (CI)
-cargo run --profile goldens -p goldens -- --unit <unit id> --goldens   # one unit
-cargo run --profile goldens -p goldens -- --unit <unit id> --bless     # record a change on purpose
+G="cargo run --profile goldens -p goldens --"
+git switch main && $G --unit '<unit id>' --bless --goldens-dir /tmp/base   # main's results
+cp -r /tmp/base /tmp/head
+git switch -    && $G --unit '<unit id>' --bless --goldens-dir /tmp/head   # yours, over main's
+python3 scripts/ci/results_diff.py /tmp/base /tmp/head --body /dev/null    # what moved
 ```
 
-A golden proves a result unchanged, not correct. A change that moves one is blessed and
-justified in its pull request: the cases that changed, their numbers, and pictures for
-geometry ([crates/goldens/README.md](crates/goldens/README.md)). upstream's C++ is a reading
+A result that matches an earlier run is unchanged, not correct. A change that moves results
+says so in its pull request (`Results change: yes`): the cases that changed, their numbers,
+why the new ones are right, and pictures for geometry. upstream's C++ is a reading
 reference only: nothing here builds, links or runs it.
 
 ## Contributing
@@ -125,14 +130,15 @@ and fixing bugs.
 1. Check the [open issues](https://github.com/tangency-labs/solidcore/issues) and
    [open PRs](https://github.com/tangency-labs/solidcore/pulls). Choose an unclaimed
    unit or a specific completion task: a missing function, back-edge, exact import,
-   coverage gap or bug. A passing golden does not prove every branch is exercised.
+   coverage gap or bug. A case that runs does not prove every branch is exercised.
 2. Search PR titles and bodies for the unit, symbols and paths. Claim the specific
    work in a draft PR. A claim covers its stated
    scope, leaving independent tasks in the same unit available. Coordinate overlapping
    functions or shared interfaces in the existing PR before editing them.
 3. Describe the intended behavior, affected paths, related PRs and validation, and
-   list independent follow-ups others can take. Check the affected units against their
-   goldens and justify every golden you bless. CI is the merge gate. See
+   list independent follow-ups others can take. Compare the affected units' results with
+   main's and declare every move (`Results change: yes`, `New refusal:` lines). CI is the
+   merge gate. See
    [AGENTS.md §4](AGENTS.md#4-pull-requests) for the claim template,
    handoffs and inactivity rules.
 

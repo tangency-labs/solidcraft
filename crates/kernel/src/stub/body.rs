@@ -13,7 +13,9 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
-pub use solidcraft_kernel_api::body_values::{BodyDistance, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::body_values::{
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
@@ -47,7 +49,8 @@ pub struct Body {
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology = Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+static NO_TOPOLOGY: Topology =
+    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -70,6 +73,12 @@ impl EdgeCurve {
     #[must_use]
     pub fn tangent(&self, t: f64) -> Option<Vec3> {
         self.0.tangent(t).map(Vec3::from)
+    }
+
+    /// What kind of curve it is, as its kernel gives it ([`EdgeCurveKind`]).
+    #[must_use]
+    pub fn kind(&self) -> EdgeCurveKind {
+        EdgeCurveKind::from_held(self.0.kind())
     }
 }
 
@@ -202,6 +211,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_area(&self, _face_index: usize) -> Result<Option<f64>> {
         refused("the area of a face")
+    }
+
+    /// The area of face `face_index` and its centroid.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_centroid(&self, _face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        refused("the centroid of a face")
     }
 
     /// A mesh of the body within `tolerance`.
@@ -392,6 +409,21 @@ impl Body {
         self.same(other)
     }
 
+    /// Whether `other` has the same content: in the stub build, the same held body (its kernel
+    /// compares no geometry here).
+    #[must_use]
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same(other)
+    }
+
+    /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no curve.
+    pub fn rim_on_plane(&self, _point: Vec3, _outward: Vec3, _tol: f64) -> Result<bool> {
+        refused("whether a rim lies on a plane")
+    }
+
     /// Identity of the solid: clones of a body share it, as they share the body its kernel holds.
     #[must_use]
     pub fn solid_id(&self) -> usize {
@@ -536,6 +568,22 @@ impl Body {
         }
     }
 
+    /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
+    /// [`EdgeCurveKind::Other`] past the edges, or (counted) where its kernel gives no curve.
+    #[must_use]
+    pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
+        self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
+    }
+
+    /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
+    /// refuses.
+    ///
+    /// # Errors
+    /// Always, in the stub's words.
+    pub fn face_pcurves(&self, _face: usize) -> Result<Vec<Vec<UsePcurve>>> {
+        refused("a face's pcurves")
+    }
+
     /// Edge `edge`'s tolerance: none in the stub build.
     #[must_use]
     pub fn edge_tolerance(&self, _edge: usize) -> Option<f64> {
@@ -574,6 +622,12 @@ impl Body {
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
         unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// Each face's box: none in the stub build.
+    #[must_use]
+    pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
+        unanswered("Body::face_boxes", None)
     }
 
     /// The face within `tol` of `p`: none in the stub build.
