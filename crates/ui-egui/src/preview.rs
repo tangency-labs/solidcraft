@@ -1436,7 +1436,10 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
     if let Some(k) = combine.as_mut() {
-        k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+        k.placed = combine_feature(cmds, &p).and_then(|id| {
+            let tool = combine_tool(&p, id)?;
+            Some(in_world(&p, &p.model.state_before(id), &tool, p.model.combine_tool_move(&p.doc, id)?))
+        });
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
@@ -1462,7 +1465,8 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
     if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
-        mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+        let before = p.model.state_before(id);
+        mark_grown(&mut b.scene, &before, grown, colors, world_frame(&p, &before, &grown.body));
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
@@ -2198,10 +2202,54 @@ fn build_scene(
 
 /// The faces a Delete Face deletes beyond its pick, on the body as it was: drawn through the
 /// model in the colour of material a preview drops, apart from the picked faces' selection blue.
-fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
+fn mark_grown(
+    sc: &mut GpuScene,
+    before: &ModelState,
+    grown: &solidcraft_engine::doc::GrownFaces,
+    c: Colors,
+    frame: Option<solidcraft_engine::doc::Mat>,
+) {
     let Some(body) = before.body(&grown.body) else { return };
     let colour = sc.color(c.lost);
-    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
+    // The faces are those of the body's own mesh; a body of a placed component is drawn in the
+    // world, through `frame` (#29480).
+    let place = |v: [f32; 3], point: bool| match &frame {
+        None => v,
+        Some(m) => {
+            let x = Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+            let y = if point { solidcraft_engine::doc::apply_point(m, x) } else { solidcraft_engine::doc::apply_vector(m, x) };
+            [y.x as f32, y.y as f32, y.z as f32]
+        }
+    };
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(place(p, true), place(n, false), colour));
+}
+
+/// The first tool of Combine `id`, the body its placement moves.
+fn combine_tool(p: &solidcraft_engine::Preview, id: u64) -> Option<String> {
+    let f = p.doc.features.iter().find(|f| f.id == id)?;
+    let solidcraft_engine::doc::FeatureKind::Combine { tools, .. } = &f.kind else { return None };
+    tools.first().map(|t| t.to_string())
+}
+
+/// The frame `body`'s geometry in `st` is in, placed in the world as the whole preview draws it
+/// (#29475): its component's occurrence and its own offset. `None` without occurrences, where the
+/// world is the model and the geometry is drawn as it is.
+pub(crate) fn world_frame(p: &solidcraft_engine::Preview, st: &ModelState, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+    if p.doc.occurrences.is_empty() {
+        return None;
+    }
+    p.doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+}
+
+/// A move `m` of `body`'s own coordinates as a move of the world mesh the whole preview draws:
+/// `F m F⁻¹` for the body's world frame `F` (review of #29480; a placed Combine's tool, whose
+/// move [`Model::combine_tool_move`] gives in the tool's frame). The move as given where the
+/// world is the model.
+pub(crate) fn in_world(p: &solidcraft_engine::Preview, st: &ModelState, body: &str, m: solidcraft_engine::doc::Mat) -> solidcraft_engine::doc::Mat {
+    match world_frame(p, st, body).and_then(|f| Some((f, solidcraft_engine::doc::mat_inverse(&f)?))) {
+        Some((f, inverse)) => solidcraft_engine::doc::mat_mul(&f, &solidcraft_engine::doc::mat_mul(&m, &inverse)),
+        None => m,
+    }
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides

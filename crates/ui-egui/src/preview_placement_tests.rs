@@ -264,3 +264,31 @@ fn whole_preview_of_a_fillet_in_a_turned_component_is_drawn_where_the_view_shows
     assert_eq!(built.error, None);
     assert_drawn_within(&built, [0.0, -9.0, -10.0], [200.0, 9.0, 10.0], "the fillet preview");
 }
+
+/// Review of #29480: the whole preview draws world meshes, so a move given in a body's own frame
+/// (a placed Combine's tool, `combine_tool_move`) is applied to the world mesh as `F m F⁻¹`. In
+/// the turned rail's component (90° about Y), a quarter turn about the body's own Z must take
+/// each point of the world mesh to where the turned body's point lies in the world; the move as
+/// given turns it about the world's Z instead, which does not commute with the placement.
+#[test]
+fn a_move_in_a_placed_bodys_frame_moves_its_world_mesh_alike() {
+    let s = turned_rail();
+    let probe = vec![("solid.box".to_string(), json!({"length": 1, "width": 1, "height": 1, "corner": [50, 50, 50], "body_name": "Probe"}))];
+    let p = s.preview_world(&probe).unwrap();
+    let st = s.model.state();
+    let frame = crate::preview::world_frame(&p, &st, "Rail").expect("the rail is placed");
+    // a quarter turn about the rail's own z axis, and 5 mm along its own x
+    let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 0.0, 0.0, 1.0]];
+    let world = crate::preview::in_world(&p, &st, "Rail", m);
+    use solidcraft_engine::doc::apply_point;
+    for own in [Vec3::new(10.0, 9.0, 200.0), Vec3::new(-10.0, -9.0, 0.0), Vec3::new(3.0, -2.0, 50.0)] {
+        let want = apply_point(&frame, apply_point(&m, own));
+        let got = apply_point(&world, apply_point(&frame, own));
+        assert!((got - want).len() < 1e-9, "{own:?}: moved to {got:?}, want {want:?}");
+    }
+    // without occurrences the world is the model: the move is as given
+    let mut plain = solidcraft_engine_app::session();
+    run(&mut plain, "solid.box", json!({"length": 20, "width": 18, "height": 200, "body_name": "Rail"}));
+    let q = plain.preview_world(&probe).unwrap();
+    assert_eq!(crate::preview::in_world(&q, &plain.model.state(), "Rail", m), m);
+}
