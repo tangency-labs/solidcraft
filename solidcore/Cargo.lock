@@ -546,6 +546,7 @@ dependencies = [
 name = "solidcore-meshfit"
 version = "1.0.1"
 dependencies = [
+ "solidcore-faceted",
  "solidcore-kernel",
  "spade",
 ]
