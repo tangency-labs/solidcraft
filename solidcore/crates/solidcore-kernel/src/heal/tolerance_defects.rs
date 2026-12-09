@@ -2744,7 +2744,12 @@ fn join_is_smooth(nurb: &Nurbs, join: f64, metric: Option<[f64; 3]>) -> Result<b
     let Some(k) = u.iter().position(|&t| t == join) else {
         return Ok(false);
     };
-    let m = u.get(k..).unwrap_or(&[]).iter().take_while(|&&t| t == join).count();
+    let m = u
+        .get(k..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(|&&t| t == join)
+        .count();
     // the control point the curve passes through at a knot of multiplicity `m >= p`
     let Some(idx) = (k + m).checked_sub(p + 1) else {
         return Ok(false);
@@ -4833,7 +4838,10 @@ mod tests {
         // the same budget the smooth spline heals within, well above the cut's ~1e-8 bound:
         // only the tangent check across the join can refuse it
         let res_kink = clean_non_c0_internal_pole(&k, &kink_bs, 1e-4, 3, None, None).unwrap();
-        assert!(res_kink.is_none(), "a kink across the collapsed span must be refused");
+        assert!(
+            res_kink.is_none(),
+            "a kink across the collapsed span must be refused"
+        );
         let _ = &mut k;
     }
 }
