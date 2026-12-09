@@ -5906,3 +5906,102 @@ fn projected_curve_pieces_keep_no_joint_they_run_through_smoothly() {
     assert!(pieces > 0, "the projected curve has rational pieces");
     eprintln!("projected onto the sphere: {pieces} rational pieces, {total} control points");
 }
+
+/// A 60 x 40 x 10 plate with a radius-4 hole at (`hx`, 20) and a radius-3 hole at (40, 20),
+/// intersected by a sketch half way up. Returns the sketch's feature id.
+fn intersected_two_hole_plate(s: &mut Session) -> u64 {
+    run(s, "parameters.add", json!({"name":"hx","expression":"10"}));
+    run(s, "solid.box", json!({"length":60,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    run(s, "solid.cylinder", json!({"radius":4,"height":10,"base":["hx",20,0],"operation":"cut","targets":["Plate"]}));
+    run(s, "solid.cylinder", json!({"radius":3,"height":10,"base":[40,20,0],"operation":"cut","targets":["Plate"]}));
+    let id = run(s, "sketch.create", json!({"plane":"XY","offset":"5"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    run(s, "sketch.finish", json!({}));
+    id
+}
+
+/// The circles of sketch `id` by curve id: radius and centre.
+fn intersect_circles(s: &Session, id: u64) -> Vec<(String, f64, [f64; 2])> {
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    sk.curves
+        .iter()
+        .filter_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::Circle { c: p, r } => Some((c.id.clone(), r, [sk.points[p].pos.x, sk.points[p].pos.y])),
+            _ => None,
+        })
+        .collect()
+}
+
+fn intersect_curve_ids(s: &Session, id: u64) -> Vec<String> {
+    s.model.state().sketch(id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
+}
+
+/// The extent of body `name` along x and y, and its volume.
+fn pin_extent(s: &mut Session) -> ([f64; 2], [f64; 2], f64) {
+    let b = s.model.state().body("Pin").unwrap().mesh().bounds();
+    let v = run(s, "inspect.measure", json!({"bodies":["Pin"]}));
+    let volume = v["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    ([b.min.x, b.max.x], [b.min.y, b.max.y], volume)
+}
+
+#[test]
+fn intersect_curves_keep_their_ids_when_a_hole_moves() {
+    let mut s = Session::default();
+    let id = intersected_two_hole_plate(&mut s);
+    let ids = intersect_curve_ids(&s, id);
+    assert_eq!(ids, ["l1", "l2", "l3", "l4", "c1", "c2"]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Sketch1","profiles":[{"curves":["c1"]}],"distance":"8","operation":"new","body_name":"Pin"}));
+    // The radius-4 hole: a cylinder 4 mm in radius and 8 mm tall, centred at (10, 20).
+    let volume = std::f64::consts::PI * 16.0 * 8.0;
+    let ([x0, x1], [y0, y1], v) = pin_extent(&mut s);
+    assert!(
+        (v / volume - 1.0).abs() < 1e-6
+            && (x0 - 6.0).abs() < 1e-3
+            && (x1 - 14.0).abs() < 1e-3
+            && (y0 - 16.0).abs() < 1e-3
+            && (y1 - 24.0).abs() < 1e-3
+    );
+    // An unchanged recompute keeps every id.
+    run(&mut s, "parameters.change", json!({"name":"hx","expression":"10"}));
+    assert_eq!(intersect_curve_ids(&s, id), ids);
+    // The first hole moves to x = 55, past the second hole in the section's order: `c1` stays it.
+    run(&mut s, "parameters.change", json!({"name":"hx","expression":"55"}));
+    assert_eq!(intersect_curve_ids(&s, id), ids);
+    let circles = intersect_circles(&s, id);
+    let c1 = circles.iter().find(|c| c.0 == "c1").unwrap();
+    assert!((c1.1 - 4.0).abs() < 1e-6 && (c1.2[0] - 55.0).abs() < 1e-6 && (c1.2[1] - 20.0).abs() < 1e-6, "{circles:?}");
+    let ([x0, x1], [y0, y1], v) = pin_extent(&mut s);
+    assert!((v / volume - 1.0).abs() < 1e-6, "volume {v}");
+    assert!((x0 - 51.0).abs() < 1e-3 && (x1 - 59.0).abs() < 1e-3 && (y0 - 16.0).abs() < 1e-3 && (y1 - 24.0).abs() < 1e-3, "{x0} {x1} {y0} {y1}");
+    // Saved and opened again, the link still names its curves: the first hole moves back.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(intersect_curve_ids(&reopened, id), ids);
+    let held = reopened.model.state().sketch(id).unwrap().sketch.links[0].curve_edges.clone();
+    assert_eq!(held.len(), ids.len());
+    assert!(held.iter().all(|n| !n.is_empty()), "{held:?}");
+    run(&mut reopened, "parameters.change", json!({"name":"hx","expression":"20"}));
+    assert_eq!(intersect_curve_ids(&reopened, id), ids);
+    let ([x0, x1], _, v) = pin_extent(&mut reopened);
+    assert!((v / volume - 1.0).abs() < 1e-6 && (x0 - 16.0).abs() < 1e-3 && (x1 - 24.0).abs() < 1e-3, "{x0} {x1} {v}");
+}
+
+#[test]
+fn intersect_curve_that_is_gone_is_reported_not_renumbered() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"hx","expression":"20"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":10,"base":["hx",20,0],"operation":"cut","targets":["Plate"]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":"5"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Sketch1","profiles":[{"curves":["c1"]}],"distance":"8","operation":"new","body_name":"Pin"}));
+    let circles = intersect_circles(&s, id);
+    assert_eq!(circles.len(), 1);
+    assert_eq!(circles[0].0, "c1");
+    // The hole (radius 6, centre x = 3) breaks through the left edge: no circle is left.
+    let r = run(&mut s, "parameters.change", json!({"name":"hx","expression":"3"}));
+    assert!(intersect_circles(&s, id).is_empty(), "no curve may take over the circle's id");
+    let errors = r["errors"].as_array().unwrap();
+    assert!(errors.iter().any(|e| e["feature"] == "Extrude1"), "the extrude of the lost circle is reported: {r}");
+}

@@ -30,7 +30,7 @@ use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
     PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, Sketch};
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
@@ -183,7 +183,7 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
         LinkSource::Edge { body, at } => (body, *at, link.edge_name.clone()),
         LinkSource::Face { body, at } => {
             let index = curve.and_then(|c| sketch.link_curves(&link.id).iter().position(|x| *x == c));
-            (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty()).cloned())
+            (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty() && link.kind != LinkKind::Intersect).cloned())
         }
         LinkSource::Vertex { body, at } => return end_vertex(bodies, body, *at, link.vertex_name.as_deref()),
         _ => return Err("one of its ends is not on a model edge or face".into()),

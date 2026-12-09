@@ -1316,6 +1316,16 @@ fn resolve_uncached(
         return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe())));
     }
     let edge_names = names_kept(edge_names, geom.len(), &geom);
+    let edge_names = if kind == LinkKind::Intersect && edge_names.is_empty() {
+        match &source {
+            LinkSource::Body { body } | LinkSource::Face { body, .. } => {
+                st.body(body).map(|b| intersect_face_names(b, plane, &geom)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        edge_names
+    };
     Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
 }
 
@@ -2092,6 +2102,29 @@ fn projected_edges_named(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// where it was unless it joins pieces together: kept while the pass gave as many pieces back.
 fn names_kept(names: Vec<String>, before: usize, geom: &[LinkGeom]) -> Vec<String> {
     if names.len() == before && geom.len() == before { names } else { Vec::new() }
+}
+
+/// The persistent name of the model face each piece of an Intersect section `geom` lies on, in
+/// the order of `geom` (empty where a piece lies on no one face, or the body is a mesh, which has
+/// no named faces). The piece's midpoint is placed on the exact trimmed faces of `body`
+/// ([`solidcraft_kernel::Body::face_at`]), no mesh. A face holding two pieces gives both the same
+/// name, which a link then does not match by (see `Sketch::update_link_named_pieces`). All empty
+/// when no piece is named, so a link with nothing to match by is read as before.
+fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom]) -> Vec<String> {
+    if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
+        return Vec::new();
+    }
+    let middle = |g: &LinkGeom| -> Option<Vec2> {
+        match *g {
+            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
+            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
+            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
+            _ => None,
+        }
+    };
+    let names: Vec<String> =
+        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
 /// Where curve ends lie within `gap` of each other, moves them onto the first of them. A fitted
@@ -3394,7 +3427,7 @@ pub(crate) fn refresh_sketch_links_with(
                 let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                 // Match a face by its saved model-edge names while retaining the occurrence
                 // motion and the exact list of constraints a rebuild removed.
-                let updated = if l.kind == LinkKind::Project {
+                let updated = if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                     sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                 } else {
                     sk.update_link_detail(&l.id, &geom)
