@@ -782,7 +782,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                                 .map(seg_box)
                                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
                             if bx1 - bx0 > std::f64::consts::TAU * r + close_tol {
-                                return Err(fail("profile wraps past a full turn around the cylinder"));
+                                return Err(fail("profile wraps past a full turn across the cylinder seam"));
                             }
                             if bx1 - bx0 >= std::f64::consts::TAU * r - close_tol {
                                 return Err(fail("profile wraps a full turn without closing cleanly around the cylinder"));
