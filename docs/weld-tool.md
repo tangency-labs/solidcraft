@@ -194,3 +194,21 @@ joints along their common line, the inside and the outside corner, each once. Wi
 than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
 the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
 goes through a third part.
+
+`weld.import_points` reads resistance spot-weld points from a CSV file (`path`) or CSV text
+(`text`) and saves one spot weld (process 21) a row. The file has a header row; columns are
+found by name, in any order: `x_mm`, `y_mm`, `z_mm`, `diameter_mm`, and optionally
+`external_id`, `top_sheet` and `sheets` (names separated by `;`). Numbers are plain
+millimetres in the design's coordinates. `coordinates` is required and is `top_face`: each
+point lies on the outer face of its top sheet, within the builder's placement tolerance.
+Nothing is assumed, moved, merged or skipped: a missing diameter, a point on no face or on
+several, a point on two bodies with no `top_sheet`, and a named sheet the spot's line does not
+meet are errors that name the row. Every sheet under the spot, named or found, is saved in
+`area`, so the builder builds that whole stack or refuses the row. A row at the place of
+another row or of a spot the design has (within `duplicate_distance`, 0.05 mm unless given, on
+the same sheets) is refused, and so is an `external_id` that is in the file twice or already on
+a point of the design. The id is saved on the spot's point as its `source`, with the `system`
+the command is given; the same id may be there once per system. Every row is built once before
+anything is saved: one failing row imports nothing and the error lists every failing row;
+with `"partial": true` the rows that fit are imported and the reply lists the others. Either
+way the import is one undo step.

@@ -67,7 +67,7 @@ const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
 pub(crate) const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
-const STACK_REACH: f64 = 10.0;
+pub(crate) const STACK_REACH: f64 = 10.0;
 /// How far under a plug's hole, down the hole from its rim, the part below may be when it is not
 /// picked (mm).
 const BELOW_REACH: f64 = 2.0;
