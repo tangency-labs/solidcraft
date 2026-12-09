@@ -14034,17 +14034,26 @@ fn hole_on_surface_in(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fro
 /// [`hole_start`] keeps the snapped boundary point without falling through to display-mesh
 /// probing.
 fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], from_inside: bool) -> (Vec3, bool) {
-    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
-    let eps = size * 1e-6;
+    hole_on_surface_hit_by(st, p, dir, scope, from_inside, |_, b| hole_point_class(b, p))
+}
+
+/// [`hole_on_surface_hit`], with `class` saying where `p` lies against each body it asks about
+/// (given with its index in `st.bodies`), so a caller that already has the answer reuses it.
+fn hole_on_surface_hit_by(
+    st: &ModelState,
+    p: Vec3,
+    dir: Vec3,
+    scope: &[String],
+    from_inside: bool,
+    mut class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
+) -> (Vec3, bool) {
+    let eps = hole_surface_eps(st);
     let mut best: Option<Vec3> = None;
-    for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
-        // The ray runs along the line through `p`: a body whose exact box that line misses has
-        // nothing for it to meet (in an assembly of hundreds of parts, most of them).
-        let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
-        if b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad))) {
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| in_hole_scope(scope, b)) {
+        if hole_axis_misses(b, p, dir, eps) {
             continue;
         }
-        let inside = match b.body.classify_point(p) {
+        let inside = match class(i, b) {
             // Within the body's boundary tolerance of a face: snap along the drill axis onto the
             // exact surface so a sub-tolerance offset off a curved face does not leave a
             // countersink rim slicing a microscopic sliver of that face.
@@ -14065,6 +14074,69 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
         }
     }
     (best.unwrap_or(p), false)
+}
+
+/// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
+/// as 1 mm at least).
+fn hole_surface_eps(st: &ModelState) -> f64 {
+    st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max) * 1e-6
+}
+
+/// Whether the line through `p` along `dir` misses the exact box of `b`: a ray along it has
+/// nothing there to meet (in an assembly of hundreds of parts, most of them).
+fn hole_axis_misses(b: &ModelBody, p: Vec3, dir: Vec3, eps: f64) -> bool {
+    let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
+    b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad)))
+}
+
+/// Where `p` lies against `b`, as the kernel says.
+fn hole_point_class(b: &ModelBody, p: Vec3) -> kernel::Result<kernel::PointClass> {
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    b.body.classify_point(p)
+}
+
+/// [`hole_on_surface_in`] for each of `points`, in order. A body is classified against all the
+/// points whose axis meets it in one [`kernel::Body::classify_points`] call, made when a point
+/// first asks it, where each point made its own call (#28828). The same classes from the same
+/// kernel, so the same starts; a body that call fails for answers a point at a time, as before.
+fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<Vec3> {
+    let eps = hole_surface_eps(st);
+    let mut known: Vec<Option<Vec<Option<kernel::PointClass>>>> = st.bodies.iter().map(|_| None).collect();
+    let mut on = Vec::new();
+    for (k, &p) in points.iter().enumerate() {
+        let class = |i: usize, b: &ModelBody| {
+            let kept = known.get_mut(i).and_then(|slot| slot.get_or_insert_with(|| hole_points_classes(b, points, k, dir, eps)).get_mut(k)?.take());
+            kept.map_or_else(|| hole_point_class(b, p), Ok)
+        };
+        on.push(hole_on_surface_hit_by(st, p, dir, scope, from_inside, class).0);
+    }
+    on
+}
+
+/// The classes of `points` from `first` on against `b`, by index in `points`, for those whose
+/// axis meets it, in one call. Empty when no call is made or it fails: for a mesh, a body another
+/// kernel holds (it answers one point at a time), a body only one point asks, or a failed call;
+/// each point then asks on its own.
+fn hole_points_classes(b: &ModelBody, points: &[Vec3], first: usize, dir: Vec3, eps: f64) -> Vec<Option<kernel::PointClass>> {
+    if b.body.is_mesh() || b.body.held_body().is_some() {
+        return Vec::new();
+    }
+    let (asked, at): (Vec<usize>, Vec<Vec3>) =
+        points.iter().copied().enumerate().skip(first).filter(|&(_, p)| !hole_axis_misses(b, p, dir, eps)).unzip();
+    if at.len() < 2 {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    let Ok(found) = b.body.classify_points(&at) else { return Vec::new() };
+    let mut classes: Vec<Option<kernel::PointClass>> = points.iter().map(|_| None).collect();
+    for (k, c) in asked.into_iter().zip(found) {
+        if let Some(slot) = classes.get_mut(k) {
+            *slot = Some(c);
+        }
+    }
+    classes
 }
 
 /// Where the drill axis through `p` along `dir` meets the exact surface of the boundary face of
@@ -16188,8 +16260,9 @@ const CURVATURE_ROUNDING: f64 = 1e-9;
 
 /// Whether `p` is in the air over a mouth of `b` ([`over_a_mouth`]). A point beyond the body's
 /// exact box grown by [`mouth_reach`] is over none, so it is not classified. A box that is empty
-/// or not finite, or a body whose box is not known, is asked as before.
-fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
+/// or not finite, or a body whose box is not known, is asked as before; `class` says where `p`
+/// lies against `b`.
+fn over_a_mouth_of(b: &ModelBody, p: Vec3, class: impl FnOnce() -> kernel::Result<kernel::PointClass>) -> bool {
     if let Ok(bb) = b.body.exact_bounds()
         && !bb.is_empty()
         && bb.min.is_finite()
@@ -16200,7 +16273,7 @@ fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
     }
     #[cfg(test)]
     hole_start_tests::count();
-    matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
+    matches!(class(), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
 }
 
 /// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
@@ -16225,12 +16298,19 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     if !scope.is_empty() && st.bodies.iter().any(|b| b.body.is_mesh()) && on_a_brep_face(st, p, scope) {
         return (p, false);
     }
+    // A body is asked where `p` lies once: the mouth test and the surface hits read the same
+    // answer (#28828).
+    let mut known: Vec<Option<kernel::Result<kernel::PointClass>>> = st.bodies.iter().map(|_| None).collect();
+    let mut class = |i: usize, b: &ModelBody| match known.get_mut(i) {
+        Some(slot) => slot.get_or_insert_with(|| hole_point_class(b, p)).clone(),
+        None => hole_point_class(b, p),
+    };
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p)) {
+    if p.is_finite() && st.bodies.iter().enumerate().any(|(i, b)| is_hole_target(f, b) && over_a_mouth_of(b, p, || class(i, b))) {
         return (p, false);
     }
-    let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
+    let (anywhere, on_boundary) = hole_on_surface_hit_by(st, p, dir, &[], true, &mut class);
     // `hole_on_surface_hit` marks `on_boundary` when `p` lies on a body's boundary (already
     // snapped along `dir` onto that face's exact surface), and hands `p` itself back when it meets
     // no body at all. Neither is a move to a face ahead: the snap is a correction of where the
@@ -16249,7 +16329,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
         anywhere
     } else {
         let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
-        hole_on_surface(st, p, dir, &scope)
+        hole_on_surface_hit_by(st, p, dir, &scope, true, &mut class).0
     };
     (at, ahead_of(p, dir, at))
 }
@@ -16437,8 +16517,9 @@ pub(crate) fn hole_spots<'a>(
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
     let from_inside = hole_from_inside(doc, f);
-    for spot in &mut spots {
-        spot.at = hole_on_surface_in(st, spot.at, dir, hole_scope(f), from_inside);
+    let given: Vec<Vec3> = spots.iter().map(|spot| spot.at).collect();
+    for (spot, at) in spots.iter_mut().zip(holes_on_surface(st, &given, dir, hole_scope(f), from_inside)) {
+        spot.at = at;
     }
     Ok((spots, dir, StartReport::default()))
 }
@@ -23255,19 +23336,18 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// The bodies a hole cuts: those its feature names, else its component's and its own (as
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
-    let all = f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*");
-    st.bodies
-        .iter()
-        .filter(|b| {
-            if all {
-                !b.envelope
-            } else if f.participants.is_empty() {
-                b.in_default_scope(f)
-            } else {
-                f.participants.contains(&b.name)
-            }
-        })
-        .collect()
+    st.bodies.iter().filter(|b| is_hole_target(f, b)).collect()
+}
+
+/// Whether hole `f` cuts body `b` ([`hole_targets`]).
+fn is_hole_target(f: &Feature, b: &ModelBody) -> bool {
+    if f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*") {
+        !b.envelope
+    } else if f.participants.is_empty() {
+        b.in_default_scope(f)
+    } else {
+        f.participants.contains(&b.name)
+    }
 }
 
 /// Whether every face of `mb`, as the feature that made it traces them, came from `mb` as it was
