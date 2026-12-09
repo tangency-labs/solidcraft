@@ -11,7 +11,7 @@
 //!   [`IdSource::from_entropy`] is what a session uses.
 //! - In a file an id is 13 characters of Crockford's base32, lowercase: [`encode`] writes it and
 //!   [`decode`] reads only that spelling ([`solidcraft_geom::ids`], where data the geometry crate
-//!   defines can use it too). A field holding an id says `#[serde(with = "crate::ids")]`.
+//!   defines can use it too). A field holding a 64-bit id says `#[serde(with = "crate::ids")]`.
 //! - A design object's id is moving to 128 bits, unique across all designs: [`ObjectId`]. A
 //!   session takes a new one from [`new_object_id`], tests and replays from
 //!   [`IdSource::next_object`].

@@ -1,5 +1,7 @@
-//! A design object's id, 128 bits (#1017): random, so it is unique across all designs, and a
-//! component linked or copied from another design never brings in an id this design uses.
+//! A design object's id, 128 bits (#1017). A new id from the operating system's random source is
+//! unique across all designs in practice: two ids clash with negligible chance. So a component
+//! linked or copied from another design does not bring in an id this design uses. A seeded
+//! source (tests and replays) repeats its ids by design, so its ids are not unique across designs.
 //!
 //! - A new id is random, with the bits of a version 4 UUID: 122 random bits, the version digit 4
 //!   and the variant bits `10`. A numbered id from an older design has a version digit of 0, so a
