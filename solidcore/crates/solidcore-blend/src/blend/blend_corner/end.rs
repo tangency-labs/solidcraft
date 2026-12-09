@@ -2388,6 +2388,65 @@ pub fn largest_ball_ending_on_end_face(
     Ok(fit)
 }
 
+/// Not the fork's (SolidCraft #27668): whether `rib` is the end rib of a convex blend's End
+/// of mixed convexity one of whose rails was found past its side edge (on the edge's line
+/// continued, off the edge by more than the corner's tolerance) at a point inside the
+/// body's material: the rail's face stopped short of the end face there (a second wall
+/// hangs from it), and the rail ran on into that wall. A rail past its side edge outside
+/// the body (past the face's far edge) is not this.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without blended edge use, edge or curve; those of the concavity
+/// test, the drop and the classification.
+fn mixed_end_rail_in_material(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    rib: EdgeId,
+) -> Result<bool> {
+    if pseudo.fillet_edge(rib)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace {
+        return Ok(false);
+    }
+    let fil_eu = corner
+        .solver_eus
+        .as_ref()
+        .and_then(|eus| eus.first().copied())
+        .ok_or_else(|| filleted_eus_not_given(corner))?;
+    let fil_edge = edge_of(target, fil_eu)?;
+    if is_concave_edge(k, target, fil_edge)? {
+        return Ok(false);
+    }
+    let (start_fv, end_fv) = edge_ends(pseudo, rib)?;
+    for fv in [start_fv, end_fv] {
+        let record = pseudo.fillet_vertex(fv)?;
+        if !record.is_processed() || record.point_class() != PointClassType::Edgeuse {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            continue;
+        };
+        let point = pseudo.vertex_point(fv)?;
+        let side_edge = edge_of(target, side_eu)?;
+        let on_side = curve_of(target, side_edge)?.drop_point(
+            k,
+            &edge::interval(target, side_edge)?,
+            point,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if on_side.success && on_side.distance <= corner.approx_tol_3d {
+            continue;
+        }
+        if crate::blend::fillet_overflow::in_material(k, target, point)?.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The fork's `SmBlendCorner::RefuseEndPastSideEdge` (41a39ec): an End whose rail runs
 /// past its side edge's far end P, refused naming the radius at which the rail reaches P.
 /// `None` where the rail does not run past P.
@@ -3430,10 +3489,26 @@ pub fn calc_end_edge_geom(
             .map(EndEdges::Refused);
         }
     }
+    // Not the fork's (SolidCraft #27668): a convex blend's End of mixed convexity (its rib
+    // across the end face continued and the cap's two edges), in a cliff overflow, where a
+    // rail ran off its face into the body's material before its side edge ended it: left
+    // open below as a single-rib End is, its cap with it
+    let mixed_rib = match corner.edges.first().copied() {
+        Some(rib)
+            if cliff_overflow
+                && end == super::BlendEnd::OnEndFace
+                && corner.edges.len() == 3
+                && first_is_side
+                && mixed_end_rail_in_material(k, target, pseudo, corner, rib)? =>
+        {
+            Some(rib)
+        }
+        _ => None,
+    };
     let end_rib = if corner.edges.len() == 1 {
         corner.edges.first().copied()
     } else {
-        None
+        mixed_rib
     };
     // An end on more than one end face (MakeEndOnEndFace: a corner of more than three
     // edges of one convexity) has its two rail ends and no end rib: the global merge cuts
@@ -3649,8 +3724,15 @@ pub fn calc_end_edge_geom(
         solvers.solver_of_edgeuse(fil_eu)?;
         let vertex = corner_vertex(corner)?;
         note_open_end(fil_eu, vertex, end_face, false)?;
-        let rib = rib_of(end_rib)?;
-        pseudo.delete_wire_fillet_edge(k, rib)?;
+        if mixed_rib.is_some() {
+            // the cap goes with its rib: the open end's cut bounds the blend instead
+            for e in corner.edges.clone() {
+                pseudo.delete_wire_fillet_edge(k, e)?;
+            }
+        } else {
+            let rib = rib_of(end_rib)?;
+            pseudo.delete_wire_fillet_edge(k, rib)?;
+        }
         corner.edges.clear();
     } else if !runs_on
         && !both_miss
