@@ -1280,7 +1280,8 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), joints::occurrence_world(&s.doc, o.id))).collect();
+    let worlds = joints::occurrence_worlds(&s.doc);
+    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).

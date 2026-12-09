@@ -263,7 +263,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
-mod interference;
+pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
@@ -677,7 +677,8 @@ impl CommandSpec {
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
-    pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
+    #[doc(hidden)]
+    pub fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
         s.run_nested_edit(self, p, false)
     }
     /// Rebuild/continue an existing operation without entering another edit mode.
