@@ -758,9 +758,10 @@ fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
 const MAX_PLIST_BYTES: u64 = 256 * 1024;
 
 /// The version of a `.app` bundle, from `CFBundleShortVersionString` in its `Contents/Info.plist`,
-/// without a leading program name (`PrusaSlicer-2.9.7` gives `2.9.7`). Read from the file, never by
-/// running the program; `None` when there is no such file, it is not an XML property list, or the
-/// value has no digit in it.
+/// else from `CFBundleVersion`, without the program name in front of it (PrusaSlicer writes
+/// `PrusaSlicer PrusaSlicer-2.9.7` and `PrusaSlicer-2.9.7`; both give `2.9.7`). Read from the file,
+/// never by running the program; `None` when there is no such file, it is not an XML property list,
+/// or neither value has a version in it.
 fn bundle_version(app: &Path) -> Option<String> {
     let plist = app.join("Contents/Info.plist");
     if std::fs::metadata(&plist).ok()?.len() > MAX_PLIST_BYTES {
@@ -771,16 +772,22 @@ fn bundle_version(app: &Path) -> Option<String> {
 
 /// [`bundle_version`] of the text of an `Info.plist`.
 fn plist_version(xml: &str) -> Option<String> {
-    let after_key = &xml[xml.find("<key>CFBundleShortVersionString</key>")?..];
+    ["CFBundleShortVersionString", "CFBundleVersion"].into_iter().find_map(|key| plist_string(xml, key).and_then(version_in))
+}
+
+/// The `<string>` value of `key` in an XML property list.
+fn plist_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let after_key = &xml[xml.find(&format!("<key>{key}</key>"))?..];
     let value = &after_key[after_key.find("<string>")? + "<string>".len()..];
-    let value = value[..value.find("</string>")?].trim();
-    // A name in front (`PrusaSlicer-2.9.7`, `Name 1.2`) is dropped: the entry already says it.
-    let version = if value.starts_with(|c: char| c.is_ascii_digit()) {
-        value
-    } else {
-        let at = value.char_indices().find(|&(i, c)| (c == '-' || c == ' ') && value[i + 1..].starts_with(|d: char| d.is_ascii_digit()))?.0;
-        &value[at + 1..]
-    };
+    Some(value[..value.find("</string>")?].trim())
+}
+
+/// The version in a version string, without any names in front of it: from the first digit that
+/// starts the string or follows a space or a hyphen (`PrusaSlicer PrusaSlicer-2.9.7` gives `2.9.7`,
+/// a digit inside a name such as `Slic3r` does not count).
+fn version_in(value: &str) -> Option<String> {
+    let at = value.char_indices().find(|&(i, c)| c.is_ascii_digit() && (i == 0 || value[..i].ends_with(['-', ' '])))?.0;
+    let version = &value[at..];
     (version.len() <= 40 && !version.contains(['<', '&']) && !version.chars().any(char::is_control)).then(|| version.to_string())
 }
 
@@ -792,47 +799,46 @@ fn app_bundle(slicer: &Slicer) -> Option<&Path> {
     }
 }
 
-/// Give every entry of a list a name of its own. Entries that read the same get, in brackets, the
-/// version of their application when each has a different one (macOS bundles, read from
-/// `Info.plist`), else the folder their program is in, else the whole program path. Other entries
-/// keep their names.
+/// Give every entry of a list a name of its own, short enough for a narrow list. Entries that read
+/// the same get the version of their application when each has a different one (`PrusaSlicer
+/// 2.9.7`; macOS bundles, read from `Info.plist`), else the name of the folder their program is in
+/// (`PrusaSlicer (Original Prusa Drivers)`), else that whole folder, else the whole program path.
+/// Other entries keep their names.
 pub fn tell_apart(list: &mut [Slicer]) {
     tell_apart_in(list, Env::current().home.as_deref());
 }
 
 /// [`tell_apart`], with folders in `home` written from `~`.
 fn tell_apart_in(list: &mut [Slicer], home: Option<&Path>) {
-    let program = |s: &Slicer| app_bundle(s).map(Path::to_path_buf).or_else(|| s.command.first().map(PathBuf::from)).unwrap_or_default();
-    let folder = |s: &Slicer| {
-        let dir = program(s).parent().map(Path::to_path_buf).unwrap_or_default();
-        match home.and_then(|h| dir.strip_prefix(h).ok()) {
-            Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
-            Some(rel) => format!("~/{}", rel.display()),
-            None => dir.display().to_string(),
-        }
+    let program = |s: &Slicer| PathBuf::from(s.program());
+    let folder = |s: &Slicer| program(s).parent().map(Path::to_path_buf).unwrap_or_default();
+    let from_home = |dir: &Path| match home.and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Some(rel) => format!("~/{}", rel.display()),
+        None => dir.display().to_string(),
     };
+    let last = |dir: &Path| if home.is_some_and(|h| dir == h) { "~".to_string() } else { file_name(dir) };
     let names: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
     for name in &names {
         let group: Vec<usize> = (0..list.len()).filter(|&i| names[i] == *name).collect();
         if group.len() < 2 || list[group[0]].name != *name {
             continue;
         }
-        let distinct = |labels: &[Option<String>]| {
-            labels.iter().enumerate().all(|(i, l)| l.as_ref().is_some_and(|l| !l.is_empty() && labels[..i].iter().all(|o| o.as_ref() != Some(l))))
-        };
-        let versions: Vec<Option<String>> = group.iter().map(|&i| app_bundle(&list[i]).and_then(bundle_version)).collect();
-        let folders: Vec<Option<String>> = group.iter().map(|&i| Some(folder(&list[i]))).collect();
-        let labels = if distinct(&versions) {
-            versions
-        } else if distinct(&folders) {
-            folders
+        let distinct = |labels: &[String]| labels.iter().enumerate().all(|(i, l)| !l.is_empty() && !labels[..i].contains(l));
+        let each = |label: &dyn Fn(&Slicer) -> Option<String>| group.iter().map(|&i| label(&list[i]).unwrap_or_default()).collect::<Vec<_>>();
+        let versions = each(&|s| app_bundle(s).and_then(bundle_version));
+        let named: Vec<String> = if distinct(&versions) {
+            versions.iter().map(|v| format!("{name} {v}")).collect()
         } else {
-            group.iter().map(|&i| Some(program(&list[i]).display().to_string())).collect()
-        };
-        for (&i, label) in group.iter().zip(labels) {
-            if let Some(label) = label.filter(|l| !l.is_empty()) {
-                list[i].name = format!("{name} ({label})");
+            let forms =
+                [each(&|s| Some(last(&folder(s)))), each(&|s| Some(from_home(&folder(s)))), each(&|s| Some(program(s).display().to_string()))];
+            match forms.iter().find(|f| distinct(f)) {
+                Some(labels) => labels.iter().map(|l| format!("{name} ({l})")).collect(),
+                None => continue,
             }
+        };
+        for (&i, n) in group.iter().zip(named) {
+            list[i].name = n;
         }
     }
 }
@@ -974,6 +980,15 @@ fn with_file(args: &[String], path: &str) -> Vec<String> {
 }
 
 impl Slicer {
+    /// What this entry starts, as a path to show: the application bundle of an `open -a` command,
+    /// else the command's program.
+    pub fn program(&self) -> &str {
+        match self.command.as_slice() {
+            [open, a, app, ..] if open == "open" && a == "-a" => app,
+            command => command.first().map_or("", String::as_str),
+        }
+    }
+
     /// The id without the `#<where>` that tells installs of one slicer apart: `prusa` for
     /// `prusa#comprusa3dprusaslicer`.
     pub fn base_id(&self) -> &str {
@@ -1835,7 +1850,8 @@ mod tests {
         let found = detect_in(&env);
         let listed: Vec<(&str, &str)> = found.iter().map(|f| (f.id.as_str(), f.name.as_str())).collect();
         assert_eq!(listed.len(), 2);
-        // No version to read in these bundles: their folders tell them apart (#29522: both were "system" before).
+        // No version to read in these bundles, and both folders are called Applications: the whole
+        // folders tell them apart (#29522: both read "system" before).
         let system_name = format!("PrusaSlicer ({})", root.join("Applications").display());
         assert!(listed.iter().any(|(_, n)| *n == system_name), "{listed:?}");
         assert!(listed.iter().any(|(_, n)| *n == "PrusaSlicer (~/Applications)"), "{listed:?}");
@@ -1843,11 +1859,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// An empty `.app` bundle whose `Info.plist` gives `version`.
-    fn bundle(app: &Path, version: &str) {
+    /// An empty `.app` bundle whose `Info.plist` gives `short` as `CFBundleShortVersionString` and
+    /// `version` as `CFBundleVersion`.
+    fn bundle(app: &Path, short: &str, version: &str) {
         std::fs::create_dir_all(app.join("Contents")).unwrap();
         let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>PrusaSlicer</string>\n<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>\n</dict></plist>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>PrusaSlicer</string>\n<key>CFBundleShortVersionString</key>\n\t<string>{short}</string>\n<key>CFBundleVersion</key>\n\t<string>{version}</string>\n</dict></plist>\n"
         );
         std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
     }
@@ -1859,23 +1876,24 @@ mod tests {
         let root = scratch("mac-nested");
         let apps = root.join("Applications");
         let drivers = apps.join("Original Prusa Drivers");
-        bundle(&apps.join("PrusaSlicer-3.0.0-alpha11.app"), "PrusaSlicer-3.0.0-alpha11");
-        bundle(&drivers.join("PrusaSlicer.app"), "PrusaSlicer-2.9.7");
+        // The two values as PrusaSlicer's own bundles have them.
+        bundle(&apps.join("PrusaSlicer-3.0.0-alpha11.app"), "PrusaSlicer PrusaSlicer-3.0.0-alpha11", "PrusaSlicer-3.0.0-alpha11");
+        bundle(&drivers.join("PrusaSlicer.app"), "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
         // Its companion beside it is not a slicer, and a bundle is not looked into.
-        bundle(&drivers.join("PrusaSlicer G-code Viewer.app"), "PrusaSlicer-2.9.7");
-        bundle(&apps.join("Safari.app/Contents/OrcaSlicer.app"), "2.3.1");
+        bundle(&drivers.join("PrusaSlicer G-code Viewer.app"), "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        bundle(&apps.join("Safari.app/Contents/OrcaSlicer.app"), "2.3.1", "2.3.1");
         let env = Env { app_dirs: vec![apps.clone()], ..Env::default() };
         let found = detect_in(&env);
         let mut named: Vec<(&str, &str)> = found.iter().map(|f| (f.name.as_str(), f.command[2].as_str())).collect();
         named.sort();
         let (v2, v3) = (drivers.join("PrusaSlicer.app"), apps.join("PrusaSlicer-3.0.0-alpha11.app"));
-        assert_eq!(named, [("PrusaSlicer (2.9.7)", v2.to_str().unwrap()), ("PrusaSlicer (3.0.0-alpha11)", v3.to_str().unwrap())]);
+        assert_eq!(named, [("PrusaSlicer 2.9.7", v2.to_str().unwrap()), ("PrusaSlicer 3.0.0-alpha11", v3.to_str().unwrap())]);
         assert!(found.iter().all(|f| f.base_id() == "prusa") && found[0].id != found[1].id, "{found:?}");
-        // The same version twice: the folders tell them apart.
-        bundle(&v3, "2.9.7");
+        // The same version twice: the names of their folders tell them apart.
+        bundle(&v3, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
         let mut names: Vec<String> = detect_in(&env).into_iter().map(|f| f.name).collect();
         names.sort();
-        assert_eq!(names, [format!("PrusaSlicer ({})", apps.display()), format!("PrusaSlicer ({})", drivers.display())]);
+        assert_eq!(names, ["PrusaSlicer (Applications)", "PrusaSlicer (Original Prusa Drivers)"]);
         // One install alone keeps the plain name.
         std::fs::remove_dir_all(&v3).unwrap();
         assert_eq!(detect_in(&env).into_iter().map(|f| f.name).collect::<Vec<_>>(), ["PrusaSlicer"]);
@@ -1884,12 +1902,24 @@ mod tests {
 
     #[test]
     fn the_bundle_version_is_read_without_the_program_name() {
-        let plist =
-            |v: &str| format!("<dict><key>CFBundleVersion</key><string>9</string><key>CFBundleShortVersionString</key><string>{v}</string></dict>");
+        let plist = |v: &str| {
+            format!("<dict><key>CFBundleName</key><string>PrusaSlicer</string><key>CFBundleShortVersionString</key><string>{v}</string></dict>")
+        };
+        // As PrusaSlicer's own bundles write them.
+        assert_eq!(plist_version(&plist("PrusaSlicer PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
+        assert_eq!(plist_version(&plist("PrusaSlicer PrusaSlicer-2.9.7")).as_deref(), Some("2.9.7"));
         assert_eq!(plist_version(&plist("PrusaSlicer-2.9.7")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version(&plist("Slic3r-1.3.0")).as_deref(), Some("1.3.0"));
         assert_eq!(plist_version(&plist("PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
         assert_eq!(plist_version(&plist(" 5.9.1 ")).as_deref(), Some("5.9.1"));
         assert_eq!(plist_version(&plist("Bambu Studio 2.1")).as_deref(), Some("2.1"));
+        // No version in the short string: the bundle version, read the same way.
+        let both = |short: &str, long: &str| {
+            format!("<dict><key>CFBundleShortVersionString</key><string>{short}</string><key>CFBundleVersion</key><string>{long}</string></dict>")
+        };
+        assert_eq!(plist_version(&both("PrusaSlicer", "PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
+        assert_eq!(plist_version(&both("PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.6")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version(&both("beta", "nightly")), None);
         assert_eq!(plist_version(&plist("beta")), None);
         assert_eq!(plist_version(&plist("")), None);
         assert_eq!(plist_version(&plist(&"1".repeat(41))), None);
@@ -1903,8 +1933,8 @@ mod tests {
     fn entries_with_the_same_name_get_a_version_else_a_folder_else_their_path() {
         let root = scratch("tell-apart");
         let (a, b) = (root.join("a/PrusaSlicer.app"), root.join("b/PrusaSlicer.app"));
-        bundle(&a, "PrusaSlicer-2.9.7");
-        bundle(&b, "PrusaSlicer-3.0.0-alpha11");
+        bundle(&a, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        bundle(&b, "PrusaSlicer PrusaSlicer-3.0.0-alpha11", "PrusaSlicer-3.0.0-alpha11");
         let entry = |id: &str, name: &str, command: Vec<String>| Slicer { id: id.into(), name: name.into(), command, icon: None, prusa_major: None };
         let app = |p: &Path| vec!["open".to_string(), "-a".into(), p.to_str().unwrap().into()];
         let names = |mut list: Vec<Slicer>, home: Option<&Path>| {
@@ -1914,15 +1944,16 @@ mod tests {
         let orca = entry("orca", "OrcaSlicer", vec!["/usr/bin/orca-slicer".into()]);
         assert_eq!(
             names(vec![entry("custom", "PrusaSlicer", app(&a)), orca.clone(), entry("prusa", "PrusaSlicer", app(&b))], None),
-            ["PrusaSlicer (2.9.7)", "OrcaSlicer", "PrusaSlicer (3.0.0-alpha11)"]
+            ["PrusaSlicer 2.9.7", "OrcaSlicer", "PrusaSlicer 3.0.0-alpha11"]
         );
-        // No version to read (programs, not bundles): their folders, from `~` in the home folder.
+        // No version to read (programs, not bundles): the names of their folders.
         let home = Path::new("/home/me");
-        let programs = vec![entry("custom", "Prusa", vec!["/home/me/bin/prusa".into()]), entry("custom", "Prusa", vec!["/opt/prusa/prusa".into()])];
-        assert_eq!(names(programs, Some(home)), ["Prusa (~/bin)", "Prusa (/opt/prusa)"]);
+        let program = |path: &str| entry("custom", "Prusa", vec![path.into()]);
+        assert_eq!(names(vec![program("/home/me/bin/prusa"), program("/opt/prusa/prusa")], Some(home)), ["Prusa (bin)", "Prusa (prusa)"]);
+        // Folders of the same name: the whole folder, from `~` in the home folder.
+        assert_eq!(names(vec![program("/home/me/bin/prusa"), program("/usr/bin/prusa")], Some(home)), ["Prusa (~/bin)", "Prusa (/usr/bin)"]);
         // The same folder: the whole path.
-        let same = vec![entry("custom", "Prusa", vec!["/opt/prusa".into()]), entry("custom", "Prusa", vec!["/opt/prusa-old".into()])];
-        assert_eq!(names(same, None), ["Prusa (/opt/prusa)", "Prusa (/opt/prusa-old)"]);
+        assert_eq!(names(vec![program("/opt/prusa"), program("/opt/prusa-old")], None), ["Prusa (/opt/prusa)", "Prusa (/opt/prusa-old)"]);
         // Names that differ, and a single entry, stay as they are.
         assert_eq!(names(vec![orca, entry("custom", "PrusaSlicer", app(&a))], None), ["OrcaSlicer", "PrusaSlicer"]);
         std::fs::remove_dir_all(root).unwrap();

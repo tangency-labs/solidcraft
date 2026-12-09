@@ -624,11 +624,9 @@ fn slicer_combo(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, 
     let mut items = Vec::new();
     for entry in &entries {
         let image_key = format!("slicer:{}", entry.key);
-        let tip = if entry.user {
-            tr!("ui.slicer_delete_tip", program = entry.slicer.command.first().map_or("", String::as_str))
-        } else {
-            entry.slicer.name.clone()
-        };
+        // The whole name and where the program is: a name in the list can be cut short.
+        let name_and_path = format!("{}\n{}", entry.slicer.name, entry.slicer.program());
+        let tip = if entry.user { tr!("ui.slicer_delete_tip", program = &name_and_path) } else { name_and_path };
         items.push(CatalogItem {
             key: entry.key.clone(),
             label: entry.slicer.name.clone(),
@@ -1279,7 +1277,8 @@ mod tests {
         let bundle = |dir: &str, version: &str| {
             let app = root.join(dir).join("PrusaSlicer.app");
             std::fs::create_dir_all(app.join("Contents")).unwrap();
-            let plist = format!("<plist><dict><key>CFBundleShortVersionString</key><string>PrusaSlicer-{version}</string></dict></plist>");
+            let plist =
+                format!("<plist><dict><key>CFBundleShortVersionString</key><string>PrusaSlicer PrusaSlicer-{version}</string></dict></plist>");
             std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
             app.to_str().unwrap().to_string()
         };
@@ -1296,7 +1295,7 @@ mod tests {
         let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.slicer.name, e.user)).collect();
         assert_eq!(
             listed,
-            [(added.clone(), "PrusaSlicer (2.9.7)".to_string(), true), ("prusa#a".to_string(), "PrusaSlicer (3.0.0-alpha11)".to_string(), false)]
+            [(added.clone(), "PrusaSlicer 2.9.7".to_string(), true), ("prusa#a".to_string(), "PrusaSlicer 3.0.0-alpha11".to_string(), false)]
         );
         // The found one, remembered from before it was added, is the user's entry now.
         assert_eq!(menu.key_for("prusa#b"), Some(added.clone()));
