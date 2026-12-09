@@ -219,7 +219,7 @@
     "ui.surface_fillet_first": "Lehen gainazala",
     "ui.surface_fillet_second": "Bigarren gainazala",
     "ui.surface_fillet_trim_first": "Lehena soilik",
-    "ui.surface_blend_align_tip": "Aukerakoa: mutur bakoitza irteten den norabideko puntu bat, lehenik «Nondik» ertzetarako, gero «Nora» ertzetarako. Eman itzazu ertzetako aurpegiek ez dutenean esaten nondik irteten den nahasketa.",
+    "ui.surface_blend_align_tip": "Aukerakoa: mutur bakoitza irteten den norabideko puntu bat, lehenik «Nondik ertzak» eremuan, gero «Nora ertzak» eremuan. Eman itzazu ertzetako aurpegiek ez dutenean esaten nondik irteten den nahasketa.",
     "ui.workspace": "lan-eremua",
     "ui.workspace_animation_description": "Bista lehertuak, mugimendu-azterketak eta storyboard-ak",
     "ui.workspace_available": "Erabilgarri",
