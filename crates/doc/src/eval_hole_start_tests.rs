@@ -141,6 +141,168 @@ fn a_start_in_the_air_over_the_bore_starts_where_it_is() {
     assert_eq!(hole_surface_start(&st, f, p, Vec3::new(0.0, 0.0, -1.0)), (p, false));
 }
 
+/// A drilled hole works out its spots once: its tools are drilled at the spots its evaluation
+/// found, not at spots found again (#28866), and they are the same tools, bit for bit.
+pub(super) mod spots_once {
+    use super::*;
+    use serde_json::json;
+    use solidcraft_sketch::Sketch;
+
+    thread_local! {
+        static SPOTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts one call of [`hole_spots`].
+    pub(crate) fn count() {
+        SPOTS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn spot_calls(run: impl FnOnce()) -> usize {
+        SPOTS.with(|c| c.set(0));
+        run();
+        SPOTS.with(Cell::get)
+    }
+
+    fn bits(v: Vec3) -> [u64; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    /// A hole's spots, direction and report, and its tools (faces, exact box, point role, prism)
+    /// with their slot stride.
+    #[derive(Debug, PartialEq)]
+    struct Drilled {
+        spots: Vec<([u64; 3], Option<String>)>,
+        dir: [u64; 3],
+        report: StartReport,
+        tools: Vec<(usize, Option<[u64; 6]>, Option<String>, bool)>,
+        slots: usize,
+    }
+
+    /// The hole's spots, then its tools as the Hole arm makes them: at those spots (`reuse`), or
+    /// at spots found again, as the old code did.
+    fn drilled(doc: &Document, st: &ModelState, f: &Feature, reuse: bool) -> Result<Drilled> {
+        let vals = evaluation_values(doc).0;
+        let (spots, dir, mut report) = hole_spots(doc, &vals, st, f)?;
+        let (tools, slots) = hole_feature_tools(doc, &vals, st, f, &mut report, reuse.then_some((spots.as_slice(), dir)))?;
+        let tools = tools
+            .iter()
+            .map(|t| {
+                let bounds = t.traced.body.exact_bounds().ok().map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits));
+                (t.traced.body.face_count(), bounds, t.point_role.clone(), t.prism.is_some())
+            })
+            .collect();
+        let spots = spots.iter().map(|s| (bits(s.at), s.point.map(str::to_owned))).collect();
+        Ok(Drilled { spots, dir: bits(dir), report, tools, slots })
+    }
+
+    /// What [`drilled`] makes (its error as text) and the calls of [`hole_spots`] it took.
+    fn drill(doc: &Document, st: &ModelState, f: &Feature, reuse: bool) -> (std::result::Result<Drilled, String>, usize) {
+        let mut out = Err(String::new());
+        let calls = spot_calls(|| out = drilled(doc, st, f, reuse).map_err(|e| format!("{e:?}")));
+        (out, calls)
+    }
+
+    /// A 100 x 100 x 10 plate and a sketch of points on its top, evaluated; then holes of every
+    /// kind, added after it so that the model is the one they are drilled in.
+    fn plate_and_holes() -> (Model, Document, Vec<u64>) {
+        let mut doc = Document::new("spots");
+        let plate = json!({"type": "box", "corner": [0, 0, 0], "length": "100", "width": "100", "height": "10"});
+        let plate = doc.add_feature(feature(plate), Some("Plate")).unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let mut sk = Sketch::new();
+        let ids: Vec<String> = [(20.0, 20.0), (80.0, 20.0), (50.0, 80.0), (150.0, 50.0)]
+            .into_iter()
+            .map(|(x, y)| {
+                let i = sk.add_point(Vec2::new(x, y), None).unwrap();
+                sk.points[i].id.clone()
+            })
+            .collect();
+        let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "10 mm".into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let down = [0, 0, -1];
+        let holes = [
+            json!({"type": "hole", "position": [50, 50, 10], "direction": down, "diameter": "4", "depth": "5"}),
+            // In the air over the plate (it moves onto the top), with a counterbore, free in its
+            // component, from its position, off the plate, on its edge, and pointing away from it.
+            json!({"type": "hole", "position": [30, 30, 25], "direction": down, "diameter": "4"}),
+            json!({"type": "hole", "position": [20, 80, 10], "direction": down, "diameter": "5", "hole": {"type": "counterbore", "cb_diameter": "9", "cb_depth": "2"}}),
+            json!({"type": "hole", "position": [70, 30, 15], "direction": down, "diameter": "6", "depth": "4", "position_in_component": true}),
+            json!({"type": "hole", "position": [40, 60, 5], "direction": down, "diameter": "3", "depth": "2", "from_position": true}),
+            json!({"type": "hole", "position": [150, 150, 10], "direction": down, "diameter": "4", "depth": "5"}),
+            json!({"type": "hole", "position": [100, 50, 10], "direction": down, "diameter": "4", "depth": "5"}),
+            json!({"type": "hole", "position": [60, 40, 10], "direction": [0, 0, 1], "diameter": "4", "depth": "5"}),
+            // At the sketch's points (one off the plate), either way.
+            json!({"type": "hole", "position": [0, 0, 0], "direction": down, "diameter": "5", "points": {"sketch": sketch, "ids": ids}}),
+            json!({"type": "hole", "position": [0, 0, 0], "direction": down, "diameter": "5", "depth": "3", "points": {"sketch": sketch, "ids": ids, "flip": true}}),
+            // Refused: a hole from its position at sketch points.
+            json!({"type": "hole", "position": [0, 0, 0], "direction": down, "diameter": "5", "from_position": true, "points": {"sketch": sketch, "ids": ids}}),
+        ];
+        let holes = holes.into_iter().enumerate().map(|(i, h)| doc.add_feature(feature(h), Some(&format!("H{i}"))).unwrap()).collect();
+        (model, doc, holes)
+    }
+
+    #[test]
+    fn the_tools_are_drilled_at_the_spots_found_once() {
+        let (model, doc, holes) = plate_and_holes();
+        let st = model.state();
+        let (mut cut, mut refused) = (0, 0);
+        for id in holes {
+            let f = doc.feature(id).unwrap();
+            let (old, old_calls) = drill(&doc, &st, f, false);
+            let (new, new_calls) = drill(&doc, &st, f, true);
+            assert_eq!(old, new, "{}", f.name);
+            assert_eq!(new_calls, 1, "{}", f.name);
+            assert!(old_calls == 2 || old.is_err(), "{}: {old_calls}", f.name);
+            match &new {
+                Ok(d) => cut += usize::from(!d.tools.is_empty()),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(cut >= 3 && refused >= 1, "{cut} {refused}");
+    }
+
+    /// The spots are kept only while the model as the tools meet it is the model itself: a target
+    /// placed differently is moved for them, and their spots are found again there.
+    #[test]
+    fn the_model_is_shown_in_place_only_when_no_target_is_moved() {
+        let (model, doc, holes) = plate_and_holes();
+        let st = model.state();
+        let mut f = doc.feature(holes[0]).unwrap().clone();
+        let in_place = |f: &Feature| {
+            let shown = targets_as_shown(&st, f, &[]).unwrap();
+            (targets_shown_in_place(&st, f, &[]), matches!(shown, std::borrow::Cow::Borrowed(_)))
+        };
+        assert_eq!(in_place(&f), (true, true));
+        let before = TOOL_FRAMES.with(|t| std::mem::replace(&mut *t.borrow_mut(), vec![("Plate".into(), crate::IDENTITY)]));
+        for (names, kept) in [(vec![], true), (vec!["Plate"], false), (vec!["*"], false), (vec!["Other"], true)] {
+            f.participants = names.into_iter().map(str::to_owned).collect();
+            assert_eq!(in_place(&f), (kept, kept), "{:?}", f.participants);
+        }
+        TOOL_FRAMES.with(|t| *t.borrow_mut() = before);
+    }
+
+    /// A plate drilled hole by hole works out each hole's spots once in a whole evaluation (twice
+    /// before: in the Hole arm, then again for its tools).
+    #[test]
+    fn an_evaluation_finds_each_holes_spots_once() {
+        let mut doc = Document::new("holes");
+        let plate = json!({"type": "box", "corner": [0, 0, 0], "length": "100", "width": "100", "height": "5"});
+        doc.add_feature(feature(plate), Some("Plate")).unwrap();
+        let holes = 8;
+        for i in 0..holes {
+            let hole = json!({"type": "hole", "position": [10 + 10 * i, 50, 5], "direction": [0, 0, -1], "diameter": "4"});
+            doc.add_feature(feature(hole), Some(&format!("H{i}"))).unwrap();
+        }
+        let mut model = Model::new();
+        let calls = spot_calls(|| {
+            model.evaluate(&doc);
+        });
+        assert_eq!(calls, holes);
+    }
+}
+
 /// The classifications of one probe among `far` distant boxes: (old, new).
 fn counts(far: usize, p: Vec3) -> (usize, usize) {
     let (model, doc, id) = plate_with_bore(far);
