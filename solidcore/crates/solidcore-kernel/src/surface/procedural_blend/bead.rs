@@ -298,6 +298,12 @@ impl From<f64> for BeadFace {
 /// sagitta at most `sqrt(0.95 / 1.05)`, about 0.951, of the half circle's
 /// ([`half_circle_bound`]), and every fit a refusal names builds.
 pub const MIN_HALF_WEIGHT: f64 = 0.05;
+// a kernel reason is a static string, so `half_rows`' refusal words the floor as a literal:
+// this keeps the two the same
+const _: () = assert!(
+    MIN_HALF_WEIGHT.to_bits() == 0.05_f64.to_bits(),
+    "half_rows' refusal says 0.05: change its words with MIN_HALF_WEIGHT"
+);
 
 /// The rounding [`half_rows`] allows below [`MIN_HALF_WEIGHT`]: a sagitta just under
 /// [`half_circle_bound`] (a named fit) has its weight at the floor to within rounding.

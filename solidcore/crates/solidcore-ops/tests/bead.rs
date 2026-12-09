@@ -3,6 +3,7 @@
 //! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use solidcore::surface::procedural_blend::bead::half_circle_bound;
 use solidcore_ops::bead::{
     beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
     BeadFace, Between, End, Joint, Meet, Placed, Run, Size,
@@ -1789,8 +1790,9 @@ fn a_two_half_bead_past_its_bound_names_the_half() {
     }];
     let square = [End::Square; 2];
     // the half-chord 3 sqrt 2, the toes at 45 degrees: a concave half below a quarter of the
-    // chord times tan(22.5), a convex one below the half circle, a quarter of the chord
+    // chord times tan(22.5), a convex one below the capped half circle on its half-chord
     let quarter = LEG * std::f64::consts::SQRT_2 / 4.0;
+    let capped = half_circle_bound(quarter * 2.0);
     let concave = quarter * (std::f64::consts::PI / 8.0).tan();
     for (face, kind, bound) in [
         (
@@ -1808,7 +1810,7 @@ fn a_two_half_bead_past_its_bound_names_the_half() {
         (
             BeadFace::Halves([0.3, 20.0]),
             FitKind::SagittaSecondHalf,
-            quarter,
+            capped,
         ),
     ] {
         let got = weld_body(&t, &order, &runs, face, &[], square);
@@ -1822,10 +1824,7 @@ fn a_two_half_bead_past_its_bound_names_the_half() {
         };
         assert_eq!(got, kind, "{face:?}");
         assert!(size > 0.0 && size <= bound, "{face:?}: {size} {bound}");
-        assert!(
-            e.to_string().contains(&format!("{kind:?}")),
-            "{face:?}: {e}"
-        );
+        assert!(e.to_string().contains(kind.word()), "{face:?}: {e}");
         let BeadFace::Halves([a, b]) = face else {
             panic!("{face:?}")
         };

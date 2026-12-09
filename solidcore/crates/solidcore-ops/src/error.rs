@@ -1668,12 +1668,19 @@ impl std::fmt::Display for Error {
                 kind,
                 builds: true,
                 ..
-            } => {
-                write!(f, "too large: it builds at a {kind:?} of {size}")
-            }
-            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
-                write!(f, "too large: the largest {kind:?} that fits is {size}")
-            }
+            } => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: it builds at a {} of {size}", kind.word())
+                }
+                _ => write!(f, "too large: it builds at a {kind:?} of {size}"),
+            },
+            // a half's sagitta in words, naming the half; the other kinds as they always read
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: the largest {} that fits is {size}", kind.word())
+                }
+                _ => write!(f, "too large: the largest {kind:?} that fits is {size}"),
+            },
             Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,

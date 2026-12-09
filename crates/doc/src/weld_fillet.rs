@@ -927,7 +927,7 @@ mod tests {
         assert!(fine.notices.is_empty(), "{:?}", fine.notices);
         let high = fillet_weld(&weld(&part, pick.clone(), legs, FilletFace::Convex { height: 2.5 })).unwrap();
         assert!(
-            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
+            matches!(high.notices.as_slice(), [FilletNotice::ConvexityPastStandard { joint: 1, limit, half: None, .. }] if (limit - (1.0 + 0.15 * 72.0_f64.sqrt())).abs() < 1e-9),
             "{:?}",
             high.notices
         );

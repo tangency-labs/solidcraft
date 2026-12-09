@@ -1181,7 +1181,7 @@ fn a_saved_weld_with_halves_builds() {
     let halves = fillet_on_web(8.0, concave_second).unwrap();
     assert!(halves > 0.0 && halves < one_arc, "halves {halves}, one arc {one_arc}");
     let why = fillet_on_web(5.0, concave_second).unwrap_err();
-    assert!(why.contains("FirstHalf"), "{why}");
+    assert!(why.contains("first half's sagitta"), "{why}");
 }
 
 /// W23: with `different_halves` off, a saved second face and height are not read: the weld builds
@@ -1213,5 +1213,5 @@ fn halves_across_a_gap_are_not_built_yet() {
     });
     let parts = [("tab", &tab), ("plate", &plate)];
     let got = build_weld(&s, &parts);
-    assert!(matches!(got, Err(WeldBuildRefusal::NotBuiltYet(_))), "{:?}", got.err());
+    assert!(matches!(got, Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"))), "{:?}", got.err());
 }

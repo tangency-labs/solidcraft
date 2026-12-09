@@ -7905,7 +7905,8 @@ enum ArcBound {
 /// The bound [`least_bound`] encloses: `arc`'s on the whole arc (`half` `None`), or on half
 /// `half`'s sagitta, [`half_bound`]'s: `arc`'s law at that half's own foot over the half-chord
 /// `c / 2` (half the whole chord's bound there, exactly), the other face's line at the other
-/// foot ([`other_face_over`]) and the half circle `c / 4`.
+/// foot ([`other_face_over`]) and the capped half circle, a little under `c / 4` (the piece's
+/// weight at least [`MIN_HALF_WEIGHT`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoundLaw {
     arc: ArcBound,
@@ -8115,8 +8116,9 @@ fn part_bound(
                 continue;
             };
             // half `i`: its own foot's bound over the half-chord, the other face's line and
-            // the half circle (both feet's own bounds enclosed, so each foot's side is decided
-            // and each support's tangent plane cleared, as for the arc)
+            // the capped half circle (the piece's weight at least `MIN_HALF_WEIGHT`); both
+            // feet's own bounds enclosed, so each foot's side is decided and each support's
+            // tangent plane cleared, as for the arc
             let ((own_lower, own_upper), foot, other) = if i == 0 {
                 ((lower1, upper1), foot1, foot2)
             } else {
