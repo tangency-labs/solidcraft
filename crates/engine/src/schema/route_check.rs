@@ -478,9 +478,11 @@ pub struct RouteSolvedSample {
 }
 
 /// With `solved_against`: the solved cable's body against the parts listed, at every pose the
-/// motion reached — the same shape `shape` reports, swept into a solid. The sketch tube's
-/// `clearance` answers a different question (the tube on the anchor polyline) and can stand
-/// clear where this reports an overlap.
+/// motion reached — the same shape `shape` reports, swept into a solid. The body is swept along
+/// arcs fitted to that solved centreline, as the Cable feature's body is, so the bend report's
+/// radii and this body's surface come from one solved shape, at the fit's own precision. The
+/// sketch tube's `clearance` answers a different question (the tube on the anchor polyline) and
+/// can stand clear where this reports an overlap.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteSolvedInterference {
     /// Every pose the motion reached, in order. Poses past `stopped_at` were never visited:
