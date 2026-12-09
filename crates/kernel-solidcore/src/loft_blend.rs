@@ -130,7 +130,14 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
     let frames = railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE)
-        .map_err(|e| crate::body::ops_failure("loft blend", e))?;
+        .map_err(|e| match e {
+            // solidcore names its own routine; the caller's refusal says what to change: the run
+            // lies across the face's normal, so an end held past G0 cannot leave through it.
+            solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => {
+                KernelError::Invalid("the direction towards the next section lies in no face at the picked edges".into())
+            }
+            e => crate::body::ops_failure("loft blend", e),
+        })?;
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
 }
