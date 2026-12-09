@@ -419,21 +419,14 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
                             continue;
                         }
-                        if control == HistoryTransport::Play {
-                            if !state.playing && state.cursor >= last {
-                                state.cursor = 0.0;
-                            }
-                            state.playing = !state.playing;
-                        } else {
-                            state.cursor = match control {
-                                HistoryTransport::First => 0.0,
-                                HistoryTransport::Back => (state.cursor.round() - 1.0).max(0.0),
-                                HistoryTransport::Forward => (state.cursor.round() + 1.0).min(last),
-                                HistoryTransport::Last => last,
-                                HistoryTransport::Play => unreachable!(),
-                            };
-                            state.playing = false;
-                        }
+                        (state.cursor, state.playing) = match control {
+                            HistoryTransport::Play if !state.playing && state.cursor >= last => (0.0, true),
+                            HistoryTransport::Play => (state.cursor, !state.playing),
+                            HistoryTransport::First => (0.0, false),
+                            HistoryTransport::Back => ((state.cursor.round() - 1.0).max(0.0), false),
+                            HistoryTransport::Forward => ((state.cursor.round() + 1.0).min(last), false),
+                            HistoryTransport::Last => (last, false),
+                        };
                     }
                     ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
                 });
