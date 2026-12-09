@@ -328,6 +328,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     }
 }

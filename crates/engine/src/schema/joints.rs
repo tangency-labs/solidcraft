@@ -800,6 +800,12 @@ pub struct CreateJointParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
     #[serde(default)]
     pub quiet: Option<bool>,
+    /// When the joint moves a part, capture the new position at once: a Capture Position marker
+    /// at the timeline's insertion point records the move, and the timeline before it keeps the
+    /// parts where they stood, so features made earlier are not moved off them (#26617).
+    /// Default: false; the Joint tool sends true unless its Capture position option is cleared.
+    #[serde(default)]
+    pub capture: Option<bool>,
 }
 
 fn create_required(schema: &mut Schema) {
@@ -841,6 +847,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             angle,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
+            capture: flag(&m, "capture")?,
         })
     }
 }
@@ -1309,6 +1316,10 @@ pub struct JointAddedResult {
     pub joint: u64,
     /// Its name.
     pub name: String,
+    /// The Capture Position marker that recorded the move the joint made, which the joint holds
+    /// from. Left out when the joint moved nothing or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
     /// moves neither (#12867). Left out when there is none.

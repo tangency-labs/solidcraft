@@ -944,6 +944,12 @@ pub struct Joint {
     /// Baseline DOF expressions before timeline `CapturePosition` features are applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_exprs: Vec<Option<String>>,
+    /// The `CapturePosition` marker the joint holds from (#26617): the timeline before it builds
+    /// with the joint's parts where they stood before it was made. `None` (older designs, joints
+    /// that moved nothing as they were made) and a marker that is gone or suppressed hold it from
+    /// the start of the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<u64>,
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
@@ -5337,6 +5343,7 @@ mod tests {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             })

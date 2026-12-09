@@ -434,6 +434,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -1991,6 +1992,7 @@ fn a_cams_profile_is_meshed_once() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
@@ -9363,6 +9365,7 @@ fn saved_model_states_share_origin_frames() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
     model.evaluate(&doc);
@@ -9565,6 +9568,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         captured: Some(vec![15.0]),
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -9790,6 +9794,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -9863,6 +9868,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: Some(Constraint::Center),
     });
 
@@ -9960,6 +9966,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         captured: Some(vec![angle]),
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -10073,6 +10080,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -10210,6 +10218,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -10831,6 +10840,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -12598,6 +12608,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });
@@ -12830,6 +12841,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });

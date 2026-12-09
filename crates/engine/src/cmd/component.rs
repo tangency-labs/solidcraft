@@ -2017,6 +2017,122 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), param_warnings: Vec::new() })
 }
 
+/// Capture Position for a move just made, without asking (#26617). `moved` lists the occurrences
+/// that moved, each with its local placement before the move. Each keeps that placement as its
+/// timeline start (`base_transform`) when it has none yet, the `joints` keep their values as
+/// captured, and a Capture Position marker at the timeline's insertion point records the move;
+/// the joints in `starts` hold from that marker on (`Joint::starts_at`), so the timeline before it
+/// builds with their parts where they stood. A marker right before the insertion point takes the
+/// move instead of a new one, so a run of joints makes one marker. Returns the marker, or None
+/// when nothing moved and nothing starts.
+pub(crate) fn capture_now(s: &mut Session, moved: &[(u64, Mat)], joints: &[u64], starts: &[u64]) -> Result<Option<u64>> {
+    // One step per part moved (None where its placement can't be recorded as a move).
+    let steps: Vec<Option<CapturedOccurrenceMove>> = moved
+        .iter()
+        .map(|(id, before)| {
+            let now = s.doc.occurrences.iter().find(|o| o.id == *id)?.transform;
+            crate::occurrences::captured_delta_move(*id, before, &now)
+        })
+        .collect();
+    let captured: Vec<CapturedJoint> = s
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| joints.contains(&j.id) && j.kind != solidcraft_doc::joints::JointKind::Rigid)
+        .map(|j| {
+            let dofs = j.kind.dofs().len();
+            let mut values = j.values.clone();
+            values.resize(dofs, 0.0);
+            CapturedJoint { joint: j.id, values, exprs: crate::normalize_joint_exprs(&j.exprs.values, dofs) }
+        })
+        .collect();
+    if steps.iter().all(Option::is_none) && captured.is_empty() && starts.is_empty() {
+        return Ok(None);
+    }
+    let active_component = s.active_component;
+    let (vals, _) = s.doc.param_values();
+    let doc = s.doc_mut();
+    for (id, before) in moved {
+        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
+            o.base_transform.get_or_insert(*before);
+        }
+    }
+    for cj in &captured {
+        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == cj.joint) {
+            if j.base_values.is_none() {
+                j.base_values = Some(cj.values.clone());
+                j.base_exprs = cj.exprs.clone();
+            }
+            j.captured = Some(cj.values.clone());
+        }
+    }
+    let at = doc.marker.map_or(doc.features.len(), |m| m.min(doc.features.len()));
+    let previous = at.checked_sub(1).and_then(|i| doc.features.get_mut(i)).filter(|f| !f.suppressed);
+    let marker = match previous {
+        Some(Feature { id, kind: FeatureKind::CapturePosition { moves: had, joints: had_joints }, .. }) => {
+            for (step, (occurrence, before)) in steps.into_iter().zip(moved) {
+                if let Some(step) = step {
+                    merge_move(had, step, *occurrence, before, &vals);
+                }
+            }
+            for cj in captured {
+                match had_joints.iter_mut().find(|h| h.joint == cj.joint) {
+                    Some(h) => *h = cj,
+                    None => had_joints.push(cj),
+                }
+            }
+            *id
+        }
+        _ => {
+            let moves = steps.into_iter().flatten().collect();
+            let id = doc.add_feature(FeatureKind::CapturePosition { moves, joints: captured }, None)?;
+            if active_component != 0
+                && let Some(f) = doc.feature_mut(id)
+            {
+                f.component = active_component;
+            }
+            id
+        }
+    };
+    for j in doc.assembly.joints.iter_mut().filter(|j| starts.contains(&j.id)) {
+        j.starts_at = Some(marker);
+    }
+    s.revision += 1;
+    Ok(Some(marker))
+}
+
+/// Add `step`, which moves `occurrence` on from `before`, to a marker's `moves`. When the marker
+/// already moves it, by plain moves in its own frame, the two become one move from where it stood
+/// before the marker: a drag of many small steps records one move.
+fn merge_move(
+    moves: &mut Vec<CapturedOccurrenceMove>,
+    step: CapturedOccurrenceMove,
+    occurrence: u64,
+    before: &Mat,
+    vals: &BTreeMap<String, solidcraft_doc::expr::Value>,
+) {
+    let mine: Vec<&CapturedOccurrenceMove> = moves.iter().filter(|m| m.occurrence == occurrence).collect();
+    let plain = !mine.is_empty() && mine.iter().all(|m| m.space == MoveSpace::Local && m.path.is_none());
+    // The marker's moves of it, as one delta (each applies on top of the one before).
+    let earlier = plain
+        .then(|| mine.iter().try_fold(solidcraft_doc::IDENTITY, |acc, m| m.eval_delta(vals).ok().map(|d| solidcraft_doc::mat_mul(&d, &acc))))
+        .flatten();
+    let joined = earlier.and_then(|d| {
+        let start = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&d)?, before);
+        let now = solidcraft_doc::mat_mul(&step.eval_delta(vals).ok()?, before);
+        crate::occurrences::captured_delta_move(occurrence, &start, &now)
+    });
+    match joined {
+        Some(one) => {
+            let at = moves.iter().position(|m| m.occurrence == occurrence).unwrap_or(moves.len());
+            moves.retain(|m| m.occurrence != occurrence);
+            moves.insert(at.min(moves.len()), one);
+        }
+        None => moves.push(step),
+    }
+}
+
 fn revert(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.pending_moves.len();
     if let Some(value) = p.get("occurrences") {

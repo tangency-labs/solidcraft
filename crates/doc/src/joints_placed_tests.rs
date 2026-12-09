@@ -140,6 +140,7 @@ fn two_flexible() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -321,6 +322,7 @@ fn two_hinges_in_a_unit() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -445,6 +447,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
