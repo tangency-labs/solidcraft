@@ -6341,8 +6341,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => {}
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
-    // A point, or a construction plane or point the hole follows (#8527), found by name in the
-    // hole's own component.
+    // A point, or a construction plane or point the hole follows (#8527), found by name.
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face to drill to")?;
     let to = match to.map(|t| t.0) {
         Some(point) if to_ref.is_none() && position_in_component && crate::frames::mapped() => {

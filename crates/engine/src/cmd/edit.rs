@@ -2185,6 +2185,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.keep_pattern_names_with_sources(old);
         }
     }
+    // Before the names: a point that keeps or loses its reference names a face or not.
+    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref")]);
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -2226,7 +2228,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref")]);
     let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(&f.kind)
@@ -3590,7 +3591,9 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
 /// Extrude and Hole dialogs reopen a reference as the point stored with it and send that point
 /// back unchanged: the same point keeps the reference, so the feature still follows it. Another
 /// point replaces it. An edit that gives a reference itself, or clears it, says what it is:
-/// `given` holds that for To and From.
+/// `given` holds that for To and From. A hole's point that keeps its reference names no face, so
+/// the name made for it goes: `new`'s names must already follow `new`'s picks as they are before
+/// the reference comes back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
@@ -3603,8 +3606,14 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
                 b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
             }
         }
-        (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, .. }) if !given[0] => {
+        (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, points, .. }) if !given[0] => {
+            let named = is.is_none() && b.is_some();
             *is = if same(*a, *b) { was.clone() } else { None };
+            // The names follow the picks: the position, when it is one, then To.
+            let to_at = usize::from(points.is_none());
+            if named && is.is_some() && to_at < new.face_names.len() {
+                new.face_names.remove(to_at);
+            }
         }
         _ => {}
     }
@@ -3929,6 +3938,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("from_position").or_insert_with(|| json!(true));
+    }
+    // The Hole dialog reopens a To reference as the point stored with it and sends that point
+    // back (#8527). The trial drills to the reference itself: a plane's stored point is its
+    // origin, which can lie behind the hole, so as a plain point it would be refused.
+    if let FeatureKind::Hole { to: Some(stored), to_ref: Some(r), .. } = &old.kind
+        && cid == "solid.hole"
+        && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && let Ok(reference) = serde_json::to_value(&r.0)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("to".into(), reference);
     }
     // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
     // A redefine that gives a different direction is the user's explicit direction: it is kept as
