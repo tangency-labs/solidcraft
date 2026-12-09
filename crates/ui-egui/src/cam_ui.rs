@@ -112,6 +112,7 @@ pub struct Editing {
     /// Index into [`FACE_BOUNDS`] (facing only).
     pub boundary: usize,
     pub sketch: String,
+    pub profiles: Vec<usize>,
     pub faces: Vec<(String, Vec3)>,
 }
 
@@ -134,6 +135,8 @@ pub struct OpForm {
     /// Picked faces (body, a point on the face); when there are any they are cut, not the sketch.
     pub faces: Vec<(String, Vec3)>,
     pub sketch: String,
+    /// Selected profile indices; empty means all profiles of the sketch.
+    pub profiles: Vec<usize>,
     pub tool: String,
     pub spindle_rpm: String,
     pub feed: String,
@@ -371,6 +374,33 @@ fn selected_faces(app: &SolveApp) -> Vec<(String, Vec3)> {
         .collect()
 }
 
+/// The selected profiles of the first sketch represented in the selection.
+fn selected_profile_group(app: &SolveApp) -> Option<(u64, Vec<usize>)> {
+    let sketch = app.session.selection.iter().find_map(|s| match s {
+        solidcraft_engine::Sel::Profile { sketch, .. } => Some(*sketch),
+        _ => None,
+    })?;
+    let mut profiles: Vec<usize> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            solidcraft_engine::Sel::Profile { sketch: selected, index } if *selected == sketch => Some(*index),
+            _ => None,
+        })
+        .collect();
+    profiles.sort_unstable();
+    profiles.dedup();
+    (!profiles.is_empty()).then_some((sketch, profiles))
+}
+
+/// The selection's first profile group, if its sketch still exists.
+fn selected_profile_sketch(app: &SolveApp) -> Option<(String, Vec<usize>)> {
+    let (id, profiles) = selected_profile_group(app)?;
+    let feature = app.session.doc.feature(id)?;
+    matches!(feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }).then(|| (feature.name.clone(), profiles))
+}
+
 /// Whether `id` is a Manufacture command, and the window it opens if so.
 pub fn start(app: &mut SolveApp, id: &str) -> bool {
     if !id.starts_with("cam.") {
@@ -383,24 +413,49 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     };
     let first_tool = lists.tools.first().map(|t| t.0.clone()).unwrap_or_default();
     let op = |kind: OpKind| {
-        let sketch = app
-            .session
-            .doc
-            .features
-            .iter()
-            .rev()
-            .find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }))
-            .map(|f| f.name.clone())
-            .unwrap_or_default();
         let faces = selected_faces(app);
-        let has_bodies = app.session.world_state().is_ok_and(|w| !w.bodies.is_empty());
+        let selected_profiles = if faces.is_empty() { selected_profile_group(app) } else { None };
+        let selected_sketch = if faces.is_empty() {
+            selected_profiles.as_ref().map(|(id, _)| *id).or_else(|| {
+                app.session.selection.iter().find_map(|s| match s {
+                    solidcraft_engine::Sel::SketchCurve { sketch: Some(id), .. } | solidcraft_engine::Sel::ExternalSketchCurve { sketch: id, .. } => {
+                        Some(*id)
+                    }
+                    solidcraft_engine::Sel::Feature { id }
+                        if app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+            })
+        } else {
+            None
+        };
+        let selected_feature = selected_sketch
+            .and_then(|id| app.session.doc.feature(id).filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })));
+        let latest_sketch = app.session.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+        let feature = selected_feature.or(latest_sketch);
+        let sketch = feature.map(|f| f.name.clone()).unwrap_or_default();
+        let profiles = match (feature, selected_profiles) {
+            (Some(feature), Some((id, profiles))) if feature.id == id => profiles,
+            _ => Vec::new(),
+        };
+        let has_bodies = app.session.world_state().is_ok_and(|st| !st.bodies.is_empty());
+        let boundary = if kind == OpKind::Face && selected_feature.is_some() {
+            2
+        } else if has_bodies {
+            0
+        } else {
+            2
+        };
         Form::Op(Box::new(OpForm {
             kind,
             filled_for: String::new(),
             flutes: 0,
             chip_load: String::new(),
-            // Facing covers the stock when there is a body to have stock round, else a sketch.
-            boundary: if has_bodies { 0 } else { 2 },
+            // A selected sketch is the facing boundary; otherwise face stock when a body exists.
+            boundary,
             limit: 0,
             margin: String::new(),
             editing: None,
@@ -409,6 +464,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             bottom: if faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
             faces,
             sketch,
+            profiles,
             tool: first_tool.clone(),
             spindle_rpm: String::new(),
             feed: String::new(),
@@ -577,7 +633,12 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                             (OpKind::Face, 1) => {
                                 p.insert("boundary".into(), json!("part"));
                             }
-                            _ => optional(&mut p, "sketch", &f.sketch),
+                            _ => {
+                                optional(&mut p, "sketch", &f.sketch);
+                                if !f.profiles.is_empty() {
+                                    p.insert("profiles".into(), json!(f.profiles));
+                                }
+                            }
                         }
                     }
                     optional(&mut p, "top", &f.top);
@@ -593,8 +654,14 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                     }
                     let on_sketch = f.kind != OpKind::Face || f.boundary == 2;
                     let was_on_sketch = f.kind != OpKind::Face || e.boundary == 2;
-                    if f.faces.is_empty() && on_sketch && (f.sketch.trim() != e.sketch || !e.faces.is_empty() || !was_on_sketch) {
+                    if f.faces.is_empty()
+                        && on_sketch
+                        && (f.sketch.trim() != e.sketch || f.profiles != e.profiles || !e.faces.is_empty() || !was_on_sketch)
+                    {
                         p.insert("sketch".into(), json!(f.sketch.trim()));
+                        if !f.profiles.is_empty() {
+                            p.insert("profiles".into(), json!(f.profiles));
+                        }
                     } else if f.faces.is_empty() && !on_sketch && (f.boundary != e.boundary || !e.faces.is_empty()) {
                         p.insert("boundary".into(), json!(FACE_BOUNDS.get(f.boundary).copied().unwrap_or("stock")));
                     }
@@ -738,6 +805,20 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         Some("sketch") => 2,
         _ => 0,
     };
+    let profiles = if op["geometry"]["profiles"]["type"].as_str() == Some("indices") {
+        let mut indices: Vec<usize> = op["geometry"]["profiles"]["indices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|index| usize::try_from(index).ok())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    } else {
+        Vec::new()
+    };
     Some(Form::Op(Box::new(OpForm {
         kind,
         // An operation's own values are shown; they are only replaced when another tool is chosen.
@@ -750,10 +831,18 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         boundary,
         limit: usize::from(inputs["inside"].as_bool().unwrap_or(false)),
         margin: text(inputs, "margin"),
-        editing: Some(Editing { setup: setup["id"].as_u64()?, op: op["id"].as_u64()?, boundary, sketch: sketch.clone(), faces: faces.clone() }),
+        editing: Some(Editing {
+            setup: setup["id"].as_u64()?,
+            op: op["id"].as_u64()?,
+            boundary,
+            sketch: sketch.clone(),
+            profiles: profiles.clone(),
+            faces: faces.clone(),
+        }),
         name: text(op, "name"),
         faces,
         sketch,
+        profiles,
         tool: op["tool"].as_u64()?.to_string(),
         spindle_rpm: number(&op["spindle_rpm"]),
         feed: number(&op["cut_feed"]),
@@ -1109,7 +1198,7 @@ fn choices(app: &SolveApp, listed: &Value, library: &Value) -> Choices {
     Choices { sketches, tools, data }
 }
 
-fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choices: &Choices) {
+fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], selected_profiles: Option<&(String, Vec<usize>)>, choices: &Choices) {
     // A form's labels stay on one line each.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     match form {
@@ -1165,7 +1254,31 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
                     choice(ui, "sc_cam_face_boundary", "Boundary", &mut f.boundary, &FACE_BOUNDS);
                 }
                 if f.kind != OpKind::Face || f.boundary == 2 {
+                    let old_sketch = f.sketch.clone();
                     pick(ui, "sc_cam_sketch", "Sketch", &mut f.sketch, &choices.sketches);
+                    if f.sketch != old_sketch {
+                        f.profiles.clear();
+                    }
+                    ui.label("Profiles");
+                    ui.horizontal(|ui| {
+                        ui.label(if f.profiles.is_empty() {
+                            "All profiles".to_string()
+                        } else if f.profiles.len() == 1 {
+                            "1 profile".to_string()
+                        } else {
+                            format!("{} profiles", f.profiles.len())
+                        });
+                        if ui.small_button("All profiles").clicked() {
+                            f.profiles.clear();
+                        }
+                        if ui.add_enabled(selected_profiles.is_some(), egui::Button::new("Use selected profile(s)").small()).clicked()
+                            && let Some((sketch, profiles)) = selected_profiles
+                        {
+                            f.sketch = sketch.clone();
+                            f.profiles = profiles.clone();
+                        }
+                    });
+                    ui.end_row();
                 }
             } else {
                 ui_kit::row(ui, "Faces", |ui| {
@@ -1243,7 +1356,13 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
 }
 
 /// The form's title, grid and OK / Cancel; `true` when OK was pressed.
-fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], lists: &Choices) -> bool {
+fn form_block(
+    ui: &mut egui::Ui,
+    cam: &mut CamUi,
+    selected: &[(String, Vec3)],
+    selected_profiles: Option<&(String, Vec<usize>)>,
+    lists: &Choices,
+) -> bool {
     let Some(form) = &mut cam.form else { return false };
     ui.add_space(6.0);
     let title = match form {
@@ -1259,7 +1378,7 @@ fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], l
     egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
         ui.label(RichText::new(title).strong());
         ui.add_space(4.0);
-        form_ui(ui, form, selected, lists);
+        form_ui(ui, form, selected, selected_profiles, lists);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ok = ui_kit::button(ui, "OK", ui_kit::Button::Primary).clicked();
@@ -1483,7 +1602,7 @@ fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &C
                     ui_kit::button(ui, "Export…", ui_kit::Button::Normal).on_hover_text("Write this machine's library to a file").clicked();
             });
             if matches!(cam.form, Some(Form::Tool(_))) {
-                asked.apply |= form_block(ui, cam, &[], lists);
+                asked.apply |= form_block(ui, cam, &[], None, lists);
             }
         }
     });
@@ -1498,6 +1617,7 @@ fn manufacture_window(
     listed: &Value,
     lists: &Choices,
     selected: &[(String, Vec3)],
+    selected_profiles: Option<&(String, Vec<usize>)>,
     dock: Dock,
     asked: &mut Asked,
 ) {
@@ -1620,7 +1740,7 @@ fn manufacture_window(
                 }
             }
             if matches!(cam.form, Some(Form::Setup(_) | Form::Op(_))) {
-                asked.apply |= form_block(ui, cam, selected, lists);
+                asked.apply |= form_block(ui, cam, selected, selected_profiles, lists);
             }
         }
     });
@@ -1639,6 +1759,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let listed = app.session.execute("cam.list", &json!({})).unwrap_or_default();
     let selected = selected_faces(app);
+    let selected_profiles = selected_profile_sketch(app);
     let library = library_listing(app, false);
     let lists = choices(app, &listed, &library);
     // Docked like the app's command dialogs: flush to the viewport's right edge, under the view
@@ -1650,7 +1771,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut asked = Asked::default();
     let mut cam = std::mem::take(&mut app.manufacture);
     if cam.open {
-        manufacture_window(ctx, &mut cam, &listed, &lists, &selected, Dock { viewport: vp, anchor: egui::pos2(right, top), max_height }, &mut asked);
+        manufacture_window(
+            ctx,
+            &mut cam,
+            &listed,
+            &lists,
+            &selected,
+            selected_profiles.as_ref(),
+            Dock { viewport: vp, anchor: egui::pos2(right, top), max_height },
+            &mut asked,
+        );
     }
     if cam.tools_open {
         let beside = if cam.open { cam.panel.map_or(right - wide_max_w(), |r| r.left()) - 6.0 } else { right };
