@@ -128,12 +128,12 @@ impl WinitPointers {
                 }
             }
             WindowEvent::CursorEntered { .. } => {
-                if let Some(pos) = self.cursor {
+                if let Some(pos) = self.cursor.filter(|_| self.winit_mouse()) {
                     self.frame.push(mouse(Phase::Enter, pos, self.buttons, None));
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if let Some(pos) = self.cursor {
+                if let Some(pos) = self.cursor.filter(|_| self.winit_mouse()) {
                     self.frame.push(mouse(Phase::Leave, pos, self.buttons, None));
                 }
             }
