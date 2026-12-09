@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn a_part_turned_by_a_motion_study_is_refined_once() {
         use serde_json::json;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let run = |s: &mut solidcraft_engine::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -20], "body_name": "Base", "name": "Base"}));
         run(
