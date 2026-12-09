@@ -31,10 +31,10 @@
 //! | surfacing | `area`: face picks on the one part surfaced                                              |
 //! | stud      | `ring`: the stud's foot edge or side face (none: a stud of size `d` at the point); `point` / `area`: the face it stands on |
 
-use solidcraft_feature_weld::up_to;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
+use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
@@ -65,7 +65,7 @@ const FACE_HEIGHT: f64 = 1.0;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
-pub(crate) const TOUCH: f64 = 0.05;
+pub const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
 const STACK_REACH: f64 = 10.0;
 /// How far under a plug's hole, down the hole from its rim, the part below may be when it is not
@@ -173,11 +173,11 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
 
 /// [`build_weld`], saving in `settings` the start its intermittent lengths chose afresh (T345): a
 /// `start` pick, the face of a part at the joint's end they start from, which follows its part by
-/// name ([`crate::weld_follow`]) so the lengths keep their end through rebuilds and moves.
+/// name (`solidcraft_doc::weld_follow`) so the lengths keep their end through rebuilds and moves.
 ///
 /// # Errors
 /// As [`build_weld`]'s; `settings` is then left as it was.
-pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+pub fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let (built, start) = build(settings, parts)?;
     if let Some(start) = start {
         settings.picks.insert("start".to_owned(), vec![start]);

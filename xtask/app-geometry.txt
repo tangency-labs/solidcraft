@@ -5,7 +5,7 @@
 # arithmetic on x/y/z, transcendentals or roots on coordinates, solves or mesh queries and is not
 # listed here; on a listed one that uses an operation more often than its line says; and on a crate
 # whose lines or operations here grow against the base's list, so a line can't move to another
-# crate. A listed one that does less or is gone is a warning: its refactor PR lowers or removes the
+# crate, except with its file, its site name unchanged and all crates' lines not growing. A listed one that does less or is gone is a warning: its refactor PR lowers or removes the
 # line. Never add a line or raise a count: move the maths into solidcore and call it there.
 # `--print` regenerates the sites below. See solidcore/docs/layers.md §4 and
 # docs/design/kernel-layer.md.
@@ -483,25 +483,6 @@ crates/doc/src/sheet_surface_shadow.rs:within components=1
 crates/doc/src/sheet_surface_tab.rs:SurfaceSheet::add_tab cross=1,dot=1
 crates/doc/src/sketch_equation.rs:extent components=2
 crates/doc/src/sketch_equation.rs:extent3 components=3
-crates/doc/src/weld_edge.rs:edge_weld_on_as components=5
-crates/doc/src/weld_edge.rs:far_ends components=5
-crates/doc/src/weld_fillet_apart.rs:bead components=7
-crates/doc/src/weld_fillet_apart.rs:whole_under components=5
-crates/doc/src/weld_float.rs:corner components=4
-crates/doc/src/weld_float.rs:len components=5,sqrt=1
-crates/doc/src/weld_float.rs:reach components=3
-crates/doc/src/weld_groove.rs:build components=5
-crates/doc/src/weld_groove.rs:fillet_fill components=1
-crates/doc/src/weld_groove.rs:lerp components=4
-crates/doc/src/weld_groove.rs:near components=2
-crates/doc/src/weld_groove.rs:step components=2
-crates/doc/src/weld_groove_bent.rs:near3 components=3
-crates/doc/src/weld_groove_revolved.rs:seg components=7,sqrt=1
-crates/doc/src/weld_passes.rs:weld_passes components=1
-crates/doc/src/weld_stake.rs:snapped_joints components=10
-crates/doc/src/weld_surfacing.rs:region_prism components=6
-crates/doc/src/weld_surfacing.rs:snapped components=3
-crates/doc/src/weld_tab_slot.rs:slot_cap components=4
 crates/dynamics/src/linalg.rs:solve_psd solve=1
 crates/dynamics/src/loads.rs:Wrench::at cross=1
 crates/dynamics/src/loads.rs:components dot=1
@@ -1336,10 +1317,29 @@ crates/feature-sheet-metal/src/flat/slit.rs:tear_slit dot=3,normalized=1
 crates/feature-sheet-metal/src/flat/slit.rs:wall_to_corner dot=1,normalized=1
 crates/feature-weld/src/symbol_place.rs:frame cross=1,dot=2,normalized=1
 crates/feature-weld/src/up_to.rs:corner atan2=1
+crates/feature-weld/src/weld_edge.rs:edge_weld_on_as components=5
+crates/feature-weld/src/weld_edge.rs:far_ends components=5
+crates/feature-weld/src/weld_fillet_apart.rs:bead components=7
+crates/feature-weld/src/weld_fillet_apart.rs:whole_under components=5
+crates/feature-weld/src/weld_float.rs:corner components=4
+crates/feature-weld/src/weld_float.rs:len components=5,sqrt=1
+crates/feature-weld/src/weld_float.rs:reach components=3
+crates/feature-weld/src/weld_groove.rs:build components=5
+crates/feature-weld/src/weld_groove.rs:fillet_fill components=1
+crates/feature-weld/src/weld_groove.rs:lerp components=4
+crates/feature-weld/src/weld_groove.rs:near components=2
+crates/feature-weld/src/weld_groove.rs:step components=2
+crates/feature-weld/src/weld_groove_bent.rs:near3 components=3
+crates/feature-weld/src/weld_groove_revolved.rs:seg components=7,sqrt=1
+crates/feature-weld/src/weld_passes.rs:weld_passes components=1
 crates/feature-weld/src/weld_seam.rs:Lens::side atan2=1
 crates/feature-weld/src/weld_seam.rs:under components=3
 crates/feature-weld/src/weld_spot.rs:reach components=5
+crates/feature-weld/src/weld_stake.rs:snapped_joints components=10
+crates/feature-weld/src/weld_surfacing.rs:region_prism components=6
+crates/feature-weld/src/weld_surfacing.rs:snapped components=3
 crates/feature-weld/src/weld_symbol.rs:weld_contour_mark atan2=1,components=3,dot=1
+crates/feature-weld/src/weld_tab_slot.rs:slot_cap components=4
 crates/geom/src/arcfit.rs:Seg2::dist_on_span dot=2
 crates/geom/src/arcfit.rs:Seg2::tangent_in normalized=2
 crates/geom/src/arcfit.rs:Seg2::tangent_out normalized=2

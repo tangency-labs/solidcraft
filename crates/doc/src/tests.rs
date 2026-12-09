@@ -7,6 +7,12 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// solidcraft-feature-weld checks saved welds against its own copies of these two limits.
+    #[test]
+    fn weld_limits_match_the_documents() {
+        assert_eq!(crate::weld::MAX_FEATURE_ID, crate::MAX_FEATURE_ID);
+        assert_eq!(crate::weld::MAX_NAME_LEN, crate::persistent_name::MAX_NAME_LEN);
+    }
     fn record() -> crate::weld::WeldRecord {
         crate::weld::WeldRecord {
             id: 42,

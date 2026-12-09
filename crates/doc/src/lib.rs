@@ -113,7 +113,6 @@ pub use thread_forms::series_sizes;
 pub use thread_forms::tapped_thread;
 pub use thread_forms::thread_series;
 mod walk;
-pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
@@ -178,29 +177,13 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_beads;
-pub mod weld_build;
-pub mod weld_edge;
-pub mod weld_fillet;
-pub mod weld_fillet_apart;
-pub mod weld_flare;
-pub mod weld_float;
 pub mod weld_follow;
-pub mod weld_fusion;
-pub mod weld_groove;
-pub mod weld_groove_bent;
-pub mod weld_groove_revolved;
-pub mod weld_joints;
-pub mod weld_passes;
-pub mod weld_plug;
-pub mod weld_process;
-pub use solidcraft_feature_weld::{weld_projection, weld_seam, weld_spot};
-pub mod weld_stake;
-pub mod weld_stud;
-pub mod weld_surfacing;
-pub mod weld_symbol_place;
-pub mod weld_tab_slot;
-pub mod weld_tack;
-pub mod weld_tolerance;
+// The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::{
+    weld, weld_build, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
+    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
+    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+};
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -786,9 +769,6 @@ mod tab_slot_tests;
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};

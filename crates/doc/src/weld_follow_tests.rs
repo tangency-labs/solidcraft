@@ -8,11 +8,19 @@ use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fi
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::{Model, ModelBody, ModelState};
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The record face of `b` that is a plane square to `n` through `p`.
+fn face_at(b: &solidcraft_kernel::Body, n: [f64; 3], p: [f64; 3]) -> usize {
+    (0..b.face_count())
+        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
 
 /// The design of `features`, evaluated.
 fn evaluated(features: Vec<Value>) -> Model {

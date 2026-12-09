@@ -1,9 +1,15 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
+use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use serde::{Deserialize, Serialize};
-use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
+/// The largest id a weld record keeps: the document's feature id limit (`solidcraft_doc::MAX_FEATURE_ID`,
+/// which a doc test holds equal).
+pub const MAX_FEATURE_ID: u64 = 1 << 52;
+/// The longest persistent name a pick keeps: the document's (`solidcraft_doc::persistent_name::MAX_NAME_LEN`,
+/// which a doc test holds equal).
+pub const MAX_NAME_LEN: usize = 1 << 20;
 /// The longest id or system name a point's [`PickSource`] holds, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
@@ -76,13 +82,13 @@ pub struct WeldPick {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// The persistent name of the face or edge picked (`F2:+z`, `F1:+x|F1:+z`), which finds it
-    /// again after its part changes ([`crate::weld_follow`], T80). Older designs have none: their
+    /// again after its part changes (`solidcraft_doc::weld_follow`, T80). Older designs have none: their
     /// picks are named the first time the weld follows its parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Where a weld's place (a spot's or stud's point, a seam's corner) sits on its flat face: its
     /// distance in from two straight edges of the face, found again by their names, so a face that
-    /// slides in its own plane takes the place along ([`crate::weld_follow`]). Set the first time
+    /// slides in its own plane takes the place along (`solidcraft_doc::weld_follow`). Set the first time
     /// the weld follows its parts; older designs and places on curved faces have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_edges: Option<FromEdges>,
@@ -136,11 +142,11 @@ impl WeldPick {
         if points.iter().flatten().count() > 1 || points.iter().flatten().flatten().any(|v| !v.is_finite() || v.abs() >= 1e9) {
             return Err("a pick accepts at most one finite point, edge or face coordinate".into());
         }
-        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
+        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > MAX_NAME_LEN) {
             return Err("a pick's name must be 1 byte to 1 MiB long".into());
         }
         if let Some(from) = &self.from_edges
-            && (from.edges.iter().any(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN)
+            && (from.edges.iter().any(|n| n.is_empty() || n.len() > MAX_NAME_LEN)
                 || from.inward.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
                 || self.face.is_none())
         {
@@ -319,8 +325,8 @@ impl Default for WeldSettings {
 impl WeldSettings {
     /// Build the supported annotation subset from evaluated settings, also used by the form.
     /// The caller retains unsupported choices in this settings record; no symbol is invented.
-    pub fn symbol(&self) -> solidcraft_feature_weld::symbol_drawing::Result<Weld> {
-        use solidcraft_feature_weld::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+    pub fn symbol(&self) -> crate::symbol_drawing::Result<Weld> {
+        use crate::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
         if self.weld_type == "tack" {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process
@@ -584,8 +590,7 @@ struct WrittenRecord {
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
     fn try_from(r: WrittenRecord) -> Result<Self, String> {
-        if r.id == 0 || r.id > crate::MAX_FEATURE_ID || r.number == 0 || r.number > MAX_NUMBER || r.label.as_deref().is_some_and(|l| !label_valid(l))
-        {
+        if r.id == 0 || r.id > MAX_FEATURE_ID || r.number == 0 || r.number > MAX_NUMBER || r.label.as_deref().is_some_and(|l| !label_valid(l)) {
             return Err("invalid weld identity".into());
         }
         r.settings.validate()?;
@@ -644,7 +649,7 @@ pub fn set_label(welds: &mut [WeldRecord], id: u64, label: Option<String>) -> Re
     Ok(())
 }
 /// Stream the list with a cap rather than allocating an unbounded saved list first.
-pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WeldRecord>, D::Error> {
+pub fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WeldRecord>, D::Error> {
     struct Records;
     impl<'de> serde::de::Visitor<'de> for Records {
         type Value = Vec<WeldRecord>;

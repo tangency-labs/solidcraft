@@ -6761,9 +6761,11 @@ dependencies = [
 name = "solidcraft-feature-weld"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
+ "solidcraft-feature-sheet-metal",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",

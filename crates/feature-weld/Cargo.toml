@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-weld"
-description = "SolidCraft welds: weld symbol marks and their drawing, and the display bodies of spot, seam and projection welds"
+description = "SolidCraft welds: the saved weld settings and their record-to-bodies entry point, the bead builders of every weld type, weld joints and tolerances, and weld symbol marks and their drawing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,10 @@ solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
 solidcraft-geom = { workspace = true }
+# weld_joints: runs of joint edges
+cad-geom = { workspace = true }
+# weld_stake: a stake path's crossings, as sheet metal routes them
+solidcraft-feature-sheet-metal = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
