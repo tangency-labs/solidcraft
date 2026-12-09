@@ -5166,16 +5166,20 @@ fn heal_seam_defects_keeps_the_tolerance_of_an_off_face_edge_without_a_trim() {
     // The wound cylinder the seam heal extends, with its end ruling moved off the face by more
     // than its own tolerance (its ends still within the vertices') and its trim deleted: a trim
     // built for it later (by `finish` or `to_record`) would raise its tolerance, which the kept
-    // body and record must never show.
+    // body and record must never show. The source is not exported first: `to_record` would
+    // build the missing trim (and any raise) before the heal runs.
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::topology::edgeuse::p1 as eu1;
     use solidcore::{Point3, Vec3};
 
     let rec = wound_helix_cylinder_record(12);
+    let Curve::Line { start: le, end: he } = rec.edges[1].curve else {
+        panic!("the end ruling is a line");
+    };
     let (body, order) = Body::from_record(&rec, true).unwrap();
     let k = solidcore::Kernel::default();
     let ruling_tol = 1e-6;
-    {
+    let input_max = {
         let mut g = body.lock();
         let e = order.edges[1];
         let eu = g.edge(e).unwrap().edgeuses[0];
@@ -5193,20 +5197,58 @@ fn heal_seam_defects_keeps_the_tolerance_of_an_off_face_edge_without_a_trim() {
             .transform(&k, &shift, None)
             .unwrap();
         g.edge_mut(e).unwrap().tolerance = ruling_tol;
-    }
-    let (before, _) = body.to_record().unwrap();
-    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
-    match healed {
-        Some(healed) => {
-            assert!(report.kept);
-            no_tolerance_grew(&before, &healed.record, 0.0);
-            let g = healed.body.lock();
-            let most = before.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
-            for &e in g.edge_list() {
-                assert!(g.edge(e).unwrap().tolerance <= most);
-            }
+        assert!(eu1::uv_trim_curve(&g, eu).unwrap().0.is_none());
+        let mut most = g.tolerance();
+        for &f in g.face_list() {
+            most = most.max(g.face(f).unwrap().tolerance);
         }
-        None => assert!(!report.kept, "{report:?}"),
+        for &e in g.edge_list() {
+            most = most.max(g.edge(e).unwrap().tolerance);
+        }
+        for &v in g.vertex_list() {
+            most = most.max(g.vertex(v).unwrap().tolerance);
+        }
+        most
+    };
+    let (healed, report) = solidcore_ops::heal::heal_seam_defects(&body, &order).unwrap();
+    let Some(healed) = healed else {
+        // Building the ruling's trim during the heal would raise its tolerance: refused as such.
+        assert!(!report.kept, "{report:?}");
+        assert!(
+            report
+                .why_not
+                .as_deref()
+                .is_some_and(|w| w.contains("would grow")),
+            "{report:?}"
+        );
+        return;
+    };
+    assert!(report.kept);
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        (det::powi(p[0] - q[0], 2) + det::powi(p[1] - q[1], 2) + det::powi(p[2] - q[2], 2)).sqrt()
+            < 1e-3
+    };
+    let ruling: Vec<f64> = healed
+        .record
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(e.curve, Curve::Line { start, end }
+                if (near(start, le) && near(end, he)) || (near(start, he) && near(end, le)))
+        })
+        .map(|e| e.tolerance)
+        .collect();
+    assert_eq!(ruling.len(), 1, "the end ruling in the healed record");
+    assert!(
+        ruling[0] <= ruling_tol,
+        "the end ruling's tolerance grew: {ruling_tol} -> {}",
+        ruling[0]
+    );
+    for e in &healed.record.edges {
+        assert!(e.tolerance <= input_max, "{} > {input_max}", e.tolerance);
+    }
+    for v in &healed.record.vertices {
+        assert!(v.tolerance <= input_max, "{} > {input_max}", v.tolerance);
     }
 }
 

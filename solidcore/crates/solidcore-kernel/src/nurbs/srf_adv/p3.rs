@@ -466,13 +466,26 @@ pub fn extend_by_param_dist(
 ///
 /// # Errors
 ///
-/// As [`extend_by_param_dist`].
+/// [`NurbsFailure::Parameter`] for a `par` that is not finite or not outside the domain at
+/// `end`; otherwise as [`extend_by_param_dist`].
 pub fn extend_ruled_keeping_source(
     sur: &Surface,
     par: f64,
     dir: Direction,
     end: CurveEnd,
 ) -> Result<Surface> {
+    // Without the knot removal that refuses it, an inward target would append knots that run
+    // backwards: refuse every target that does not lie strictly outside the domain.
+    let b = sur.parameter_bounds();
+    let outward = match (dir, end) {
+        (Direction::U, CurveEnd::Start) => par < b.ul,
+        (Direction::U, _) => par > b.ur,
+        (_, CurveEnd::Start) => par < b.vb,
+        _ => par > b.vt,
+    };
+    if !(par.is_finite() && outward) {
+        return Err(SolidError::nurbs(OP_EXTEND, NurbsFailure::Parameter));
+    }
     extend_rec(
         sur,
         par,
@@ -1867,6 +1880,79 @@ mod tests {
     /// row there. Upstream then refuses the step anyway: the appended knots run backwards,
     /// and the conditional knot removal rejects them (`Parameter`). The
     /// guard keeps that refusal, mixed ratios or not, as upstream's.
+    /// The source-keeping ruled extension keeps every control point of the source bit for bit
+    /// at both ends of both directions, mixed weight ratios included, and every knot of the
+    /// source but the clamp's last copy at the extended end (which no basis function of the
+    /// source domain reads): no knot is removed, so no row next to the joint moves.
+    #[test]
+    fn ruled_extension_keeping_source_keeps_net_and_knots_bit_for_bit() {
+        for w in [
+            |i: usize, j: usize| 1.0 + 0.25 * (i * j) as f64,
+            |_: usize, _: usize| 1.0,
+        ] {
+            let s = weighted_srf(w);
+            let (pw, up, vp) = (s.cpts(), s.u_knots().to_vec(), s.v_knots().to_vec());
+            for (dir, end, par) in [
+                (Direction::U, CurveEnd::Start, -0.5),
+                (Direction::U, CurveEnd::End, 1.5),
+                (Direction::V, CurveEnd::Start, -0.5),
+                (Direction::V, CurveEnd::End, 1.5),
+            ] {
+                let e = extend_ruled_keeping_source(&s, par, dir, end).unwrap();
+                let q = e.cpts();
+                let (eu, ev) = (e.u_knots(), e.v_knots());
+                let (di, dj) = match (dir, end) {
+                    (Direction::U, CurveEnd::Start) => (q.len() - pw.len(), 0),
+                    (_, CurveEnd::Start) => (0, q[0].len() - pw[0].len()),
+                    _ => (0, 0),
+                };
+                for (i, row) in pw.iter().enumerate() {
+                    for (j, &c) in row.iter().enumerate() {
+                        assert!(same(q[i + di][j + dj], c), "{dir:?} {end:?} ({i}, {j})");
+                    }
+                }
+                let bits = |k: &[f64]| k.iter().map(|t| t.to_bits()).collect::<Vec<_>>();
+                let (kept, src, other_kept, other_src) = if dir == Direction::U {
+                    (eu, &up, ev, &vp)
+                } else {
+                    (ev, &vp, eu, &up)
+                };
+                assert_eq!(bits(other_kept), bits(other_src), "{dir:?} {end:?}");
+                let k = kept.len() - src.len();
+                let (a, b) = if end == CurveEnd::Start {
+                    (&kept[k + 1..], &src[1..])
+                } else {
+                    (&kept[..src.len() - 1], &src[..src.len() - 1])
+                };
+                assert_eq!(bits(a), bits(b), "{dir:?} {end:?}");
+            }
+        }
+    }
+
+    /// The source-keeping ruled extension refuses a target inside the domain or not finite,
+    /// which only the (here skipped) knot removal refused before.
+    #[test]
+    fn ruled_extension_keeping_source_refuses_inward_and_non_finite_targets() {
+        let s = weighted_srf(|_, _| 1.0);
+        let refused = SolidError::nurbs(OP_EXTEND, NurbsFailure::Parameter);
+        for (dir, end, par) in [
+            (Direction::U, CurveEnd::End, 0.25),
+            (Direction::U, CurveEnd::End, 1.0),
+            (Direction::U, CurveEnd::Start, 0.25),
+            (Direction::V, CurveEnd::End, 0.5),
+            (Direction::V, CurveEnd::Start, 0.0),
+            (Direction::U, CurveEnd::End, f64::NAN),
+            (Direction::V, CurveEnd::End, f64::INFINITY),
+            (Direction::U, CurveEnd::Start, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                extend_ruled_keeping_source(&s, par, dir, end).unwrap_err(),
+                refused,
+                "{dir:?} {end:?} {par}"
+            );
+        }
+    }
+
     #[test]
     fn g1r_inward_par_is_refused_as_upstream() {
         for w in [
