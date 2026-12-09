@@ -242,9 +242,9 @@ mod weld_tests {
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
-        use crate::weld::{WeldNdt, WeldSettings};
+        use crate::weld::{WeldNdt, WeldSettings, WeldTreatment};
         let plain = serde_json::to_value(WeldSettings::default()).unwrap();
-        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler", "treatment"] {
             assert!(plain.get(key).is_none(), "{key} is not saved while empty");
         }
         let full = WeldSettings {
@@ -255,6 +255,7 @@ mod weld_tests {
             ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
             tail_text: Some("see note 4".into()),
             filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), pwht: Some("stress relief, see WPS".into()), low_hydrogen: true }),
             ..Default::default()
         };
         full.validate().unwrap();
@@ -290,6 +291,20 @@ mod weld_tests {
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
         assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+        // a treatment needs one of its fields; its texts are plain lines (W39)
+        assert!(bad(|s| s.treatment = Some(WeldTreatment::default())));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { preheat: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment {
+            pwht: Some(
+                "two
+lines"
+                    .into()
+            ),
+            ..Default::default()
+        })));
+        assert!(!bad(|s| s.treatment = Some(WeldTreatment { low_hydrogen: true, ..Default::default() })));
+        let only = serde_json::to_value(WeldTreatment { low_hydrogen: true, ..Default::default() }).unwrap();
+        assert_eq!(only, serde_json::json!({"low_hydrogen": true}), "unset fields are not saved");
     }
     #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
