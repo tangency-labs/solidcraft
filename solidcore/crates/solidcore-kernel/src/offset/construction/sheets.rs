@@ -71,6 +71,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
+use crate::geom::nurbs_enclosure::nurbs_partials_over_box_about;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Vec3;
@@ -466,7 +467,7 @@ fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
 
 /// Which boundary side of a Bezier patch collapses to a single point (a pole).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PoleSide {
+pub(crate) enum PoleSide {
     /// `u = 0` (`S_v = 0`).
     U0,
     /// `u = 1` (`S_v = 0`).
@@ -806,6 +807,48 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
         n_hat = -n_hat;
     }
     Ok(Some((pole, n_hat)))
+}
+
+/// (#28776) Whether the side `side` of the parameter box `uv_box` (`[u0, u1, v0, v1]`) of `s`
+/// collapses to one smooth order-1 pole: [`smooth_pole_boundary`] on the strip of `s` along
+/// that side, as deep as half the box's first span there, so that no patch of the strip has
+/// a second collapsed side (a single span holding both poles of a closed profile). The
+/// evidence is the net's own: the strip's boundary control points coincide to rounding and
+/// its leaving tangents lie in one plane. `Some((pole, unit_normal))`, the normal oriented
+/// with `S_u x S_v`; `None` where the side does not collapse so, or the box has no strip.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition.
+pub(crate) fn smooth_pole_on_side(
+    s: &Nurb,
+    uv_box: [f64; 4],
+    side: PoleSide,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let [u0, u1, v0, v1] = uv_box;
+    // half the way from a side of the box to the next knot inside it (or its other side)
+    let from_lo = |knots: &[f64], lo: f64, hi: f64| {
+        0.5 * (knots.iter().copied().filter(|&x| x > lo).fold(hi, f64::min) - lo)
+    };
+    let from_hi = |knots: &[f64], lo: f64, hi: f64| {
+        0.5 * (hi - knots.iter().copied().filter(|&x| x < hi).fold(lo, f64::max))
+    };
+    let strip = match side {
+        PoleSide::U0 => [u0, u0 + from_lo(s.u_knots(), u0, u1), v0, v1],
+        PoleSide::U1 => [u1 - from_hi(s.u_knots(), u0, u1), u1, v0, v1],
+        PoleSide::V0 => [u0, u1, v0, v0 + from_lo(s.v_knots(), v0, v1)],
+        PoleSide::V1 => [u0, u1, v1 - from_hi(s.v_knots(), v0, v1), v1],
+    };
+    if !(positive(strip[1] - strip[0]) && positive(strip[3] - strip[2])) {
+        return Ok(None);
+    }
+    let flat = patches_in(s, Some(strip))?;
+    // the strip as `smooth_pole_boundary` reads a net: `[iu][iv]`, one span deep
+    let ps: Vec<Vec<Patch>> = match side {
+        PoleSide::U0 | PoleSide::U1 => vec![flat],
+        PoleSide::V0 | PoleSide::V1 => flat.into_iter().map(|p| vec![p]).collect(),
+    };
+    smooth_pole_boundary(&ps, side)
 }
 
 /// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
@@ -4038,6 +4081,26 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     q.hi < 0.0
 }
 
+/// The normal numerator `S_u x S_v` of `s` at `(u, v)` where it is proved not to vanish, or
+/// `None` where that fails (#28776): the partials enclosed from the net about `about` (a
+/// point near the surface there, so the rounding follows the net's size about it, not its
+/// distance from the origin), their cross product enclosed, and zero outside that box. The
+/// surface is then regular there, its normal `S_u x S_v / |S_u x S_v|` however short the
+/// numerator, and the box's middle is returned. A numerator whose box holds zero (a pole,
+/// or one below the rounding) proves nothing.
+pub(crate) fn proved_normal(s: &Nurb, u: f64, v: f64, about: Vec3) -> Option<Vec3> {
+    let net = witness_net(s).ok()?;
+    let p =
+        nurbs_partials_over_box_about(&net, u, u, v, v, 1, 0, [about.x, about.y, about.z]).ok()?;
+    let n = ivl_cross(p.at(1, 0), p.at(0, 1));
+    if !(n.x.mig() > 0.0 || n.y.mig() > 0.0 || n.z.mig() > 0.0) {
+        return None;
+    }
+    let mid = Vec3::new(n.x.mid(), n.y.mid(), n.z.mid());
+    let len = mid.length();
+    (len > 0.0 && len.is_finite()).then_some(mid)
+}
+
 /// A proof that the offset of `s` by `d` (along its NURB normal) over the parameter box
 /// `uv_box` is no regular surface, or `None` where none was found. Where the surface attains
 /// a radius of curvature `r` on the displaced side, the offset's radius there is `r - |d|`:
@@ -6156,7 +6219,7 @@ mod tests {
     /// point (the x axis and the point's direction from it): its unit tangent, its curvature and
     /// the curvature's derivative in arc length, on the span ending at `v` (`Side::Right`) or
     /// starting there (`Side::Left`).
-    fn meridian_jet(g: &Nurb, u: f64, v: f64, side: crate::nurbs::knots::Side) -> (Vec3, f64, f64) {
+    fn meridian_jet(g: &Nurb, u: f64, v: f64, side: Side) -> (Vec3, f64, f64) {
         use crate::nurbs::knots::Side;
         let ufl = if u < 1.0 { Side::Left } else { Side::Right };
         let sd = g.derivs(u, v, ufl, side, false, 0, 3).unwrap();
