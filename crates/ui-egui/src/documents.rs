@@ -109,12 +109,20 @@ impl DocSlot {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
 
-    fn is_idle_for_background_release(&self) -> bool {
+    pub(crate) fn is_idle_for_background_release(&self) -> bool {
         self.session.active_sketch.is_none()
             && self.pending_feature_edit.is_none()
             && !self.work.is_working()
             && self.jobs.is_idle()
             && !self.agent_chat.has_active_turn()
+    }
+
+    /// Release cached kernel forms held by this background slot when it has no active sketch,
+    /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
+    pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
+        if !busy_elsewhere && self.is_idle_for_background_release() {
+            self.session.release_background_forms();
+        }
     }
 }
 
@@ -489,6 +497,10 @@ impl Documents {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
+    pub(crate) fn background_slots(&self) -> impl Iterator<Item = &DocSlot> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
     /// The tab at `index` when it is not the shown one.
     pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
         self.slots.get(index).and_then(Option::as_ref)
@@ -525,6 +537,10 @@ impl Documents {
     /// The designs in the tabs not shown.
     pub(crate) fn background(&self) -> impl Iterator<Item = &Session> {
         self.slots.iter().filter_map(Option::as_ref).map(|slot| &slot.session)
+    }
+
+    fn is_other_slot_busy_on_tab(&self, tab: u64) -> bool {
+        self.slots.iter().enumerate().any(|(idx, slot)| idx != self.active && slot.as_ref().is_some_and(|s| s.agent_chat.is_busy_on_tab(tab)))
     }
 
     /// The shown tab's number: a file operation for its design waits for it to be shown again.
@@ -872,9 +888,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let mut out = swap_in(app, incoming, false);
-    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
-        out.session.release_background_forms();
-    }
+    let busy_elsewhere = is_tab_busy_elsewhere(app, out.tab, out.session.uid);
+    out.release_background_forms_if_idle(busy_elsewhere);
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
@@ -917,6 +932,35 @@ pub fn cycle(app: &mut SolveApp, forward: bool) {
     }
     let a = app.docs.active;
     switch(app, if forward { (a + 1) % n } else { (a + n - 1) % n });
+}
+
+fn tab_for_index(app: &SolveApp, index: usize) -> Option<u64> {
+    if index == app.docs.active { Some(app.docs.current_tab()) } else { app.docs.slots.get(index).and_then(Option::as_ref).map(|slot| slot.tab) }
+}
+
+/// Cycle the active Assistant turn's target tab without switching the visible foreground tab
+/// (`agent_follow_opened_tabs == false` in shared-session mode).
+pub(crate) fn cycle_background(app: &mut SolveApp, forward: bool) {
+    let n = app.docs.slots.len();
+    if n < 2 || app.docs.save_prompt_busy() {
+        return;
+    }
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let current_idx = (0..n).find(|&idx| tab_for_index(app, idx) == Some(origin_tab)).unwrap_or(app.docs.active);
+    let next_idx = if forward { (current_idx + 1) % n } else { (current_idx + n - 1) % n };
+    let Some(tab_id) = tab_for_index(app, next_idx) else {
+        return;
+    };
+    if let Some(turn) = tool_turn.as_ref() {
+        crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+    } else {
+        crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+    }
 }
 
 /// Make the app show `view` of the shown design: the one place a view change reaches the app, so
@@ -2481,22 +2525,31 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if index != app.docs.active
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let target_tab = tab_for_index(app, index);
+    if from_assistant && !app.preferences.agent_shared_session && target_tab != Some(origin_tab) {
+        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+    }
+    if from_assistant
         && !app.preferences.agent_follow_opened_tabs
-        && app.agent_chat.following_document
         && !app.edit_in_place.pending_matches(path)
+        && (index != app.docs.active || target_tab != Some(origin_tab))
     {
-        let Some(tab_id) = app.docs.slots[index].as_ref().map(|slot| slot.tab) else {
+        let Some(tab_id) = target_tab else {
             return Ok(false);
         };
-        if !app.preferences.agent_shared_session && app.agent_chat.target_tab() != Some(tab_id) {
-            return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+        if let Some(turn) = tool_turn.as_ref() {
+            crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+        } else {
+            crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         }
-        crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
         return Ok(true);
-    }
-    if app.agent_chat.following_document && index != app.docs.active && !app.preferences.agent_shared_session {
-        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
     }
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
@@ -2780,7 +2833,9 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         }
         return Ok(reply);
     }
-    if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    if from_assistant && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
@@ -2799,7 +2854,11 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         };
         return match result {
             Ok((tab_id, reply)) => {
-                crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+                if let Some(turn) = tool_turn.as_ref() {
+                    crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+                } else {
+                    crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+                }
                 Ok(reply)
             }
             Err(e) => {
@@ -2888,8 +2947,34 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: that design is outside the folders this caller may use".into());
         }
     }
-    if app.agent_chat.following_document && at != app.docs.active && !app.preferences.agent_shared_session {
+    let tool_turn = crate::agent_chat::dispatching_turn(app);
+    let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    let origin_tab = tool_turn
+        .as_ref()
+        .and_then(|turn| crate::agent_chat::turn_target_tab(app, turn))
+        .or_else(|| app.agent_chat.target_tab())
+        .unwrap_or_else(|| app.docs.current_tab());
+    let target_tab = tab_for_index(app, at);
+    if from_assistant && !app.preferences.agent_shared_session && target_tab != Some(origin_tab) {
         return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
+    }
+    if from_assistant && !app.preferences.agent_follow_opened_tabs && at != app.docs.active {
+        let Some(tab_id) = target_tab else {
+            return Err("document.activate: the design could not be activated".into());
+        };
+        if let Some(turn) = tool_turn.as_ref() {
+            crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+        } else {
+            crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
+        }
+        let sessions = open_sessions(app);
+        let s = &sessions[at];
+        return reply(serde_json::to_value(DocumentActivateResult {
+            document_id: s.document_id.clone(),
+            name: tab_name(app, s),
+            path: s.path.clone(),
+            param_warnings: Vec::new(),
+        }));
     }
     if at != app.docs.active {
         if app.docs.group.is_some() || app.docs.save_prompt_busy() {
@@ -2899,7 +2984,7 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
         }
-    } else if app.preferences.agent_shared_session && app.agent_chat.following_document {
+    } else if app.preferences.agent_shared_session && from_assistant {
         crate::agent_chat::switch_shared_turn_to_active_tab(app);
     }
     // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
@@ -3312,6 +3397,51 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
+/// Whether `tab` (with design `uid`) is still targeted by an active Assistant turn outside its
+/// own slot or by an off-thread sketch refresh.
+fn is_tab_busy_elsewhere(app: &SolveApp, tab: u64, uid: u64) -> bool {
+    app.agent_chat.is_busy_on_tab(tab) || app.docs.is_other_slot_busy_on_tab(tab) || app.sketch_refreshes.contains_key(&uid)
+}
+
+fn release_slot_if_idle(app: &mut SolveApp, idx: usize) {
+    if idx == app.docs.active {
+        return;
+    }
+    let Some((tab, uid)) = app.docs.slots.get(idx).and_then(|s| s.as_ref()).map(|s| (s.tab, s.session.uid)) else {
+        return;
+    };
+    let busy_elsewhere = is_tab_busy_elsewhere(app, tab, uid);
+    if let Some(slot) = app.docs.slots.get_mut(idx).and_then(Option::as_mut) {
+        slot.release_background_forms_if_idle(busy_elsewhere);
+    }
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] on background tab `tab` when it
+/// becomes idle after an Assistant turn or background job finishes.
+pub(crate) fn release_background_forms_for_tab(app: &mut SolveApp, tab: u64) {
+    if tab == 0 {
+        return;
+    }
+    let Some(idx) = app
+        .docs
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(idx, slot)| (idx != app.docs.active && slot.as_ref().is_some_and(|s| s.tab == tab)).then_some(idx))
+    else {
+        return;
+    };
+    release_slot_if_idle(app, idx);
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] across every parked background
+/// tab that is now idle.
+pub(crate) fn release_idle_background_forms(app: &mut SolveApp) {
+    for idx in 0..app.docs.slots.len() {
+        release_slot_if_idle(app, idx);
+    }
+}
+
 /// Hidden conversations must also stop when AI is disabled or the application quits.
 pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
@@ -3320,6 +3450,9 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
         slot.jobs.chat_jobs.cancel_all();
+    }
+    if !wait {
+        release_idle_background_forms(app);
     }
 }
 
@@ -3347,10 +3480,15 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
         chat.disconnect_endpoint(&mut app.session, id);
     }
+    let mut disconnected = false;
     for slot in app.docs.background_mut() {
         if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
             slot.jobs.chat_jobs.cancel_all();
+            disconnected = true;
         }
+    }
+    if disconnected {
+        release_idle_background_forms(app);
     }
 }
 
@@ -9286,5 +9424,64 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
         request_quit(&mut a);
         assert!(a.docs.quitting.is_none());
+    }
+
+    #[test]
+    fn background_forms_wait_until_turn_or_sketch_becomes_idle_and_never_release_active_tab() {
+        let mut a = app();
+        a.home.open = false;
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(a.session.model.state().bodies.iter().all(|b| b.body.holds_kernel_form()));
+
+        // Active tab forms are never released prematurely when retrying idle background tabs.
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(!a.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form());
+        a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form());
+        release_idle_background_forms(&mut a);
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+
+        // Leaving tab 1 while a sketch is active does not release its forms; once the sketch
+        // exits and the tab is idle, the retry helper releases them.
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(a.session.active_sketch.is_some());
+        switch(&mut a, 0);
+        a.run("solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [20, 0, 0]})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active sketch keeps forms on switch");
+        release_idle_background_forms(&mut a);
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "retry must not release while sketch is open");
+        a.docs.slot_mut(1).unwrap().session.execute("sketch.cancel", &json!({})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.active_sketch.is_none());
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(1).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "retry releases forms once background sketch closes"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 0 keeps its forms");
+
+        // Leaving tab 0 while a shared-session Assistant turn is busy on it keeps its forms
+        // until the turn ends.
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        switch(&mut a, 1);
+        a.run("solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [40, 0, 0]})).unwrap();
+        assert!(a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "busy shared turn keeps forms on switch"
+        );
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "retry must not release while shared turn is busy"
+        );
+        crate::agent_chat::disconnect(&mut a);
+        assert!(!a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "finishing shared turn retries release for idle background tab"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 1 keeps its forms");
     }
 }

@@ -3965,6 +3965,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     let joint = pick(&k, &b, at);
     for leg in [1.0, 1e6] {
         let mut no_size = 0;
+        let mut none_builds = 0;
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
             let along = [Some(pair_first(&b, joint, face))];
@@ -3977,6 +3978,24 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
+            // where it finds that no leg builds (the narrow face) it names no fit, as no size
+            // is one; a fit it names is a size the body builds
+            match planar.fit() {
+                None => {
+                    assert_eq!(
+                        planar.none_builds(),
+                        Some(FitMeasure::Leg),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                    none_builds += 1;
+                }
+                Some(fit) => {
+                    assert!(
+                        fit.size >= smallest && planar.none_builds().is_none(),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                }
+            }
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
@@ -3997,6 +4016,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
+            // nor that no leg builds: the feet missed are samples, not a proof
+            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
             match err.fit() {
                 None => no_size += 1,
                 Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
@@ -4005,6 +4026,10 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         assert!(
             no_size >= 1,
             "{leg}: the narrow face's refusal names a size"
+        );
+        assert!(
+            none_builds >= 1,
+            "{leg}: no planar refusal finds that no leg builds"
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
@@ -4021,6 +4046,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
+    assert_eq!(err.none_builds(), None, "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point

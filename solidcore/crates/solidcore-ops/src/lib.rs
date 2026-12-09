@@ -100,6 +100,7 @@ pub mod hlr;
 pub mod joint_offset;
 pub mod joint_turn;
 pub mod label;
+pub mod like_features;
 pub mod line_split;
 pub mod lines;
 pub mod measure;
