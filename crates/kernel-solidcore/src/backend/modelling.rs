@@ -98,6 +98,10 @@ impl Modelling for Solidcore {
         crate::blend::chamfer_sides_flips(body, edges, d1, side, flips)
     }
 
+    fn chamfer_end(&self, body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+        crate::blend::chamfer_end(body, end)
+    }
+
     fn shell(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         crate::polyhedron::shell(body, open, thickness)
     }
