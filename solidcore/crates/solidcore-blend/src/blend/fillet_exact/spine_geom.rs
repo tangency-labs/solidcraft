@@ -4,7 +4,8 @@
 use crate::blend::fillet_exact::class::{BlendSpine, ExactBlend, QuadricKind};
 use crate::blend::fillet_exact::rational::{
     conic_param, conic_point, conic_segment, ellipse_param_about_axis, nodal_quartic,
-    plane_section_near, positive, rational_spine_parts, ConicKind, Segment, MAX_SPINE_SEGMENTS, OP,
+    plane_section_near, positive, rational_spine_parts, AnchoredSection, ConicKind, Segment,
+    ANCHOR_RATIO, MAX_SPINE_SEGMENTS, OP,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
@@ -16,7 +17,7 @@ use crate::error::{Result, SolidError};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
-use crate::math::{min2, EFF_ZERO_SQRT, PI};
+use crate::math::{max2, min2, Point3, EFF_ZERO_SQRT, PI};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
@@ -256,12 +257,30 @@ pub fn calc_rational_spine_fillet_geom(
         if n < 2 {
             n = 2;
         }
-        for i in 0..n {
-            segs.push(conic_segment(
-                &kc,
-                t0 + span * i as f64 / n as f64,
-                t0 + span * (i + 1) as f64 / n as f64,
-            ));
+        // Not upstream (#28718): a central conic whose centre lies far from its spine (a plane
+        // all but parallel to a cone's generator, the section's centre `B pn / L` away) rounds
+        // its points at the centre's size, beyond what the exact check of the spine on the
+        // faces' offsets allows at the spine's own size. Its segments are built from the
+        // section written about the trace instead, between the same points: the same conic,
+        // rounded at the spine's size. Every other conic keeps its segments as they were.
+        let size = max2(
+            (start - Point3::ZERO).length(),
+            (end - Point3::ZERO).length(),
+        );
+        if kc.kind != ConicKind::Parabola && kc.construction_ratio(size) > ANCHOR_RATIO {
+            let section = AnchoredSection::new(blend.point, blend.dir, &q, mid)?;
+            let breaks: Vec<Point3> = (0..=n)
+                .map(|i| conic_point(&kc, t0 + span * i as f64 / n as f64))
+                .collect();
+            segs = section.segments(&breaks)?;
+        } else {
+            for i in 0..n {
+                segs.push(conic_segment(
+                    &kc,
+                    t0 + span * i as f64 / n as f64,
+                    t0 + span * (i + 1) as f64 / n as f64,
+                ));
+            }
         }
     } else if blend.spine == BlendSpine::NodalQuartic {
         // tangency-labs/smlib@dda3b5d: from the node toward the trace's ends; an end at the
