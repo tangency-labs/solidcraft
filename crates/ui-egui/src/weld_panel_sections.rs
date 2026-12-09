@@ -396,6 +396,7 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             dimension_row(sink, "z1", &mut state.size.z1, &mut state.focus_dimension);
             dimension_row(sink, "z2", &mut state.size.z2, &mut state.focus_dimension);
             dimension_row(sink, "s", &mut state.size.s, &mut state.focus_dimension);
+            second_half(sink, state);
         }
         WeldType::Butt => {
             let focus = state.focus_dimension == Some("o");
@@ -478,6 +479,48 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             ],
         );
     }
+}
+
+/// A fillet's second half set on its own (W23): its face and height, shown while the switch is on.
+fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    render(sink, [Field::toggle("different_halves", tr!("ui.weld.different_halves"), &mut state.different_halves)]);
+    if !state.different_halves {
+        return;
+    }
+    let faces = [Face::Flat, Face::Convex, Face::Concave];
+    let current = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
+    let mut selected = current;
+    render(
+        sink,
+        [Field::control(
+            "face2_profile",
+            Control::Icons {
+                leading: None,
+                label: tr!("ui.weld.face_second"),
+                labels: &["ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"],
+                icons: &["weld_face_flat", "weld_face_convex", "weld_face_concave"],
+                selected: &mut selected,
+            },
+        )],
+    );
+    if let Some(face) = faces.get(selected) {
+        state.face2 = *face;
+    }
+    // empty: the height it takes (h, else 1 mm) shows greyed in the field
+    let placeholder = state.second_height().to_owned();
+    render(
+        sink,
+        [Field::accessory(
+            "h2",
+            crate::tool_form::Accessory::Dimension {
+                label: Some(tr!("ui.weld.h2")),
+                value: &mut state.size.h2,
+                placeholder: &placeholder,
+                unit: tr!("ui.weld.mm"),
+                focus: false,
+            },
+        )],
+    );
 }
 
 fn dimension_row(sink: &mut FieldsSink<'_>, letter: &'static str, value: &mut String, focus: &mut Option<&'static str>) {

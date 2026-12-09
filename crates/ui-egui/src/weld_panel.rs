@@ -81,6 +81,8 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
+    /// The second half's face height (fillet, "Different shape per half"): empty takes h, else 1.
+    pub h2: String,
     pub s: String,
     pub d: String,
     pub n: String,
@@ -97,6 +99,7 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
             n: "4".into(),
@@ -185,6 +188,8 @@ pub struct WeldPanelState {
     pub size_by_leg: bool,
     pub side: usize,
     pub face: Face,
+    /// The second half's face, with `different_halves` on a fillet.
+    pub face2: Face,
     pub blend_toes: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
@@ -235,6 +240,7 @@ impl Default for WeldPanelState {
             size_by_leg: false,
             side: 0,
             face: Face::Convex,
+            face2: Face::Convex,
             blend_toes: false,
             sheet_picked: false,
             tangent_chain: false,
@@ -270,6 +276,10 @@ impl Default for WeldPanelState {
 impl WeldPanelState {
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+    /// The second half's height: the one typed (the last used in this panel), else h, else 1 mm.
+    pub fn second_height(&self) -> &str {
+        [&self.size.h2, &self.size.h].into_iter().map(|v| v.trim()).find(|v| !v.is_empty()).unwrap_or("1")
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {

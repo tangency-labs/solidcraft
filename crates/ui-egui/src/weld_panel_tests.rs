@@ -954,3 +954,32 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
         assert!(state.focus_dimension.is_none(), "{letter} was consumed by its field");
     }
 }
+
+/// The second half's face and height (#24180 W23): a pro option under Advanced, fillets only,
+/// shown once the "Different shape per half" switch is on.
+#[test]
+fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            self.0.extend(fields.into_iter().map(|field| field.id.to_string()));
+        }
+    }
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["different_halves", "face2_profile", "h2"].into_iter().filter(|id| host.0.iter().any(|f| f == id)).collect::<Vec<_>>()
+    };
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    assert!(shown(&mut state).is_empty(), "Advanced closed");
+    state.advanced_open = true;
+    assert_eq!(shown(&mut state), ["different_halves"]);
+    state.different_halves = true;
+    assert_eq!(shown(&mut state), ["different_halves", "face2_profile", "h2"]);
+    state.pick_type(WeldType::Butt);
+    assert!(shown(&mut state).is_empty(), "a butt weld has one face");
+}
