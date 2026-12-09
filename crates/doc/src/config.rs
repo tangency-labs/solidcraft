@@ -323,7 +323,7 @@ impl Document {
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && cell.trim().parse::<f64>().is_ok() {
+                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
                 }
             }
@@ -340,7 +340,7 @@ impl Document {
             Column::Param(n) => self.all_param_exprs().into_iter().find(|(m, _, _)| m == n).map(|(_, e, kind)| {
                 // Feature literals are stored in base units, unlike newly typed bare
                 // row cells. Capture their unit explicitly before editing in an inch design.
-                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && e.trim().parse::<f64>().is_ok() {
+                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && crate::expr::is_bare_number(&e) {
                     format!("{} mm", e.trim())
                 } else {
                     e
@@ -881,6 +881,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         }

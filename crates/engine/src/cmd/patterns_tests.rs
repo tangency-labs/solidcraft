@@ -673,20 +673,23 @@ fn pattern_on_path_spacing_extent_and_flip() {
     let n = s.doc.features.last().and_then(|f| f.param_names.first().cloned()).unwrap_or_default();
     run(&mut s, "parameters.change", json!({"name": n, "expression": "3"}));
     assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-4);
-    // Instances past the end of the path are an error.
+    // The hole sits at the path's start. Six copies 20 mm apart run 20 mm past the 80 mm
+    // path. Measured from the hole, that copy continues straight (#18476, #22097) to
+    // x = 110, off the plate, so five holes remain.
     run(&mut s, "parameters.change", json!({"name": n, "expression": "6"}));
     let err = s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
-    assert!(err.contains("past the end of the path"), "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert!(rel(volume(&mut s), PLATE - 5.0 * HOLE) < 1e-4);
 
     // Distance = first to last instance.
     let mut s = plate_with_hole();
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "distance": 80}));
     assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-4);
 
-    // Flipped, the path runs from (90,10) back toward (10,10).
+    // Flipped, the path runs from (90, 10) back toward (10, 10). The hole sits at that
+    // end, 80 mm along. The copy is 30 mm past it, at x = −20, off the plate: one hole.
     let mut s = plate_with_hole();
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 2, "spacing": 30, "flip": true}));
-    // The copy moves by path(30) − path(0) = (60,10) − (90,10) = −30: off the plate side → only 1 hole.
     assert!(rel(volume(&mut s), PLATE - HOLE) < 1e-4);
 }
 
@@ -1839,6 +1842,106 @@ fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
         let Some(b) = found else { panic!("no bar at {at:?} in {boxes:?}") };
         assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
     }
+}
+
+/// #18476: a pattern of a feature follows a bend from where the feature sits, not from the
+/// path's start. A 6 × 2 × 2 bar centred at (40, 0, 1) is 40 mm along an L (100 mm along x,
+/// then 80 mm up y). One copy 80 mm on is 20 mm up the second side, centred at (100, 20, 1),
+/// and with Path orientation it lies along that side. Measuring from the path's start keeps
+/// the bar's 40 mm offset and leaves the copy at (120, 0, 1), still on the first side's line.
+/// The same bar 20 mm along a 60 mm line and then a quarter circle of radius 20 (centre (60, 20),
+/// from (60, 0) to (80, 20)) is copied 50 mm on: 10 mm along the arc, a turn of 0.5 rad, at
+/// (60 + 20 sin 0.5, 20 − 20 cos 0.5, 1).
+#[test]
+fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
+    let centre = |b: &[[f64; 3]; 2]| [0, 1, 2].map(|i| (b[0][i] + b[1][i]) / 2.0);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [37, -1], "p1": [43, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RibSketch", "distance": 2, "name": "Rib"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [100, 80]], "connect": false, "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "l2"], "count": 2, "spacing": 80, "orientation": "path"}),
+    );
+    let boxes = body_boxes(&mut s);
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
+    assert!(
+        copy.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4 && (p[2] - 1.0).abs() < 1e-4),
+        "the copy is at {copy:?}, want (100, 20, 1); all {boxes:?}"
+    );
+    let turned = boxes.iter().find(|b| (centre(b)[0] - 100.0).abs() < 1e-4).unwrap();
+    let span = |axis: usize| turned[1][axis] - turned[0][axis];
+    assert!((span(1) - 6.0).abs() < 1e-4 && (span(0) - 2.0).abs() < 1e-4, "the copy does not lie along the second side: {turned:?}");
+
+    // A pattern saved before the body rule still follows the bend: that rule never placed a feature.
+    for f in Arc::make_mut(&mut s.doc).features.iter_mut() {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed, .. }, .. } = &mut f.kind {
+            *from_seed = false;
+        }
+    }
+    s.refresh();
+    let kept = body_boxes(&mut s);
+    let again = kept.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
+    assert!(again.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4), "a pattern saved earlier leaves the bend: {again:?}");
+
+    let mut arc = Session::default();
+    run(&mut arc, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    run(&mut arc, "sketch.rectangle.two_point", json!({"p0": [17, -1], "p1": [23, 1]}));
+    run(&mut arc, "sketch.finish", json!({}));
+    run(&mut arc, "solid.extrude", json!({"sketch": "RibSketch", "distance": 2, "name": "Rib"}));
+    run(&mut arc, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut arc, "sketch.line", json!({"points": [[0, 0], [60, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut arc, "sketch.arc.center_point", json!({"center": [60, 20], "start": [60, 0], "sweep": 90, "id": "a1"}));
+    run(&mut arc, "sketch.finish", json!({}));
+    run(
+        &mut arc,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "a1"], "count": 2, "spacing": 50, "orientation": "identical"}),
+    );
+    let on_arc = [60.0 + 20.0 * 0.5f64.sin(), 20.0 - 20.0 * 0.5f64.cos(), 1.0];
+    let boxes = body_boxes(&mut arc);
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 20.0).abs() > 1.0).map(centre);
+    assert!(
+        copy.is_some_and(|p| (0..3).all(|i| (p[i] - on_arc[i]).abs() < 1e-4)),
+        "the copy is at {copy:?}, want {on_arc:?} on the arc; all {boxes:?}"
+    );
+
+    // A real rib: a wall 6 long, 2 thick, from a line at z 10 down to the top of plate A at
+    // z 5, centred at (40, 0, 7.5), 40 mm along the same L. Its copy 80 mm on, turned along
+    // the second side, stands on plate B at (100, 20): B's top rises to z 10 and the volume
+    // grows by two walls of 6 × 2 × 5 = 60. Measured from the path's start, the copy would
+    // stand at x = 120, past both plates.
+    let mut rib = Session::default();
+    run(&mut rib, "solid.box", json!({"length": 120, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "A"}));
+    run(&mut rib, "solid.box", json!({"length": 20, "width": 90, "height": 5, "corner": [90, 10, 0], "operation": "new_body", "body_name": "B"}));
+    run(&mut rib, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"}));
+    run(&mut rib, "sketch.line", json!({"points": [[37, 10], [43, 10]], "ids": ["r1"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    run(&mut rib, "solid.rib", json!({"sketch": "RibSketch", "curves": ["r1"], "thickness": 2, "name": "Rib"}));
+    run(&mut rib, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut rib, "sketch.line", json!({"points": [[0, 0], [100, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut rib, "sketch.line", json!({"points": [[100, 0], [100, 80]], "connect": false, "ids": ["l2"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    let plates = 120.0 * 20.0 * 5.0 + 20.0 * 90.0 * 5.0;
+    assert!(rel(volume(&mut rib), plates + 60.0) < 1e-6, "the rib itself");
+    run(
+        &mut rib,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "l2"], "count": 2, "spacing": 80, "orientation": "path"}),
+    );
+    let err = rib.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(err.is_empty(), "{err}");
+    assert!(rel(volume(&mut rib), plates + 120.0) < 1e-6, "two ribs");
+    let boxes = body_boxes(&mut rib);
+    let b = boxes.iter().find(|b| (b[0][1] - 10.0).abs() < 1e-6);
+    assert!(b.is_some_and(|b| (b[1][2] - 10.0).abs() < 1e-6), "the copy does not stand on plate B: {boxes:?}");
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.
@@ -8404,4 +8507,174 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
         .unwrap_err()
         .to_string();
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
+}
+
+/// #28849: `separate_placements` reads the design's frames and placements once, and again after
+/// each separation, instead of for every body; the answers stay the previous code's.
+mod combine_placement_reads {
+    use serde_json::json;
+
+    use super::super::{COMBINE_DESIGN_READS, Result, Vec3, bad, combine_frames, combine_placements, separate_placements};
+    use super::*;
+
+    /// The previous `separate_placements`, reading the design for every body (reference).
+    fn reference(
+        s: &mut Session,
+        cmd: &str,
+        target: &str,
+        tools: Vec<String>,
+        keep_tools: bool,
+        join: bool,
+    ) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
+        let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
+        let frames = combine_frames(s);
+        let keys: Vec<_> =
+            wanted.iter().map(|(n, t)| (n.clone(), *t, frames.iter().find(|f| f.0 == *n).map(|f| (f.2, f.3.clone(), f.1.clone())))).collect();
+        let (mut done, mut names, mut target_component) = (Vec::new(), Vec::new(), None);
+        for (name, is_target, key) in keys {
+            let Some((comp, path, source)) = key else {
+                names.push(name);
+                continue;
+            };
+            let shared = combine_placements(s).iter().filter(|(c, ..)| *c == comp).count() > 1;
+            let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
+            let kept_tool = !is_target && !join && combine_frames(s).iter().any(|f| f.0 == name && f.0 != f.1);
+            if !shared || own || kept_tool {
+                if is_target {
+                    target_component = Some(comp);
+                }
+                let current = combine_frames(s).into_iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
+                names.push(current.map(|f| if is_target { f.1 } else { f.0 }).unwrap_or(name));
+                continue;
+            }
+            let Some(world) = combine_frames(s).iter().find(|f| f.2 == comp && f.3 == path && f.1 == source).map(|f| f.4) else {
+                names.push(name);
+                continue;
+            };
+            let [occurrence] = path.as_slice() else {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is placed inside an assembly that is placed more than once: make that placement independent first"),
+                ));
+            };
+            let occurrence = *occurrence;
+            if s.doc.assembly.joints.iter().any(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| o == occurrence)) {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
+                ));
+            }
+            let index = combine_frames(s).iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source);
+            let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
+            let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
+            let first = made["occurrence"].as_u64().map(|o| vec![o]);
+            s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+            s.refresh();
+            let frames = combine_frames(s);
+            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
+            let copy = found.map(|f| f.0.clone()).ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+            if is_target {
+                target_component = Some(copy_comp);
+            }
+            done.push((name.clone(), copy.clone(), Vec3::new(world[3][0], world[3][1], world[3][2])));
+            names.push(copy);
+        }
+        let mut it = names.into_iter();
+        let target = it.next().unwrap_or_else(|| target.to_string());
+        let tools: Vec<String> = it.collect();
+        for (from, to, anchor) in &done {
+            let text = format!(
+                "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
+            );
+            let id = s.doc_mut().allocate_id()?;
+            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+        }
+        Ok((target, tools, done))
+    }
+
+    /// A part of two bodies placed three times (the third held by a joint), a part inside an
+    /// assembly placed twice, and `roots` root bodies.
+    fn design(roots: usize) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Cube"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [3, 3, 10], "body_name": "Cap"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Cube", "translate": [30, 0, 0]}));
+        let third = run(&mut s, "occurrence.copy", json!({"component": "Cube", "translate": [60, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let asm = run(&mut s, "component.create", json!({"name": "Asm"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Leaf"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Leaf"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Asm", "translate": [20, 0, 0]}));
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "rigid", "a": at(third), "b": at(asm), "flip": true}));
+        for k in 0..roots {
+            run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [10 * k, -5, 5], "body_name": format!("R{k}")}));
+        }
+        s
+    }
+
+    type Outcome = (std::result::Result<(String, Vec<String>, Vec<(String, String, Vec3)>), String>, Vec<String>, Vec<u64>, usize);
+
+    /// One call by `separate_placements` or the reference, its answer, the notes, the
+    /// placements left and the design reads it made.
+    fn call(roots: usize, old: bool, target: &str, tools: &[String], keep_tools: bool, join: bool) -> Outcome {
+        let mut s = design(roots);
+        let before = COMBINE_DESIGN_READS.with(std::cell::Cell::get);
+        let f = if old { reference } else { separate_placements };
+        let r = f(&mut s, "solid.combine", target, tools.to_vec(), keep_tools, join).map_err(|e| e.to_string());
+        let reads = COMBINE_DESIGN_READS.with(std::cell::Cell::get) - before;
+        (r, s.doc.notes.iter().map(|n| n.text.clone()).collect(), s.doc.occurrences.iter().map(|o| o.id).collect(), reads)
+    }
+
+    #[test]
+    fn separations_refusals_and_unknown_names_answer_as_before() {
+        let names: Vec<String> = combine_frames(&design(3)).into_iter().map(|f| f.0).collect();
+        let placed =
+            |stem: &str, k: usize| names.iter().filter(|n| n.starts_with(stem)).nth(k).cloned().unwrap_or_else(|| panic!("{stem} {k}: {names:?}"));
+        let (cube2, cube3, leaf2) = (placed("Cube (", 0), placed("Cube (", 1), placed("Leaf", 1));
+        let s = |n: &str| n.to_string();
+        // Two separations, the joint's and the assembly's refusals, a separated target with an
+        // unknown tool, a cut's kept tool, and tools kept by `keep_tools`.
+        let mut cases = vec![
+            (s("R0"), vec![cube2.clone(), s("Cube")], false, true),
+            (s("R0"), vec![s("R1"), cube3], false, true),
+            (s("R0"), vec![leaf2], false, true),
+            (cube2.clone(), vec![s("R1"), s("Nope")], false, false),
+            (s("R0"), vec![cube2.clone(), s("R2")], false, false),
+            (s("R0"), vec![cube2, s("Cap")], true, true),
+        ];
+        let mut seed = 28_849u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let pool: Vec<String> = names.iter().cloned().chain([s("Nope")]).collect();
+        for _ in 0..30 {
+            let target = pool[next(pool.len())].clone();
+            let tools: Vec<String> = (0..1 + next(4)).map(|_| pool[next(pool.len())].clone()).collect();
+            cases.push((target, tools, next(3) == 0, next(2) == 0));
+        }
+        let (mut separated, mut refused) = (0, 0);
+        for (case, (target, tools, keep_tools, join)) in cases.iter().enumerate() {
+            let (old, new) = (call(3, true, target, tools, *keep_tools, *join), call(3, false, target, tools, *keep_tools, *join));
+            assert_eq!((&old.0, &old.1, &old.2), (&new.0, &new.1, &new.2), "case {case}: {target} {tools:?} keep {keep_tools} join {join}");
+            separated += usize::from(old.0.as_ref().is_ok_and(|r| !r.2.is_empty()));
+            refused += usize::from(old.0.is_err());
+        }
+        assert!(separated >= 2 && refused >= 2, "{separated} {refused}");
+    }
+
+    #[test]
+    fn many_root_tools_read_the_design_once() {
+        let tools: Vec<String> = (1..40).map(|k| format!("R{k}")).collect();
+        for join in [true, false] {
+            let (old, new) = (call(40, true, "R0", &tools, false, join), call(40, false, "R0", &tools, false, join));
+            assert_eq!((&old.0, &old.1, &old.2), (&new.0, &new.1, &new.2));
+            assert_eq!(new.0.as_ref().unwrap().1, tools);
+            eprintln!("join {join}: design reads {} before, {} now", old.3, new.3);
+            assert!(new.3 == 2 && old.3 >= 80, "{} {}", old.3, new.3);
+        }
+    }
 }

@@ -452,7 +452,7 @@ fn designs(scale: f64) -> (std::path::PathBuf, std::path::PathBuf, f64, usize) {
     let dir = std::env::temp_dir().join(format!("solidcraft-perf-big-{}", (scale * 1000.0).round() as u64));
     let _ = std::fs::create_dir_all(&dir);
     let (cached, plain) = (dir.join("robot.sc"), dir.join("robot-nocache.sc"));
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let began = Instant::now();
     for (i, (id, p)) in robot(scale).iter().enumerate() {
         if let Err(e) = s.execute(id, p) {
@@ -565,7 +565,7 @@ fn report(count: usize, out: &[Timing]) {
 
 #[test]
 fn a_small_robot_builds() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in robot(0.05) {
         s.execute(&id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     }

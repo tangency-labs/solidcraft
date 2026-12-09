@@ -76,7 +76,7 @@
 //!   `CreateExtendedSurface`, where upstream never returns
 //!   (HANG-18).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::curve::curve::p2::is_curve_class;
 use crate::curve::curve::{p8::CurveIntersectOptions, Curve, CurveKind};
@@ -1351,15 +1351,16 @@ pub fn seed_brep_attributes(
     source: AttributeStore,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<()> {
-    let mut named = BTreeSet::new();
-    for key in source.attributed_objects() {
-        if let Some(e) = crate::topology::loopuse::entity_of_notify_key(key) {
-            if !named.insert(key_of(e).key) {
-                return Err(shared_attribute_key(
-                    "topology::brep::p2::seed_brep_attributes",
-                ));
-            }
-        }
+    let named: Vec<ObjectKey> = source
+        .attributed_objects()
+        .into_iter()
+        .filter_map(crate::topology::loopuse::entity_of_notify_key)
+        .map(|e| key_of(e).key)
+        .collect();
+    if has_repeated_key(named) {
+        return Err(shared_attribute_key(
+            "topology::brep::p2::seed_brep_attributes",
+        ));
     }
     store.absorb(source, &|key| {
         crate::topology::loopuse::entity_of_notify_key(key)
@@ -1385,15 +1386,82 @@ pub(crate) fn restore_decoded_attributes(
 ) -> Result<()> {
     if !store.attributed_objects().is_empty() {
         let live = &*b;
-        let listed = live.listed_entities();
+        let listed = ListedFlags::of(live);
         store.retain_rekeyed(&|key| {
             decode(key)
-                .filter(|&e| live.still_has(&listed, e))
+                .filter(|&e| listed.still_has(live, e))
                 .map(|e| crate::topology::loopuse::notify_ref(e).key)
         })?;
     }
     b.set_attributes(store);
     Ok(())
+}
+
+/// Whether two of `keys` are equal: in one pass when they increase (a naming that keeps
+/// the order of the notification keys, as an edit's does), else once sorted.
+fn has_repeated_key(mut keys: Vec<ObjectKey>) -> bool {
+    let increasing = |keys: &[ObjectKey]| keys.iter().zip(keys.iter().skip(1)).all(|(a, b)| a < b);
+    if increasing(&keys) {
+        return false;
+    }
+    keys.sort_unstable();
+    keys.iter().zip(keys.iter().skip(1)).any(|(a, b)| a == b)
+}
+
+/// The faces, edges and vertices on a B-rep's lists ([`Brep::listed_entities`]) as
+/// flags by arena index, so that an edit's end asks [`Brep::still_has`] of each
+/// attributed object without sorting the whole B-rep into a set.
+struct ListedFlags {
+    faces: Vec<bool>,
+    edges: Vec<bool>,
+    vertices: Vec<bool>,
+}
+
+impl ListedFlags {
+    fn of(b: &Brep) -> Self {
+        // (a listed index past the arena's slots names no live object, so leaving it out
+        // changes no answer of `still_has`)
+        fn flags(slots: usize, listed: impl Iterator<Item = u32>) -> Vec<bool> {
+            let mut on = vec![false; slots];
+            for i in listed {
+                if let Some(flag) = usize::try_from(i).ok().and_then(|i| on.get_mut(i)) {
+                    *flag = true;
+                }
+            }
+            on
+        }
+        Self {
+            faces: flags(
+                b.faces().slot_count(),
+                b.face_list().iter().map(|f| f.index()),
+            ),
+            edges: flags(
+                b.edges().slot_count(),
+                b.edge_list().iter().map(|e| e.index()),
+            ),
+            vertices: flags(
+                b.vertices().slot_count(),
+                b.vertex_list().iter().map(|v| v.index()),
+            ),
+        }
+    }
+
+    /// [`Brep::still_has`] of `e` in `b`, these flags being its listed objects.
+    fn still_has(&self, b: &Brep, e: EntityRef) -> bool {
+        let on = |flags: &[bool], i: u32| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| flags.get(i))
+                .is_some_and(|&flag| flag)
+        };
+        b.is_live_entity(e)
+            && match e {
+                EntityRef::Face(f) => on(&self.faces, f.index()),
+                EntityRef::Edge(x) => on(&self.edges, x.index()),
+                EntityRef::Vertex(v) => on(&self.vertices, v.index()),
+                _ => true,
+            }
+    }
 }
 
 /// [`restore_decoded_attributes`] for identities `key_of` without a decoder: `b`'s
@@ -4494,5 +4562,131 @@ mod tests {
         // (not cancelled, the same cover raises the edge again)
         cover_kept_uv_trim_curves(&k, &mut b, true).unwrap();
         assert_eq!(edge::tolerance(&b, e).unwrap(), after);
+    }
+
+    // ---- an edit's attributes handed back in one pass (#28867) --------------------
+
+    /// An edit's naming of a box's attributed objects, then their return, as before
+    /// (the set of named keys, the B-rep's listed objects as a set: one search per
+    /// object), and with no search: the same store, through an edit that unlinks a face,
+    /// deletes a listed edge and a vertex, and attributes a key of no object.
+    #[test]
+    fn an_edit_hands_its_attributes_back_as_before_without_a_search() {
+        use crate::geom::attribute::{Attribute, Behavior, LISTS_SEARCHED};
+        use crate::topology::brep::p3::{topology_entity, topology_ref};
+        use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
+        use std::collections::BTreeSet;
+        // (the same box built twice, by the same constructor: one for each way)
+        let build = || {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                    .unwrap();
+            for (i, &e) in brep_entities(&b).iter().skip(1).enumerate() {
+                let behavior = [Behavior::Copy, Behavior::StandaloneCopy][i % 2];
+                b.add_attribute(e, Attribute::long(500, i as i64, behavior))
+                    .unwrap();
+            }
+            b
+        };
+        let b = build();
+        let objects = brep_entities(&b);
+        let (face, edge, vertex) = (b.face_list()[0], b.edge_list()[1], b.vertex_list()[2]);
+        let edit = |b: &mut Brep, store: &mut AttributeStore| {
+            b.retain_face_list(&BTreeSet::from([face]));
+            b.remove_edge_record_unlisted(edge).unwrap();
+            b.remove_vertex_record(vertex).unwrap();
+            let h = store
+                .insert(Attribute::long(501, 0, Behavior::Copy))
+                .unwrap();
+            store.add_attribute(ObjectKey(5), h).unwrap();
+        };
+        let key_of = |e: EntityRef| topology_ref(3, e);
+        let decode = |key: ObjectKey| topology_entity(3, key);
+
+        let mut old = build();
+        assert_eq!(old.attribute_store(), b.attribute_store());
+        assert_eq!(brep_entities(&old), objects);
+        let source = old.take_attributes();
+        let mut named = BTreeSet::new();
+        let keys = source.attributed_objects();
+        assert!(keys
+            .iter()
+            .filter_map(|&key| entity_of_notify_key(key))
+            .all(|e| named.insert(key_of(e).key)));
+        let mut store = AttributeStore::default();
+        store
+            .absorb(source, &|key| {
+                Ok(key_of(entity_of_notify_key(key).unwrap()).key)
+            })
+            .unwrap();
+        edit(&mut old, &mut store);
+        let listed = old.listed_entities();
+        store
+            .retain_rekeyed(&|key| {
+                decode(key)
+                    .filter(|&e| old.still_has(&listed, e))
+                    .map(|e| notify_ref(e).key)
+            })
+            .unwrap();
+        old.set_attributes(store);
+
+        let mut new = build();
+        assert_eq!(brep_entities(&new), objects);
+        LISTS_SEARCHED.with(|n| n.set(0));
+        let mut store = AttributeStore::default();
+        seed_brep_attributes(&mut store, new.take_attributes(), &key_of).unwrap();
+        edit(&mut new, &mut store);
+        restore_decoded_attributes(&mut new, store, &decode).unwrap();
+        assert_eq!(new.attribute_store(), old.attribute_store());
+        assert_eq!(
+            LISTS_SEARCHED.with(std::cell::Cell::get),
+            0,
+            "{} lists",
+            keys.len()
+        );
+        assert_eq!(
+            new.attribute_store().attributed_objects().len(),
+            keys.len() - 3
+        );
+
+        // the flags answer as the set, for every object and for indices past the arenas
+        let flags = ListedFlags::of(&old);
+        let past = [
+            EntityRef::Face(FaceId::from_index(99)),
+            EntityRef::Edge(EdgeId::from_index(99)),
+            EntityRef::Vertex(VertexId::from_index(99)),
+        ];
+        for e in objects.into_iter().chain(past) {
+            assert_eq!(flags.still_has(&old, e), old.still_has(&listed, e), "{e:?}");
+        }
+    }
+
+    /// A naming that gives two attributed objects one key is still refused, whatever
+    /// the order of its keys.
+    #[test]
+    fn a_naming_that_repeats_a_key_is_still_refused() {
+        use crate::geom::attribute::{Attribute, Behavior};
+        let keys = |k: [u64; 3]| k.map(ObjectKey).to_vec();
+        assert!(!has_repeated_key(keys([1, 4, 9])));
+        assert!(!has_repeated_key(keys([9, 1, 4])));
+        assert!(has_repeated_key(keys([9, 1, 9])));
+        let (mut b, v, e, f) = brep();
+        for x in [EntityRef::Vertex(v), EntityRef::Edge(e), EntityRef::Face(f)] {
+            b.add_attribute(x, Attribute::long(500, 1, Behavior::Copy))
+                .unwrap();
+        }
+        // (arena indices alone: the face, the edge and the vertex of index 0 share a key)
+        let by_index = |e: EntityRef| ObjectRef {
+            type_code: 0,
+            key: ObjectKey(crate::topology::loopuse::notify_ref(e).key.0 & 0xffff_ffff),
+        };
+        let mut store = AttributeStore::default();
+        assert_eq!(
+            seed_brep_attributes(&mut store, b.take_attributes(), &by_index),
+            Err(shared_attribute_key(
+                "topology::brep::p2::seed_brep_attributes"
+            ))
+        );
     }
 }

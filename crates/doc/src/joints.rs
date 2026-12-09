@@ -40,8 +40,8 @@ pub const MAX_JOINTS: usize = 10_000;
 #[serde(untagged)]
 pub enum AxisRef {
     Target(AxisTarget),
-    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes, or a construction axis
-    /// feature name.
+    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes. A design saved before
+    /// #28953 could name a construction axis here; it opens as a [`AxisTarget::Construction`].
     Name(String),
 }
 
@@ -51,8 +51,8 @@ pub enum AxisRef {
 pub enum AxisTarget {
     /// An origin axis: "X", "Y", or "Z" (the side's own component's).
     Origin { axis: String },
-    /// A construction axis feature, by name, bound to the component that owns it.
-    Construction { name: String },
+    /// A construction axis feature, by id (#28953), bound to the component that owns it.
+    Construction { feature: crate::FeatureId },
     /// An origin datum of an exact placement (`o:2/3/origin/X`), re-resolved at every solve.
     Datum { datum: DatumRef },
     /// An axis from model or sketch geometry.
@@ -64,8 +64,8 @@ impl AxisRef {
         AxisRef::Target(AxisTarget::Origin { axis: axis.into() })
     }
 
-    pub fn construction(name: impl Into<String>) -> Self {
-        AxisRef::Target(AxisTarget::Construction { name: name.into() })
+    pub fn construction(feature: impl Into<crate::FeatureId>) -> Self {
+        AxisRef::Target(AxisTarget::Construction { feature: feature.into() })
     }
 
     pub fn datum(datum: DatumRef) -> Self {
@@ -944,6 +944,12 @@ pub struct Joint {
     /// Baseline DOF expressions before timeline `CapturePosition` features are applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_exprs: Vec<Option<String>>,
+    /// The `CapturePosition` marker the joint holds from (#26617): the timeline before it builds
+    /// with the joint's parts where they stood before it was made. `None` (older designs, joints
+    /// that moved nothing as they were made) and a marker that is gone or suppressed hold it from
+    /// the start of the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<u64>,
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
@@ -1637,6 +1643,16 @@ fn component_bodies<'a>(doc: &Document, st: &'a ModelState, component: u64) -> V
     st.bodies.iter().filter(|b| doc.model_body_component(b) == component).collect()
 }
 
+/// [`component_bodies`] of every component at once, in model order: the timeline is looked up
+/// once, not once per body for each side that needs a component's bodies.
+fn bodies_by_component<'a>(doc: &Document, st: &'a ModelState) -> HashMap<u64, Vec<&'a crate::ModelBody>> {
+    let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+    for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+        groups.entry(owner).or_default().push(body);
+    }
+    groups
+}
+
 /// The component an occurrence places (0 for the root).
 fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     if occ == 0 {
@@ -1722,23 +1738,20 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("X") => Ok((Vec3::ZERO, Vec3::X)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Y") => Ok((Vec3::ZERO, Vec3::Y)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Z") => Ok((Vec3::ZERO, Vec3::Z)),
-        AxisRef::Target(AxisTarget::Construction { name }) | AxisRef::Name(name) => {
-            let mut match_comp = None;
-            for c in &st.construct {
-                if c.name == *name {
-                    if let ConstructGeom::Axis { origin, dir } = &c.geom {
-                        let feat_comp = doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-                        if feat_comp == comp {
-                            match_comp = Some((*origin, *dir));
-                            break;
-                        }
-                    } else {
-                        return Err(DocError::Invalid(format!("construction `{name}` is not an axis")));
-                    }
-                }
+        AxisRef::Target(AxisTarget::Construction { feature }) => {
+            // Named as the design knows it (#28953): a deleted axis by the name it had.
+            let label = doc.feature_label(feature.0);
+            let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| DocError::Unknown(format!("construction axis `{label}`")))?;
+            let ConstructGeom::Axis { origin, dir } = &c.geom else {
+                return Err(DocError::Invalid(format!("construction `{label}` is not an axis")));
+            };
+            // Only in the component that owns it: no reach into another component.
+            if doc.feature(c.feature).map_or(0, |f| f.component) != comp {
+                return Err(DocError::Unknown(format!("construction axis `{label}` in this component")));
             }
-            match_comp.ok_or_else(|| DocError::Unknown(format!("construction axis `{name}`")))
+            Ok((*origin, *dir))
         }
+        AxisRef::Name(name) => Err(DocError::Unknown(format!("axis `{name}`"))),
         AxisRef::Target(AxisTarget::Datum { datum }) => {
             // Through the core: the datum in the world (its exact placement), then into the
             // side's frame. `resolve_datum_in`'s component mapping is not used here: it goes
@@ -1779,6 +1792,28 @@ fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     bodies_for: &impl Fn(u64) -> B,
 ) -> Result<Mat> {
     origin_frame(doc, st, o, false, bodies_for, &Params::new(doc))
+}
+
+/// [`resolve_origin`] for many origins of one model state, as the solver resolves them: the
+/// bodies grouped by component once (when an origin first needs them) and the parameter values
+/// worked out once, rather than the whole model searched again for every origin.
+pub struct OriginResolver<'a> {
+    doc: &'a Document,
+    st: &'a ModelState,
+    by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    params: Params<'a>,
+}
+
+impl<'a> OriginResolver<'a> {
+    pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
+        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+    }
+
+    /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
+    pub fn resolve(&self, o: &JointOrigin) -> Result<Mat> {
+        let bodies_for = |comp| self.by_component.get_or_init(|| bodies_by_component(self.doc, self.st)).get(&comp).into_iter().flatten().copied();
+        origin_frame(self.doc, self.st, o, false, &bodies_for, &self.params)
+    }
 }
 
 /// What `resolve_origin`, `resolve_origin_as_designed` and `resolve_origin_with` share: the
@@ -2236,6 +2271,11 @@ pub struct Solution {
     /// the joints place that copy ([`placed`]).
     #[serde(skip)]
     pub placed: Vec<PlacedCopy>,
+    /// A loop that a held value moves was not followed to the end because the solve ran out of
+    /// work (`MAX_LOOP_WORK`, grown with the travel): its conflict says it can't stay closed, but
+    /// the loop may close all the way, so a drive reports the budget rather than a stop.
+    #[serde(skip)]
+    pub loop_work_ran_out: bool,
 }
 
 impl Solution {
@@ -2530,8 +2570,72 @@ const MAX_LOOPS: usize = 100;
 /// relations closes a loop with each one after the first, so a panel of parts has many small
 /// groups.
 const MAX_CLOSING: usize = 5_000;
-/// Residual evaluations one solve may spend on all its loops.
+/// Residual evaluations one solve may spend on all its loops, before what a held value's travel
+/// adds (`LoopWork::allow_travel`).
 const MAX_LOOP_WORK: usize = 200_000;
+/// Follow steps (`close_group_by`: no loop value moves more than 5° or a twentieth of the loops'
+/// size) that each further `MAX_LOOP_WORK` pays for: a half turn of a driven crank.
+const TRAVEL_STEPS_PER_WORK: f64 = 36.0;
+/// The most `MAX_LOOP_WORK`s one solve may spend however far its held values travel: the solve's
+/// own and fifteen half turns' more. A longer drive fails rather than running on.
+const MAX_LOOP_WORK_TRAVEL: usize = 16;
+/// Residual evaluations between two looks at whether the solve's watcher cancelled it.
+const CANCEL_CHECK_EVERY: usize = 1024;
+
+/// The residual evaluations one solve of the loops has spent, of the ones it may spend. The work
+/// a held value's path needs grows with how far it travels: a crank followed a full turn from
+/// where it is needs twice the follow steps of a half turn, so the budget grows with the travel
+/// (`allow_travel`), up to a cap. Running out is remembered (`ran_out`), so a drive can tell a
+/// loop that would not close from one that was not followed to the end.
+struct LoopWork {
+    spent: std::cell::Cell<usize>,
+    limit: std::cell::Cell<usize>,
+    ran_out: std::cell::Cell<bool>,
+    /// The solve's watcher cancelled it: no budget is left, however much was allowed.
+    cancelled: std::cell::Cell<bool>,
+}
+
+impl LoopWork {
+    fn new() -> Self {
+        Self {
+            spent: std::cell::Cell::new(0),
+            limit: std::cell::Cell::new(MAX_LOOP_WORK),
+            ran_out: std::cell::Cell::new(false),
+            cancelled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Spend one evaluation: false once the budget is gone. A watched solve that was cancelled
+    /// (`crate::progress::cancelled`, a Motion Study step solving beside the window) has no
+    /// budget left either: it stops at the next check rather than following the loops to the end.
+    fn spend(&self) -> bool {
+        self.spent.set(self.spent.get().saturating_add(1));
+        if self.spent.get().is_multiple_of(CANCEL_CHECK_EVERY) && crate::progress::cancelled() {
+            self.cancelled.set(true);
+        }
+        let ok = self.left();
+        if !ok {
+            self.ran_out.set(true);
+        }
+        ok
+    }
+
+    /// Whether there is budget left.
+    fn left(&self) -> bool {
+        !self.cancelled.get() && self.spent.get() <= self.limit.get()
+    }
+
+    /// Raise the budget for a path of `steps` follow steps: one `MAX_LOOP_WORK` for the solve and
+    /// one more for each `TRAVEL_STEPS_PER_WORK` of them, never past `MAX_LOOP_WORK_TRAVEL`.
+    fn allow_travel(&self, steps: f64) {
+        let mut units = 1;
+        // Counted up rather than cast: `steps` may be huge (a drive of millions of degrees).
+        while units < MAX_LOOP_WORK_TRAVEL && steps > (units - 1) as f64 * TRAVEL_STEPS_PER_WORK {
+            units += 1;
+        }
+        self.limit.set(self.limit.get().max(MAX_LOOP_WORK.saturating_mul(units)));
+    }
+}
 
 /// Held joint values by (joint, value index): the value each moves from.
 pub type Held = BTreeMap<(u64, usize), f64>;
@@ -2624,19 +2728,25 @@ fn held_moves(asm: &Assembly, held: &Held, touches: &BTreeSet<(u64, usize)>, val
 /// Returns the moved joints' new stored values (and updates `vals`), and the closing joints of
 /// the groups whose held values moved but which can't stay closed on the way (nothing in those
 /// moves; a group that can't close without moving is left to the conflict check).
-fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>) {
+/// The third value is whether a group got stuck because the solve ran out of work
+/// (`LoopWork`), not because its loops came apart.
+fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>, bool) {
     let (mut changed, mut stuck) = (BTreeMap::new(), BTreeSet::new());
     if closing.len() > MAX_CLOSING {
-        return (Values::new(), stuck);
+        return (Values::new(), stuck, false);
     }
     let linked = set_values(asm);
     let groups = loop_groups(tree, closing, asm, &linked);
-    let spent = std::cell::Cell::new(0usize);
+    let work = LoopWork::new();
+    let mut ran_out = false;
     for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
         let moves = held_moves(asm, held, touches, vals);
-        match close_group(tree, group, around, &moves, asm, held, &linked, &spent, vals) {
+        match close_group(tree, group, around, &moves, asm, held, &linked, &work, vals) {
             Some(m) => changed.extend(m),
-            None if !moves.is_empty() => stuck.extend(group.iter().copied()),
+            None if !moves.is_empty() => {
+                ran_out |= work.ran_out.get();
+                stuck.extend(group.iter().copied());
+            }
             None => {}
         }
     }
@@ -2654,7 +2764,7 @@ fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: 
             *slot = v;
         }
     }
-    (moved, stuck)
+    (moved, stuck, ran_out)
 }
 
 /// A group of loops solved together: its closing joints, the joints around them, and the values
@@ -3419,13 +3529,13 @@ fn close_group(
     asm: &Assembly,
     held: &Held,
     linked: &BTreeSet<(u64, usize)>,
-    spent: &std::cell::Cell<usize>,
+    work: &LoopWork,
     vals: &mut Values,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let scale = loop_scale(tree, around, vals);
     let vars = unknowns(tree, around, asm, linked, held);
     if vars.len() <= MAX_LOOP_VALUES {
-        return close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars);
+        return close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars);
     }
     // Too many to move at once: only the loops that need to move, or none.
     let whole = vars.len() <= MAX_LOOP_VALUES_WHOLE;
@@ -3434,17 +3544,15 @@ fn close_group(
         // of the closed loops those values move. Where that can't follow a held value's motion,
         // the group is solved whole as below: in a ring of hinged parts (#18880) a hinge turned at
         // one place folds the ring at another, through values of loops that are closed and stay so.
-        Some(few) => match close_group_by(tree, closing, around, moves, asm, spent, vals, scale, few) {
-            None if whole && !moves.is_empty() && spent.get() <= MAX_LOOP_WORK => {
-                close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars)
-            }
+        Some(few) => match close_group_by(tree, closing, around, moves, asm, work, vals, scale, few) {
+            None if whole && !moves.is_empty() && work.left() => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
             done => done,
         },
         // The group cannot be narrowed: every loop of it runs through the value that moves (a
         // ring of links), or none of them needs to move. It is solved whole when it is small
         // enough to solve, so that closing such a ring moves the model instead of locking it up
         // (#18880).
-        None if whole => close_group_by(tree, closing, around, moves, asm, spent, vals, scale, vars),
+        None if whole => close_group_by(tree, closing, around, moves, asm, work, vals, scale, vars),
         None => Some(BTreeMap::new()),
     }
 }
@@ -3456,7 +3564,7 @@ fn close_group_by(
     around: &BTreeSet<u64>,
     moves: &[(u64, usize, f64, f64)],
     asm: &Assembly,
-    spent: &std::cell::Cell<usize>,
+    work: &LoopWork,
     vals: &mut Values,
     scale: f64,
     vars: Vec<(u64, usize)>,
@@ -3486,18 +3594,18 @@ fn close_group_by(
         v
     };
     // The values with the held ones `t` of the way along (and the unknowns at `x`).
-    let place = |work: &mut Values, x: &[f64], t: f64| {
+    let place = |into: &mut Values, x: &[f64], t: f64| {
         for (id, i, from, to) in moves {
-            if let Some(slot) = work.get_mut(id).and_then(|q| q.get_mut(*i)) {
+            if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = from + (to - from) * t;
             }
         }
         for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
-            if let Some(slot) = work.get_mut(id).and_then(|q| q.get_mut(*i)) {
+            if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
             }
         }
-        apply_links(asm, work);
+        apply_links(asm, into);
     };
     // Steps that move no value around the loops (links included) more than 5 degrees or a
     // twentieth of the loops' size.
@@ -3529,19 +3637,21 @@ fn close_group_by(
     let mut first = 1.0f64;
     if !moves.is_empty() {
         first = first.min(1.0 / stride(&effective(&x0, 0.0), &effective(&x0, 1.0)));
+        // A held value followed a long way (a crank turned a full turn from where it is) takes
+        // as many steps as its travel: the work it may spend grows with it.
+        work.allow_travel(1.0 / first);
     }
     let mut workspace = PlacementWorkspace::new(tree);
-    let mut work = vals.clone();
+    let mut placing = vals.clone();
     // How far each closing joint is from meeting with the held values `t` of the way along:
     // three points of B's joint frame, where the joint wants them against where the tree puts them.
     let mut gaps = |x: &[f64], t: f64| -> Option<Vec<f64>> {
-        spent.set(spent.get() + 1);
-        if spent.get() > MAX_LOOP_WORK {
+        if !work.spend() {
             return None;
         }
-        place(&mut work, x, t);
+        place(&mut placing, x, t);
         let mut out = Vec::with_capacity(closing.len() * 9);
-        closure_gaps(&mut workspace, closing, &work, scale, &mut out)?;
+        closure_gaps(&mut workspace, closing, &placing, scale, &mut out)?;
         out.iter().all(|v| v.is_finite()).then_some(out)
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
@@ -3578,7 +3688,7 @@ fn close_group_by(
                 continue;
             }
             (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
-        } else if spent.get() > MAX_LOOP_WORK {
+        } else if !work.left() {
             return None;
         } else {
             dt *= 0.5;
@@ -3594,7 +3704,7 @@ fn close_group_by(
         .filter(|((id, i), v)| tree.joints.get(id).is_some_and(|j| j.values.get(*i).is_none_or(|s| (s - *v).abs() > 1e-12)))
         .map(|(var, v)| (*var, *v))
         .collect();
-    *vals = work;
+    *vals = placing;
     Some(moved)
 }
 
@@ -3918,7 +4028,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
-        (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
+        (sol.values, stuck, sol.loop_work_ran_out) = close_loops(&tree, &closing, asm, held, &mut vals);
         if !sol.values.is_empty() {
             placed = tree.place(&vals);
             if !pattern_placed.is_empty() {
@@ -4138,13 +4248,7 @@ fn build<'a>(
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
     // Only geometry snaps need body identities. Group bodies once per solve, in model order,
     // so checking one joint side does not search the timeline for every unrelated body.
-    let by_component = LazyCell::new(|| {
-        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
-        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
-            groups.entry(owner).or_default().push(body);
-        }
-        groups
-    });
+    let by_component = LazyCell::new(|| bodies_by_component(doc, st));
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
@@ -4515,28 +4619,68 @@ fn build<'a>(
     Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
+/// Where a solution is written: the design itself, or a copy of a design that is shared, made
+/// at the first write (`Cow`), so that a solution that moves nothing copies nothing.
+pub(crate) trait SolutionTarget {
+    fn read(&self) -> &Document;
+    fn write(&mut self) -> &mut Document;
+}
+
+impl SolutionTarget for Document {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self
+    }
+}
+
+impl SolutionTarget for std::borrow::Cow<'_, Document> {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self.to_mut()
+    }
+}
+
 impl Document {
     /// Apply a solution: occurrence transforms (in their parents) for the occurrences it places,
     /// and the values of the joints that moved to close loops. Returns true when something moved.
     pub fn apply_joint_solution(&mut self, sol: &Solution) -> bool {
+        Self::write_joint_solution(self, sol)
+    }
+
+    /// A copy of the design with `sol` applied as [`Self::apply_joint_solution`] applies it, or
+    /// None when that moves nothing. The copy is made at the first write: until then the solution
+    /// reads the design as it is, so one that moves nothing copies nothing (#28896).
+    pub fn with_joint_solution(&self, sol: &Solution) -> Option<Document> {
+        let mut next = std::borrow::Cow::Borrowed(self);
+        Self::write_joint_solution(&mut next, sol).then(|| next.into_owned())
+    }
+
+    fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution) -> bool {
         // Joints and occurrences are indexed once (the first of each id, as a search finds):
         // searching them for each of a large design's thousands of values and occurrences took
         // 20 ms on every change to the design.
         let mut joint_at = std::collections::HashMap::new();
-        for (i, j) in self.assembly.joints.iter().enumerate() {
+        for (i, j) in doc.read().assembly.joints.iter().enumerate() {
             joint_at.entry(j.id).or_insert(i);
         }
         let mut changed = false;
         for (id, q) in &sol.values {
-            if let Some(j) = joint_at.get(id).and_then(|&i| self.assembly.joints.get_mut(i)) {
+            if let Some(j) = joint_at.get(id).and_then(|&i| doc.write().assembly.joints.get_mut(i)) {
                 j.values.clone_from(q);
                 changed = true;
             }
         }
-        let parents: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect();
-        let inactive = self.inactive_pattern_occurrences();
+        let design = doc.read();
+        let parents: BTreeMap<u64, u64> = design.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let inactive = design.inactive_pattern_occurrences();
         let (mut occurrence_at, mut first_of) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for (i, o) in self.occurrences.iter().enumerate() {
+        for (i, o) in design.occurrences.iter().enumerate() {
             occurrence_at.entry(o.id).or_insert(i);
             if !inactive.contains(&o.id) {
                 first_of.entry(o.component).or_insert(i);
@@ -4550,7 +4694,7 @@ impl Document {
             let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
             while c != 0 && d < 1000 {
                 d += 1;
-                c = first_of.get(&c).and_then(|&i| self.occurrences.get(i)).map_or(0, |o| o.parent);
+                c = first_of.get(&c).and_then(|&i| design.occurrences.get(i)).map_or(0, |o| o.parent);
             }
             d
         };
@@ -4560,23 +4704,25 @@ impl Document {
             let occ = &occ;
             let parent = parents.get(occ).copied().unwrap_or(0);
             // Through the active parent transforms as this loop has left them, as the solver read them.
-            let occurrences = &self.occurrences;
+            let occurrences = &doc.read().occurrences;
             let pw = if parent == 0 {
                 IDENTITY
             } else {
                 crate::assembly::transform_through(parent, |c| first_of.get(&c).and_then(|&i| occurrences.get(i)))
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
-            if let Some(o) = occurrence_at.get(occ).and_then(|&i| self.occurrences.get_mut(i)) {
+            let at = occurrence_at.get(occ).copied();
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| {
                 let (dt, da) = mismatch(&o.transform, &local);
-                if dt > 1e-9 || da > 1e-10 {
-                    o.transform = local;
-                    changed = true;
-                }
+                dt > 1e-9 || da > 1e-10
+            });
+            if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
+                o.transform = local;
+                changed = true;
             }
         }
         // After the occurrences: a copy's pose is in the frame of the occurrence it is inside.
-        changed |= self.apply_placed(&sol.placed);
+        changed |= Self::apply_placed(doc, &sol.placed);
         changed
     }
 
@@ -4604,7 +4750,7 @@ pub mod cam;
 
 #[path = "joints_placed.rs"]
 pub(crate) mod placed;
-pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap};
+pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap, occurrence_worlds};
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
@@ -4832,7 +4978,7 @@ pub fn keep_in_place_params(
     let theta = f64::atan2(bx.y, bx.x);
     let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
 
-    let (flip, offset_xy, offset, angle, values) = match j.kind {
+    let (flip, mut offset_xy, offset, angle, values) = match j.kind {
         JointKind::Rigid => {
             require_parallel("axes")?;
             (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
@@ -4980,6 +5126,9 @@ pub fn keep_in_place_params(
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
     };
+    if forbids_lateral && offset_xy != [0.0, 0.0] && f64::hypot(offset_xy[0], offset_xy[1]) <= POS_TOL {
+        offset_xy = [0.0, 0.0];
+    }
 
     if !offset_xy[0].is_finite()
         || !offset_xy[1].is_finite()
@@ -5194,6 +5343,7 @@ mod tests {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             })
@@ -5599,7 +5749,7 @@ mod tests {
         assert_eq!(apply_vector(&m_z, Vec3::Z), Vec3::Z);
 
         // 5. Construction axis
-        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::Name("Spine".into())), pick: None, x: None });
+        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::construction(spine_feature)), pick: None, x: None });
         let m_spine = resolve_origin(&doc, &st, &o_spine).unwrap();
         assert_eq!(apply_point(&m_spine, Vec3::ZERO), Vec3::new(10.0, 5.0, 0.0));
         assert_eq!(apply_vector(&m_spine, Vec3::Z), Vec3::Z);
