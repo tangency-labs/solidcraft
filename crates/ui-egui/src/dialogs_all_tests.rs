@@ -5350,6 +5350,70 @@ fn a_parameter_tapped_hole_sends_its_class_row() {
     }
 }
 
+/// #17948: Edit Hole reopens a clearance hole as one, with its bolt size, fit and screw head, and
+/// its counterbore as saved (a depth typed over the head's stays); a new size fills the counterbore
+/// from the head again, and OK sizes the hole for the new bolt. ISO 273 normal fit M5: 5.5 mm;
+/// ISO 4762 M5 (dk 8.5, k 5) with the 0.5 mm gap: Ø9.5 × 5.5. A counterbore made from its numbers
+/// reopens with no head and keeps them.
+#[test]
+fn editing_a_clearance_hole_sizes_its_counterbore_for_a_new_bolt() {
+    use solidcraft_engine::doc::{FeatureKind, HoleKind};
+    crate::i18n::install();
+    let ctx = crate::fonts::test_context();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":10})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,20,10],"clearance":"M3","fit":"loose","head":"ISO 4762","cb_depth":"4 mm"})).unwrap();
+    let bolt = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.hole", json!({"position":[30,20,10],"diameter":"3.4 mm","type":"counterbore","cb_diameter":"7 mm","cb_depth":"3 mm"})).unwrap();
+    let plain = h.app.session.doc.features.last().unwrap().id;
+    // The Head row as the window draws it.
+    let draw = |d: &mut Dialog| {
+        let Kind::Hole { kind, opts, cb_diameter, cb_depth, .. } = &mut d.kind else { panic!("expected Hole") };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::dialogs_hole::head_row(ui, opts, *kind, cb_diameter, cb_depth));
+        output.textures_delta.clear();
+        (opts.clearance, opts.clearance_size.clone(), opts.clearance_fit, opts.head, cb_diameter.clone(), cb_depth.clone())
+    };
+    let mut d = for_feature(&h.app, plain, None).unwrap();
+    assert_eq!(draw(&mut d), (false, "M4".to_string(), crate::dialogs_hole::NORMAL_FIT, 0, "7 mm".to_string(), "3 mm".to_string()));
+    let mut d = for_feature(&h.app, bolt, None).unwrap();
+    assert_eq!(draw(&mut d), (true, "M3".to_string(), 2, 1, "6.5 mm".to_string(), "4 mm".to_string()), "as saved");
+    let Kind::Hole { opts, .. } = &mut d.kind else { panic!("expected Hole") };
+    assert_eq!(opts.clearance_diameter, None, "the table's diameter for M3, loose fit");
+    opts.clearance_size = "M5".into();
+    opts.clearance_fit = crate::dialogs_hole::NORMAL_FIT;
+    assert_eq!(draw(&mut d), (true, "M5".to_string(), 1, 1, "9.5 mm".to_string(), "5.5 mm".to_string()), "filled for M5");
+    for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
+        assert_eq!(cmd, "timeline.redefine");
+        assert_eq!((&p["params"]["clearance"], &p["params"]["head"]), (&json!("M5"), &json!("ISO 4762")));
+        h.app.run(&cmd, p).unwrap();
+    }
+    let length = |e: &solidcraft_engine::doc::Expr| h.app.session.doc.eval(e, ValueKind::Length).unwrap();
+    match &h.app.session.doc.feature(bolt).unwrap().kind {
+        FeatureKind::Hole { diameter, hole: HoleKind::Counterbore { cb_diameter, cb_depth, .. }, clearance: Some(c), .. } => {
+            assert_eq!((length(diameter), length(cb_diameter), length(cb_depth)), (5.5, 9.5, 5.5));
+            assert_eq!((c.size.as_str(), c.fit.as_str(), c.head.as_deref()), ("M5", "normal", Some("ISO 4762")));
+        }
+        other => panic!("not a clearance counterbore: {other:?}"),
+    }
+    // A diameter that names a parameter is the hole's own, even at the table's value (M4 normal
+    // fit: 4.5 mm), and stays one through the edit.
+    h.app.run("parameters.add", json!({"name":"bolt_d","expression":"4.5 mm"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,6,10],"clearance":"M4","diameter":"bolt_d"})).unwrap();
+    let d = for_feature(&h.app, h.app.session.doc.features.last().unwrap().id, None).unwrap();
+    let Kind::Hole { opts, .. } = &d.kind else { panic!("expected Hole") };
+    assert_eq!((opts.clearance, opts.clearance_diameter.as_deref()), (true, Some("bolt_d")));
+    // A countersink sized to a countersunk head reopens with that head (ISO 10642 M6: theoretical
+    // dk 13.44, so Ø14.44 with the gap each side, 90°).
+    h.app.run("solid.hole", json!({"position":[27,31,10],"clearance":"M6","head":"ISO 10642"})).unwrap();
+    let mut d = for_feature(&h.app, h.app.session.doc.features.last().unwrap().id, None).unwrap();
+    let Kind::Hole { kind, opts, cs_diameter, cs_angle, .. } = &mut d.kind else { panic!("expected Hole") };
+    let countersunk = crate::dialogs_hole::SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 10642")).unwrap();
+    assert_eq!((*kind, opts.clearance, opts.head), (2, true, countersunk));
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::dialogs_hole::head_row(ui, opts, 2, cs_diameter, cs_angle));
+    output.textures_delta.clear();
+    assert_eq!((cs_diameter.as_str(), cs_angle.as_str()), ("14.44 mm", "90 deg"));
+}
+
 #[test]
 fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
     for source in ["size_name", "size_name + ''"] {

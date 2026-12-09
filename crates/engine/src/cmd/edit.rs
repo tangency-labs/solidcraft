@@ -1869,6 +1869,20 @@ fn take_cleared_hole_direction(mut set: Value, kind: &FeatureKind, cmd: &str) ->
     }
 }
 
+/// A clearance hole's `clearance` records the bolt it was sized for (#17948): an edit of it alone
+/// would leave the hole and its recess at the old bolt's sizes. A new bolt goes through
+/// `timeline.redefine`, which sizes them again; `timeline.edit` changes the hole's own numbers, and
+/// `clearance: null` takes the record away (as a thread given to the hole does).
+fn refuse_hole_clearance_edit(set: &Value, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if matches!(kind, FeatureKind::Hole { .. }) && set.get("clearance").is_some_and(|c| !c.is_null()) {
+        return Err(bad(
+            cmd,
+            "`clearance` is the bolt the hole was sized for: give a new size with `timeline.redefine` (`solid.hole`'s `clearance`, `fit` and `head`), which sizes the hole and its recess again; `timeline.edit` changes the hole's `diameter` and `hole` sizes",
+        ));
+    }
+    Ok(())
+}
+
 /// A hole made with length expressions keeps them in `at`; its `position` is the point they
 /// evaluate to. `solid.hole` calls both `position`, so an expression given as `position` here goes
 /// to `at`, where it is read and followed (#19632). Numbers alone stay in `position`.
@@ -1939,6 +1953,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
+    refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
@@ -2049,6 +2064,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if !keeps {
             *saved_drill_for = None;
         }
+    }
+    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948).
+    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind {
+        *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
