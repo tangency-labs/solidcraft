@@ -11284,3 +11284,144 @@ fn a_sheet_counts_and_releases_original_break_strokes_without_changing_its_scene
     validate_broken_view(&s, &drawing, front).unwrap();
     assert_ne!(bytes(&settled(&mut s, sheet).scene), before);
 }
+
+/// A view's lines `finish` drops (#28854), cancelled or asked from a model that has changed since,
+/// leave what their job prepared to the next view's job, which carries it to its own model state: a
+/// body the change left as it was isn't prepared again. `finish_dropping` is the old code, which let
+/// it go with the lines. The sheet ends the built one either way.
+mod dropped_view_jobs {
+    use super::*;
+
+    /// The old `finish`: what a dropped view's job prepared goes with its lines.
+    fn finish_dropping(s: &mut Session, mut done: Done) -> bool {
+        if let Worked::View(view) = &mut done.0 {
+            (view.prepared, view.section_prepared) = (None, None);
+        }
+        finish(s, done)
+    }
+
+    /// The views waiting, drawn beside the window; per view, the bodies it prepared and the scenes
+    /// `hlr` drew for it.
+    fn drain(s: &mut Session, sheet: u64) -> BTreeMap<u64, (usize, usize)> {
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        let shown = extract(s, sheet).unwrap();
+        assert!(shown.stale.is_empty());
+        assert_eq!(bytes(&shown.scene), bytes(&built(s, sheet).scene));
+        shown.views.iter().filter_map(|view| view.stats.map(|stats| (view.view, (stats.prepared, stats.scenes)))).collect()
+    }
+
+    fn cube(s: &mut Session, name: &str, corner: [f64; 3]) {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "body_name": name, "operation": "new"}));
+    }
+
+    #[test]
+    fn the_next_view_takes_what_a_dropped_one_prepared() {
+        for old in [false, true] {
+            let finished = if old { finish_dropping } else { finish };
+            let (mut s, sheet, [front, top]) = front_and_top();
+            // The views are drawn in id order: the job dropped is the first's, the other is drawn
+            // after it.
+            let first = |s: &mut Session| {
+                extract(s, sheet).unwrap();
+                let job = begin(s).unwrap();
+                let dropped = job.view().unwrap();
+                (dropped, if dropped == front { top } else { front }, job.run())
+            };
+            // Cancelled: the model is the same, so the view prepares nothing again and has `hlr`
+            // draw nothing again.
+            let (dropped, other, cancelled) = first(&mut s);
+            cancel(&mut s);
+            assert!(!finished(&mut s, cancelled));
+            let stats = drain(&mut s, sheet);
+            assert_eq!((stats[&dropped], stats[&other]), if old { ((1, 1), (0, 1)) } else { ((0, 0), (0, 1)) });
+            // Asked from a model that has changed since: only the body the change made is prepared.
+            cube(&mut s, "Cube", [200.0, 0.0, 0.0]);
+            let (dropped, other, stale) = first(&mut s);
+            cube(&mut s, "Cube 2", [200.0, 0.0, 40.0]);
+            assert!(!finished(&mut s, stale));
+            let stats = drain(&mut s, sheet);
+            assert_eq!((stats[&dropped], stats[&other]), if old { ((3, 1), (0, 1)) } else { ((1, 1), (0, 1)) });
+        }
+    }
+
+    #[test]
+    fn a_cancelled_section_view_leaves_its_cut_bodies_to_the_next() {
+        for old in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A", "operation": "new"}));
+            run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 30, 0], "body_name": "B", "operation": "new"}));
+            let (mut s, sheet, [front, _]) = front_and_top_of(s);
+            let section = add_full_section(&mut s, front, 10.0);
+            extract(&mut s, sheet).unwrap();
+            let cancelled = loop {
+                let job = begin(&mut s).unwrap();
+                if job.view() == Some(section) {
+                    break job.run();
+                }
+                assert!(finish(&mut s, job.run()));
+            };
+            cancel(&mut s);
+            assert!(!if old { finish_dropping(&mut s, cancelled) } else { finish(&mut s, cancelled) });
+            assert_eq!(drain(&mut s, sheet)[&section].0, if old { 2 } else { 0 }, "the cut bodies the section prepares");
+        }
+    }
+
+    /// Microseconds the views waiting take to draw beside the window after the first view's job was
+    /// dropped by a model change, on 40 plates with a hole each and a box the change resizes: the old
+    /// code and this one alternated, with the bodies they prepared.
+    #[test]
+    #[ignore = "prints timings"]
+    fn dropped_view_jobs_bench() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, -40, 0], "body_name": "Moving", "operation": "new"}));
+        for i in 0..40u32 {
+            let (x, y) = (f64::from(i % 8) * 30.0, f64::from(i / 8) * 30.0);
+            let name = format!("Plate {i}");
+            let plate = json!({"length": 25, "width": 25, "height": 5, "corner": [x, y, 0], "body_name": name.clone(), "operation": "new"});
+            run(&mut s, "solid.box", plate);
+            let hole = json!({"radius": 4, "height": 7, "base": [x + 12.5, y + 12.5, -1], "operation": "cut", "targets": [name]});
+            run(&mut s, "solid.cylinder", hole);
+        }
+        let (mut s, sheet, _) = front_and_top_of(s);
+        extract(&mut s, sheet).unwrap();
+        drain(&mut s, sheet);
+        let mut width = 20;
+        let mut resize = |s: &mut Session| {
+            width += 1;
+            run(s, "parameters.change", json!({"name": "w", "expression": format!("{width} mm")}));
+        };
+        let mut sample = |s: &mut Session, old: bool| -> (f64, usize) {
+            resize(s);
+            extract(s, sheet).unwrap();
+            let stale = begin(s).unwrap().run();
+            resize(s);
+            assert!(!if old { finish_dropping(s, stale) } else { finish(s, stale) });
+            let started = std::time::Instant::now();
+            while let Some(job) = begin(s) {
+                assert!(finish(s, job.run()));
+            }
+            let micros = started.elapsed().as_secs_f64() * 1e6;
+            let prepared = extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats.map(|stats| stats.prepared)).sum();
+            (micros, prepared)
+        };
+        let (mut times, mut prepared) = ([Vec::new(), Vec::new()], [0, 0]);
+        for round in 0..16 {
+            let old = round % 2 == 1;
+            let (micros, bodies) = sample(&mut s, old);
+            times[usize::from(old)].push(micros);
+            prepared[usize::from(old)] = bodies;
+        }
+        let shown = extract(&mut s, sheet).unwrap();
+        assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+        let median = |t: &mut Vec<f64>| {
+            t.sort_by(f64::total_cmp);
+            format!("{:.0} ({:.0}-{:.0})", t[t.len() / 2], t[0], t[t.len() - 1])
+        };
+        println!("| Views drawn after a dropped job | old µs median (range) | new µs median (range) | bodies prepared old | new |");
+        let (new, old) = (median(&mut times[0]), median(&mut times[1]));
+        println!("| 41 bodies, front and top | {old} | {new} | {} | {} |", prepared[1], prepared[0]);
+    }
+}
