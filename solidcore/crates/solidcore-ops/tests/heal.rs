@@ -3467,10 +3467,13 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
 }
 
 #[test]
-fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
-    // Smooth R = 0.05 quarter-circle cubic parameterized over a tiny interval [0.0, 8e-5].
-    // The tiny parameter span inflates `bounded_scale` above R, triggering both Test #14
-    // (3D) and Test #13 (2D planar UV) even though the curve is physically smooth.
+fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
+    // On [0, 1], each first derivative control has nonnegative components
+    // summing to at least 3*r*k_bez. Both second derivative controls have norm
+    // below 3*r. Thus the radius is at least |P'|^2 / |P''| >= 1.5*r*k_bez^2,
+    // above 0.022 throughout the arc. The box diagonal sqrt(2)*r gives a
+    // radius threshold below 8e-6. Compressing the parameter changes neither
+    // this radius bound nor the plane's exact copy of the curve in UV.
     let t_max = 8.0e-5;
     let r = 0.05;
     let k_bez = 0.552_284_749_8;
@@ -3597,20 +3600,17 @@ fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
     };
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
-    let before_chk = body.check(CheckLevel::All).unwrap();
-    assert!(
-        before_chk.text.contains("Test #14") && before_chk.text.contains("Test #13"),
-        "expected Test #14 and Test #13 before heal, got:\n{}",
-        before_chk.text
+    let check = body.check(CheckLevel::All).unwrap();
+    assert_eq!(
+        check.failures, 0,
+        "compressed curve and trim:\n{}",
+        check.text
     );
-
-    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
-    assert!(report.kept && report.trimmed_edges >= 1, "{report:?}");
-    let healed = healed_opt.unwrap();
-    let after_chk = healed.body.check(CheckLevel::All).unwrap();
-    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
-    let (after_rec, _) = healed.body.to_record().unwrap();
-    no_tolerance_grew(&rec, &after_rec, 0.0);
+    let (before, _) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let (after, _) = body.to_record().unwrap();
+    assert_eq!(after, before);
 }
 
 #[test]
