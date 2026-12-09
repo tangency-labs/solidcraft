@@ -189,6 +189,85 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+// A design another build saved opens with that build's model and is rebuilt beside the window,
+// which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
+// Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
+// waits for the editor to close, and is taken after it, on the design as OK or Cancel left it.
+#[test]
+fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
+    use std::io::{Read as _, Write as _};
+    let built = make(json!({}));
+    let s = &built.app.session;
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    // Another day's build: another source digest, commit and version in its model's manifest.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut file);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    let file = file.into_inner();
+    for ok in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("another-build.sc");
+        std::fs::write(&path, &file).unwrap();
+        h.app.open_path_async(&path.to_string_lossy());
+        h.settle();
+        assert!(h.app.session.rechecking(), "opened as that build saved it, rebuilt beside the window");
+        open(&mut h);
+        assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
+        // The rebuild ends while the editor is open, and the window stays idle for longer than
+        // the rebuild waits.
+        let (ended, end) = std::sync::mpsc::channel();
+        h.app.session.on_recheck_end(std::sync::Arc::new(move || {
+            let _ = ended.send(());
+        }));
+        h.app.session.begin_recheck();
+        end.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
+        h.frames(120);
+        if ok {
+            h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":"15 mm"})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"OK"})).unwrap();
+        } else {
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+        }
+        assert!(h.app.dialog.is_none() && h.app.editing_state.is_none(), "ok={ok}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.marker, None, "ok={ok}: the marker is back at the end");
+        assert_eq!(extent(&h).distance, if ok { "15 mm" } else { "10 mm" });
+        assert!(h.app.session.rechecking(), "the rebuild waited for the editor");
+        // Once the window is idle again the rebuild is taken: an edited design is rebuilt again
+        // first, as it is now.
+        let began = std::time::Instant::now();
+        while h.app.session.rechecking() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
+        assert_eq!(top, if ok { 15.0 } else { 10.0 });
+        assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
+    }
+}
+
 #[test]
 fn deleting_the_edited_feature_closes_its_editor_and_undo_restores_the_design() {
     let mut h = make(json!({}));
