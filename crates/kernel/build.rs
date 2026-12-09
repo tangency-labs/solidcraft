@@ -25,12 +25,8 @@ fn families(table: &Path) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(table).map_err(|e| format!("{}: {e}", table.display()))?;
     let start = text.find("const BASE").ok_or_else(|| format!("{}: no `const BASE` table", table.display()))?;
     let end = text[start..].find("];").ok_or_else(|| format!("{}: `const BASE` has no end", table.display()))?;
-    let names: Vec<String> = text[start..start + end]
-        .split("(Family::")
-        .skip(1)
-        .filter_map(|s| s.split(',').next())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
+    let names: Vec<String> =
+        text[start..start + end].split("(Family::").skip(1).filter_map(|s| s.split(',').next()).map(|s| s.trim().to_ascii_lowercase()).collect();
     if names.is_empty() {
         return Err(format!("{}: `const BASE` names no family", table.display()));
     }
