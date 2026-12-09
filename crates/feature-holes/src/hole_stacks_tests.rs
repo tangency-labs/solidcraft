@@ -674,6 +674,31 @@ fn a_bore_far_along_the_axis_holds_no_slot() {
 }
 
 #[test]
+fn a_slot_under_a_slot_under_a_round_hole_stacks_in_either_body_order() {
+    // Three touching 2 mm plates on one bolt line: a round hole in the top plate (z 4…6) and a
+    // slot in each plate under it (z 2…4 and z 0…2). The bottom slot touches no round hole,
+    // only the slot between, so it is on the bolt whichever slotted plate the call lists
+    // first: three layers and a 6 mm grip.
+    let sl = |z0: f64| Bore {
+        point: Vec3::new(0.0, 0.0, z0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        d: 6.0,
+        t: [0.0, 2.0],
+        slot: Some(Slot { length: 12.0, along: Vec3::new(1.0, 0.0, 0.0) }),
+        faces: Vec::new(),
+        rims: Vec::new(),
+    };
+    let round = hole([0.0, 0.0, 4.0], [0.0, 2.0], 6.0);
+    for (first, second) in [(sl(2.0), sl(0.0)), (sl(0.0), sl(2.0))] {
+        let s = stacks(&[std::slice::from_ref(&round), &[first], &[second]], &opts()).unwrap();
+        assert_eq!(s.stacks.len(), 1, "{s:?}");
+        assert_eq!(s.stacks[0].layers.len(), 3, "{s:?}");
+        assert!((s.stacks[0].grip - 6.0).abs() < 1e-9, "{s:?}");
+        assert!(s.lone.is_empty(), "{s:?}");
+    }
+}
+
+#[test]
 fn too_many_nearly_coaxial_holes_refuse() {
     let far: Vec<Bore> = (0..2000).map(|i| hole([0.0, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();
     let near: Vec<Bore> = (0..2000).map(|i| hole([0.1, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();

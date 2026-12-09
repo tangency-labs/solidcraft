@@ -170,6 +170,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         };
         let (p, axis) = (first.point, canonical(first.axis));
         let mut members = members;
+        let mut taken: Vec<(usize, (f64, f64))> = Vec::new();
         for &s in &slots {
             crosses += 1;
             if crosses > MAX_CROSSES {
@@ -178,25 +179,11 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             if let Some(sl) = bore(s)
                 && line_takes_slot(sl, axis, p, o.axis_tolerance)
             {
-                // The slot joins the line only where a round bore could actually run
-                // with it: a bore far along the axis never reaches the slot's stretch,
-                // and a slot held by such a bore would lose the slots it should stack
-                // with.
-                let st = extent(sl, p, axis);
-                let reach = members.iter().any(|&m| {
-                    bore(m).is_some_and(|b| {
-                        let (m0, m1) = extent(b, p, axis);
-                        m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
-                    })
-                });
-                if reach {
-                    members.push(s);
-                    if let Some(x) = threaded.get_mut(s) {
-                        *x = true;
-                    }
-                }
+                taken.push((s, extent(sl, p, axis)));
             }
         }
+        // Which of them join is not the index's work: the same call as the indexed pass makes.
+        join_reached_slots(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
         lines.push(Line { point: p, axis, members });
     }
     // Slots that no round hole runs through, on one centre line: the axis through the middle

@@ -889,29 +889,11 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             return Err(too_many());
         }
         let reachable = slot_feet.as_ref().and_then(|g| g.near_line(p, axis)).unwrap_or_else(|| slots.clone());
-        for s in reachable {
-            if let Some(sl) = bore(s)
-                && line_takes_slot(sl, axis, p, o.axis_tolerance)
-            {
-                // The slot joins the line only where a round bore could actually run
-                // with it: a bore far along the axis never reaches the slot's stretch,
-                // and a slot held by such a bore would lose the slots it should stack
-                // with.
-                let st = extent(sl, p, axis);
-                let reach = members.iter().any(|&m| {
-                    bore(m).is_some_and(|b| {
-                        let (m0, m1) = extent(b, p, axis);
-                        m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
-                    })
-                });
-                if reach {
-                    members.push(s);
-                    if let Some(x) = threaded.get_mut(s) {
-                        *x = true;
-                    }
-                }
-            }
-        }
+        let taken: Vec<(usize, (f64, f64))> = reachable
+            .into_iter()
+            .filter_map(|s| bore(s).filter(|sl| line_takes_slot(sl, axis, p, o.axis_tolerance)).map(|sl| (s, extent(sl, p, axis))))
+            .collect();
+        join_reached_slots(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
         lines.push(Line { point: p, axis, members });
     }
     // Slots that no round hole runs through, on one centre line: the axis through the middle
@@ -1246,6 +1228,41 @@ fn canonical(a: Vec3) -> Vec3 {
         a.z
     };
     if big > 0.0 { -a } else { a }
+}
+
+/// Adds to a line's `members` the slots of `taken` (the slots its axis runs through, each with
+/// its stretch along the line) that a round bore could actually run with, and marks them
+/// `threaded`: a slot whose stretch sits within `touching` of a member's (`stretch_of`), or of a
+/// slot that joins. A bore far along the axis never reaches a slot's stretch, and a slot held by
+/// such a bore would lose the slots it should stack with. A slot under a slot under a round hole
+/// joins through the slot between whichever of the two the call lists first, so each pass tries
+/// the slots still out against what the last pass let in, until a pass lets none in. The slots
+/// join in the order they were given.
+fn join_reached_slots(
+    members: &mut Vec<usize>,
+    threaded: &mut [bool],
+    taken: &[(usize, (f64, f64))],
+    stretch_of: impl Fn(usize) -> Option<(f64, f64)>,
+    touching: f64,
+) {
+    let mut joined = vec![false; taken.len()];
+    let mut newly: Vec<(f64, f64)> = members.iter().filter_map(|&m| stretch_of(m)).collect();
+    while !newly.is_empty() {
+        let mut next = Vec::new();
+        for (&(_, st), j) in taken.iter().zip(joined.iter_mut()) {
+            if !*j && newly.iter().any(|&(m0, m1)| m0 <= st.1 + touching && st.0 <= m1 + touching) {
+                *j = true;
+                next.push(st);
+            }
+        }
+        newly = next;
+    }
+    for (&(s, _), _) in taken.iter().zip(&joined).filter(|&(_, &j)| j) {
+        members.push(s);
+        if let Some(x) = threaded.get_mut(s) {
+            *x = true;
+        }
+    }
 }
 
 /// The refusal for too many comparisons.
