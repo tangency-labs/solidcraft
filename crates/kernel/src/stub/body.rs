@@ -13,6 +13,9 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
+
+/// A box enclosing an edge's exact curve, least corner then greatest; `None` where there is none.
+pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
 };
@@ -338,6 +341,22 @@ impl Body {
     /// Always, in the stub build.
     pub fn closest_to_point(&self, _faces: &[usize], _edges: &[usize], _p: [f64; 3]) -> Result<Option<MembersClosest>> {
         refused("closest to a point")
+    }
+
+    /// A box for each edge that encloses its exact curve.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
+        refused("edge boxes")
+    }
+
+    /// The edge nearest `p` and its distance, pruned by the edge boxes.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn nearest_edge(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
+        refused("nearest edge")
     }
 
     /// The points of faces `faces` and edges `edges` nearest edge `edge` of `other`.

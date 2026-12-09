@@ -8454,3 +8454,32 @@ fn chamfer_pattern_preserves_nearby_source_picks() {
         assert!((volume(&mut s) - (plate - 3.0 * removed)).abs() < 1e-8);
     }
 }
+
+/// The exact single-edge distance solves a chamfer pattern of `copies` matching copies makes while
+/// it checks them (counted where an edge's distance is solved, not where a search is called).
+fn chamfer_pattern_edge_solves(copies: usize) -> u64 {
+    let mut s = Session::default();
+    let length = 16.0 * copies as f64 + 20.0;
+    run(&mut s, "solid.box", json!({"length":length,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":copies,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let start = solidcraft_doc::pattern_edge_solves();
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":copies,"spacing1":16})).unwrap();
+    assert!(result["warning"].is_null(), "{result}");
+    solidcraft_doc::pattern_edge_solves() - start
+}
+
+#[test]
+fn chamfer_pattern_edge_check_work_grows_with_the_copies() {
+    // Each copy's picks are looked up in a body that holds every copy so far, so the body's edges
+    // grow with the copies. Solving every edge per pick made the work about the cube of the copies
+    // (4x the copies, 64x the solves); the kernel solves only the edges whose box is near the pick.
+    let few = chamfer_pattern_edge_solves(10);
+    let many = chamfer_pattern_edge_solves(40);
+    assert!(few > 0, "the copied-edge check solved no edge distances");
+    assert!(many <= few * 6, "10 copies took {few} exact edge solves, 40 took {many}: more than {}x", 6);
+}

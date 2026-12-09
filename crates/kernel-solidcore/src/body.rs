@@ -4513,6 +4513,33 @@ impl Body {
         Ok(c.map(members_closest))
     }
 
+    /// A box for each edge that encloses its exact curve (the kernel's edge box, never a display
+    /// mesh), `None` for an edge with none ([`solidcore_ops::Body::edge_boxes`]). The body does
+    /// not change, so the boxes serve every [`Body::nearest_edge`] on it.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
+        let form = self.exact_form("edge boxes")?;
+        let (body, order) = &*form;
+        body.edge_boxes(order).map_err(|e| ops_failure("edge boxes", e))
+    }
+
+    /// The edge nearest `p` and its distance, as the least of the exact single-edge distances
+    /// ([`Body::closest_to_point`] on one edge), the lowest index at a tie, found by trying the
+    /// edges nearest their box first and stopping at the first whose box is farther than the best
+    /// distance so far ([`solidcore_ops::Body::nearest_edge`]). `boxes` are this body's
+    /// [`Body::edge_boxes`]. `solves` is raised by one for each exact edge distance solved.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for boxes that are not one per edge or a point that is not
+    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn nearest_edge(&self, boxes: &[EdgeBox], p: [f64; 3], solves: &mut usize) -> Result<Option<(usize, f64)>> {
+        let form = self.exact_form("nearest edge")?;
+        let (body, order) = &*form;
+        body.nearest_edge(order, boxes, p, solves).map_err(|e| ops_failure("nearest edge", e))
+    }
+
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to
     /// the plane through `origin` square to `along` (a section across a path at `origin`), and
     /// their distance: each face's exact nearest point slid along the face back into that plane,
@@ -4985,6 +5012,10 @@ impl EdgeLines {
             .map(|(_, i)| i)
     }
 }
+
+/// A box enclosing an edge's exact curve, least corner then greatest; `None` where the kernel
+/// gives none ([`Body::edge_boxes`]).
+pub use solidcore_ops::EdgeBox;
 
 /// The curve an edge runs on, over the edge ([`Body::edge_curve`]): its parameter range from
 /// the edge's start vertex to its end vertex, and the curve's points and tangents in it. The

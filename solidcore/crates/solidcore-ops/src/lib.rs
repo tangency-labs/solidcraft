@@ -253,6 +253,7 @@ pub use measure::points_meet;
 pub use measure::unit_direction;
 pub use measure::ClassifiedPoint;
 pub use measure::Distance;
+pub use measure::EdgeBox;
 pub use measure::EdgeCurve;
 pub use measure::EdgePoint;
 pub use measure::EdgeRayPoint;
