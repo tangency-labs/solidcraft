@@ -1998,7 +1998,7 @@ fn lm_in(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     budget: &mut Budget,
     give_up: bool,
@@ -2020,7 +2020,7 @@ fn lm_capped(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
 ) -> (usize, f64) {
@@ -2035,7 +2035,7 @@ fn lm_capped_with_budget(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     budget: Option<&mut Budget>,
@@ -2050,7 +2050,7 @@ fn lm_run(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     budget: Option<&mut Budget>,
@@ -2067,7 +2067,7 @@ fn lm_run_with(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     mut budget: Option<&mut Budget>,
@@ -2163,7 +2163,7 @@ fn polish(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     residual: f64,
     budget: &mut Budget,
@@ -2189,7 +2189,7 @@ fn lm_compute(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     mut budget: Option<&mut Budget>,
@@ -2215,6 +2215,27 @@ fn lm_compute(
     let run = profiling::start_run(n, r.len(), max_iters, f);
     // The sum of squares at the start of each iteration, while giving up is allowed.
     let mut costs = Vec::new();
+    // Damping by distance moved, not by JᵀJ's diagonal (Marquardt): of the steps that fit the
+    // residuals equally well it takes the shortest, so what the constraints leave free moves
+    // as little as it can. (Scaled by the diagonal, a variable the residuals see weakly is
+    // cheap to move: a point held on a line made the line's far end swing round instead of
+    // the point sliding along it.) A point held on a curve is cheaper still, so it slides
+    // rather than the curve's ends moving.
+    let weight: Vec<f64> = vars
+        .iter()
+        .map(|&v| {
+            if lay.heavy.get(v).copied().unwrap_or(false) {
+                MIRROR_AXIS_WEIGHT
+            } else if lay.slide.get(v).copied().unwrap_or(false) {
+                SLIDE_WEIGHT
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    // Scratch every attempt refills: the damping, the right-hand side, and the component's
+    // values a trial step moves (put back when the step is rejected).
+    let (mut shift, mut rhs, mut saved) = (Vec::new(), Vec::new(), Vec::new());
     for it in 0..max_iters {
         if cancelled() {
             #[cfg(feature = "solver-profiling")]
@@ -2266,26 +2287,12 @@ fn lm_compute(
         #[cfg(feature = "solver-profiling")]
         drop(normal_timer);
         let mut improved = false;
-        // Damping by distance moved, not by JᵀJ's diagonal (Marquardt): of the steps that fit the
-        // residuals equally well it takes the shortest, so what the constraints leave free moves
-        // as little as it can. (Scaled by the diagonal, a variable the residuals see weakly is
-        // cheap to move: a point held on a line made the line's far end swing round instead of
-        // the point sliding along it.) A point held on a curve is cheaper still, so it slides
-        // rather than the curve's ends moving.
-        let weight: Vec<f64> = vars
-            .iter()
-            .map(|&v| {
-                if lay.heavy.get(v).copied().unwrap_or(false) {
-                    MIRROR_AXIS_WEIGHT
-                } else if lay.slide.get(v).copied().unwrap_or(false) {
-                    SLIDE_WEIGHT
-                } else {
-                    1.0
-                }
-            })
-            .collect();
         // Group members left out of the solve weigh on their axis as they did when in it.
         let carried = carried::damping(sk, lay, blocks, x, col, n);
+        rhs.clear();
+        rhs.extend(g.iter().map(|v| -v));
+        // The sparse matrix made dense for the fallback below: the same in every attempt.
+        let mut normal_dense = None;
         for _attempt in 0..30 {
             let linear_work = n.saturating_mul(n).saturating_mul(n).saturating_add(evaluation_work);
             if !within_budget(&mut budget, linear_work) {
@@ -2293,11 +2300,11 @@ fn lm_compute(
                 profiling::finish_run(run, StopReason::WorkBudget, max_abs(&r));
                 return Some((it, max_abs(&r)));
             }
-            let shift: Vec<f64> = weight.iter().map(|w| lambda * w + 1e-12).collect();
+            shift.clear();
+            shift.extend(weight.iter().map(|w| lambda * w + 1e-12));
             // A member kept in the solve took `1/(1 + λ)` of its axis' move in a step and left
             // the rest to its rows: its damping weighed `λ/(1 + λ)` of that move.
             let carried_lambda = lambda / (1.0 + lambda);
-            let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
             #[cfg(feature = "solver-profiling")]
             let linear_timer = profiling::timer(Phase::LinearSolve);
             let dense = |a: &Mat| {
@@ -2326,10 +2333,10 @@ fn lm_compute(
                 (None, Some(sys)) if carried.is_empty() => sys
                     .pattern
                     .solve_bound(&sys.normal, &sys.slots, &shift, &rhs, &cancelled)
-                    .or_else(|| if cancelled() { None } else { dense(&sys.normal.dense()) }),
+                    .or_else(|| if cancelled() { None } else { dense(normal_dense.get_or_insert_with(|| sys.normal.dense())) }),
                 (None, Some(sys)) => damped(sys)
                     .and_then(|normal| sys.pattern.solve_bound(&normal, &sys.slots, &shift, &rhs, &cancelled))
-                    .or_else(|| if cancelled() { None } else { dense(&sys.normal.dense()) }),
+                    .or_else(|| if cancelled() { None } else { dense(normal_dense.get_or_insert_with(|| sys.normal.dense())) }),
                 (None, None) => None,
             };
             #[cfg(feature = "solver-profiling")]
@@ -2345,13 +2352,10 @@ fn lm_compute(
                 lambda *= 10.0;
                 continue;
             };
-            let mut trial = x.clone();
-            for (li, &v) in vars.iter().enumerate() {
-                if let (Some(t), Some(s)) = (trial.get_mut(v), step.get(li)) {
-                    *t += s;
-                }
-            }
-            let (rt, _, _) = system(sk, lay, blocks, &mut trial, false);
+            // The step is tried in place: only the component's values move (a copy of every
+            // value in the sketch per attempt made a small component's solve cost the sketch's size).
+            take_step(x, vars, &step, &mut saved);
+            let (rt, _, _) = system(sk, lay, blocks, x, false);
             let ft = norm2(&rt);
             #[cfg(feature = "solver-profiling")]
             profiling::record_trial(
@@ -2367,13 +2371,13 @@ fn lm_compute(
                 if ft.is_finite() && ft < f { Decision::Accepted } else { Decision::Rejected },
             );
             if ft.is_finite() && ft < f {
-                *x = trial;
                 r = rt;
                 f = ft;
                 lambda = (lambda / 3.0).max(1e-12);
                 improved = true;
                 break;
             }
+            put_back(x, vars, &saved);
             lambda *= 4.0;
             if lambda > 1e12 {
                 break;
@@ -2395,13 +2399,39 @@ fn cancelled() -> bool {
     crate::cancel::is_cancelled()
 }
 
+/// Moves `x` by `step` at the component's variables `vars` (`step[k]` at `vars[k]`), keeping
+/// their values before it in `saved` for [`put_back`].
+fn take_step(x: &mut [f64], vars: &[usize], step: &[f64], saved: &mut Vec<f64>) {
+    saved.clear();
+    saved.extend(vars.iter().map(|&v| x.get(v).copied().unwrap_or(0.0)));
+    #[cfg(test)]
+    lm_trial_copies::add(saved.len(), x.len());
+    for (li, &v) in vars.iter().enumerate() {
+        if let (Some(t), Some(s)) = (x.get_mut(v), step.get(li)) {
+            *t += s;
+        }
+    }
+}
+
+/// Undoes [`take_step`]: every value saved before the step (all of them saved before any moved,
+/// so a variable listed twice gets its value from before the step back).
+fn put_back(x: &mut [f64], vars: &[usize], saved: &[f64]) {
+    for (&v, s) in vars.iter().zip(saved) {
+        if let Some(t) = x.get_mut(v) {
+            *t = *s;
+        }
+    }
+}
+
 /// The dense normal matrix `JᵀJ` of a component's Jacobian `j` (`n` columns), adding `Jᵀr` to
 /// `g`.
 fn normal_equations(j: &Mat, r: &[f64], n: usize, g: &mut [f64]) -> Mat {
     let mut a = Mat::zeros(n, n);
+    let mut nz = Vec::new();
     for row in 0..j.rows {
         let ri = r.get(row).copied().unwrap_or(0.0);
-        let nz: Vec<(usize, f64)> = (0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0).collect();
+        nz.clear();
+        nz.extend((0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0));
         for &(li, di) in &nz {
             if let Some(gi) = g.get_mut(li) {
                 *gi += di * ri;
@@ -2466,6 +2496,26 @@ pub(crate) mod lm_work {
     /// The work since the last call.
     pub(crate) fn take() -> usize {
         WORK.with(|c| c.replace(0))
+    }
+}
+
+/// The values LM's trial steps saved on this thread, and the values of the whole sketch at
+/// those steps (what a copy of them per trial took, #28656).
+#[cfg(test)]
+pub(crate) mod lm_trial_copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SAVED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn add(saved: usize, whole: usize) {
+        SAVED.with(|c| c.set((c.get().0 + saved, c.get().1 + whole)));
+    }
+
+    /// The values saved and the whole sketch's values, since the last call.
+    pub(crate) fn take() -> (usize, usize) {
+        SAVED.with(|c| c.replace((0, 0)))
     }
 }
 
@@ -4690,7 +4740,7 @@ fn keep_symmetry_lengths(
     lay: &Layout,
     sub: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     x0: &[f64],
     col: &[usize],
     edit: Option<&ValueEdit>,
@@ -6350,5 +6400,134 @@ mod spline_memo_tests {
         // One record at the pose and two per control coordinate; the memo keeps only some.
         let records = 1 + 4 * 100;
         assert!(records < built_after && built_after < built_before, "{built_after} records built, {built_before} before, {records} distinct");
+    }
+}
+
+/// #28656: LM tries each step in place on the component's own values, not on a copy of the
+/// whole sketch's, and reuses its scratch from one attempt and one row to the next.
+#[cfg(test)]
+mod lm_buffer_tests {
+    use super::*;
+
+    /// A fixed-seed generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+
+        /// A value in [-10, 10), now and then zero, non-finite or huge.
+        fn value(&mut self) -> f64 {
+            match self.below(12) {
+                0..=2 => 0.0,
+                3 => f64::NAN,
+                4 => f64::INFINITY,
+                5 => -1e300,
+                _ => (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 20.0 - 10.0,
+            }
+        }
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The old normal equations, which made a vector of each row's entries.
+    fn normal_equations_before(j: &Mat, r: &[f64], n: usize, g: &mut [f64]) -> Mat {
+        let mut a = Mat::zeros(n, n);
+        for row in 0..j.rows {
+            let ri = r.get(row).copied().unwrap_or(0.0);
+            let nz: Vec<(usize, f64)> = (0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0).collect();
+            for &(li, di) in &nz {
+                if let Some(gi) = g.get_mut(li) {
+                    *gi += di * ri;
+                }
+                for &(lk, dk) in &nz {
+                    a.add(li, lk, di * dk);
+                }
+            }
+        }
+        a
+    }
+
+    /// The old trial: a copy of every value, moved at the component's variables.
+    fn trial_before(x: &[f64], vars: &[usize], step: &[f64]) -> Vec<f64> {
+        let mut trial = x.to_vec();
+        for (li, &v) in vars.iter().enumerate() {
+            if let (Some(t), Some(s)) = (trial.get_mut(v), step.get(li)) {
+                *t += s;
+            }
+        }
+        trial
+    }
+
+    /// Zeros, NaN, infinities and a residual vector shorter than the rows: the same matrix and
+    /// gradient bit for bit.
+    #[test]
+    fn normal_equations_match_the_old_ones_bit_for_bit() {
+        let mut rng = Rng(0x2865_6001);
+        for _ in 0..300 {
+            let (rows, n) = (rng.below(9), 1 + rng.below(8));
+            let mut j = Mat::zeros(rows, n);
+            for d in &mut j.data {
+                *d = rng.value();
+            }
+            let r: Vec<f64> = (0..rows.saturating_sub(rng.below(2))).map(|_| rng.value()).collect();
+            let (mut g, mut g_before) = (vec![0.0; n], vec![0.0; n]);
+            let a = normal_equations(&j, &r, n, &mut g);
+            let before = normal_equations_before(&j, &r, n, &mut g_before);
+            assert_eq!(bits(&a.data), bits(&before.data));
+            assert_eq!(bits(&g), bits(&g_before));
+        }
+    }
+
+    /// A step taken in place gives the old trial's values bit for bit and [`put_back`] the values
+    /// before it: variables listed twice or past the end, steps shorter than the variables,
+    /// non-finite values.
+    #[test]
+    fn a_step_in_place_is_the_old_trial_and_is_put_back_exactly() {
+        let mut rng = Rng(0x2865_6002);
+        let mut saved = Vec::new();
+        for _ in 0..500 {
+            let len = 1 + rng.below(40);
+            let start: Vec<f64> = (0..len).map(|_| rng.value()).collect();
+            let vars: Vec<usize> = (0..rng.below(12)).map(|_| rng.below(len + 3)).collect();
+            let step: Vec<f64> = (0..vars.len().saturating_sub(rng.below(3))).map(|_| rng.value()).collect();
+            let mut x = start.clone();
+            take_step(&mut x, &vars, &step, &mut saved);
+            assert_eq!(bits(&x), bits(&trial_before(&start, &vars, &step)));
+            put_back(&mut x, &vars, &saved);
+            assert_eq!(bits(&x), bits(&start));
+        }
+    }
+
+    /// 300 separate corners of two lines, each held at 75° where it was drawn at 60°: LM solves
+    /// each corner and its trials save the corner's 6 values, where a copy of the sketch's 1800
+    /// values was made before.
+    #[test]
+    fn a_small_component_saves_its_own_values_not_the_sketch() {
+        let mut sk = Sketch::new();
+        for k in 0..300 {
+            let (ox, oy) = (f64::from(k % 20) * 30.0, f64::from(k / 20) * 30.0);
+            let a = sk.add_point(Vec2::new(ox, oy), None).unwrap();
+            let b = sk.add_point(Vec2::new(ox + 10.0, oy), None).unwrap();
+            let c = sk.add_point(Vec2::new(ox + 15.0, oy + 8.66), None).unwrap();
+            let (l1, l2) = (sk.add_line_pts(a, b, None).unwrap(), sk.add_line_pts(b, c, None).unwrap());
+            sk.add_constraint(ConstraintKind::Angle { a: l1, b: l2, value: 75f64.to_radians(), flip: false }, None).unwrap();
+        }
+        lm_trial_copies::take();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        let (saved, whole) = lm_trial_copies::take();
+        assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
+        assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
     }
 }

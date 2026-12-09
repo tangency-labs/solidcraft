@@ -46,12 +46,16 @@ pub(crate) struct Counts {
     pub faces_at: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
+    /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
+    pub edge_lookups: usize,
     pub measures: usize,
     pub body_searches: usize,
     pub feature_searches: usize,
     pub cut: usize,
     pub cylinder_search: usize,
     pub tapped_wall: usize,
+    /// Faces of those bodies whose extent the hole read from the body's mesh.
+    pub tapped_wall_faces: usize,
     pub miss_intersects: usize,
     pub cut_tools: usize,
     pub apart_unions: usize,
@@ -102,6 +106,9 @@ pub(crate) struct Counts {
     /// Parameter values a refingerprint worked out afresh, not taken from the evaluation
     /// ([`super::Model::refingerprint_from`]).
     pub refingerprint_values: usize,
+    /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
+    /// [`super::edge_through`]).
+    pub edge_searches: usize,
 }
 
 thread_local! {
@@ -116,12 +123,14 @@ thread_local! {
             joint_faces: 0,
             faces_at: 0,
             smooth_edges: 0,
+            edge_lookups: 0,
             measures: 0,
             body_searches: 0,
             feature_searches: 0,
             cut: 0,
             cylinder_search: 0,
             tapped_wall: 0,
+            tapped_wall_faces: 0,
             miss_intersects: 0,
             cut_tools: 0,
             apart_unions: 0,
@@ -154,6 +163,7 @@ thread_local! {
             held_states_read: 0,
             literal_reads: 0,
             refingerprint_values: 0,
+            edge_searches: 0,
         })
     };
 }
@@ -282,12 +292,14 @@ pub(crate) fn add(delta: Counts) {
         joint_faces,
         faces_at,
         smooth_edges,
+        edge_lookups,
         measures,
         body_searches,
         feature_searches,
         cut,
         cylinder_search,
         tapped_wall,
+        tapped_wall_faces,
         miss_intersects,
         cut_tools,
         apart_unions,
@@ -320,6 +332,7 @@ pub(crate) fn add(delta: Counts) {
         held_states_read,
         literal_reads,
         refingerprint_values,
+        edge_searches,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -331,12 +344,14 @@ pub(crate) fn add(delta: Counts) {
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
         c.smooth_edges += smooth_edges;
+        c.edge_lookups += edge_lookups;
         c.measures += measures;
         c.body_searches += body_searches;
         c.feature_searches += feature_searches;
         c.cut += cut;
         c.cylinder_search += cylinder_search;
         c.tapped_wall += tapped_wall;
+        c.tapped_wall_faces += tapped_wall_faces;
         c.miss_intersects += miss_intersects;
         c.cut_tools += cut_tools;
         c.apart_unions += apart_unions;
@@ -369,6 +384,7 @@ pub(crate) fn add(delta: Counts) {
         c.held_states_read += held_states_read;
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
+        c.edge_searches += edge_searches;
     });
 }
 
@@ -2031,7 +2047,7 @@ fn a_coil_cut_recipe_requires_a_numeric_axis() {
 
     let mut referenced = feature.clone();
     let FeatureKind::Coil { axis_ref, .. } = &mut referenced.kind else { panic!("expected a Coil") };
-    *axis_ref = Some(AxisRef::Construction { name: "Spine".into() });
+    *axis_ref = Some(AxisRef::Construction { feature: 1.into() });
     assert!(super::tool_recipe(&doc, &referenced, &vals).is_none());
 }
 
@@ -3855,6 +3871,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         ease_out: None,
         face_as_drawn: false,
         to: None,
+        to_ref: None,
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
@@ -4470,6 +4487,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         ease_out: None,
         face_as_drawn: false,
         to: None,
+        to_ref: None,
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
@@ -4624,6 +4642,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         ease_out: None,
         face_as_drawn: false,
         to: None,
+        to_ref: None,
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
@@ -9577,7 +9596,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -9960,7 +9979,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -10022,7 +10041,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
     sk_flush
         .add_link(
             solidcraft_sketch::LinkKind::Project,
-            solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
             &[solidcraft_sketch::LinkGeom::Line(Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0))],
         )
         .unwrap();
@@ -10692,6 +10711,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 modeled: false,
                 ease_out: None,
                 to: None,
+                to_ref: None,
                 references: Vec::new(),
                 old_surface_start: false,
                 mirror_outward: false,
@@ -12701,6 +12721,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     modeled: false,
                     ease_out: None,
                     to: None,
+                    to_ref: None,
                     references: Vec::new(),
                     old_surface_start: false,
                     mirror_outward: false,
@@ -12907,7 +12928,7 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
 
     // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
     //    coil's frame through its part's placement) is not local.
-    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+    for axis in [AxisRef::Construction { feature: 1.into() }, AxisRef::World { axis: "Z".into() }] {
         let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
         let coil = add_named(
             &mut doc,
@@ -15106,6 +15127,296 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     all_noted(&model, "after live frames and a Move");
 }
 
+/// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
+/// cylindrical face of a body from its mesh before testing it; and how many faces it read.
+fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
+    let tol = (radius * 1e-6).max(1e-6);
+    let (mut walls, mut read): (Vec<(f64, f64, Vec3)>, usize) = (Vec::new(), 0);
+    for body in &st.bodies {
+        let far = super::more::exact_box(&body.body).map_or(f64::INFINITY, |b| (b.min - entry).len().max((b.max - entry).len()) + b.diagonal());
+        if far.is_finite() && super::more::line_beyond_reach(body, entry, inward, radius * 1.01 + tol + 1e-3 + 2e-4 * far) {
+            continue;
+        }
+        let mesh = body.mesh();
+        for face in 0..body.body.face_count() {
+            read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
+            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            let offset = entry - c.axis_point;
+            if !c.internal
+                || (c.radius - radius).abs() > tol
+                || c.axis.dot(inward).abs() < 1.0 - 1e-8
+                || (offset - c.axis * offset.dot(c.axis)).len() > tol
+            {
+                continue;
+            }
+            let a = (c.axis_point + c.axis * c.start - entry).dot(inward);
+            let b = (c.axis_point + c.axis * c.end - entry).dot(inward);
+            let (lo, hi) = (a.min(b).max(0.0), a.max(b));
+            let mid = (lo + hi) * 0.5;
+            if hi > lo + 1e-9 && lo < reach - 1e-6 && !walls.iter().any(|(l, h, _)| (*l..=*h).contains(&mid)) {
+                walls.push((lo, hi, entry + inward * mid + inward.any_perp() * radius));
+            }
+        }
+    }
+    walls.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (walls, read)
+}
+
+/// The walls' numbers as bits, to compare them exactly.
+fn wall_bits(walls: &[(f64, f64, Vec3)]) -> Vec<[u64; 5]> {
+    walls.iter().map(|(lo, hi, p)| [lo.to_bits(), hi.to_bits(), p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect()
+}
+
+/// A 120 x 120 x 10 plate with a 5 x 5 grid of holes through it, 22 mm apart, the `i`-th of
+/// radius `radius(i)`; a 4 mm counterbore 3 mm deep over the first, and a pin of the first's
+/// radius standing on its axis below the plate. The model, and each hole's centre and radius.
+fn holed_plate_sized(radius: impl Fn(usize) -> f64) -> (Model, Vec<(Vec3, f64)>) {
+    let mut doc = Document::new("holed plate");
+    block(&mut doc, "Plate", Vec3::ZERO, [120.0, 120.0, 10.0]);
+    let at = |i: usize| Vec3::new(16.0 + 22.0 * (i % 5) as f64, 16.0 + 22.0 * (i / 5) as f64, 0.0);
+    let holes: Vec<(Vec3, f64)> = (0..25).map(|i| (at(i), radius(i))).collect();
+    for &(c, r) in &holes {
+        doc.add_feature(cutter(c - Vec3::Z, r, 12.0), None).unwrap();
+    }
+    doc.add_feature(cutter(holes[0].0 + Vec3::Z * 7.0, 4.0, 4.0), None).unwrap();
+    shaft(&mut doc, "Pin", holes[0].0 - Vec3::Z * 30.0, holes[0].1, 20.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    (model, holes)
+}
+
+/// A tapped hole reads from the mesh only the faces on its own axis and of its own radius: it
+/// read every cylindrical face of the body, each a scan of all the body's triangles, so a part
+/// with many holes took a time growing with the square of their number (#28618).
+#[test]
+fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
+    let (model, holes) = holed_plate_sized(|_| 2.5);
+    let st = model.state();
+    let (mut before, mut after) = (0, 0);
+    for &(c, r) in &holes {
+        let (entry, inward) = (c + Vec3::Z * 10.0, -Vec3::Z);
+        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0));
+        let (old, read) = tapped_wall_before(&st, entry, inward, r, 10.0);
+        assert_eq!(wall_bits(&walls), wall_bits(&old), "the hole at {c:?}");
+        assert!(!walls.is_empty(), "the hole at {c:?} finds its wall");
+        assert!(work.tapped_wall_faces <= 3, "the hole at {c:?} read {} faces", work.tapped_wall_faces);
+        before += read;
+        after += work.tapped_wall_faces;
+    }
+    println!("tapped wall, 25 holes: {before} faces read from the mesh before, {after} now");
+    assert!(before >= 10 * after, "{before} faces read before, {after} now");
+}
+
+/// The walls found are the ones found before, bit for bit and in the same order, for holes of
+/// several sizes asked with their own radius and sizes a tolerance off, entries on the axes and
+/// a tolerance off them, tilted and reversed directions, short reaches, random lines, and
+/// numbers that are not finite.
+#[test]
+fn a_tapped_wall_is_found_as_before() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let sizes: Vec<f64> = (0..25).map(|_| [2.0, 2.5, 3.0][(next() * 3.0) as usize]).collect();
+    let (model, holes) = holed_plate_sized(|i| sizes[i]);
+    let st = model.state();
+    let mut asks: Vec<(Vec3, Vec3, f64, f64)> = Vec::new();
+    for &(c, r) in &holes {
+        let tol = (r * 1e-6).max(1e-6);
+        let top = c + Vec3::Z * 10.0;
+        for radius in [r, r + tol, r - tol, r + 2.0 * tol, r * (1.0 + 1e-6), 4.0] {
+            asks.push((top, -Vec3::Z, radius, 10.0));
+        }
+        for off in [tol, 2.0 * tol, 0.5 * tol] {
+            asks.push((top + Vec3::X * off, -Vec3::Z, r, 10.0));
+        }
+        for tilt in [1e-5, 1e-4, 2e-4, 1e-3] {
+            let d = Vec3::new(tilt, 0.0, -1.0);
+            asks.push((top, d * (1.0 / d.len()), r, 10.0));
+        }
+        asks.push((c, Vec3::Z, r, 10.0));
+        asks.push((c - Vec3::Z * 30.0, Vec3::Z, r, 50.0));
+        for reach in [0.0, 1e-6, 3.0, f64::INFINITY] {
+            asks.push((top, -Vec3::Z, r, reach));
+        }
+    }
+    for _ in 0..200 {
+        let entry = Vec3::new(next() * 130.0 - 5.0, next() * 130.0 - 5.0, next() * 50.0 - 30.0);
+        let inward = [Vec3::Z, -Vec3::Z, Vec3::X, -Vec3::Y][(next() * 4.0) as usize];
+        asks.push((entry, inward, [2.0, 2.5, 3.0, 4.0][(next() * 4.0) as usize], next() * 20.0));
+    }
+    let (c, r) = holes[0];
+    for (entry, inward, radius, reach) in [
+        (Vec3::new(f64::NAN, c.y, 10.0), -Vec3::Z, r, 10.0),
+        (c + Vec3::Z * 10.0, Vec3::new(0.0, 0.0, f64::NAN), r, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, f64::NAN, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, f64::INFINITY, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, r, f64::NAN),
+        (Vec3::new(1e300, c.y, 10.0), -Vec3::Z, r, 10.0),
+        (c + Vec3::Z * 10.0, Vec3::ZERO, r, 10.0),
+    ] {
+        asks.push((entry, inward, radius, reach));
+    }
+    let mut found = 0;
+    for (entry, inward, radius, reach) in asks {
+        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
+        let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
+        assert_eq!(wall_bits(&walls), wall_bits(&old), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        found += walls.len();
+    }
+    assert!(found > 100, "the asks find walls ({found})");
+}
+
+/// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
+/// evaluation) takes each body's component from the features' component table instead of
+/// searching the timeline for every body of every state.
+mod placement_component_table {
+    use super::*;
+    use crate::eval::placement_reuse::{body_component, placement_local_feature};
+
+    /// The features' component table the evaluation passes to the proof.
+    fn table(doc: &Document) -> std::collections::HashMap<u64, u64> {
+        crate::eval::ComponentDigests::of(doc).feature_component
+    }
+
+    /// The proof of a box without attachments or participants before the table, kept as the
+    /// reference: a new body is local; a cut checks every body of its default scope, each owner
+    /// found by searching the timeline.
+    fn searched_box_proof(doc: &Document, st: &ModelState, f: &Feature) -> bool {
+        let FeatureKind::Box { operation, .. } = &f.kind else { panic!("a box") };
+        *operation == Operation::NewBody
+            || st.bodies.iter().filter(|b| b.in_default_scope(f)).all(|b| b.component == f.component && doc.model_body_component(b) == f.component)
+    }
+
+    /// The proof of each feature of `doc` with the table and with the reference, and the timeline
+    /// searches each made.
+    fn proofs(doc: &Document) -> ((Vec<bool>, usize), (Vec<bool>, usize)) {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let components = table(doc);
+        let empty = ModelState::default();
+        let run = |proof: &dyn Fn(&Feature, &ModelState, &ModelState) -> bool| {
+            let mut found = Vec::new();
+            let searches = counted(|| {
+                let mut prev = &empty;
+                for (f, r) in doc.features.iter().zip(&model.results) {
+                    let after: &ModelState = &r.state;
+                    found.push(proof(f, prev, after));
+                    prev = after;
+                }
+            })
+            .feature_searches;
+            (found, searches)
+        };
+        let table_proof = run(&|f, before, after| placement_local_feature(doc, f, before, after, &components));
+        let searched = run(&|f, before, _| searched_box_proof(doc, before, f));
+        assert_eq!(model.placement_local, table_proof.0.iter().all(|&ok| ok));
+        (table_proof, searched)
+    }
+
+    #[test]
+    fn the_proof_holds_as_before_without_searching_the_timeline_for_each_body() {
+        for n in [4, 24] {
+            let mut doc = Document::new("blocks");
+            blocks_with_cuts(&mut doc, 0, n, n);
+            let ((found, searches), (expected, before)) = proofs(&doc);
+            assert_eq!(found, expected, "{n} blocks");
+            assert!(found.iter().all(|&ok| ok), "{n} blocks: every box is local to its part");
+            // Each cut looked up each block's owner in the timeline; the table needs no search.
+            assert_eq!(before, n * n, "{n} blocks");
+            assert_eq!(searches, 0, "{n} blocks");
+        }
+    }
+
+    #[test]
+    fn the_proof_holds_as_before_with_parts_and_a_moved_body() {
+        let mut doc = Document::new("parts");
+        let a = doc.add_component(Some("A"), 0).unwrap();
+        let b = doc.add_component(Some("B"), 0).unwrap();
+        blocks_with_cuts(&mut doc, a, 5, 3);
+        blocks_with_cuts(&mut doc, b, 4, 2);
+        blocks_with_cuts(&mut doc, 0, 3, 2);
+        let ((found, _), (expected, _)) = proofs(&doc);
+        assert_eq!(found, expected);
+        // A block of A that no cut reaches, recorded as B's: its owner comes from the record.
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let moved = model.state().bodies.iter().rev().find(|body| body.component == a).unwrap().name.clone();
+        doc.body_components.insert(moved, b);
+        let ((found, _), (expected, _)) = proofs(&doc);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn the_table_finds_the_owner_the_timeline_search_finds() {
+        let mut doc = Document::new("owners");
+        let a = doc.add_component(Some("A"), 0).unwrap();
+        let b = doc.add_component(Some("B"), 0).unwrap();
+        blocks_with_cuts(&mut doc, a, 3, 1);
+        blocks_with_cuts(&mut doc, b, 2, 1);
+        blocks_with_cuts(&mut doc, 0, 2, 1);
+        // A second feature with the first one's id, in another part: both find the first.
+        let first = doc.features[0].clone();
+        let mut twin = first.clone();
+        twin.component = if first.component == b { a } else { b };
+        doc.features.push(twin);
+        doc.body_components.insert("Moved".into(), b);
+        let components = table(&doc);
+        let mut ids: Vec<u64> = doc.features.iter().map(|f| f.id).collect();
+        // Ids no feature has: the root's.
+        ids.extend([0, 123_456, u64::MAX]);
+        let parts = [0, a, b, 999];
+        let names = ["Moved", "Body1", "Other"];
+        let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let mut x: u64 = 0x2862_0d0c_4a1e_5eed;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let mut body = ModelBody::new(names[next(names.len())].into(), solid.clone(), ids[next(ids.len())]);
+            body.component = parts[next(parts.len())];
+            body.transferred = next(4) == 0;
+            body.source_name = (next(4) == 0).then(|| "Source".to_string());
+            let expected = doc.model_body_component(&body);
+            assert_eq!(
+                body_component(&doc, &components, &body),
+                expected,
+                "{} {} {} {:?}",
+                body.name,
+                body.feature,
+                body.transferred,
+                body.source_name
+            );
+        }
+        let twin_made = ModelBody::new("Other".into(), solid, first.id);
+        assert_eq!(body_component(&doc, &components, &twin_made), first.component, "the first feature of an id");
+    }
+
+    /// The timeline searches of the proof, for the table and before it, on designs of n blocks
+    /// and n cuts in one part.
+    #[test]
+    #[ignore = "bench: prints the proof's timeline searches"]
+    fn bench_28620_placement_proof_searches() {
+        println!("| blocks and cuts | before | after |");
+        println!("|---:|---:|---:|");
+        for n in [8, 32, 96] {
+            let mut doc = Document::new("blocks");
+            blocks_with_cuts(&mut doc, 0, n, n);
+            let ((found, after), (expected, before)) = proofs(&doc);
+            assert_eq!(found, expected);
+            println!("| {n} | {before} | {after} |");
+        }
+    }
+}
+
 /// At Normal display quality a body's display plan is planned at the reference mesh's own
 /// tolerance, so [`ModelBody::plan_mesh_at`] takes [`ModelBody::mesh`] when it is made rather than
 /// evaluating the same plan a second time (#28219). These tests hold the function as it was
@@ -16028,4 +16339,66 @@ mod driven_steps {
         assert_eq!(taken[1], taken[0], "and as many before a driven sketch: {taken:?}");
         assert_eq!(taken[2], 0, "and none after one: {taken:?}");
     }
+}
+
+/// A chamfer of every edge of a box whose stored edge names no longer resolve fails asking to
+/// reselect, and looks each name up a fixed number of times: once to find it, and once more, for
+/// the whole blend, to tell the edges the other names still find from the lost ones. It once
+/// looked every other edge up again for each lost name, so the work grew with the square of the
+/// edges picked (#27928).
+#[test]
+fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times() {
+    let mut doc = Document::new("lost names");
+    let bx = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "40".into(),
+                width: "30".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box1"),
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mid = |a: [f64; 3], b: [f64; 3]| Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0);
+    let (x, y, z) = (40.0, 30.0, 20.0);
+    let mut picks = Vec::new();
+    for (py, pz) in [(0.0, 0.0), (y, 0.0), (0.0, z), (y, z)] {
+        picks.push(mid([0.0, py, pz], [x, py, pz]));
+    }
+    for (px, pz) in [(0.0, 0.0), (x, 0.0), (0.0, z), (x, z)] {
+        picks.push(mid([px, 0.0, pz], [px, y, pz]));
+    }
+    for (px, py) in [(0.0, 0.0), (x, 0.0), (0.0, y), (x, y)] {
+        picks.push(mid([px, py, 0.0], [px, py, z]));
+    }
+    let names = crate::naming::edge_names_at(&model.state().bodies[0], &picks);
+    let dead = format!("F{}", bx + 1000);
+    let names: Vec<String> = names.iter().map(|n| n.replace(&format!("F{bx}"), &dead)).collect();
+    assert!(names.iter().all(|n| n.contains(&dead)), "names of the box's edges, made dead: {names:?}");
+    let edges = picks.len();
+    let chf = doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: picks.into_iter().map(Position).collect(),
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            },
+            Some("Chamfer1"),
+        )
+        .unwrap();
+    doc.feature_mut(chf).unwrap().edge_names = names;
+    let work = counted(|| model.evaluate(&doc));
+    let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
+    assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }

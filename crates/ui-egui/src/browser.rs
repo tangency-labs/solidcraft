@@ -771,6 +771,27 @@ pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
 }
 
+/// Whether a component's Sketches folder, its groups and every sketch it lists all show. If they
+/// do, Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them
+/// all (#29117).
+pub(crate) fn sketches_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    !app.session.folder_hidden(&format!("{scope}/sketches"))
+        && doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && g.folder == "sketches")
+            .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
+        && model_feature_indices(app, component, true).into_iter().filter_map(|i| doc.features.get(i)).all(|f| sketch_visible(app, f.id))
+}
+
+/// Show every sketch in a Sketches folder, or hide them all when all of them show, as one undo
+/// step (#29117).
+pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
+    let show = !sketches_folder_shown(app, component, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -880,6 +901,13 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    if folder == "sketches" {
+        // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
+        let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
+        let mut contents = Item::action("ui.sketchesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        contents.tip = Some(tr!("browser.sketches_all_tip").into());
+        v.push(contents);
+    }
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
         let fold_params =
@@ -4015,7 +4043,12 @@ fn folder_rows_at(
             }
         }
         if r.eye {
-            toggle_folder(app, key);
+            // Alt-click (Option on macOS) shows or hides every sketch in the folder (#29117).
+            if fstatic == "sketches" && rows.ui().input(|i| i.modifiers.alt) {
+                toggle_sketches_folder(app, comp, prefix);
+            } else {
+                toggle_folder(app, key);
+            }
         }
         if r.hovered {
             acts.hover(data.entries().flat_map(|e| &e.bodies));
@@ -4820,7 +4853,8 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
 /// Yes while components were moved without capturing their positions, except for the commands
-/// that capture, revert or keep moving.
+/// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
+/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     app.session.has_uncaptured_positions()
         && !matches!(
@@ -4830,6 +4864,13 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "occurrence.move"
                 | "occurrence.align"
                 | "occurrence.drag"
+                | "occurrence.ground"
+                | "joint.create"
+                | "joint.as_built"
+                | "joint.edit"
+                | "joint.limits"
+                | "joint.rigid_group"
+                | "joint.delete"
                 | "joint.drive"
                 | "joint.reach"
                 | "joint.gear"
