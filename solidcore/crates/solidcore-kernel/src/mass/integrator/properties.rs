@@ -1473,14 +1473,18 @@ pub fn boundary_properties(
     };
     // Not upstream: the pieces' integrals worked out beside each other (`pieces_beside`),
     // taken here in order, each only for the very piece it was listed for; else (a piece
-    // that differs, or more pieces than were listed) worked out here as it comes, as is every
-    // piece where nothing was worked out ahead. Either way each piece's integral is the same,
-    // and they are added in the same order.
+    // that differs, an answer of another length, or more pieces than were listed) worked out
+    // here as it comes, as is every piece where nothing was worked out ahead. Either way each
+    // piece's integral is the same, and they are added in the same order.
     let mut ahead = pieces_beside(k, &iso, trims, &bands).map(Vec::into_iter);
     let y = sum_pieces(k, &iso, trims, &bands, &mut |piece, out| {
         match ahead.as_mut().and_then(Iterator::next) {
-            Some((listed, integral, counted)) if listed == *piece => {
-                out.copy_from_slice(&integral);
+            Some((listed, integral, counted))
+                if listed == *piece && integral.len() == out.len() =>
+            {
+                for (o, x) in out.iter_mut().zip(&integral) {
+                    *o = *x;
+                }
                 k.work_counters.add_counted(&counted);
                 Ok(())
             }
