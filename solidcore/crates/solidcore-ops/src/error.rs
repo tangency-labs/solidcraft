@@ -965,6 +965,7 @@ impl Error {
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
             | Error::LoopLeftOpen(..)
+            | Error::FaceBetweenCoincidentEdges
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
