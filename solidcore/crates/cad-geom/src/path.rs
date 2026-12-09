@@ -325,11 +325,65 @@ impl PathSpan {
     }
 }
 
+/// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
+/// every span ([`PathSpan::along`]), its direction of travel is within `tol` (the sine of the
+/// angle) of square to the normal. `false` for an empty path, a zero normal, or a span that does
+/// not evaluate. A profile on a plane with that normal, carried along such a path with the path's
+/// turns, stays in its plane (#29057).
+#[must_use]
+pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64) -> bool {
+    let Some(n) = unit3(normal) else { return false };
+    let samples = samples.max(1);
+    !path.is_empty()
+        && path.iter().all(|s| {
+            (0..=samples).all(|i| {
+                s.along(i as f64 / samples as f64)
+                    .is_some_and(|(_, t)| crate::vector::dot(n.into(), t.into()).abs() < tol)
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
+    /// runs square to a zero normal, and an empty path runs nowhere.
+    #[test]
+    fn a_path_in_a_plane_runs_square_to_its_normal() {
+        let circle = PathSpan::Arc {
+            a: Vec3::new(30.0, 0.0, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::TAU,
+        };
+        let flat = PathSpan::Line {
+            a: Vec3::new(0.0, 0.0, 0.0),
+            b: Vec3::new(10.0, 5.0, 0.0),
+        };
+        let rising = PathSpan::Line {
+            a: Vec3::new(0.0, 0.0, 0.0),
+            b: Vec3::new(10.0, 0.0, 1.0),
+        };
+        let z = Vec3::new(0.0, 0.0, 2.0);
+        assert!(runs_square_to(&[circle, flat], z, 16, 1e-6));
+        assert!(!runs_square_to(&[circle, rising], z, 16, 1e-6));
+        assert!(!runs_square_to(
+            &[circle],
+            Vec3::new(1.0, 0.0, 0.0),
+            16,
+            1e-6
+        ));
+        assert!(!runs_square_to(
+            &[circle],
+            Vec3::new(0.0, 0.0, 0.0),
+            16,
+            1e-6
+        ));
+        assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
 
     fn bits(v: Vec3) -> [u64; 3] {
         [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
