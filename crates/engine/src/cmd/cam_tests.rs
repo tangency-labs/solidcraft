@@ -978,6 +978,9 @@ fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
     // A missing, non-positive, over-long, or disagreeing depth limit is refused.
     assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1})).is_err());
     assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "depth_limit": 0})).is_err());
-    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "depth_limit": 4})).is_err());
-    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "depth_limit": 2, "bottom": -1})).is_err());
+    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 4})).is_err());
+    assert!(
+        s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 2, "bottom": -1}))
+            .is_err()
+    );
 }

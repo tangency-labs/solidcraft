@@ -596,6 +596,9 @@ fn inradius(shape: &Shape) -> Result<f64> {
     Ok(hi)
 }
 
+/// The warning a V-carve carries when a stroke is narrower than the bit's tip.
+const NARROW_STROKE: &str = "the narrowest stroke is smaller than the tip, so the bit cannot V-cut it";
+
 /// V-carves the closed `regions` with a conical (V) bit.
 ///
 /// The bit's cone touches the boundary at the surface when its centre is one tip radius inside,
@@ -631,8 +634,11 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     let mut warnings = Vec::new();
 
     // The tip's radius is the least the cone reaches: a stroke narrower than the tip cannot be
-    // V-cut. A tip-radius offset that splits a loop reveals such a stroke.
+    // V-cut. A component whose inradius is at or below the tip radius vanishes at the tip-radius
+    // offset, and a neck narrower than the tip splits a loop; both are flagged, and the
+    // components that fit are still cut.
     let boundary_loops = shape.loops().len();
+    let mut narrow = false;
     let mut rings: Vec<(f64, Vec<Vec<Piece>>)> = Vec::new();
     let mut k = 0usize;
     loop {
@@ -645,7 +651,7 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
             break;
         }
         if k == 0 && ring.len() > boundary_loops {
-            warnings.push("the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".into());
+            narrow = true;
         }
         rings.push((s, ring));
         k += 1;
@@ -655,24 +661,41 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     }
     if rings.is_empty() {
         // The whole region is narrower than the tip: nothing can be V-cut.
-        warnings.push("the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".into());
+        warnings.push(NARROW_STROKE.into());
         return Ok(VCarveReport { path: Builder::new(cut).finish()?, warnings });
     }
 
-    // One final ring at the inradius minimises the residual ridge near the medial axis the
-    // stepped rings leave short of it.
-    let last_s = rings.last().map_or(tip_r, |(s, _)| *s);
-    let s_final = inradius(&shape)?;
-    if s_final > last_s + 1e-9 && s_final > tip_r {
-        let ring = shape.offset(s_final)?;
-        if !ring.is_empty() {
-            rings.push((s_final, ring));
+    // One final ring per connected component reaches that component's inradius, so a smaller
+    // disconnected part still gets its ridge cut (the global inradius is only the largest
+    // component's). A component narrower than the tip is flagged here too.
+    let mut s_global = 0.0f64;
+    for region in regions {
+        let one = Shape::from_regions(std::slice::from_ref(region), params.tolerance)?;
+        let s_i = inradius(&one)?;
+        s_global = s_global.max(s_i);
+        if s_i <= tip_r {
+            narrow = true;
+            continue;
         }
+        // The component's deepest stepped ring: its own inradius, or the depth limit when the
+        // component is wider than the bit reaches.
+        let cap = s_i.min(s_max);
+        let last_stepped = tip_r + ((cap - tip_r) / step).floor() * step;
+        if s_i > last_stepped + 1e-9 {
+            let ring = one.offset(s_i)?;
+            if !ring.is_empty() {
+                rings.push((s_i, ring));
+            }
+        }
+    }
+    rings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if narrow {
+        warnings.push(NARROW_STROKE.into());
     }
     // A middle wider than the bit reaches at the depth limit is left uncut; phase 2's clearance
     // tool removes it. Report the uncut radius.
-    if !shape.offset(s_max)?.is_empty() && s_final > s_max + 1e-3 {
-        warnings.push(format!("the middle is wider than the bit reaches at the depth limit ({:.2} mm uncut)", s_final - s_max));
+    if !shape.offset(s_max)?.is_empty() && s_global > s_max + 1e-3 {
+        warnings.push(format!("the middle is wider than the bit reaches at the depth limit ({:.2} mm uncut)", s_global - s_max));
     }
 
     let top = cut.heights.top;

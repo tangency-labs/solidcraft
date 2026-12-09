@@ -841,6 +841,31 @@ fn vcarve_final_ring_reaches_the_medial_axis() {
 }
 
 #[test]
+fn vcarve_warns_for_a_narrow_component_and_cuts_the_wide_one() {
+    // A 3 mm strip (narrower than the 4 mm tip) beside a 6 mm square that fits.
+    let regions = [rect(0.0, 0.0, 3.0, 20.0), rect(30.0, 0.0, 36.0, 6.0)];
+    let report = vcarve(&regions, &v_tool(6.0, 90.0, 4.0), &v_params(1.0, 0.2), &v_cut(1.0)).unwrap();
+    assert_eq!(report.warnings, vec!["the narrowest stroke is smaller than the tip, so the bit cannot V-cut it".to_string()]);
+    // The 6 mm square is still cut down to its centre.
+    let pts = report.path.points(0.01);
+    assert!(pts.iter().any(|(p, c)| *c && p.x > 30.0 && p.z < -0.5), "the wide component is cut");
+    close(report.path.stats().lowest_z.unwrap(), -1.0, 0.05);
+}
+
+#[test]
+fn vcarve_final_rings_reach_each_disconnected_component() {
+    // A 7 mm square (inradius 3.5) and a 9 mm square (inradius 4.5), 1 mm step, 5 mm depth
+    // limit: each gets its own final ring at its own inradius.
+    let regions = [rect(0.0, 0.0, 7.0, 7.0), rect(20.0, 0.0, 29.0, 9.0)];
+    let report = vcarve(&regions, &v_tool(10.0, 90.0, 0.0), &v_params(5.0, 1.0), &v_cut(5.0)).unwrap();
+    let pts = report.path.points(0.01);
+    let min7 = pts.iter().filter(|(p, c)| *c && p.x < 10.0).map(|(p, _)| p.z).fold(f64::INFINITY, f64::min);
+    let min9 = pts.iter().filter(|(p, c)| *c && p.x >= 15.0).map(|(p, _)| p.z).fold(f64::INFINITY, f64::min);
+    close(min7, -3.5, 0.1);
+    close(min9, -4.5, 0.1);
+}
+
+#[test]
 fn vcarve_hostile_params_are_errors_never_panics() {
     let region = [rect(0.0, 0.0, 40.0, 30.0)];
     for &depth in &[0.0, -1.0, f64::NAN, f64::INFINITY] {
