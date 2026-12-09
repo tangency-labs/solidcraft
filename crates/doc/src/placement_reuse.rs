@@ -480,6 +480,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             join_profile_arcs: _,
             join_profile_curves: _,
             to,
+            to_ref: _,
         } => {
             no_attachments(f)
                 && to.is_none()

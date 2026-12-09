@@ -305,6 +305,7 @@ pub use eval::resolve_sketch_pattern_rows;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
+pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
 pub use eval::second_side;
 pub use eval::select_profiles;
