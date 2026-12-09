@@ -1478,6 +1478,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
+- `navigator_axes` (default true: the custom view navigator has the world axes beside its body; also `view.navigator {axes}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
 - `navigator_home` (default true: the custom view navigator has a Home button beside it; also `view.navigator {home}`)
 - `navigator_style` (`axes` (default), `custom`: the body chosen with `view.navigator`, the signed axes until one is chosen; a value this version doesn't know loads as `axes`)
@@ -1715,10 +1716,10 @@ opens the Custom View Navigator panel, with OK and Cancel: pick the body in the 
 texture (`themed`: the theme's navigator colours; `modeled`: the body's own appearance and the
 view's edge colour) and whether the rotation arrows and Home button go around it. The world axes
 stand beside the body: X, Y and Z as the camera poses them, in the
-axis colours, named at their tips. The navigator
+axis colours, named at their tips; the panel's World axes box (on by default) turns them off. The navigator
 previews the panel's choices while it is open. OK runs `view.navigator`, which scripts and
 `engine.execute` run too without opening anything:
-`{"style": "custom", "body": "Body1", "texture": "modeled", "arrows": true, "home": false}` (any
+`{"style": "custom", "body": "Body1", "texture": "modeled", "arrows": true, "home": false, "axes": true}` (any
 subset; `"body": null` goes back to the signed axes) returns the whole navigator. A body over
 10,000 triangles is refused, and so is a long or flat one: measured across the axes and the
 diagonals, its thinnest width must be at least a fifth of its widest. The body is kept as a

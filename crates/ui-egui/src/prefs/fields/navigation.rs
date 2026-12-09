@@ -70,6 +70,8 @@ macro_rules! navigation_preferences {
             nav_drag_keeps_mode: bool = true, PAGE_NAVIGATION => check_tr("nav.drag_keeps_mode.label");
             /// The custom view gizmo has the orbit and roll arrows around it.
             navigator_arrows: bool = true, PAGE_NAVIGATION;
+            /// The custom view gizmo has the world axes beside its body (#20029).
+            navigator_axes: bool = true, PAGE_NAVIGATION;
             /// A view chosen on the navigator (a face, corner or arrow, an axis tip) also frames the
             /// whole model, as Home does (#10091). Off by default: the view turns in place, keeping its
             /// target and zoom.

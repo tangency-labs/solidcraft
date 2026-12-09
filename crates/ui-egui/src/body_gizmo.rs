@@ -4,7 +4,7 @@
 //! body's own appearance with the view's edge colour, the hovered face lit as the view lights a
 //! face under the pointer (modeled); orbit and roll arrows and a Home button go around it when
 //! the `navigator_arrows` and `navigator_home` preferences say so, and the world axes stand
-//! beside the body. While the Custom View Navigator panel is open it
+//! beside the body while `navigator_axes` is on. While the Custom View Navigator panel is open it
 //! shows the panel's choices.
 //! A click on a face looks straight at it; a drag orbits.
 //!
@@ -434,15 +434,17 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
 
     // The world axes beside the body: X, Y and Z as the camera
     // poses them, in the axis colours, named at their tips. The letters scale with the gizmo,
-    // so they stay inside its rectangle at every size.
-    let axes = view_axes(&cam);
-    let origin = c + TRIAD_OFFSET * scale;
-    for (d, colour, (letter, handle)) in [(Vec3::X, t.axis_x, ("X", "x")), (Vec3::Y, t.axis_y, ("Y", "y")), (Vec3::Z, t.axis_z, ("Z", "z"))] {
-        let ([x, y], _) = axes.pose([d.x, d.y, d.z]);
-        let tip = origin + vec2(x as f32, y as f32) * (TRIAD_LENGTH * scale);
-        painter.line_segment([origin, tip], Stroke::new(1.5, colour));
-        painter.text(tip, Align2::CENTER_CENTER, letter, FontId::proportional(t.font_triad * scale), colour);
-        crate::scenario::publish_handle(&format!("body_gizmo:axis:{handle}"), tip);
+    // so they stay inside its rectangle at every size. The panel's World axes box turns them off.
+    if shown.axes {
+        let axes = view_axes(&cam);
+        let origin = c + TRIAD_OFFSET * scale;
+        for (d, colour, (letter, handle)) in [(Vec3::X, t.axis_x, ("X", "x")), (Vec3::Y, t.axis_y, ("Y", "y")), (Vec3::Z, t.axis_z, ("Z", "z"))] {
+            let ([x, y], _) = axes.pose([d.x, d.y, d.z]);
+            let tip = origin + vec2(x as f32, y as f32) * (TRIAD_LENGTH * scale);
+            painter.line_segment([origin, tip], Stroke::new(1.5, colour));
+            painter.text(tip, Align2::CENTER_CENTER, letter, FontId::proportional(t.font_triad * scale), colour);
+            crate::scenario::publish_handle(&format!("body_gizmo:axis:{handle}"), tip);
+        }
     }
     if shown.arrows {
         navigator_controls::arrows(app, ui, &painter, c, scale, active, t);
@@ -668,6 +670,42 @@ mod tests {
         for letter in ["x", "y", "z"] {
             assert!(crate::scenario::handle_at(&format!("body_gizmo:axis:{letter}")).is_some(), "{letter} stands beside the body");
         }
+    }
+
+    /// The Custom View Navigator panel's World axes box: on by default, off hides the axes, and
+    /// the choice is kept with the navigator's other options (`view.navigator {axes}`).
+    #[test]
+    fn the_world_axes_box_turns_the_axes_off_and_on() {
+        let axes_shown = || ["x", "y", "z"].iter().all(|l| crate::scenario::handle_at(&format!("body_gizmo:axis:{l}")).is_some());
+        let mut h = boxed();
+        assert!(h.app.preferences.navigator_axes, "the axes are on by default");
+        custom(&mut h);
+        h.frames(2);
+        assert!(axes_shown());
+
+        let reply = h.app.run("view.navigator", json!({"axes": false})).unwrap();
+        assert_eq!(reply["axes"], false, "the navigator's reply names the axes");
+        assert!(!h.app.preferences.navigator_axes);
+        h.frames(2);
+        assert!(["x", "y", "z"].iter().all(|l| crate::scenario::handle_at(&format!("body_gizmo:axis:{l}")).is_none()), "no axes when off");
+
+        // The panel opens with the box as set, previews a change, and OK keeps it.
+        let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+        h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+        assert_eq!(h.call("ui.menuPick", json!({"item": "Custom"}))["ok"], true);
+        h.frames(2);
+        assert!(crate::scenario::handle_at("view_gizmo:axes").is_some(), "the panel has the World axes box");
+        let Some(crate::dialogs::Kind::ViewNavigator(form)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the panel is open") };
+        assert!(!form.axes, "the panel shows the axes as off");
+        form.axes = true;
+        h.frames(2);
+        assert!(axes_shown(), "the navigator previews the box while the panel is open");
+        assert!(!h.app.preferences.navigator_axes, "nothing is kept before OK");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none());
+        assert!(h.app.preferences.navigator_axes, "OK keeps the box");
+        assert!(axes_shown());
     }
 
     /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
