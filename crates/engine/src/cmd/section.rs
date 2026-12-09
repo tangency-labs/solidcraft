@@ -237,8 +237,9 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         && s.section_folder.as_ref().is_some_and(|back| back.contains(&twin.id))
     {
         set_shown(s, &[twin.id], true);
+        s.section_hatch = hatch;
         s.refresh_display();
-        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": s.section_hatch});
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
             made["slice"] = json!(t);
         }

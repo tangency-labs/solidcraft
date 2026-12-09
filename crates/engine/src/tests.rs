@@ -3611,8 +3611,11 @@ fn section_folder_hides_and_shows_its_planes() {
     assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![], vec![1, 2, 3], Some(vec![1, 2])));
     let own_eye = s.execute("inspect.section", &json!({"plane": "XZ", "at": 9, "add": true})).unwrap_err();
     assert!(own_eye.to_string().contains("already cuts"), "{own_eye}");
-    let r = run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm", "add": true}));
+    // A hatch given with it is the section's, as for a plane added (review of #29158).
+    assert!(s.section_hatch);
+    let r = run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm", "add": true, "hatch": false}));
     assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![1, 2], vec![3], None));
+    assert_eq!((s.section_hatch, r["section"]["hatch"].as_bool()), (false, Some(false)), "{r}");
     assert_eq!(
         (r["section"]["id"].as_u64(), r["section"]["axis"].as_str(), r["planes"].as_array().map(Vec::len)),
         (Some(1), Some("X"), Some(3)),
