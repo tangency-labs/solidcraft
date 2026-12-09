@@ -813,7 +813,8 @@ impl BezierPatches {
     ///
     /// # Errors
     ///
-    /// As [`Self::pieces_about`]'s for the point and the patch; an index past the patches.
+    /// As [`Self::pieces_about`]'s for the point and the patch; a defect for an index past the
+    /// patches (the callers take it from [`Self::rectangles`]).
     pub(crate) fn piece_about(&self, index: usize, p: Point3) -> Result<Piece> {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(SolidError::invalid_input(OP, "point not finite"));
@@ -823,7 +824,9 @@ impl BezierPatches {
             .iter()
             .flatten()
             .nth(index)
-            .ok_or_else(|| SolidError::invalid_input(OP, "a patch index past the patches"))?;
+            .ok_or_else(|| {
+                SolidError::query(OP, QueryFailure::Defect { why: "a patch index past the patches, though the index is a rectangle's of the same patches" })
+            })?;
         self.piece(patch, knots_of(patch)?, WHOLE, p)
     }
 
@@ -2069,7 +2072,8 @@ mod tests {
                 );
                 assert_eq!(rect.map(f64::to_bits), whole.uv.map(f64::to_bits), "{i}");
             }
-            assert!(patches.piece_about(rects.len(), p).is_err());
+            let past = patches.piece_about(rects.len(), p).unwrap_err();
+            assert!(past.is_defect(), "{past:?}");
         }
     }
 
