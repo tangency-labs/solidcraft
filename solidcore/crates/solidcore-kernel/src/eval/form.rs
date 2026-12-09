@@ -33,6 +33,7 @@
 use super::geometry::{Curve, Frame, Surface};
 use super::vec::VecExt;
 use super::{CurveEval, EvalError, SurfaceEval};
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::det;
 use crate::math::Vec3;
 use cad_geom::forms::{self, arcs, arcs_between, on_quarter_line, params, quarter_of, quarters};
@@ -42,6 +43,11 @@ pub use cad_geom::forms::{angle, param};
 
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
+
+/// The pole tolerance of the check's test #15 (`SM_ZONE_TOL_3D / 10`, `SmBSplineCurve::Assert`):
+/// a span of a curve's form whose control points all lie within it of the span's first is a pole
+/// inside the curve, which the check reports.
+const POLE: f64 = ZONE_TOL_3D / 10.0;
 
 /// Rounding room on a turn, as a fraction of it: the one [`extent`] and [`face_arcs`] already
 /// use to tell a whole turn from less.
@@ -211,33 +217,35 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
             0.0
         }
     };
+    let across = match s {
+        Surface::Sphere { radius, .. } => reach(radius.abs()),
+        Surface::Torus { minor_radius, .. } => reach(minor_radius.abs()),
+        _ => 0.0,
+    };
+    (reach(widest_radius(s, v)), across)
+}
+
+/// The radius of the widest circle about the axis of a cylinder, cone, sphere or torus face
+/// over `v` (the height of a cylinder or cone); 0 for another surface.
+fn widest_radius(s: &Surface, v: [f64; 2]) -> f64 {
     match s {
-        Surface::Cylinder { radius, .. } => (reach(radius.abs()), 0.0),
+        Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => radius.abs(),
         Surface::Cone {
             radius_at_origin,
             half_angle,
             ..
         } => {
             let slope = det::tan(*half_angle);
-            (
-                reach(
-                    v.iter()
-                        .map(|h| (radius_at_origin + h * slope).abs())
-                        .fold(0.0, f64::max),
-                ),
-                0.0,
-            )
+            v.iter()
+                .map(|h| (radius_at_origin + h * slope).abs())
+                .fold(0.0, f64::max)
         }
-        Surface::Sphere { radius, .. } => (reach(radius.abs()), reach(radius.abs())),
         Surface::Torus {
             major_radius,
             minor_radius,
             ..
-        } => (
-            reach(major_radius.abs() + minor_radius.abs()),
-            reach(minor_radius.abs()),
-        ),
-        _ => (0.0, 0.0),
+        } => major_radius.abs() + minor_radius.abs(),
+        _ => 0.0,
     }
 }
 
@@ -282,7 +290,20 @@ fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool;
 /// face's seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter
 /// line. A whole turn's start is on a quarter line only as its seam circle's is ([`conic`], no
 /// tolerance reach): its seam is a whole-turn circle on the same grid, whose form needs a fifth
-/// quarter whenever it starts off the line, however close. `None` for another surface.
+/// quarter whenever it starts off the line, however close.
+///
+/// A face short of a turn on four quarters has a form of a whole turn, which closes on itself:
+/// its first quarter line and its last are one ruling, the form's seam. An end that lies within
+/// the tolerance's reach of that seam and not on it ([`quarters`] puts it on the line) leaves the
+/// face's boundary a sliver from the seam. Beside it (the end inside the four quarters), an edge
+/// lies within the tolerance of the seam and not on it. Across it (the end outside), its arcs,
+/// labelled on the face's frame, have forms of a fifth quarter cut to the arc, whose sliver span
+/// is that end's: when the span's chord on the face's widest circle is within the check's pole
+/// tolerance ([`POLE`]), its control points coincide (a pole inside the curve), on every circle
+/// of the face. Such a face counts five, as one that starts off a quarter line does, and
+/// [`turned`] puts it on four quarters clear of the seam; a wider sliver across the seam keeps
+/// its frame and its arcs' cut forms. An end within rounding ([`SLACK`]) of the line is on it.
+/// `None` for another surface.
 pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
     if !matches!(
         s,
@@ -293,12 +314,36 @@ pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Opti
     ) {
         return None;
     }
-    let reach = if u[1] - u[0] >= TAU * (1.0 - TURN_ROUNDING) {
+    let whole = u[1] - u[0] >= TAU * (1.0 - TURN_ROUNDING);
+    let reach = if whole {
         0.0
     } else {
         reaches(s, v, tolerance).0
     };
-    Some(quarters(u, reach)?.1)
+    let (q0, n) = quarters(u, reach)?;
+    if whole || n != 4 {
+        return Some(n);
+    }
+    let widest = widest_radius(s, v);
+    // An end put on the form's seam from a sliver off it: `out` is the side past the four
+    // quarters.
+    let off_seam = |a: f64, line: f64, out: f64| {
+        let off = a - line * FRAC_PI_2;
+        if on_quarter_line(a, reach) != line * FRAC_PI_2 || (off / FRAC_PI_2).abs() <= SLACK {
+            false
+        } else if off * out < 0.0 {
+            true
+        } else {
+            2.0 * widest * det::sin(0.5 * off.abs()) <= POLE
+        }
+    };
+    Some(
+        if off_seam(u[0], q0, -1.0) || off_seam(u[1], q0 + 4.0, 1.0) {
+            5
+        } else {
+            4
+        },
+    )
 }
 
 /// A cylinder, cone, sphere or torus with its frame turned by `angle` about its own axis (its x
