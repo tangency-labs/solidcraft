@@ -45,7 +45,7 @@ impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
     pub(super) fn carded(self) -> bool {
-        false
+        matches!(self, Self::PartsList(_))
     }
 
     /// The placed object whose options these are, if they are one's.

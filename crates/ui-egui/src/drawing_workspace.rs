@@ -1516,8 +1516,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
-    } else if let Some(Tool::PartsList(selected)) = app.drawing_workspace.options {
-        parts_list::editor(app, ui, selected);
     } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
         gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {

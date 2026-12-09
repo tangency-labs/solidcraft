@@ -3461,9 +3461,10 @@ fn parts_list_panel_refuses_hostile_values_without_a_step() {
     unchanged(&mut h, "no column shown");
 }
 
-/// A double-click on a placed list opens its panel with live fields.
+/// A double-click on a placed list opens its tool card again, with live fields, and not the docked
+/// drawing panel; Esc closes the card and changes nothing.
 #[test]
-fn a_double_click_opens_the_parts_list_panel() {
+fn a_double_click_opens_the_parts_list_tool_card() {
     let mut h = assembly_sheet();
     let sheet = solidcraft_engine::doc::ids::encode(active_sheet(&h.app).unwrap());
     // In the middle of the sheet, where no panel or card can cover it.
@@ -3478,7 +3479,29 @@ fn a_double_click_opens_the_parts_list_panel() {
     h.step(&json!({"move": point})).unwrap();
     h.step(&json!({"click": point, "double": true})).unwrap();
     h.frames(4);
-    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the panel's fields are live");
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card's fields are live");
+    assert!(crate::scenario::rect_of("dialog:card").is_some(), "a tool card");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "not the docked panel");
+    let (steps, before) = (h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap().clone());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_none(), "Esc closes the card");
+    assert_eq!((h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap()), (steps, &before), "and changes nothing");
+}
+
+/// Parts List is a tool: while it waits for a click on the sheet, it shows a tool card (its name
+/// and icon at the top, Finish at the bottom), not the docked drawing panel. Finish puts it down.
+#[test]
+fn parts_list_tool_shows_a_tool_card_while_placing() {
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    assert!(crate::scenario::rect_of("dialog:card").is_some(), "a tool card");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "not the docked panel");
+    h.step(&json!({"widget": "Finish"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_parts_list(&h.app), "Finish puts the tool down");
+    assert!(crate::scenario::rect_of("dialog:card").is_none(), "and the card goes");
 }
 
 #[test]

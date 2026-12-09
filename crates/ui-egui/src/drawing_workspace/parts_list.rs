@@ -1,5 +1,5 @@
-//! Parts List: placing a parts list on a sheet (`drawing.table.add`) and the panel that edits a
-//! placed one (`drawing.table.edit`). The panel keeps what is typed in a draft, which the table's
+//! Parts List: placing a parts list on a sheet (`drawing.table.add`) and the tool card that edits
+//! a placed one (`drawing.table.edit`). The card keeps what is typed in a draft, which the table's
 //! own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what differs in one
 //! edit, so each is one undo step.
 use serde_json::{Map, Value, json};
@@ -20,11 +20,12 @@ use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::points::point_distance;
 use solidcraft_theme::Tokens;
 
-use super::close_panel;
+use super::{Tool, close_panel};
 use crate::{
     SolveApp,
+    drawing_parts_list_tool_panel::{self, ColumnFields, ListFields},
     drawing_sheet_page::OnScreen,
-    ui_kit::{self, BackingTooltipExt as _, Button},
+    ui_kit,
 };
 
 /// The panel's fields for one list, as typed.
@@ -42,6 +43,7 @@ pub(super) struct Draft {
     checked: Result<Table, String>,
 }
 
+#[derive(Clone, PartialEq)]
 struct ColumnDraft {
     shown: bool,
     width: String,
@@ -75,6 +77,11 @@ impl Draft {
         Ok(table)
     }
 
+    /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
+    fn typed(&self) -> (usize, String, Vec<ColumnDraft>) {
+        (self.heading, self.row_height.clone(), self.columns.clone())
+    }
+
     /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that differ.
     fn changes(&self, table: &Table) -> Map<String, Value> {
         let mut set = Map::new();
@@ -98,9 +105,16 @@ fn millimetres(text: &str) -> Result<f64, String> {
     number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
-/// The panel: while placing, how to place a list; for list `selected`, its fields, ending with
-/// Cancel, Apply and OK.
-pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
+/// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
+/// to place a list, and Finish puts the tool down. For list `selected` it shows the list's fields:
+/// Apply and OK send what differs in one edit, so each is one undo step, and OK closes the card;
+/// Cancel and Esc close it and leave the list as it is.
+pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(Tool::PartsList(selected)) = app.drawing_workspace.options else { return };
+    if !super::active(app) {
+        return;
+    }
+    let title = Tool::PartsList(selected).title();
     let saved = selected.and_then(|id| {
         let drawing = app.session.drawing("drawing.inspect").ok()?;
         let table = drawing.tables.by_id(id)?;
@@ -111,89 +125,58 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
-        let cancel = super::inset(ui, |ui| {
-            if selected.is_none() {
-                ui_kit::text(ui, tr!("ui.drawing_parts_list.place"), ui_kit::Text::Note("drawing_parts_list_place"));
-            }
-            ui.separator();
-            ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
-        });
-        if cancel {
+        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()) == Some(ui_kit::Action::Cancel) {
             close_panel(app);
         }
         return;
     };
     let mut draft = app.drawing_workspace.parts_list.take().filter(|d| d.table == id && d.saved == saved).unwrap_or_else(|| Draft::of(id, &saved));
+    let typed = draft.typed();
     let model = app.session.doc.name.clone();
-    let (cancel, apply, ok, ticked) = super::inset(ui, |ui| {
-        let mut changed = false;
-        ui_kit::value_row(ui, tr!("ui.drawing_panel.model"), &model);
-        ui_kit::row(ui, tr!("ui.drawing_panel.heading"), |ui| {
-            let targets = ["drawing:parts_list:heading:top", "drawing:parts_list:heading:bottom"];
-            let segments = ui_kit::Segments { workspace_accent: true, targets: &targets, ..Default::default() };
-            changed |= ui_kit::segmented(ui, &mut draft.heading, &[tr!("ui.top"), tr!("ui.bottom")], segments);
-        });
-        let (_, height) = ui_kit::row(ui, tr!("ui.drawing_panel.row_height"), |ui| super::panels::unit_field(ui, &mut draft.row_height, "", "mm"));
-        crate::scenario::publish_target("drawing:parts_list:row_height", height.rect);
-        changed |= height.changed();
-        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
-        for (column, field) in saved.columns.iter().zip(&mut draft.columns).filter(|(column, _)| column.name != BALLOONED) {
-            ui_kit::row(ui, &column.heading, |ui| {
-                ui.horizontal(|ui| {
-                    let shown = ui_kit::checkbox(ui, "", &mut field.shown);
-                    crate::scenario::publish_target(&format!("drawing:parts_list:column:{}:shown", column.name), shown.rect);
-                    let (_, width) = super::panels::unit_field(ui, &mut field.width, tr!("ui.drawing_panel.auto"), "mm");
-                    crate::scenario::publish_target(&format!("drawing:parts_list:column:{}:width", column.name), width.rect);
-                    changed |= shown.changed() || width.changed();
-                });
-            });
-        }
-        // The box changes the list at once, as it did before the panel had fields (PR 20112): its
-        // own undo step, outside Cancel, Apply and OK.
-        let mut ticked = hardware;
-        let press_in = ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut ticked);
-        crate::scenario::publish_target("drawing:parts_list:press_in_hardware", press_in.rect);
-        if changed {
-            draft.checked = draft.definition();
-        }
-        if let Err(why) = &draft.checked {
-            ui_kit::text(ui, why, ui_kit::Text::Error("drawing_parts_list_refused"));
-        }
-        ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
-        ui_kit::button(ui, tr!("ui.drawing_panel.renumber"), ui_kit::Button::Enabled(false))
-            .backing_on_disabled_hover_text(tr!("ui.drawing_parts_list.renumber"));
-        ui.separator();
-        let valid = draft.checked.is_ok();
-        let (cancel, apply, ok) = ui
-            .horizontal(|ui| {
-                let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
-                let apply = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.apply"), Button::Normal)).inner.clicked();
-                let ok = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal)).inner.clicked();
-                (cancel, apply, ok)
-            })
-            .inner;
-        (cancel, apply, ok, ticked)
-    });
+    // The box changes the list at once, as it did before the card had fields (PR 20112): its own
+    // undo step, outside Cancel, Apply and OK.
+    let mut ticked = hardware;
+    let columns = saved
+        .columns
+        .iter()
+        .zip(&mut draft.columns)
+        .filter(|(column, _)| column.name != BALLOONED)
+        .map(|(column, field)| ColumnFields { name: &column.name, heading: &column.heading, shown: &mut field.shown, width: &mut field.width })
+        .collect();
+    let list = ListFields {
+        model: &model,
+        heading: &mut draft.heading,
+        row_height: &mut draft.row_height,
+        columns,
+        hardware: &mut ticked,
+        refused: draft.checked.as_ref().err().map(String::as_str),
+    };
+    let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
+    if draft.typed() != typed {
+        draft.checked = draft.definition();
+    }
     if ticked != hardware
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
     {
         app.set_status(error, true);
     }
-    if cancel {
-        close_panel(app);
-        return;
-    }
-    let set = match &draft.checked {
-        Ok(table) if apply || ok => draft.changes(table),
-        _ => Map::new(),
-    };
-    app.drawing_workspace.parts_list = Some(draft);
-    if !set.is_empty()
-        && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": set}))
-    {
-        app.set_status(error, true);
-    } else if ok {
-        close_panel(app);
+    match answer {
+        Some(ui_kit::Action::Cancel) => {
+            close_panel(app);
+        }
+        Some(action @ (ui_kit::Action::Ok | ui_kit::Action::Apply)) => {
+            let set = draft.checked.as_ref().map(|table| draft.changes(table)).unwrap_or_default();
+            app.drawing_workspace.parts_list = Some(draft);
+            if !set.is_empty()
+                && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": set}))
+            {
+                // The card stays open with what was typed, and the status says why.
+                app.set_status(error, true);
+            } else if action == ui_kit::Action::Ok {
+                close_panel(app);
+            }
+        }
+        _ => app.drawing_workspace.parts_list = Some(draft),
     }
 }
 
