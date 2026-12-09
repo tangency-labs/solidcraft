@@ -700,7 +700,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             .is_ok()
             {
                 sketch_store::write(&mut doc, id, sk)?;
-                *s.doc_mut() = doc;
+                s.set_doc(doc);
                 n_text += 1;
             }
         }
