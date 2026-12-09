@@ -2902,10 +2902,10 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
         let weld = edge_weld_found(pair, joint, face, s, level)?;
         runs.push(crate::weld_edge::EdgeRun { edge: weld, path: joint.path, normal: joint.air });
     }
-    // picks whose runs meet end to end are one weld that runs round the plates' corner; runs
-    // that close a loop are a weld all around, with no ends
+    // picks whose runs meet end to end are one weld that runs round the plates' corner (wrapped
+    // or sharp, as asked); runs that close a loop are a weld all around, with no ends
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
-    for (e, closed) in crate::weld_edge::edge_welds_joined(runs)? {
+    for (e, closed) in crate::weld_edge::edge_welds_joined(runs, corner_of(s))? {
         built.bodies.push(e.body);
         built.notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
         if closed {

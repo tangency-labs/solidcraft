@@ -478,15 +478,23 @@ fn two_runs_that_meet_at_the_plates_corner_are_one_weld_round_it() {
     let runs = runs_on(&ROUND[..2]);
     let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
     assert!(free_ends(&paths).iter().all(|f| f[0] != f[1]), "each run has one free end: {paths:?}");
-    let got = edge_welds_joined(runs).unwrap();
+    let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
     assert_eq!(got.len(), 1, "one weld");
     let (e, closed) = &got[0];
     assert!(!*closed, "two free ends");
     check(&e.body, "round the corner");
     close(volume(&e.body), segment(6.0, 1.5) * 45.0 + quarter_turn(6.0, 1.5), 1e-6, "two caps and the turn between them");
     assert_eq!(ends_left(&e.body), 2, "only the two free ends are left");
+    // wrap box off: both caps run on to the mitre and cover the plates' square corner, each
+    // run-on the section's first moment about its foot
+    let got = edge_welds_joined(runs_on(&ROUND[..2]), EdgeCorner::Material).unwrap();
+    assert_eq!(got.len(), 1, "one weld, sharp");
+    check(&got[0].0.body, "sharp round the corner");
+    let moment = quarter_turn(6.0, 1.5) / FRAC_PI_2;
+    close(volume(&got[0].0.body), segment(6.0, 1.5) * 45.0 + 2.0 * moment, 1e-6, "two caps and their run-ons to the mitre");
+    assert_eq!(ends_left(&got[0].0.body), 2, "only the two free ends are left");
     // runs that do not meet (the top and the bottom) stay two welds
-    let two = edge_welds_joined(runs_on(&[ROUND[0], ROUND[2]])).unwrap();
+    let two = edge_welds_joined(runs_on(&[ROUND[0], ROUND[2]]), EdgeCorner::Wrap).unwrap();
     assert_eq!(two.len(), 2);
     assert!(two.iter().all(|(e, closed)| !*closed && ends_left(&e.body) == 2));
 }
@@ -496,7 +504,11 @@ fn four_runs_round_the_plates_are_one_closed_weld_with_no_ends() {
     let runs = runs_on(&ROUND);
     let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
     assert!(free_ends(&paths).iter().all(|f| *f == [false, false]), "no free end: {paths:?}");
-    let got = edge_welds_joined(runs).unwrap();
+    let sharp = edge_welds_joined(runs_on(&ROUND), EdgeCorner::Material).unwrap();
+    assert_eq!(sharp.len(), 1, "one weld, sharp");
+    assert!(sharp[0].1, "all around, sharp");
+    close(volume(&sharp[0].0.body), segment(6.0, 1.5) * 90.0 + 8.0 * quarter_turn(6.0, 1.5) / FRAC_PI_2, 1e-6, "four caps and eight run-ons");
+    let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
     assert_eq!(got.len(), 1, "one weld");
     let (e, closed) = &got[0];
     assert!(*closed, "all around");

@@ -626,7 +626,7 @@ fn a_fillet_from_the_edge_where_two_parts_meet_builds_from_its_record() {
     // the web's foot edge, clicked on the web only: the base it stands on is found
     let (web, base, far) =
         (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), block([100.0, 0.0, 0.0], [110.0, 10.0, 10.0]));
-    let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None, source: None };
+    let edge = edge_pick("web", 0, [4.0, 0.0, 8.0]);
     let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
     assert!(!built(&s, &[("web", &web), ("base", &base), ("far", &far)]).is_empty());
 }
@@ -1488,23 +1488,29 @@ fn an_edge_weld_s_runs_that_meet_are_one_weld_round_the_corner() {
     // faces of plate a at the plates' flush ends: its top, a side, its bottom, the other side
     let across = [0.0, 1.0, 0.0];
     let ends = [(UP, [1.5, 15.0, 0.0]), (across, [1.5, 30.0, -7.5]), (UP, [1.5, 15.0, -15.0]), (across, [1.5, 0.0, -7.5])];
-    let weld = |count: usize| {
+    let weld_as = |count: usize, wrap: bool| {
         let line: Vec<WeldPick> = ends[..count].iter().map(|&(n, p)| face("a", face_at(&a, n, p), p)).collect();
-        build_weld(&saved("edge", &[("w", 6.0)], vec![("line", line)], |_| ()), &parts).unwrap()
+        build_weld(&saved("edge", &[("w", 6.0)], vec![("line", line)], |s| s.wrap_corners = wrap), &parts).unwrap()
     };
+    let weld = |count: usize| weld_as(count, false);
     let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
     let top = weld(1);
     assert!(!top.notices.contains(&WeldNotice::AllAround));
-    // the top and a side: one weld, the top's run, the side's (half as long) and the turn
+    // the top and a side: one weld, the top's run, the side's (half as long) and the corner
     let two = weld(2);
     assert_eq!(two.bodies.len(), 1, "two runs that meet");
     assert!(!two.notices.contains(&WeldNotice::AllAround), "{:?}", two.notices);
-    assert!(volume(&two.bodies) > 1.5 * volume(&top.bodies), "the two runs and the turn between them");
+    assert!(volume(&two.bodies) > 1.5 * volume(&top.bodies), "the two runs and the corner between them");
+    // the wrap box ticked: the corner turned round instead of run on to the mitre, which leaves
+    // the plates' square corner bare (a quarter turn of the section is π/4 of the two run-ons)
+    let wrapped = weld_as(2, true);
+    assert_eq!(wrapped.bodies.len(), 1, "two runs that meet, wrapped");
+    assert!(volume(&wrapped.bodies) < volume(&two.bodies) - 1e-3, "the wrapped corner is smaller than the sharp one");
     // all four: one weld all around
     let round = weld(4);
     assert_eq!(round.bodies.len(), 1, "four runs round the plates");
     assert!(round.notices.contains(&WeldNotice::AllAround), "{:?}", round.notices);
-    assert!(volume(&round.bodies) > 3.0 * volume(&top.bodies), "four runs and four turns");
+    assert!(volume(&round.bodies) > 3.0 * volume(&top.bodies), "four runs and four corners");
 }
 
 /// Where a weld's time goes when it is previewed or placed (weld playground, T249): one weld of
@@ -1568,13 +1574,13 @@ fn weld_timing_probe() {
     }
     {
         let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
-        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None, source: None };
+        let edge = edge_pick("web", 0, [4.0, 0.0, 8.0]);
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         cases.push(("fillet T, two parts, one click on the web's foot edge, a3", s, vec![("web", web), ("base", base)]));
     }
     cases.extend(risky("fillet in one part's inside corner, 40 mm, a3", &|| {
         let one = solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
-        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("part".into()), index: Some(0), name: None, from_edges: None, source: None };
+        let edge = edge_pick("part", 0, [4.0, 0.0, 8.0]);
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         (s, vec![("part", one)])
     }));

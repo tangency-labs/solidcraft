@@ -1191,14 +1191,16 @@ enum Meeting {
     Apart,
     /// In line, or in an inside corner where each cap runs into the other: joined as they are.
     Touching,
-    /// Over the plates' corner: joined by the cap's section turned about it.
-    Turned(Body),
+    /// Over the plates' corner: joined by the cap's section turned about it, or (sharp) by both
+    /// caps run on to the corner's mitre.
+    Turned(Vec<Body>),
 }
 
 /// The welds of `runs`, those that meet end to end joined into one weld that runs round the
 /// plates' corner (the top of two plates standing face to face, then down their side): there the
-/// one cap's end is turned about the corner over to the other cap's, and the caps and the turn
-/// are one body. Runs that go on in line are joined as they are. A run that meets no other, or
+/// corner is turned as `corner` says (the one cap's end turned about the corner over to the other
+/// cap's, or both caps run on to the corner's mitre, covering the plates' square corner), and the
+/// caps and the corner are one body. Runs that go on in line are joined as they are. A run that meets no other, or
 /// whose corner is not turned or joined by the kernel, stays a weld of its own. Each weld comes
 /// with whether it closes a loop: it runs all around and has no free end.
 ///
@@ -1207,7 +1209,7 @@ enum Meeting {
 ///
 /// # Errors
 /// The errors of the kernel calls that read the caps.
-pub fn edge_welds_joined(runs: Vec<EdgeRun>) -> Result<Vec<(Edge, bool)>> {
+pub fn edge_welds_joined(runs: Vec<EdgeRun>, corner: EdgeCorner) -> Result<Vec<(Edge, bool)>> {
     let n = runs.len();
     // each run's group (named by the first run in it), its ends that go on into another run,
     // and the turns, each with a run of its group
@@ -1220,10 +1222,10 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>) -> Result<Vec<(Edge, bool)>> {
                 if joined[i][ei] || joined[j][ej] || apart(runs[i].path[ei], runs[j].path[ej]) > MEET {
                     continue;
                 }
-                match meeting(&runs[i], ei, &runs[j], ej)? {
+                match meeting(&runs[i], ei, &runs[j], ej, corner)? {
                     Meeting::Apart => continue,
                     Meeting::Touching => {}
-                    Meeting::Turned(turn) => turns.push((i, turn)),
+                    Meeting::Turned(made) => turns.extend(made.into_iter().map(|turn| (i, turn))),
                 }
                 joined[i][ei] = true;
                 joined[j][ej] = true;
@@ -1265,7 +1267,7 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>) -> Result<Vec<(Edge, bool)>> {
 }
 
 /// How run `a`'s end `ea` and run `b`'s end `eb`, at one point, meet.
-fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize) -> Result<Meeting> {
+fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize, corner: EdgeCorner) -> Result<Meeting> {
     // unit directions with a dot product past this run the same way
     const SAME: f64 = 0.9999;
     // and with one this near zero are square to each other
@@ -1279,7 +1281,7 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize) -> Result<Meeting> {
     let [_, out_a] = affine::orthonormal_axes(na, crate::weld_seam::sub(at, a.path[1 - ea]))?;
     let [_, out_b] = affine::orthonormal_axes(nb, crate::weld_seam::sub(b.path[eb], b.path[1 - eb]))?;
     // both caps end square at the point (an end shaped back from it does not reach the other)
-    let (Some(end_a), Some(_)) = (end_face(&a.edge.body, out_a, at)?, end_face(&b.edge.body, out_b, at)?) else {
+    let (Some(end_a), Some(end_b)) = (end_face(&a.edge.body, out_a, at)?, end_face(&b.edge.body, out_b, at)?) else {
         return Ok(Meeting::Apart);
     };
     if dot(na, nb) > SAME {
@@ -1307,11 +1309,56 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize) -> Result<Meeting> {
     }
     let axis = if side > 0.0 { along } else { scale(along, -1.0) };
     let angle = sine.atan2(dot(na, nb));
+    let base = add(at, scale(na, lift));
+    if corner == EdgeCorner::Material {
+        return sharp([(&a.edge.body, end_a, out_a), (&b.edge.body, end_b, out_b)], base, axis);
+    }
     let Some(profile) = outline(&a.edge.body, end_a)? else {
         return Ok(Meeting::Apart);
     };
     // (a turn the kernel does not make: the two runs stay as they are)
-    Ok(profiles::revolve_curves(&profile, add(at, scale(na, lift)), axis, angle, true, None).map_or(Meeting::Apart, Meeting::Turned))
+    Ok(profiles::revolve_curves(&profile, base, axis, angle, true, None).map_or(Meeting::Apart, |turn| Meeting::Turned(vec![turn])))
+}
+
+/// The sharp corner where two caps meet over the plates' corner (each cap, its end face and the
+/// unit way out of it): each cap's end run on past the corner and cut at the corner's mitre, the
+/// plane through the foot line (`base`, unit `axis`) halfway between the two ways out, so the two
+/// run-ons fill the plates' square corner. Apart where an end is not one loop or the kernel does
+/// not make a run-on.
+fn sharp(caps: [(&Body, usize, [f64; 3]); 2], base: [f64; 3], axis: [f64; 3]) -> Result<Meeting> {
+    let [(_, _, out_a), (_, _, out_b)] = caps;
+    let unit = |v: [f64; 3]| scale(v, 1.0 / crate::weld_seam::len(v));
+    // the mitre lies along `axis` and halfway between the ways out; each run-on is cut past it
+    // on the other's side
+    let (halfway, apart_way) = (unit(add(out_a, out_b)), unit(sub(out_a, out_b)));
+    // a point `y` up off a cap's foot meets the mitre `y × (up · other's out) / (1 - out_a · out_b)`
+    // along its way out: no farther than `y / (1 - out_a · out_b)`
+    let slope = 1.0 / (1.0 - affine::distance_along([0.0; 3], out_a, out_b));
+    let mut made = Vec::new();
+    for (k, (cap, end, out)) in caps.into_iter().enumerate() {
+        let Some(profile) = outline(cap, end)? else { return Ok(Meeting::Apart) };
+        let reach = profile_reach(&profile, base);
+        let run = reach * slope + 1.0;
+        let r = run + reach + 1.0;
+        if !(run.is_finite() && r <= profiles::MAX_COORD) {
+            return Ok(Meeting::Apart);
+        }
+        let beyond = if k == 0 { apart_way } else { scale(apart_way, -1.0) };
+        // (a run-on the kernel does not make: the two runs stay as they are)
+        let Ok(run_on) = profiles::extrude_curves(&profile, out, run, true) else { return Ok(Meeting::Apart) };
+        made.extend(solidcraft_kernel::boolean(&run_on, &past(base, beyond, axis, halfway, r)?, BoolOp::Cut)?);
+    }
+    Ok(Meeting::Turned(made))
+}
+
+/// How far the profile `curves` reach from `from` at most (their lines' ends, arcs' whole
+/// circles and NURBS control points bound them).
+fn profile_reach(curves: &[Curve], from: [f64; 3]) -> f64 {
+    curves.iter().fold(0.0_f64, |m, c| match c {
+        Curve::Line { start, end } => m.max(apart(*start, from)).max(apart(*end, from)),
+        Curve::Arc { center, radius, .. } => m.max(apart(*center, from) + radius.abs()),
+        Curve::Nurbs { points, .. } => points.iter().fold(m, |m, p| m.max(apart([p[0], p[1], p[2]], from))),
+    })
 }
 
 /// The way the cap `cap` stands up off the plates' ends (unit) and how far its foot lies from
