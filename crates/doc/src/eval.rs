@@ -25724,9 +25724,9 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls).and_then(|t| match t {
-            Tapped::Cut(on) => {
-                on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks).map(drop))
-            }
+            Tapped::Cut(on) => on
+                .into_iter()
+                .try_for_each(|o| thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks).map(drop)),
             Tapped::Listed(threads) => {
                 st.threads.extend(threads);
                 Ok(())

@@ -1446,17 +1446,6 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
     Ok(Some(next))
 }
 
-/// Cut a modelled thread: with its flank faces in one piece (`continuous_flanks`), or with the
-/// historical half-turn faces and groove-before-chamfer order a feature saved with them keeps.
-pub(super) fn cut(
-    st: &mut ModelState,
-    on: ThreadOn,
-    (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
-    continuous_flanks: bool,
-) -> Result<Option<String>> {
-    cut_with_flanks(st, on, (tip, angle, depth), continuous_flanks)
-}
-
 /// The groove a modelled thread is cut with, the thread service's: [`thread_on`] refuses a
 /// modelled thread the service gives none, so only a cosmetic one is without it.
 fn modelled_groove(on: &ThreadOn) -> Result<ThreadGroove> {
@@ -1642,7 +1631,7 @@ fn narrowed_bore(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, ease
     Ok((Traced { body: filled, lineage, recipe: None }, r_min))
 }
 
-fn cut_with_flanks(
+pub(super) fn cut_with_flanks(
     st: &mut ModelState,
     on: ThreadOn,
     (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
@@ -1975,7 +1964,7 @@ mod tests {
         FAIL_CLEARANCE.set(false);
         let on = on.unwrap();
         assert!(on.ends.contains(&End::Closed) && !on.ends.contains(&End::Shoulder), "{:?}", on.ends);
-        let note = cut(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
+        let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
         assert!(note.is_some_and(|n| n.contains("M10") && n.contains("left uncut")));
     }
 
@@ -1991,7 +1980,7 @@ mod tests {
             st.bodies.push(ModelBody::new("Part".into(), body.clone(), 1));
             let on = thread_on(&st, 1, Vec3::new(5.0, 0.0, 14.0), &ask()).unwrap();
             EMPTY_TRIM.set(fail);
-            let note = cut(&mut st, on, (ThreadTip::None, None, None), false);
+            let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false);
             EMPTY_TRIM.set(false);
             (note.unwrap(), kernel::measure(&st.bodies[0].body).unwrap().volume)
         };
@@ -2017,7 +2006,7 @@ mod tests {
             st.bodies.push(ModelBody::new("Part".into(), body.clone(), 1));
             let on = thread_on(&st, 1, Vec3::new(4.25, 0.0, 14.0), &ThreadAsk { to_bottom, ..ask() }).unwrap();
             let ends = on.ends;
-            let note = cut(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
+            let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
             (ends, note, kernel::measure(&st.bodies[0].body).unwrap().volume)
         };
         let (clear, _, stops_clear) = build(false);
@@ -2050,13 +2039,13 @@ mod tests {
         let ask = ThreadAsk { designation: Some("M6"), ..ask() };
         // The first hole takes a modelled M6 thread.
         let on = thread_on(&st, 1, Vec3::new(-17.5, 0.0, 10.0), &ask).unwrap();
-        cut(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
+        cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
         // The second hole's wall is still a cylinder: it takes a thread too.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask);
         assert!(on.is_ok(), "the second hole still has a cylinder to thread: {:?}", on.err());
         // And a modelled one cuts there as well.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask).unwrap();
-        assert!(cut(&mut st, on, (ThreadTip::None, None, None), false).is_ok());
+        assert!(cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).is_ok());
     }
 
     /// A tapped hole of a Unified size of the thread catalogue is the thread service's thread of
@@ -2151,7 +2140,7 @@ mod tests {
         for (class, crest) in [(None, 6.0), (Some("6g"), (least + most) / 2.0)] {
             let mut st = shaft(3.1, 10.0);
             let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), class, ..ask() }).unwrap();
-            cut(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
+            cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
             assert!(st.bodies[0].body.validity().is_empty(), "{class:?}");
             let over = 2.0 * radii_about_z(&st).into_iter().fold(0.0, f64::max);
             assert!((over - crest).abs() < 1e-6, "{class:?}: {over} mm over the crests, not {crest}");
@@ -2165,7 +2154,7 @@ mod tests {
         let middle = (h6.minor_min.unwrap() + h6.minor_max.unwrap()) / 2.0;
         let tapped = ThreadAsk { designation: Some("M6"), class: Some("6H"), tapped: true, ..ask() };
         let on = thread_on(&st, 1, Vec3::new(2.5, 0.0, 5.0), &tapped).unwrap();
-        cut(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
+        cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false).unwrap();
         assert!(st.bodies[0].body.validity().is_empty());
         let across = 2.0 * radii_about_z(&st).into_iter().fold(f64::INFINITY, f64::min);
         assert!((across - middle).abs() < 1e-6, "{across} mm across the crests, not the middle of 6H's minor diameter {middle} ({h6:?})");

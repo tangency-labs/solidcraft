@@ -2030,8 +2030,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
-    // A tapped hole saved with its flank faces split at every half turn keeps them through an
-    // edit, as a Thread keeps its `continuous_flanks`: faces later features named stay.
+    // A tapped hole's half-turn flank faces stay through an edit.
     if let (FeatureKind::Hole { half_turn_flanks: was, .. }, FeatureKind::Hole { half_turn_flanks, .. }) = (&f.kind, &mut nf.kind) {
         *half_turn_flanks = *was;
     }
@@ -4529,7 +4528,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
-    // A tapped hole's flank faces split at every half turn stay so, as an edit keeps them.
+    // A tapped hole's half-turn flank faces stay through a redefine.
     if let (FeatureKind::Hole { half_turn_flanks: before, .. }, FeatureKind::Hole { half_turn_flanks: after, .. }) = (&old.kind, &mut new.kind) {
         *after = *before;
     }
