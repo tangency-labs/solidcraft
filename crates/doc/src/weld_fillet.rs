@@ -1432,6 +1432,53 @@ mod tests {
         assert!(part.record() == &before, "the tubes changed");
     }
 
+    /// A fillet weld of `size` round [`branch_on_main`]'s joint (radius `r` along `d`) builds,
+    /// the tubes unchanged: what the saddles the bead is not certified round yet are switched on
+    /// with (#24180 W80).
+    fn branch_builds(r: f64, d: Vec3, size: FilletSize) {
+        let (part, picks) = branch_on_main(r, d);
+        let before = part.record().clone();
+        let got = fillet_weld(&weld(&part, vec![FilletPick::Faces(picks)], size, FilletFace::Flat)).unwrap();
+        assert!(got.body.volume_at(1e-6).is_some_and(|v| v > 0.0));
+        assert!(part.record() == &before, "the tubes changed");
+    }
+
+    /// A 36 mm branch square on a 40 mm main (largest angle 154°, so stopped at 135°), throat 1.5.
+    #[test]
+    #[ignore = "#24180 W80: the bead round a 36 mm branch on a 40 mm main is not certified"]
+    fn a_fillet_weld_round_a_36_mm_branch_on_40_builds() {
+        branch_builds(18.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
+    }
+
+    /// A 38 mm branch square on a 40 mm main (largest angle 162°, so stopped at 135°), throat 1.5.
+    #[test]
+    #[ignore = "#24180 W80: the bead round a 38 mm branch on a 40 mm main is not certified"]
+    fn a_fillet_weld_round_a_38_mm_branch_on_40_builds() {
+        branch_builds(19.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
+    }
+
+    /// A 20 mm branch square on a 40 mm main at throat 3 (it builds at 1.5).
+    #[test]
+    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at throat 3 is not certified"]
+    fn a_fillet_weld_of_throat_3_round_a_20_mm_branch_on_40_builds() {
+        branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(3.0));
+    }
+
+    /// A 20 mm branch square on a 40 mm main at legs of 4.
+    #[test]
+    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at legs of 4 is not built"]
+    fn a_fillet_weld_of_legs_4_round_a_20_mm_branch_on_40_builds() {
+        branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Legs([4.0, 4.0]));
+    }
+
+    /// A 10 mm branch on a 40 mm main leaning 50 degrees from it (heel 50°, toe 130°), throat 1.5.
+    #[test]
+    #[ignore = "#24180 W80: the bead round a 10 mm branch leaning 50 degrees on a 40 mm main is not certified"]
+    fn a_fillet_weld_round_a_leaning_10_mm_branch_on_40_builds() {
+        let lean = 50.0_f64.to_radians();
+        branch_builds(5.0, Vec3::new(lean.sin(), 0.0, lean.cos()), FilletSize::Throat(1.5));
+    }
+
     /// The prequalified fillet details end at `β = d/D` = 1/3 (AWS D1.1:2025 10.5.2.2): a branch
     /// of diameter 14 on 40 (0.35) is told, one of 12 (0.3) is not.
     #[test]
