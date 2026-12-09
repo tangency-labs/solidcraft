@@ -103,7 +103,38 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<S
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
+    drop_legacy_reference_point_names(&mut raw);
     raw
+}
+
+/// An extrude step recorded before the point stored with a To or From construction plane or
+/// point stopped naming a face (#8527) holds a name for each set pick. Its reference points'
+/// names are taken out, exactly the way opening a saved design migrates them
+/// (`format::pending::extrude_reference_points_name_no_face`), so the names left still belong
+/// to their picks. A step this build records holds fewer names and is kept as it is.
+fn drop_legacy_reference_point_names(raw: &mut Map<String, Value>) {
+    if !matches!(raw.get("type").and_then(Value::as_str), Some("extrude" | "surface_extrude")) {
+        return;
+    }
+    let Some(extent) = raw.get("extent") else { return };
+    let has = |key: &str| extent.get(key).is_some_and(|x| !x.is_null());
+    let (to, from, to2) = (has("to"), has("from"), has("to2"));
+    // The slots of the face names, in their order: To, then From.
+    let mut gone = Vec::new();
+    if to && has("to_ref") {
+        gone.push(0);
+    }
+    if from && has("from_ref") {
+        gone.push(usize::from(to));
+    }
+    let picks = usize::from(to) + usize::from(from) + usize::from(to2);
+    let Some(Value::Array(names)) = raw.get_mut("face_names") else { return };
+    if gone.is_empty() || names.len() != picks {
+        return;
+    }
+    for i in gone.into_iter().rev() {
+        names.remove(i);
+    }
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction

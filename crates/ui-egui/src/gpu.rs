@@ -292,7 +292,7 @@ mod cpu_picture_tests {
     /// backdrop over transparent pixels, as the GPU does: a part's library card shows no backdrop.
     #[test]
     fn a_cpu_picture_with_no_backdrop_is_clear_around_the_part() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
