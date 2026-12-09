@@ -3255,6 +3255,71 @@ fn intersect_leaves_a_plane_near_the_axis_far_from_its_origin_to_the_section() {
     assert!(!linked_curves(&inspect(&mut s)).is_empty());
 }
 
+/// A body-wide Intersect through a turned part's axis cuts its exact faces, not its display mesh:
+/// the mesh's chords lie inside a round face, so the lines fitted to them sat inside the bore and
+/// the rim by up to 1e-5 and leaned off the axis, and a sketch tied to them made a sliver the next
+/// join refused as not a closed solid. A ring 4 to 9 about Z, 20 long, cut 7° off XZ (between
+/// two of the mesh's meridians): each of its two sections is the rectangle 0..20 along the axis
+/// by 4..9 out, to the model's precision. With the ring's side past y = 0.8 cut away flat, the
+/// plane crosses that flat face at a slant, along the axis 0.8 / sin 7° out, and one rectangle
+/// ends there.
+#[test]
+fn intersect_through_a_turned_bodys_axis_lands_on_its_faces() {
+    let ring = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "profile"})),
+        ("sketch.line", json!({"points": [[4, 0], [9, 0], [9, 20], [4, 20], [4, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "profile", "axis": "Z"})),
+    ];
+    let mut flat = ring.clone();
+    flat.extend([
+        ("sketch.create", json!({"plane": "XY", "offset": -25, "name": "cutter"})),
+        ("sketch.rectangle.center", json!({"center": [0, 5.4], "corner": [10, 10]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "cutter", "distance": "30 mm", "operation": "cut"})),
+    ]);
+    let a = 7f64.to_radians();
+    for (steps, outs) in [(ring, vec![4.0, 9.0]), (flat, vec![4.0, 9.0, 0.8 / a.sin()])] {
+        let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.cos(), a.sin(), 0]}});
+        let curves = intersect_curves(&steps, plane).unwrap();
+        let ends = line_ends(&curves);
+        assert!(ends.len() == 8 && curves.len() == 8, "{curves:?}");
+        let on = |x: f64, levels: &[f64]| levels.iter().any(|l| (x - l).abs() < 1e-9);
+        for e in &ends {
+            for [u, v] in [[e[0], e[1]], [e[2], e[3]]] {
+                assert!(on(u.abs(), &[0.0, 20.0]) && on(v.abs(), &outs), "end ({u}, {v}) off the ring's section: {ends:?}");
+            }
+        }
+    }
+}
+
+/// A body-wide Intersect through a face with no closed form in the plane (a cross hole whose
+/// axis leaves it) keeps the display mesh's section for the whole body: never a refusal. The
+/// ring 4 to 9 about Z, 20 long, with a hole of radius 1 along Y at x = 6.5, z = 10, cut 7°
+/// off XZ (between two of the mesh's meridians): the hole adds its own chords, and the rim and
+/// bore lines come from the mesh, so some of their ends sit inside the rim or bore by a chord's
+/// sag (more than 1e-9, less than 1e-3), which the exact section never leaves.
+#[test]
+fn intersect_through_a_face_with_no_closed_form_keeps_the_mesh_section() {
+    let steps = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "profile"})),
+        ("sketch.line", json!({"points": [[4, 0], [9, 0], [9, 20], [4, 20], [4, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "profile", "axis": "Z"})),
+        ("sketch.create", json!({"plane": "XZ", "name": "hole"})),
+        ("sketch.circle.center", json!({"center": [6.5, 10], "radius": 1})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "hole", "distance": 30, "direction": "symmetric", "operation": "cut"})),
+    ];
+    let a = 7f64.to_radians();
+    let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.cos(), a.sin(), 0]}});
+    let curves = intersect_curves(&steps, plane).unwrap();
+    assert!(curves.len() > 8, "{curves:?}");
+    let sagged = |v: f64| [4.0, 9.0].iter().any(|r| (1e-9..1e-3).contains(&(v.abs() - r).abs()));
+    let ends = line_ends(&curves);
+    assert!(ends.iter().any(|e| sagged(e[1]) || sagged(e[3])), "no mesh-section end: {ends:?}");
+}
+
 /// Where Intersect's cut is already exact it stays as it is: a box's outline (through it and on
 /// its bottom face), a cylinder's and a sphere's circle, a tilted cylinder's 21 segments.
 #[test]
@@ -3318,6 +3383,68 @@ fn intersect_on_a_top_face_gives_its_outline() {
     let block = [("solid.box", json!({"length": 40, "width": 30, "height": 20}))];
     let ends = outline(&intersect_curves(&block, json!({"plane": "XY", "offset": 20})).unwrap());
     assert_eq!(ends, vec![[0.0, 0.0, 0.0, 30.0], [0.0, 0.0, 40.0, 0.0], [0.0, 30.0, 40.0, 30.0], [40.0, 0.0, 40.0, 30.0]]);
+}
+
+/// A cut far from the sketch plane leaves a whole-body Intersect where it was. A wall turned
+/// about Z: on XZ (sketch u = x, v = -z) a lower cone from (29, 14) meets an outer cone at the
+/// junction circle (25, 10), r = z + 35 runs up to a radius-35 band from v = 0 to -1, and the inner
+/// cone r = z + 32.5 runs from (33.5, -1) down to (18.5, 14). A slot on the plane z = -10, bounded
+/// inside by the junction circle between polar angles 60 and 75 degrees, is cut up To the inner
+/// cone. The plane y = 0 meets none of it, so its section is the profile and its mirror: every
+/// curve ends at one of the profile's six corners, (±u, v). The section was read off the display
+/// mesh: the cut re-tessellates the junction circle, no mesh vertex stays at 180 degrees, and the
+/// -x junction came out on a chord, off along the lower cone's line.
+#[test]
+fn intersect_keeps_a_turned_bodys_corners_after_a_cut_far_from_the_plane() {
+    let corners = [[18.5, 14.0], [29.0, 14.0], [25.0, 10.0], [35.0, 0.0], [35.0, -1.0], [33.5, -1.0]];
+    let polar = |r: f64, deg: f64| [r * deg.to_radians().cos(), r * deg.to_radians().sin()];
+    for cut in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
+        for (i, a) in corners.iter().enumerate() {
+            let b = corners[(i + 1) % corners.len()];
+            run(&mut s, "sketch.line", json!({"points": [a, b], "connect": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Wall", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Turned"}));
+        if cut {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "-10 mm", "name": "Junction"}));
+            run(&mut s, "sketch.create", json!({"plane": "Junction", "name": "Slot"}));
+            run(&mut s, "sketch.project", json!({"refs": [{"edge": [25.0, 0.0, -10.0]}]}));
+            let chain = [polar(25.0, 60.0), polar(29.0, 60.0), polar(29.0, 75.0), polar(25.0, 75.0)];
+            for pair in chain.windows(2) {
+                run(&mut s, "sketch.line", json!({"points": [pair[0], pair[1]], "connect": false}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            // A point of the inner cone r = z + 32.5 over the slot: r = 27 at z = -5.5.
+            let [x, y] = polar(27.0, 67.5);
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "Slot", "profiles": [{"point": polar(27.0, 67.5)}], "operation": "cut", "direction": "positive", "to": [x, y, -5.5]}),
+            );
+        }
+        let curves = intersect_curves_on(&mut s, json!({"plane": "XZ"}));
+        let ends: Vec<[f64; 2]> = line_ends(&curves).iter().flat_map(|e| [[e[0], e[1]], [e[2], e[3]]]).collect();
+        assert!(!ends.is_empty() && ends.len() == 2 * curves.len(), "cut {cut}: {curves:?}");
+        for p in &ends {
+            let off = corners.iter().map(|c| (p[0].abs() - c[0]).hypot(p[1] - c[1])).fold(f64::INFINITY, f64::min);
+            assert!(off < 1e-9, "cut {cut}: section end {p:?} is {off} mm from the profile's corners");
+        }
+        for c in corners {
+            for u in [-c[0], c[0]] {
+                assert!(ends.iter().any(|p| (p[0] - u).hypot(p[1] - c[1]) < 1e-9), "cut {cut}: no section end at ({u}, {})", c[1]);
+            }
+        }
+    }
+}
+
+/// The linked curves sketch Intersect makes of the first body of `s` on a new sketch on `plane`.
+fn intersect_curves_on(s: &mut Session, plane: Value) -> Vec<Value> {
+    run(s, "sketch.create", plane);
+    let body = s.model.state().bodies[0].name.clone();
+    run(s, "sketch.intersect", json!({"refs": [{"body": body}]}));
+    linked_curves(&inspect(s))
 }
 
 /// A free-form edge projects as the one exact spline it is, its knots and weights its own: the
