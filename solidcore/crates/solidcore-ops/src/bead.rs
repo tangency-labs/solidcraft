@@ -16,8 +16,8 @@ use solidcore::blend::foot_blend::{foot_end, FootBlend};
 /// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
 pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
-    bead_body_with, bead_body_within, bead_stretches, beads_among, joints_found_between,
-    span_lengths as span_lengths_on, BeadEnd, BeadJoint,
+    bead_body_with, bead_body_within, bead_stretches, beads_among_within, joint_stretches,
+    joints_found_between, span_lengths as span_lengths_on, BeadEnd, BeadJoint,
 };
 /// Where a bead builds along its edge and how it stops ([`run_stretches`]): the kernel's.
 pub use solidcore::blend::weld_bead::{BeadStop, BeadStretch, StopCause};
@@ -376,7 +376,52 @@ pub fn weld_among(
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
+    Ok(weld_among_within(parts, joints, face, spans, ends, &[])?.0)
+}
+
+/// Where a bead of [`weld_among_within`] stops short on one of its joints (#24180 W20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedStop {
+    /// The placed joint's index in the call's `joints`: one notice per placed joint, however many
+    /// joints of the kernel's a [`Meet`] gives.
+    pub placed: usize,
+    /// Where the bead stops, as a fraction of the length of the kernel's joint it stops on, from
+    /// its start: the weld's spans are fractions of each of a placed joint's joints alike, so a
+    /// span reaches the stop where `from <= at <= to`. `None` where the faces open past the limit
+    /// all along that joint, which is left out of the weld.
+    pub at: Option<f64>,
+    /// The angle there and why the bead stops ([`run_stretches`]); for a joint left out, the
+    /// limit and [`StopCause::Angle`].
+    pub stop: BeadStop,
+}
+
+/// [`weld_among`] with the beads of chosen joints stopping where a fillet weld does (#24180 W20:
+/// round a branch tube on a main tube, two parts): `stops` is one per placed joint, or empty;
+/// `Some(max_angle)` (radians) has each of that joint's joints of the kernel's built only where
+/// the angle between its faces is at most `max_angle` and both toes at the legs it is built with
+/// (a throat's as [`weld_among`] reads it) lie on their faces, as [`run_stretches`] says for one
+/// part (the kernel's `joint_stretches`), with the stops, in the joints' order. A joint past the
+/// angle all along is left out; one whose toes are off all along is built whole, so refused as
+/// the build refuses a leg past its face, with the size that fits.
+///
+/// # Errors
+/// Those of [`weld_among`]; [`Error::Argument`] for `stops` neither empty nor one per placed
+/// joint, or a limit that is not finite; the kernel's refusal of a weld whose joints are all past
+/// the angle ([`Error::Refused`]).
+pub fn weld_among_within(
+    parts: &[(&Body, &Order)],
+    joints: &[Placed],
+    face: impl Into<BeadFace>,
+    spans: &[[f64; 2]],
+    ends: [End; 2],
+    stops: &[Option<f64>],
+) -> Result<(Body, Vec<PlacedStop>)> {
     let face = face.into();
+    if !(stops.is_empty() || stops.len() == joints.len())
+        || !stops.iter().flatten().all(|a| a.is_finite())
+    {
+        return Err(Error::Argument);
+    }
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |s: Size| match s {
         Size::Legs(legs) => legs.into_iter().all(ok),
@@ -416,7 +461,8 @@ pub fn weld_among(
     run_on("weld_among", &inputs, |k| {
         let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
         let mut refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
-        let (placed, sizes, throats, _) = match place(k, &copies, &refs, joints, face)? {
+        // each kernel joint's placed joint
+        let (placed, sizes, throats, origin) = match place(k, &copies, &refs, joints, face)? {
             Ok(placed) => placed,
             Err(e) => return Ok(Err(e)),
         };
@@ -431,11 +477,89 @@ pub fn weld_among(
             return Ok(Err(Error::Argument));
         };
         let bead_ends = [e0, e1];
-        let bead = match beads_among(k, &mut refs, &placed, &sizes, face, &along, bead_ends) {
-            Ok(bead) => bead,
+        // each kernel joint's stretches where its placed joint asks for stops
+        let (mut within, mut told) = (Vec::new(), Vec::new());
+        if !stops.is_empty() {
+            for ((joint, size), &index) in placed.iter().zip(&sizes).zip(&origin) {
+                let (Some(max_angle), ChamferSize::Distances(legs)) =
+                    (stops.get(index).copied().flatten(), *size)
+                else {
+                    within.push(None);
+                    continue;
+                };
+                // a refusal on an edge names its own part's edge
+                let refuse = |e: SolidError| match joint {
+                    BeadJoint::Edge { body, .. } => match refs.get(*body) {
+                        Some(b) => refused(k, b, e).map(Err),
+                        None => Ok(Err(Error::Argument)),
+                    },
+                    BeadJoint::Faces { .. } => first_refused(k, &refs, e),
+                };
+                let found = match joint_stretches(k, &refs, joint, max_angle, Some(legs)) {
+                    Ok(found) => found,
+                    Err(e) => return refuse(e),
+                };
+                if found.is_empty() {
+                    // past the angle all along: left out; toes off all along: built whole, so
+                    // refused with the size that fits
+                    match joint_stretches(k, &refs, joint, max_angle, None) {
+                        Ok(by_angle) if by_angle.is_empty() => {
+                            told.push(PlacedStop {
+                                placed: index,
+                                at: None,
+                                stop: BeadStop {
+                                    angle: max_angle,
+                                    cause: StopCause::Angle,
+                                },
+                            });
+                            within.push(Some(Vec::new()));
+                        }
+                        Ok(_) => within.push(None),
+                        Err(e) => return refuse(e),
+                    }
+                    continue;
+                }
+                for s in &found {
+                    for (&at, stop) in s.span.iter().zip(s.stops) {
+                        if let Some(stop) = stop {
+                            told.push(PlacedStop {
+                                placed: index,
+                                at: Some(at),
+                                stop,
+                            });
+                        }
+                    }
+                }
+                within.push(Some(found.iter().map(|s| s.span).collect()));
+            }
+        }
+        let bead = match beads_among_within(
+            k,
+            &mut refs,
+            &placed,
+            &sizes,
+            face,
+            &along,
+            &within,
+            bead_ends,
+            OutsideCorner::default(),
+        ) {
+            Ok((bead, _)) => bead,
             Err(e) => {
+                // the throat that fits, within the same stops
                 let fit = throat_fit(face, &sizes, &throats, &e, |face, sizes| {
-                    beads_among(k, &mut refs, &placed, sizes, face, &along, bead_ends).map(drop)
+                    beads_among_within(
+                        k,
+                        &mut refs,
+                        &placed,
+                        sizes,
+                        face,
+                        &along,
+                        &within,
+                        bead_ends,
+                        OutsideCorner::default(),
+                    )
+                    .map(drop)
                 });
                 return match refs.first() {
                     Some(b) => refused_at_throat(k, b, e, fit).map(Err),
@@ -444,7 +568,7 @@ pub fn weld_among(
             }
         };
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
-            .map(|(bead, proof)| Body::held(bead, proof)))
+            .map(|(bead, proof)| (Body::held(bead, proof), told)))
     })?
 }
 
