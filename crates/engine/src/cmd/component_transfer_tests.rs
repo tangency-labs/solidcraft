@@ -1267,3 +1267,116 @@ fn a_box_turn_of_the_wrong_shape_is_refused_naming_turn() {
     let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &Value::Null));
     assert!(e.is_ok(), "null is no turn: {:?}", e.err());
 }
+
+/// #29442: moving a part into another component updates placement paths held by a Mirror feature
+/// (alone or moved together with the part), keeping the mirror working and in its world place.
+#[test]
+fn reparenting_a_part_updates_mirror_placements_and_preserves_world_position() {
+    let mut s = Session::default();
+    let _made = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 20, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "PartBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["PartBody"], "plane": "YZ", "placements": [[part_occ]]}))["feature"].as_u64().unwrap();
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[part_occ]], "component": "Group"}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == part_occ).map(|o| o.parent), Some(group_comp));
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(mirror));
+    let FeatureKind::Mirror { placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(placements, &vec![vec![group_occ, part_occ]]);
+    assert_eq!(world_corners(&s), corners);
+}
+
+#[test]
+fn reparenting_a_part_and_its_mirror_into_a_moved_group_keeps_mirror_in_place() {
+    let mut s = Session::default();
+    let _made = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 20, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "PartBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["PartBody"], "plane": "YZ", "placements": [[part_occ]]}))["feature"].as_u64().unwrap();
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.move", json!({"occurrence": group_occ, "translate": [50, 20, 0]}));
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[part_occ]], "features": ["Mirror1"], "component": "Group"}));
+    assert_eq!(s.doc.feature(mirror).map(|f| f.component), Some(group_comp));
+    let FeatureKind::Mirror { placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(placements, &vec![vec![group_occ, part_occ]]);
+    assert_eq!(world_corners(&s), corners);
+}
+
+#[test]
+fn reparenting_ancestor_and_pattern_placements_and_mirror_face_plane_rebase_cleanly() {
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "activate": true}));
+    let (sub_comp, sub_occ) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    let _part = run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 10, "width": 10, "height": 5, "corner": [10, 0, 0],
+            "operation": "new_component", "component_name": "Part", "body_name": "SeedBody"
+        }),
+    );
+    let part_occ = s.doc.occurrences.iter().find(|o| o.name.starts_with("Part")).unwrap().id;
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Body Mirror referencing [sub_occ, part_occ]
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["SeedBody"], "plane": {"face": [10, 5, 2.5]}, "placements": [[sub_occ, part_occ]]}))["feature"]
+            .as_u64()
+            .unwrap();
+
+    // Body Pattern referencing [sub_occ, part_occ] with a skipped member carrying the body path
+    let mut pat_params = json!({
+        "bodies": ["SeedBody"],
+        "dir1": [0, 1, 0],
+        "count1": 3,
+        "spacing1": 20,
+        "placements": [[sub_occ, part_occ]]
+    });
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pat_params).unwrap();
+    let skipped = markers
+        .iter()
+        .find(|m| matches!(m.member.2, solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { .. })))
+        .expect("expected body pattern marker with path identity");
+    pat_params["skip_members"] = json!([skipped.member]);
+    let pat = run(&mut s, "solid.pattern.rectangular", pat_params)["feature"].as_u64().unwrap();
+
+    let group = run(&mut s, "component.create", json!({"name": "Group", "parent": 0, "activate": false}));
+    let (group_comp, group_occ) = (group["component"].as_u64().unwrap(), group["occurrence"].as_u64().unwrap());
+    let corners = world_corners(&s);
+
+    run(&mut s, "browser.reparent", json!({"occurrences": [[sub_occ]], "component": "Group"}));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == sub_occ).map(|o| o.parent), Some(group_comp));
+    let _ = sub_comp;
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(mirror));
+    assert!(s.model.result(pat).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(pat));
+    let FeatureKind::Mirror { placements: m_placements, .. } = &s.doc.feature(mirror).unwrap().kind else { panic!("expected mirror") };
+    assert_eq!(m_placements, &vec![vec![group_occ, sub_occ, part_occ]]);
+    let FeatureKind::Pattern { placements: p_placements, pattern, .. } = &s.doc.feature(pat).unwrap().kind else { panic!("expected pattern") };
+    assert_eq!(p_placements, &vec![vec![group_occ, sub_occ, part_occ]]);
+    if let solidcraft_doc::PatternKind::Rectangular { skip_members, .. } = pattern {
+        for member in skip_members {
+            if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &member.2 {
+                assert_eq!(path, &vec![group_occ, sub_occ, part_occ]);
+            }
+        }
+    }
+    assert_eq!(world_corners(&s), corners);
+}
