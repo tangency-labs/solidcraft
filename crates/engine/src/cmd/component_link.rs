@@ -1185,6 +1185,8 @@ pub(super) fn read_left_out_bodies_with_repairs(
             .collect();
         let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &feature.body_names) } else { None };
         let new_source_names = feature.body_names.clone();
+        let renamed_source = if step_file { None } else { source_names_as_now(&link.source_names, &feature.kind, &feature.body_names) };
+        let old_source_names = renamed_source.as_deref().unwrap_or(&link.source_names);
         let mut update_source_names = false;
         if let Some(f) = doc.feature_mut(link.feature) {
             match (&mut f.kind, feature.kind) {
@@ -1202,7 +1204,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                         }
                     } else {
                         let out = realign_linked_bodies(
-                            &link.source_names,
+                            old_source_names,
                             "",
                             None,
                             "",
@@ -4927,8 +4929,17 @@ fn apply_evaluated_link(
                     realigned = Some((next_inherited, Vec::new()));
                 }
             } else {
+                // A link saved without source names had them from what it imported then.
+                let parsed;
+                let stored: &[String] = if link.source_names.is_empty() && link.step_names.is_none() {
+                    parsed = old_source_body_names(&old.0, old.1.as_deref(), &file.display().to_string(), naming, flat_names).unwrap_or_default();
+                    &parsed
+                } else {
+                    &link.source_names
+                };
+                let renamed_source = if link.step_names.is_none() { source_names_as_now(stored, &eval.kind, &eval.body_names) } else { None };
                 let out = realign_linked_bodies(
-                    &link.source_names,
+                    renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
                     old.1.as_deref(),
                     &file.display().to_string(),
@@ -5950,6 +5961,40 @@ fn old_source_body_names(
                 .map(|f| if flat_names { solidcraft_io::flat_body_names(&f.import, &f.body_names) } else { f.body_names })
         })
         .flatten()
+}
+
+/// The source names `stored` by a link saved before #29450, told in the names a link takes now,
+/// or `None` when nothing in them changes. The import named a placeholder body (`Body1`) of a
+/// component placed in the linked design after the design (`sub`); such a body now keeps the
+/// name the design shows it under (`Body1`), from `new_names`. The import's own names for the
+/// bodies `kind` holds give it away: a stored name that the import gives and `new_names` lack is
+/// that body, its n-th time stored the n-th body so named. Matching by name then keeps its
+/// assembly name, overrides and baseline instead of taking it for a removed body.
+fn source_names_as_now(stored: &[String], kind: &FeatureKind, new_names: &[String]) -> Option<Vec<String>> {
+    let FeatureKind::Import { records: Some(records), .. } = kind else { return None };
+    let imported = solidcraft_io::records_body_names(records, solidcraft_io::StepNames::default());
+    if imported.len() != new_names.len() || imported == new_names {
+        return None;
+    }
+    let now: std::collections::HashSet<&str> = new_names.iter().map(String::as_str).collect();
+    let mut slots: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (k, name) in imported.iter().enumerate() {
+        if !now.contains(name.as_str()) {
+            slots.entry(name.as_str()).or_default().push(k);
+        }
+    }
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let renamed: Vec<String> = stored
+        .iter()
+        .map(|name| {
+            let Some(at) = slots.get(name.as_str()) else { return name.clone() };
+            let n = seen.entry(name.as_str()).or_insert(0);
+            let slot = at.get(*n).copied();
+            *n += 1;
+            slot.map_or_else(|| name.clone(), |k| new_names[k].clone())
+        })
+        .collect();
+    (renamed != stored).then_some(renamed)
 }
 
 /// Result of realigning a linked Import feature's body slots after a source update or relink.
@@ -13319,6 +13364,66 @@ mod tests {
         run(&mut s, "component.insert_design", json!({"path": &part}));
         assert_eq!(names(&mut s), ["part"], "a part's own placeholder body still takes the part's name");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #29450: a link saved before the fix holds the first body of a component placed in the
+    /// linked design under the design's name (`sub`). Opened without its bodies, or updated after
+    /// the design changed, that body keeps its name and its own material: it is not taken for a
+    /// removed body. The link then holds today's source names.
+    #[test]
+    fn a_link_saved_with_the_old_name_of_a_placed_components_body_keeps_it_and_its_material() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-placed-old-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let sub = dir.join("sub.sc");
+        let save_sub = |tube: f64| {
+            let mut source = Session::default();
+            run(&mut source, "solid.box", json!({"length": tube, "width": 4, "height": 4, "body_name": "Tube"}));
+            run(&mut source, "component.create", json!({"name": "Pin"}));
+            run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+            run(&mut source, "component.activate", json!({"component": "root"}));
+            run(&mut source, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+            run(&mut source, "file.save", json!({"path": &sub}));
+        };
+        let old_name = |names: &mut [String]| names.iter_mut().filter(|n| n.as_str() == "Body1").for_each(|n| *n = "sub".into());
+        for structure in [false, true] {
+            save_sub(40.0);
+            let mut s = Session::default();
+            let comp =
+                run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": structure}))["component"].as_u64().unwrap();
+            // What the link held before the fix (with `structure`, the body's component is kept
+            // under its name too), then a material of its own on that body.
+            let feature = s.doc.links[&comp].feature;
+            old_name(&mut s.doc_mut().feature_mut(feature).unwrap().body_names);
+            old_name(&mut s.doc_mut().links.get_mut(&comp).unwrap().source_names);
+            if let Some(pin) = s.doc_mut().body_components.remove("Body1") {
+                s.doc_mut().body_components.insert("sub".into(), pin);
+            }
+            s.refresh();
+            run(&mut s, "material.assign", json!({"bodies": ["sub"], "material": "Copper"}));
+            let saved = names(&mut s);
+            let copies = if structure { ["sub (SUB:1/Pin:2)", "sub (SUB:1/Pin:3)"] } else { ["Body1 (Pin:2)", "Body1 (Pin:3)"] };
+            assert_eq!(saved, ["Tube", "sub", copies[0], copies[1]], "structure={structure}");
+            let left_out = dir.join(format!("left-out-{structure}.sc"));
+            run(&mut s, "file.save", json!({"path": &left_out, "linked_bodies": false}));
+
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": &left_out}));
+            assert_eq!(names(&mut opened), saved, "structure={structure}: opened without its bodies");
+            assert_eq!(opened.doc.body_material("sub"), "Copper", "structure={structure}: opened without its bodies");
+
+            save_sub(50.0);
+            let updated = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(updated["updated"], json!(["SUB"]), "structure={structure}: {updated}");
+            assert_eq!(names(&mut s), saved, "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.body_material("sub"), "Copper", "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.links[&comp].source_names[..2], ["Tube", "Body1"], "structure={structure}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
