@@ -898,6 +898,30 @@ mod tests {
         }
     }
 
+    /// An image found again by its face's name (#28794) fares as one on a face that still has its
+    /// mark when its body is made a component: the attachment's owner changed, and both are lost.
+    #[test]
+    fn an_image_found_by_its_face_name_fares_as_a_marked_one_when_its_body_is_made_a_component() {
+        let after = |edit: Option<(&str, serde_json::Value)>| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": {"face": [20, 15, 10]}, "name": "Face", "width": 8})).unwrap();
+            if let Some((command, params)) = edit {
+                s.execute(command, &params).unwrap();
+            }
+            let plane = |s: &Session| {
+                let (vals, _) = s.doc.param_values();
+                s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).map(|_| ()).map_err(|e| e.to_string())
+            };
+            assert_eq!(plane(&s), Ok(()));
+            s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+            plane(&s)
+        };
+        let marked = after(None);
+        let by_name = after(Some(("solid.offset_face", json!({"faces": [[20, 0, 5]], "distance": 5}))));
+        assert_eq!(by_name.is_ok(), marked.is_ok(), "marked: {marked:?}, found by name: {by_name:?}");
+    }
+
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
     /// reopening; they go on following the face under the new name.
     #[test]

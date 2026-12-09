@@ -484,6 +484,12 @@ impl Document {
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
         let body = state.body(&target.body)?;
+        // The body is still in the component the attachment was made in. One made a component of
+        // its own stays lost, as an attachment that still has its mark does
+        // ([`FaceAnchor::source_to_author`]).
+        if self.model_body_component(body) != anchor.component {
+            return None;
+        }
         // The feature the certificate names is still of the kind that makes such a face.
         let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
             crate::config::FaceCertificate::Box { .. } => {
