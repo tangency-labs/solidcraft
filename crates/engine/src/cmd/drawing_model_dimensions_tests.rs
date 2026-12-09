@@ -479,3 +479,42 @@ fn a_boxs_fillets_and_holes_sizes_come_in() {
     let read = added(&mut s, &second);
     assert!(read.len() == 1 && read[0].0 == "Height" && near(read[0].1, 10.0), "{second}");
 }
+
+/// RFC 0025 S2: a front view brings in the Ø of a hole dimensioned on the model's front
+/// annotation plane, by reference: it reads the hole's size, shows the model's tolerance, follows a
+/// change of that tolerance, and shows once. A top view does not face the plane.
+#[test]
+fn a_view_facing_an_annotation_plane_brings_its_dimensions_in_with_the_models_tolerance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let constraint = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].as_str().unwrap().to_owned();
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": constraint, "tolerance": {"fit": "H7"}}));
+    let top = view(&mut s, json!("top"), [100.0, 200.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    assert!(skipped_for(&reply, "not_face_on").contains(&constraint), "{reply}");
+    let front = view(&mut s, json!("front"), [100.0, 100.0]);
+    let reply = brought(&mut s, &front, json!({}));
+    let from: Vec<&Value> = reply["added"].as_array().unwrap().iter().filter(|a| a["from"]["kind"] == "annotation").collect();
+    let [one] = from.as_slice() else { panic!("one annotation dimension added: {reply}") };
+    assert_eq!((one["from"]["plane"].as_u64(), one["from"]["constraint"].as_str()), (Some(plane), Some(constraint.as_str())), "{reply}");
+    let read = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": one["dimension"]}));
+    let shown = read(&mut s);
+    assert!(near(shown["value"].as_f64().unwrap(), 12.0), "{shown}");
+    assert!(shown["text"].as_str().is_some_and(|t| t.contains("H7")), "the model's tolerance: {shown}");
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": constraint, "tolerance": {"fit": "H8"}}));
+    let shown = read(&mut s);
+    assert!(shown["text"].as_str().is_some_and(|t| t.contains("H8") && !t.contains("H7")), "follows the model: {shown}");
+    let again = brought(&mut s, &front, json!({}));
+    assert!(skipped_for(&again, "already_shown").contains(&constraint), "{again}");
+}

@@ -32,11 +32,12 @@ pub struct FromModelParams {
 pub enum SourceKind {
     Sketch,
     Feature,
+    Annotation,
 }
 
 impl SourceKind {
     /// Every kind, in the order the schema lists them.
-    pub const ALL: [SourceKind; 2] = [SourceKind::Sketch, SourceKind::Feature];
+    pub const ALL: [SourceKind; 3] = [SourceKind::Sketch, SourceKind::Feature, SourceKind::Annotation];
 }
 
 /// A model dimension: a sketch and its constraint's id, or a feature and its parameter's label.
@@ -46,7 +47,10 @@ pub struct ModelSource {
     /// The sketch's feature id, for a sketch's dimension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sketch: Option<u64>,
-    /// The constraint's id, for a sketch's dimension.
+    /// The annotation plane's id, for a model annotation's dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    /// The constraint's id, for a sketch's or an annotation plane's dimension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
     /// The feature's id, for a feature's parameter.
