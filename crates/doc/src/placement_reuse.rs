@@ -30,7 +30,7 @@ impl Model {
             && !doc.has_capture_position_timeline()
             && !self.has_pending_import_checks()
             && self.placement_inputs.as_ref().is_some_and(|inputs| {
-                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state()))
+                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads()))
                     && !self.is_stale()
                     && (Arc::ptr_eq(doc, &inputs.document) || (same_geometry_inputs(doc, &inputs.document) && invertible_placements(doc)))
             });
@@ -45,7 +45,7 @@ impl Model {
         self.evaluate(doc);
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
         }
         true
     }
@@ -57,12 +57,15 @@ impl Model {
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state())))
+            && self
+                .placement_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
             && !self.is_stale();
         self.refingerprint_from(doc, keep);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
         }
     }
 }
@@ -394,6 +397,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         return false;
     }
     match &f.kind {
+        // It reads its anchors' placements from the root.
+        FeatureKind::CableBody { route: _ } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -477,6 +482,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             symmetric: _,
             convention: _,
             join_profile_arcs: _,
+            join_profile_curves: _,
             to,
         } => {
             no_attachments(f)
@@ -501,6 +507,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             operation,
             targets,
             target_features,
+            whole_curves: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
@@ -516,7 +523,18 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, target_features, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
+        FeatureKind::Loft {
+            sections,
+            operation,
+            targets,
+            target_features,
+            rails,
+            rail_fit: _,
+            centerline,
+            connectors: _,
+            leave: _,
+            continuity: _,
+        } => {
             no_attachments(f)
                 && target_features.is_empty()
                 && !sections.is_empty()
@@ -591,6 +609,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             far: _,
+            clearance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -699,7 +718,20 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Split { body, plane, tool, tool_plane: _, tool_sheet: _, tool_faces: _, tool_bodies, sketch, line: _, curves: _, extend: _ } => {
+        FeatureKind::Split {
+            body,
+            plane,
+            tool,
+            tool_plane: _,
+            tool_sheet: _,
+            tool_faces: _,
+            tool_bodies,
+            sketch,
+            line: _,
+            curves: _,
+            extend: _,
+            whole_curves: _,
+        } => {
             let tool_ok = if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
@@ -752,8 +784,17 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            profile,
+        } => {
+            // A flange from a profile sketch (#3516) is reused only with its own sketch.
+            no_face_attachments(f)
+                && profile.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
+                && match body {
+                    Some(name) => body_owned_by(doc, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, before, after, f.component, true),
+                }
         }
-        | FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
+        FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, before, &name.0, f.component),
@@ -840,6 +881,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             pairs,
             next_pair: _,
             groups: _,
+            turns: _,
         } => {
             let profile_ok = match profile {
                 crate::frame::MemberProfile::Library { profile: _ } => true,
@@ -1023,7 +1065,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
-        // Route centrelines read placements; no feature reads the routes.
+        // Route centrelines read placements; the one feature that reads a route (a cable's
+        // body) reads placements too, so `local_geometry` never accepts it.
         cable_routes: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,
@@ -1066,14 +1109,21 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: the design's own view frame shapes nothing.
         view_frame: _,
         notes: _,
+        // Annotations read the model after its timeline; no feature reads them.
+        annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Review pictures: no feature reads them.
+        markup_images: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
+        // The route a design was saved on is a record; the process's route builds it.
+        kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        bend_notes: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format
@@ -1156,6 +1206,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
+        plate_face_history,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -1181,6 +1232,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
+        && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

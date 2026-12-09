@@ -71,8 +71,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
@@ -1559,7 +1559,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.record();
+        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()

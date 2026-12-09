@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
@@ -32,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",

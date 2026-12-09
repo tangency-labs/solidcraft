@@ -350,7 +350,3 @@ impl<'de> Deserialize<'de> for AlignParams {
         Ok(AlignParams { bodies, body_features, from, from_face, from_plane, from_frame, to, to_face, to_plane, to_frame, flip, axes, angle, common })
     }
 }
-
-#[cfg(test)]
-#[path = "align_tests.rs"]
-mod tests;

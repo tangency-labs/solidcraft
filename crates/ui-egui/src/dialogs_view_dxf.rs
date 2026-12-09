@@ -104,7 +104,7 @@ pub(crate) fn progress_text(work: Option<(&str, usize, usize)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_viewport::StandardView;
 
     #[test]

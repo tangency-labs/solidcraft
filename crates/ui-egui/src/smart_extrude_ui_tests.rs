@@ -175,7 +175,7 @@ fn a_new_start_object_decides_the_operation_again() {
     let b = st.bodies.first().expect("the box");
     let bottom =
         (0..64).find(|i| b.body.planar_face(*i).is_some_and(|p| p.normal().z < -0.99 && p.origin.z.abs() < 1e-9)).expect("the box's bottom face");
-    let face = solidcraft_engine::Sel::Face { body: b.name.clone(), index: bottom, point: solidcore_record::Vec3::new(10.0, 10.0, 0.0) };
+    let face = solidcraft_engine::Sel::Face { body: b.name.clone(), index: bottom, point: cad_values::Vec3::new(10.0, 10.0, 0.0) };
     if let Some(d) = &mut h.app.dialog {
         let mut from = crate::selection::SelInput::new("From Object", crate::selection::FACES | crate::selection::VERTICES, false);
         from.items.push(face);
@@ -203,7 +203,7 @@ fn press_pull_drags_a_hole_wall() {
     h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
-    let p = solidcore_record::Vec3::new(25.0, 15.0, 10.0);
+    let p = cad_values::Vec3::new(25.0, 15.0, 10.0);
     h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: wall, point: p }];
     h.step(&json!({"start":"solid.press_pull"})).unwrap();
     h.frames(2);
@@ -236,6 +236,41 @@ fn pulling_a_face_up_extrudes_it() {
     assert!(h.app.dialog.is_none(), "OK applied the extrude");
     let (lo, hi) = bounds_z(&h);
     assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+}
+
+/// In Creative Mode the release applies the pull: no window is left waiting for OK.
+#[test]
+fn in_creative_mode_the_release_applies_the_pull() {
+    let mut h = Harness::new();
+    h.app.preferences.creative_mode = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
+    h.frames(6);
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the release applied the extrude");
+    let (lo, hi) = bounds_z(&h);
+    assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+}
+
+/// In Creative Mode the pull applies where the pointer was let go: pulled from the top face at
+/// z = 10 to z = 20, the box ends at 20, the release frame's movement included.
+#[test]
+fn in_creative_mode_the_pull_applies_where_it_was_let_go() {
+    let mut h = Harness::new();
+    h.app.preferences.creative_mode = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
+    h.frames(6);
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the release applied the extrude");
+    let (_, hi) = bounds_z(&h);
+    assert!((hi - 20.0).abs() < 0.5, "the top is where the pointer was let go: z {hi}");
 }
 
 /// A pull that goes on over a floating panel (the Bill of Materials) keeps following the pointer

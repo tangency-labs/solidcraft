@@ -26,8 +26,8 @@
 )] // test helpers
 
 use solidcore::blend::blend_refusal::{
-    round_too_small, tangent_chain, BlendRefusal, NotBlendable, SetbackTooLongWhy,
-    SetbackTooShortWhy,
+    chain_continuation, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
+    SetbackTooLongWhy, SetbackTooShortWhy,
 };
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::session::FilletSession;
@@ -175,6 +175,40 @@ fn the_corner_arc_runs_on_round_the_tab() {
     assert!(chain.iter().all(|e| again.contains(e)));
     // an angle that is no tangency is refused
     assert!(tangent_chain(&k, &mut b, &[arc], 0.0).is_err());
+}
+
+/// The corner arc alone runs on, at each of its ends, into an edge of the tab's chain that is
+/// not among the edges given: the first of them is the chain's next edge, at one of the arc's
+/// vertices; with every edge of the chain given, none. A tangency that is no angle between 0
+/// and a right angle (0, not a number, a right angle) is refused, as the chain refuses it.
+#[test]
+fn the_corner_arc_runs_on_into_the_next_edge_of_its_chain() {
+    let mut k = kernel(|_| {});
+    let mut b = plate(&mut k);
+    let arc = pick(&k, &b, CORNER);
+    let tangency = 0.5_f64.to_radians();
+    let chain = tangent_chain(&k, &mut b, &[arc], tangency).unwrap();
+    let (from, at, into) = chain_continuation(&k, &mut b, &[arc], tangency)
+        .unwrap()
+        .expect("the arc runs on into the tab's next edge");
+    assert_eq!(from, arc);
+    assert!(chain[1..].contains(&into), "{into:?} not in {chain:?}");
+    let ends = [
+        edge::start_vertex(&b, arc).unwrap(),
+        edge::end_vertex(&b, arc).unwrap(),
+    ];
+    assert!(ends.contains(&Some(at)));
+    assert_eq!(
+        chain_continuation(&k, &mut b, &chain, tangency).unwrap(),
+        None
+    );
+    for bad in [0.0, f64::NAN, 0.5 * PI] {
+        assert!(
+            chain_continuation(&k, &mut b, &[arc], bad).is_err(),
+            "tangency {bad}"
+        );
+        assert!(chain_continuation(&k, &mut b, &[], bad).is_err(), "{bad}");
+    }
 }
 
 /// A box edge runs on into no other: the edges at its ends turn a right angle.

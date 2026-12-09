@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
@@ -77,6 +77,7 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
             settings,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -158,7 +159,7 @@ fn inspect_says_where_each_setting_comes_from() {
     let chained = inspect_view(&mut s, top);
     assert_eq!(chained["settings"]["visual_style"], json!({"value": "visible_hidden", "from": "parent", "parent": front_id, "set": null}));
     assert!(chained["direction"].get("named").is_none(), "the right view's top view is no named view: {chained}");
-    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 5);
+    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 6, "every style in VisualStyle::ALL, unlit_visible included");
     assert_eq!(chained["choices"]["scale"][0], "50:1");
     assert!(s.execute(INSPECT, &json!({"view": ids::encode(99)})).unwrap_err().to_string().contains("no view"));
 }
@@ -1731,16 +1732,16 @@ fn two_touching_blocks_draw_their_shared_side_once() {
 }
 
 /// Every segment of `v`'s pieces at `visibility`, lines and arcs alike, on the sheet.
-fn drawn(v: &Value, visibility: &str) -> Vec<solidcore_record::Seg2> {
+fn drawn(v: &Value, visibility: &str) -> Vec<cad_values::Seg2> {
     let pieces = v["lines"].as_array().into_iter().flatten().flat_map(|l| l["pieces"].as_array().into_iter().flatten());
     let segs = pieces.filter(|p| p["visibility"] == visibility).flat_map(|p| p["path"].as_array().into_iter().flatten());
     segs.map(|seg| serde_json::from_value(seg.clone()).unwrap()).collect()
 }
 
 /// The points of `seg` furthest out: its ends, and for an arc each quarter-turn point it passes.
-fn reach(seg: &solidcore_record::Seg2) -> Vec<Vec2> {
+fn reach(seg: &cad_values::Seg2) -> Vec<Vec2> {
     let mut out = vec![seg.start(), seg.end()];
-    if let solidcore_record::Seg2::Arc { center, radius, start, sweep } = *seg {
+    if let cad_values::Seg2::Arc { center, radius, start, sweep } = *seg {
         let (lo, span) = if sweep >= 0.0 { (start, sweep) } else { (start + sweep, -sweep) };
         for k in 0..8 {
             let angle = f64::from(k) * std::f64::consts::FRAC_PI_2;
@@ -1754,8 +1755,8 @@ fn reach(seg: &solidcore_record::Seg2) -> Vec<Vec2> {
 
 /// Whether `a` and `b` share a stretch longer than 1e-6 mm: collinear lines that overlap, or arcs
 /// of one circle whose turns overlap.
-fn share_a_stretch(a: &solidcore_record::Seg2, b: &solidcore_record::Seg2) -> bool {
-    use solidcore_record::Seg2::{Arc, Line};
+fn share_a_stretch(a: &cad_values::Seg2, b: &cad_values::Seg2) -> bool {
+    use cad_values::Seg2::{Arc, Line};
     use std::f64::consts::TAU;
     match (*a, *b) {
         (Line { a: p, b: q }, Line { a: c, b: d }) => {
@@ -1968,7 +1969,7 @@ fn each_placements_hole_is_its_own_exact_circle() {
 }
 
 /// Every stroke of `v`'s paper scene: its path, whether it is closed, and its width.
-fn strokes(v: &Value) -> Vec<(Vec<solidcore_record::Seg2>, bool, f64)> {
+fn strokes(v: &Value) -> Vec<(Vec<cad_values::Seg2>, bool, f64)> {
     use solidcraft_geom::paper::{Item, Scene};
     let scene: Scene = serde_json::from_value(v["scene"].clone()).unwrap();
     let items = scene.groups.into_iter().flat_map(|g| g.items);
@@ -2054,7 +2055,7 @@ fn a_holes_rim_is_arcs_in_the_scene() {
     let mut round = 0.0;
     for (path, closed, _) in strokes(&v) {
         for seg in &path {
-            if let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = *seg {
+            if let cad_values::Seg2::Arc { center, radius, sweep, .. } = *seg {
                 assert!(center.dist(Vec2::new(210.0, 148.5)) < 1e-9 && (radius - 5.0).abs() < 1e-9, "{v}");
                 round += radius * sweep.abs();
                 let whole = path.len() == 1 && (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9;
@@ -3237,7 +3238,7 @@ fn a_row_that_cant_be_put_on_the_design_is_a_placeholder() {
     edit_view(&mut s, front, json!({"configuration": "Long"}));
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let row = s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap();
+    let row = std::sync::Arc::make_mut(s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap());
     row.cells[0] = "1/".into();
     assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
@@ -4282,6 +4283,7 @@ fn section_of(
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -4401,7 +4403,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
 fn upright(lines: &crate::drawing_view::Lines, visibility: Visibility) -> BTreeSet<i64> {
     let pieces = lines.lines.iter().flat_map(|l| &l.pieces).filter(|p| p.visibility == visibility);
     let segments = pieces.flat_map(|p| &p.path).filter_map(|seg| match seg {
-        solidcore_record::Seg2::Line { a, b } if (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() > 1.0 => Some((a.x * 100.0).round() as i64),
+        cad_values::Seg2::Line { a, b } if (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() > 1.0 => Some((a.x * 100.0).round() as i64),
         _ => None,
     });
     segments.collect()
@@ -4743,7 +4745,7 @@ fn flat_size(s: &mut Session) -> Vec2 {
 
 /// View `id`'s strokes on its sheet, drawn at once: each path with its dash lengths, and the view's
 /// state.
-fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<solidcore_record::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
+fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<cad_values::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
     let d = s.drawing("test").unwrap();
     let sheet = d.view(id).unwrap().sheet;
     let built = crate::drawing_scene::build(s, d, sheet).unwrap();
@@ -4757,9 +4759,9 @@ fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<solidcore_record::Seg2>, Opti
 }
 
 /// The box round the ends of `segs`' lines.
-fn line_box<'a>(segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> Aabb2 {
+fn line_box<'a>(segs: impl Iterator<Item = &'a cad_values::Seg2>) -> Aabb2 {
     segs.filter_map(|seg| match seg {
-        solidcore_record::Seg2::Line { a, b } => Some([*a, *b]),
+        cad_values::Seg2::Line { a, b } => Some([*a, *b]),
         _ => None,
     })
     .flatten()
@@ -4767,12 +4769,12 @@ fn line_box<'a>(segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> Aabb2
 }
 
 /// How far `p` is from the nearest line of `segs`.
-fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> f64 {
+fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a cad_values::Seg2>) -> f64 {
     let from = |a: Vec2, b: Vec2| {
         let t = ((p - a).dot(b - a) / (b - a).dot(b - a)).clamp(0.0, 1.0);
         (a + (b - a) * t - p).len()
     };
-    segs.filter_map(|seg| if let solidcore_record::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
+    segs.filter_map(|seg| if let cad_values::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
 }
 
 /// The issue's plate: a flat view's boundary, and its outline on the sheet, measure the flat size
@@ -4809,10 +4811,10 @@ fn a_round_hole_is_one_circle_on_a_flat_view() {
     let (strokes, _) = flat_strokes(&s, id);
     let solid: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_none()).map(|(path, _)| path).collect();
     assert_eq!(solid.len(), loops, "one stroke per loop");
-    let circle = |path: &&Vec<solidcore_record::Seg2>| {
+    let circle = |path: &&Vec<cad_values::Seg2>| {
         let arcs: Option<Vec<(Vec2, f64, f64)>> = path
             .iter()
-            .map(|seg| if let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = seg { Some((*center, *radius, *sweep)) } else { None })
+            .map(|seg| if let cad_values::Seg2::Arc { center, radius, sweep, .. } = seg { Some((*center, *radius, *sweep)) } else { None })
             .collect();
         arcs.filter(|arcs| arcs.iter().all(|(c, r, _)| (*r - 2.5).abs() < 1e-9 && (*c - arcs[0].0).len() < 1e-9))
             .is_some_and(|arcs| (arcs.iter().map(|(_, _, sweep)| sweep.abs()).sum::<f64>() - std::f64::consts::TAU).abs() < 1e-9)
@@ -4957,7 +4959,7 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
 fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
     let groups = [LineGroup::Mm0_25, LineGroup::Mm0_35, LineGroup::Mm0_5, LineGroup::Mm0_7, LineGroup::Mm1, LineGroup::Mm1_4, LineGroup::Mm2];
-    let path = vec![solidcore_record::Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(1180.0, 830.0) }];
+    let path = vec![cad_values::Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(1180.0, 830.0) }];
     for group in groups {
         let d = LineKind::Thin.width_mm(group);
         assert_eq!(bend_dashes_mm(true, group), vec![24.0 * d, 3.0 * d, 0.5 * d, 3.0 * d], "{group:?}");
@@ -4991,7 +4993,7 @@ fn a_bend_line_has_its_long_dash_at_its_middle() {
     for item in built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items) {
         let solidcraft_geom::paper::Item::Stroke { path, pattern: Some(dashes), .. } = item else { continue };
         let period: f64 = dashes.lengths_mm.iter().sum();
-        let length: f64 = path.iter().map(solidcore_record::Seg2::length).sum();
+        let length: f64 = path.iter().map(cad_values::Seg2::length).sum();
         let off = ((dashes.phase_mm + length / 2.0).rem_euclid(period) - dashes.lengths_mm[0] / 2.0).abs();
         assert!(off.min(period - off) < 1e-9, "a {length} mm bend line: {dashes:?}");
         bends += 1;
@@ -5023,7 +5025,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
     let on_sheet = |p: &Value| point(p) - flat.min + point(&view["boundary_mm"]["min"]);
     for bend in bends {
         let dashes = if bend["direction"] == "up" { &up } else { &down };
-        let [solidcore_record::Seg2::Line { a, b }] = drawn(dashes)[0].as_slice() else { panic!("a bend line is one line") };
+        let [cad_values::Seg2::Line { a, b }] = drawn(dashes)[0].as_slice() else { panic!("a bend line is one line") };
         let (start, end) = (on_sheet(&bend["start"]), on_sheet(&bend["end"]));
         let at = |p: Vec2, q: Vec2| (*a - p).len() < 1e-9 && (*b - q).len() < 1e-9;
         assert!(at(start, end) || at(end, start), "{bend}: drawn from {a:?} to {b:?}");
@@ -5035,7 +5037,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
         let bend_lines: Vec<_> = strokes.iter().filter(|(_, d)| *d == up || *d == down).map(|(path, _)| path).collect();
         assert_eq!(bend_lines.len(), 2, "{strokes:?}");
         for path in bend_lines {
-            let [solidcore_record::Seg2::Line { a, b }] = path.as_slice() else { panic!("a bend line is one line: {path:?}") };
+            let [cad_values::Seg2::Line { a, b }] = path.as_slice() else { panic!("a bend line is one line: {path:?}") };
             for end in [*a, *b] {
                 assert!(off_lines(end, outline.iter().copied()) < 1e-6, "{end:?} isn't on the outline");
             }
@@ -5539,6 +5541,46 @@ fn a_flat_view_inspects_as_flat() {
     }
     let at = run(&mut s, PROJECTION_FOR, json!({"parent": parent, "offset_mm": [80.0, 0.0]}));
     assert_eq!((at["kind"].as_str(), at["why"].as_str()), (Some("none"), Some(refusal)));
+}
+
+/// View `id`'s text on its sheet, drawn at once: each run's text, where its baseline starts and its
+/// direction (radians).
+fn flat_texts(s: &Session, id: u64) -> Vec<(String, Vec2, f64)> {
+    let d = s.drawing("test").unwrap();
+    let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
+    let items = built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items);
+    let text = |item: &solidcraft_geom::paper::Item| match item {
+        solidcraft_geom::paper::Item::Text(run) => Some((run.text.clone(), run.origin, run.angle)),
+        _ => None,
+    };
+    items.filter_map(text).collect()
+}
+
+/// RFC 0025 §4.6: once the model has a note on a bend, a flat view writes the bend's note along its
+/// bend line, as the flat DXF does; without one it writes nothing. The plate's one bend line runs
+/// along x, so its note reads left to right (angle 0), centred on the line's middle, its baseline
+/// half the 3.5 mm text height above the line. Deleting the note takes it off the view again.
+#[test]
+fn a_flat_view_writes_a_bend_note_along_its_bend_line() {
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "no notes in the model: no text on the view");
+    let added = in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let note = added["notes"][0].as_u64().expect("a note");
+    let texts = flat_texts(&s, id);
+    let written: String = texts.iter().map(|(text, ..)| text.as_str()).collect();
+    assert_eq!(written, "B1 UP 90° R1", "{texts:?}");
+    let (strokes, _) = flat_strokes(&s, id);
+    let bend: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_some()).flat_map(|(path, _)| path.iter().copied()).collect();
+    let line = line_box(bend.iter());
+    assert!(line.size().y.abs() < 1e-6, "the bend line runs along x: {line:?}");
+    let (_, start, angle) = texts[0].clone();
+    assert!(angle.abs() < 1e-9, "along the bend line, read from below: {angle}");
+    let above = start.y - line.center().y;
+    assert!((above - 1.75).abs() < 1e-6, "its baseline half the text height above the line: {above}");
+    assert!(start.x < line.center().x && start.x > line.min.x, "it starts left of the middle, on the line: {start:?} {line:?}");
+    in_the_model(&mut s, "bend_note.delete", json!({"id": note}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "the note deleted: its text is gone");
 }
 
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
@@ -6136,15 +6178,15 @@ fn hatch_of<'a>(set: &ShownSet, hatches: &'a [crate::drawing_view::BodyHatch], n
 }
 
 /// A hatch stroke's two ends.
-fn stroke_ends(seg: &solidcore_record::Seg2) -> (Vec2, Vec2) {
+fn stroke_ends(seg: &cad_values::Seg2) -> (Vec2, Vec2) {
     match *seg {
-        solidcore_record::Seg2::Line { a, b } => (a, b),
+        cad_values::Seg2::Line { a, b } => (a, b),
         _ => panic!("a hatch stroke is a straight line: {seg:?}"),
     }
 }
 
 /// How far `p` lies from the nearest point of `regions`' outlines, on paper.
-fn off_outline(p: Vec2, regions: &[solidcore_record::Region2]) -> f64 {
+fn off_outline(p: Vec2, regions: &[cad_values::Region2]) -> f64 {
     let pieces = regions.iter().flat_map(|r| r.loops()).flat_map(|l| &l.segs);
     pieces.map(|seg| p.dist(seg.point_at(seg.closest_param(p)))).fold(f64::INFINITY, f64::min)
 }
@@ -6645,6 +6687,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -6695,7 +6738,7 @@ fn a_section_drawn_from_the_mesh_draws_the_cut_body() {
         pieces
             .filter(|p| {
                 p.path.iter().all(|seg| match seg {
-                    solidcore_record::Seg2::Line { a, b } => [a.x, b.x].iter().all(|x| (2.0..=2.6).contains(&(x * side))),
+                    cad_values::Seg2::Line { a, b } => [a.x, b.x].iter().all(|x| (2.0..=2.6).contains(&(x * side))),
                     _ => false,
                 })
             })
