@@ -1932,7 +1932,8 @@ fn ui_click(app: &mut SolveApp, q: params::Click) -> Outcome {
     let (pos, button, modifiers) = (q.at.0, q.button.egui(), q.mods.press());
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(pos));
-    // `double: true` sends two clicks in one frame, which egui reads as a double-click.
+    // `double: true` sends two clicks. Their events reach egui one a frame, on queued input's own 60 Hz
+    // clock (`synthetic_input`), so egui reads them as a double-click however slowly the window draws.
     for _ in 0..if q.double { 2 } else { 1 } {
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
