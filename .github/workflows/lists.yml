@@ -20,6 +20,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash scripts/test-format-pending.sh
 
+  result-changes:
+    name: Kernel result changes merge cleanly
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/test-result-versions-pending.sh
+
   sorted:
     name: Lists are sorted one item per line
     runs-on: blacksmith-2vcpu-ubuntu-2404

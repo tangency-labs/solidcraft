@@ -126,6 +126,15 @@ impl VertexNameIndex {
     }
 }
 
+/// Retired symmetric-Thicken skin spellings, rebuilt only by the reopen migration.
+pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
+    let origin = b.names.origin.as_ref()?;
+    if !matches!(origin.feature.kind, FeatureKind::Thicken { symmetric: true, .. }) {
+        return None;
+    }
+    crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -960,6 +969,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
