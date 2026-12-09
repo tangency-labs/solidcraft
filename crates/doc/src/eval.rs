@@ -16525,6 +16525,8 @@ pub(crate) fn hole_spots<'a>(
     st: &ModelState,
     f: &'a Feature,
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
+    #[cfg(test)]
+    hole_start_tests::spots_once::count();
     let FeatureKind::Hole { position, at, direction, points, from_position, position_in_component, to, references, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
@@ -16972,13 +16974,15 @@ fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, sa
 
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
 /// straight cylinder (see [`hole_tools_reaching`]). Any snap is measured in the frame of
-/// the cutting tools, against the bodies where the hole meets them.
+/// the cutting tools, against the bodies where the hole meets them. `known`: the spots and
+/// direction [`hole_spots`] gave on the model as shown, with `report` holding what it found.
 fn hole_feature_tools(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     report: &mut StartReport,
+    known: Option<(&[HoleSpot<'_>], Vec3)>,
 ) -> Result<(Vec<HoleTool>, usize)> {
     let FeatureKind::Hole { diameter, depth, hole, to, far, from_position, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -16989,8 +16993,16 @@ fn hole_feature_tools(
     // reaches it there (#17623).
     let shown = targets_as_shown(st, f, &[])?;
     let st: &ModelState = &shown;
-    let (spots, dir, found) = hole_spots(doc, vals, st, f)?;
-    *report = found;
+    let found_here;
+    let (spots, dir) = match known {
+        Some(known) => known,
+        None => {
+            let (spots, dir, found) = hole_spots(doc, vals, st, f)?;
+            *report = found;
+            found_here = spots;
+            (found_here.as_slice(), dir)
+        }
+    };
     if spots.is_empty() || spots.len() > 10_000 {
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
@@ -17003,14 +17015,14 @@ fn hole_feature_tools(
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     // A hole measured from its position counts its depths from the entry face all the same (#21556).
-    let shifts = hole_measure_shifts(doc, vals, st, f, &spots, dir)?;
+    let shifts = hole_measure_shifts(doc, vals, st, f, spots, dir)?;
     // The bodies the hole cuts: the only ones a far-side seat can come out of (#17908).
     let cut: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
     let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
     let to_at = hole_to_at(doc, vals, st, f)?;
     let mut tools = Vec::new();
     let mut slot_stride: Option<usize> = None;
-    for (i, spot) in spots.into_iter().enumerate() {
+    for (i, spot) in spots.iter().enumerate() {
         let shift = shifts.get(i).copied().unwrap_or(0.0);
         if bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| matches!(b.body.classify_point(spot.at), Ok(kernel::PointClass::OnBoundary))) {
             return Err(DocError::Invalid("the hole's position is already on a face. Omit from_position".into()));
@@ -20372,7 +20384,7 @@ fn feature_tools_with_constructor(
             )?])
         }
         FeatureKind::Hole { .. } => {
-            Ok(hole_feature_tools(doc, vals, st, f, &mut StartReport::default())?.0.into_iter().map(|tool| tool.traced).collect())
+            Ok(hole_feature_tools(doc, vals, st, f, &mut StartReport::default(), None)?.0.into_iter().map(|tool| tool.traced).collect())
         }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
@@ -28759,6 +28771,9 @@ fn eval_feature_kind(
             } else {
                 hole_spots(doc, vals, st, f)?
             };
+            // Found on the model as the hole's tools meet it, the spots are the ones its tools
+            // are drilled at: they are not worked out again (#28866).
+            let spotted = *position_in_component || targets_shown_in_place(st, f, &[]);
             report.moved = found.moved;
             report.problem = found.problem;
             let points_gone = hole_points_gone(st, f);
@@ -28787,7 +28802,7 @@ fn eval_feature_kind(
             } else {
                 Vec::new()
             };
-            let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report)?;
+            let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report, spotted.then_some((spots.as_slice(), dir)))?;
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
@@ -31362,14 +31377,9 @@ pub(crate) fn tool_frame(name: &str) -> Option<Mat> {
 /// measured on it, so a target in another, moved component is met where it is shown (#3383).
 /// The model itself when no such body is placed differently.
 pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[String]) -> Result<std::borrow::Cow<'a, ModelState>> {
-    let names: &[String] = if targets.is_empty() { &f.participants } else { targets };
-    let all = names.iter().any(|n| n == "*");
     let mut out: Option<ModelState> = None;
     for (i, b) in st.bodies.iter().enumerate() {
-        if !(all || names.contains(&b.name)) {
-            continue;
-        }
-        let Some(back) = tool_frame(&b.name).and_then(|m| crate::mat_inverse(&m)) else { continue };
+        let Some(back) = shown_back(f, targets, b) else { continue };
         let shown = out.get_or_insert_with(|| st.clone());
         let mut moved = ModelBody::new(b.name.clone(), kernel::transform_matrix(&b.body, back)?, b.feature);
         moved.component = b.component;
@@ -31384,6 +31394,20 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
         Some(shown) => std::borrow::Cow::Owned(shown),
         None => std::borrow::Cow::Borrowed(st),
     })
+}
+
+/// Whether [`targets_as_shown`] is the model itself, told without moving any body.
+fn targets_shown_in_place(st: &ModelState, f: &Feature, targets: &[String]) -> bool {
+    st.bodies.iter().all(|b| shown_back(f, targets, b).is_none())
+}
+
+/// The matrix [`targets_as_shown`] moves `b` by: one of the bodies it moves, placed differently.
+fn shown_back(f: &Feature, targets: &[String], b: &ModelBody) -> Option<Mat> {
+    let names: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    if !names.iter().any(|n| n == "*" || *n == b.name) {
+        return None;
+    }
+    tool_frame(&b.name).and_then(|m| crate::mat_inverse(&m))
 }
 
 /// `tool` moved by `m` (unchanged for `None`).
