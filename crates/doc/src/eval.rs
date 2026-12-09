@@ -14443,8 +14443,8 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
-    // A body whose (kept) box is out of reach has no edge that near: its edges are not sampled.
-    if !Body::outline_may_reach(b.outline_bounds(), p, blend_edge_reach(size)) {
+    // A body whose edges' box is out of reach has no edge that near: its edges are not sampled.
+    if !b.body.edges_may_reach(p, blend_edge_reach(size)) {
         return None;
     }
     #[cfg(test)]
@@ -14763,7 +14763,7 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
     }
     let size = b.body.size();
     let reach = (size * 2e-3).max(1e-3);
-    if !Body::outline_may_reach(b.outline_bounds(), p, reach) {
+    if !b.body.edges_may_reach(p, reach) {
         return None;
     }
     #[cfg(test)]
