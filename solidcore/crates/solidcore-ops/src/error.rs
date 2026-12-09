@@ -472,6 +472,20 @@ pub enum Error {
         /// The index of the edge it runs on into.
         continues_into: usize,
     },
+    /// A variable round of closed edge `edge` (its index) whose radius law has a corner where
+    /// the edge closes: its slope along the edge at the start differs from its slope at the end
+    /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
+    /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
+    /// only where they nearly coincide. Given in place of the round's own failure to build (a
+    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
+    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
+    /// `cause`. A law with one slope at both ends has no such corner.
+    LawCornerWhereItCloses {
+        /// The closed edge's index.
+        edge: usize,
+        /// The round's own failure, which this is given in place of.
+        cause: Box<Error>,
+    },
     /// A round too small to change the part or to build (the kernel's
     /// `BlendRefusal::RoundTooSmall`): it lies within the edge's tolerance of the edge, or is
     /// narrower across its faces than eight times the body's tolerance.
@@ -757,6 +771,7 @@ impl Error {
             Error::Unported(..) => "Unported",
             Error::EdgeNotBlendable { .. } => "EdgeNotBlendable",
             Error::ContinuesInto { .. } => "ContinuesInto",
+            Error::LawCornerWhereItCloses { .. } => "LawCornerWhereItCloses",
             Error::RoundTooSmall { .. } => "RoundTooSmall",
             Error::SeamMismatch { .. } => "SeamMismatch",
             Error::EdgeLeftBehind { .. } => "EdgeLeftBehind",
@@ -904,6 +919,11 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // a thread land first closes inside `limit`: a magnitude below its lower end keeps
+                // every land open (the refusal's own advice)
+                OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
+                    resize(*lo, Distance, Bound::AtMost, false, None)
+                }
                 // the kernel's `OffsetCollapses`, whose wall it bounds only within the
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
@@ -958,6 +978,7 @@ impl Error {
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
             | Error::LoopLeftOpen(..)
+            | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
@@ -1069,6 +1090,13 @@ pub enum OffsetRefusal {
     FaceCloses {
         /// How far the faces could move before the face closes.
         largest: f64,
+    },
+    /// The offset would close a thread land and change its topology.
+    SectionOrderLost {
+        /// The requested offset magnitude.
+        distance: f64,
+        /// The enclosing bounds for the offset magnitude at first land closure.
+        limit: [f64; 2],
     },
     /// A draft that would carry the drafted face (a cone or cylinder about the pull) into
     /// another shell of the body, a cavity's wall or another lump, closing the wall between
@@ -1226,6 +1254,15 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "it closes to nothing between the faces beside it as they move; it stays open \
                  only while they move less than {largest}"
+            ),
+            OffsetRefusal::SectionOrderLost {
+                distance,
+                limit: [lo, hi],
+            } => write!(
+                f,
+                "the requested offset magnitude of {distance} mm would close a thread land. The land \
+                 first closes between {lo} mm and {hi} mm. Use a magnitude below {lo} mm \
+                 in the requested direction"
             ),
             OffsetRefusal::DraftClosesWall { largest } => write!(
                 f,
@@ -1862,6 +1899,13 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend of edge {edge} cannot end where it runs on into edge {continues_into}"
             ),
+            Error::LawCornerWhereItCloses { edge, cause } => write!(
+                f,
+                "the variable round of closed edge {edge} did not build; its radius law changes \
+                 slope where the closed edge meets itself, which this blend cannot build except \
+                 when the two ends nearly coincide; give the law the same slope at both ends \
+                 (the round's failure: {cause})"
+            ),
             Error::RoundTooSmall { edge, smallest, .. } => write!(
                 f,
                 "the round of edge {edge} is too small to change the part: the smallest is {smallest}"
@@ -2013,6 +2057,7 @@ fn typed(e: SolidError) -> Error {
                     face,
                     edge,
                     in_other,
+                    ..
                 }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
                     face: face.index(),
                     edge: edge.index(),
@@ -3199,6 +3244,13 @@ mod remedy_tests {
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
                 UNSUPPORTED,
+            ),
+            (
+                offset(OffsetRefusal::SectionOrderLost {
+                    distance: 0.5,
+                    limit: [0.3, 0.31],
+                }),
+                Some(open(0.3, Distance, Bound::AtMost)),
             ),
             // the kernel's kind `Unsupported`
             (

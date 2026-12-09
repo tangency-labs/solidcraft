@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_kernel::api::record::brep::Surface;
 
 use crate::Session;
 
@@ -92,6 +93,32 @@ fn a_modelled_thread_is_listed_by_model_threads_and_in_its_reply() {
         reopened["threads"].as_array().into_iter().flatten().any(|t| t["designation"] == "M10"),
         "the modelled thread is listed after the model cache is adopted: {reopened}"
     );
+}
+
+/// A modelled tapped hole keeps its thread record as a Thread feature's modelled thread does:
+/// `model.threads` lists it (an internal M8 on the plate, along the hole's axis), and so does the
+/// model cache a reopened design is served from.
+#[test]
+fn a_modelled_tapped_hole_is_listed_by_model_threads() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true}));
+    let check = |s: &mut Session, when: &str| {
+        let listed = run(s, "model.threads", json!({}));
+        let threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+        assert_eq!(threads.len(), 1, "{when}: model.threads lists the tapped thread: {listed}");
+        let t = threads[0];
+        assert!(t["designation"] == "M8" && t["body"] == "Plate" && t["internal"] == true, "{when}: {listed}");
+        assert!((t["axis"][2].as_f64().unwrap_or(0.0).abs() - 1.0).abs() < 1e-9, "{when}: along the hole's axis: {listed}");
+    };
+    check(&mut s, "built");
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+    check(&mut s, "reopened");
+    // A model cache saved before the record was kept lists none, so it is evaluated again.
+    let mut old_cache = s.model.saved(&s.doc).unwrap();
+    old_cache.records.as_object_mut().unwrap().remove("tapped_thread_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
 }
 
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
@@ -2854,8 +2881,6 @@ fn a_runout_fades_the_groove_out_before_the_shoulder() {
 
 #[test]
 fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
-    use solidcraft_kernel::api::record::brep::Surface;
-
     // Captured from the segmented build before continuous_flanks existed, including the old
     // groove-before-chamfer construction. Picks near both chamfered ends exercise its order.
     let cases = [
@@ -2923,7 +2948,6 @@ fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
 /// must not split either flank into separate faces for selection, meshing or STEP export.
 #[test]
 fn a_modelled_thread_keeps_each_flank_as_one_face() {
-    use solidcraft_kernel::api::record::brep::Surface;
     // Include a partial final turn and a chamfered stock: neither may fragment the flanks.
     for (height, tip) in [(12.0, "none"), (12.345, "none"), (12.345, "both")] {
         let mut s = Session::default();
@@ -2967,6 +2991,50 @@ fn a_modelled_thread_keeps_each_flank_as_one_face() {
             ));
         }
     }
+}
+
+#[test]
+fn offset_face_moves_a_named_m10_flank_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 3], "designation": "M10", "modeled": true}));
+
+    let state = s.model.state();
+    let face = solidcraft_doc::naming::locate_one(&state, Some("Rod"), "F2:face:9").unwrap().face;
+    let rod = &state.body("Rod").unwrap().body;
+    assert!(matches!(rod.record().faces[face].surface, Surface::Sweep { .. }), "the replay picks an exact screw flank");
+    let area = rod.face_area(face).unwrap().unwrap();
+    let before = exact_volume(&s, "Rod");
+    drop(state);
+
+    run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": ["F2:face:9"], "distance": "-0.05"}));
+    let after = exact_volume(&s, "Rod");
+    let lost = before - after;
+    // The initial rate of material removal is the area of the moved face. Curvature and the
+    // movement of its meeting edges make the finite 0.05 mm step differ from this first-order value.
+    let swept = 0.05 * area;
+    assert!(lost > 0.0 && (lost - swept).abs() <= 0.05 * swept, "lost {lost} mm³, expected about {swept} mm³");
+
+    let check_solid = |session: &Session, stage: &str| {
+        let errors: Vec<_> = session.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = session.model.state();
+        let rod = &state.body("Rod").unwrap().body;
+        let validity = rod.validity();
+        assert!(validity.is_empty(), "{validity:?}");
+        assert!(
+            rod.record().faces.iter().any(|face| matches!(
+                &face.surface,
+                Surface::Sweep { definition } if definition.normal_offset.is_some_and(|offset| offset.distance.abs() == 0.05)
+            )),
+            "{stage}: the moved flank keeps its exact normal-offset definition"
+        );
+    };
+    check_solid(&s, "after offset");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_solid(&reopened, "after reopen");
+    let reopened_volume = exact_volume(&reopened, "Rod");
+    assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
 /// A pipe thread's profile for [`pipe_material`]: (flank half angle, thread height h, flat at crest
@@ -3483,6 +3551,24 @@ fn a_saved_automatic_thread_keeps_its_old_size() {
     let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
     let thread = saved["features"].as_array().unwrap().iter().find(|f| f["type"] == json!("thread")).unwrap();
     assert_eq!(thread["old_auto_size"], json!(true));
+}
+
+/// Before format 77 the automatic metric sizes skipped M9. A 9 mm bore took M10
+/// by its tap drill. Reopening the design must keep that bore and thread (#27778).
+#[test]
+fn reopening_an_older_automatic_metric_thread_keeps_its_size_and_bore() {
+    let mut s = block_with_bore(9.0);
+    run(&mut s, "solid.thread", json!({"face": [4.5, 0, 10], "modeled": true}));
+    let size = |s: &mut Session| run(s, "model.threads", json!({}))["threads"][0]["designation"].clone();
+    assert_eq!(size(&mut s), "M9");
+
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/65");
+    old.as_object_mut().unwrap().remove("format_pending");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(size(&mut reopened), "M10");
+    assert!((across_crests(&reopened, "Blk") - 9.0).abs() < 1e-6);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
 /// Editing a saved automatic thread (which keeps its old size) does not change its size.

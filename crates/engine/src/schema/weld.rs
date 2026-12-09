@@ -647,3 +647,50 @@ pub enum WeldStatusKind {
     Failed,
     Suppressed,
 }
+/// The file a weld export writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldExportFormat {
+    Csv,
+    Json,
+}
+/// The design's saved welds as a list for quality assurance: what each weld's record holds, nothing
+/// measured, built or worked out beyond the sums the list names. Read only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldExportParams {
+    /// csv or json; left out: by the path's ending, else json.
+    pub format: Option<WeldExportFormat>,
+    /// The file to write; left out: the text comes back in the reply.
+    pub path: Option<String>,
+    /// csv only: start the file with a UTF-8 byte order mark, which Excel needs to read it as UTF-8.
+    #[serde(default)]
+    pub bom: bool,
+    /// Only these welds, by the identity weld.create returned. One that does not exist is refused.
+    pub ids: Option<Vec<u64>>,
+    /// Only these welds, by their numbers (3 for W3). One that does not exist is refused.
+    pub numbers: Option<Vec<u32>>,
+    /// Only welds whose process is one of these ISO 4063 texts, exactly as saved (135, 131-D).
+    pub process: Option<Vec<String>>,
+    /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack).
+    pub weld_type: Option<Vec<String>>,
+}
+/// What a weld export wrote.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldExported {
+    pub format: WeldExportFormat,
+    /// How many welds the list holds.
+    pub welds: usize,
+    /// How many rows the csv holds beside its header: one for each side of each weld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
+    /// The file written, when a path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The list's text, when no path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

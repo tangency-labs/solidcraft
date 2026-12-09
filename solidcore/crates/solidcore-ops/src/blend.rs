@@ -53,13 +53,16 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, law_corner_where_it_closes, BlendRefusal, NotBlendable,
+    SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
     turn_seams, TurnedSeam,
 };
-use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
+use solidcore::blend::chamfer_side::{
+    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
@@ -5671,6 +5674,55 @@ fn edge_faces_along_impl(
     })?
 }
 
+/// The face [`chamfer_sides_facing`] gives each of `edges` its first distance along when it
+/// chamfers them together along `facing`, by index in `order`'s faces, and whether a tie set it:
+/// no edge whose two faces lean apart along `facing` set it through its tangent chain, so the
+/// faces' order did, kept across the faces tied edges share (the kernel's
+/// [`solidcore::blend::chamfer_side::sides_kept_along_chains_tied`]). `edges` index `order`'s
+/// edges.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an index past its list, an edge repeated or a direction
+/// that is not finite or has no length; as [`edge_faces_along_ordered`].
+pub fn chamfer_first_faces_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+) -> Result<Vec<(usize, bool)>> {
+    if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chamfer_first_faces", &copy, |k, b| {
+        let picked = match each_once(&mapped.edges, edges) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        if picked.len() != edges.len() || picked.iter().any(|e| !b.edge_list().contains(e)) {
+            return Ok(Err(Error::Argument));
+        }
+        let mut leans = Vec::new();
+        for &e in &picked {
+            leans.push(faces_along(
+                k,
+                b,
+                e,
+                Vec3::new(facing[0], facing[1], facing[2]),
+            )?);
+        }
+        let (first, tied) = sides_kept_along_chains_tied(k, b, &picked, &leans)?;
+        let index = |f: FaceId| mapped.faces.iter().position(|&g| g == f);
+        Ok(first
+            .into_iter()
+            .zip(tied)
+            .map(|(f, t)| index(f).map(|i| (i, t)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
+}
+
 fn faces_along_indices(
     k: &mut Kernel,
     b: &mut Brep,
@@ -6753,6 +6805,39 @@ pub fn chamfer_sides_facing_with(
     )
 }
 
+/// [`chamfer_sides_facing`] with each edge's own direction: the first distance of edge i along
+/// the one of its two faces whose outward normal at the middle of the edge faces `facing[i]`
+/// most, kept on one side along each tangent chain as there. A caller that has decided each
+/// edge's first face on another body (an earlier one, before other edges were built) names it
+/// here by a direction only it faces, such as its own normal.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`]; [`Error::Argument`] for `facing` not one per edge.
+pub fn chamfer_sides_facing_each(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: &[[f64; 3]],
+) -> Result<()> {
+    if !facing
+        .iter()
+        .all(|d| d.iter().all(|x| x.is_finite()) && d.iter().any(|&x| x != 0.0))
+    {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_impl(
+        body,
+        None,
+        edges,
+        Along::FacingEach(facing),
+        distance,
+        second,
+        Contract::Closed,
+        InTurn::No,
+    )
+}
+
 /// Round the selected edges with a tangent conic between two face setbacks.
 /// Each edge's first face is the most upward-facing one, kept on one side
 /// through a tangent chain. `flip` swaps the setbacks across those same faces.
@@ -6820,9 +6905,17 @@ fn first_faces(
                 }
             }
         }
-        Along::Facing([x, y, z]) => {
+        Along::Facing(_) | Along::FacingEach(_) => {
             let mut leans = Vec::new();
-            for &e in picked {
+            for (i, &e) in picked.iter().enumerate() {
+                let [x, y, z] = match along {
+                    Along::FacingEach(each) => match each.get(i) {
+                        Some(&d) => d,
+                        None => return Ok(None),
+                    },
+                    Along::Facing(d) => d,
+                    Along::Faces(_) => return Ok(None),
+                };
                 leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
             // one side along each tangent chain (#24995)
@@ -6839,6 +6932,8 @@ enum Along<'a> {
     Faces(&'a [usize]),
     /// The one of each edge's faces that faces the direction most.
     Facing([f64; 3]),
+    /// As [`Along::Facing`], each edge by its own direction, one per edge.
+    FacingEach(&'a [[f64; 3]]),
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
@@ -6860,6 +6955,7 @@ fn chamfer_sides_impl(
     };
     let along_ok = match along {
         Along::Faces(faces) => faces.len() == edges.len(),
+        Along::FacingEach(facing) => facing.len() == edges.len(),
         Along::Facing(_) => true,
     };
     if edges.is_empty() || !along_ok || !size_ok(distance) || !second_ok {
@@ -7052,6 +7148,10 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// zero inside the edge, and for a law that ends at another radius than it starts at on a
 /// closed edge, by more than the body's intersection tolerance (its two ends one vertex,
 /// where the round would need both radii; the kernel's `law_ends_apart`);
+/// [`Error::LawCornerWhereItCloses`], the failure kept as its cause, in place of a generic
+/// failure to build, [`Error::BlendFailed`] or a result that is not a solid, on a closed edge
+/// whose law has a corner where the edge closes (the kernel's `law_corner_where_it_closes`,
+/// #24765);
 /// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
 /// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
@@ -7338,6 +7438,27 @@ fn fillet_variable_impl(
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
         let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
+        // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+        // ends there are two circles of one ball, which the closed round joins only where they
+        // nearly coincide. Where the round then fails with no reason of its own (a generic
+        // failure, or a result that is not a solid), the failure is given as that corner, the
+        // failure kept as its cause; a typed refusal is passed on as it is
+        let corner = law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
+        let named = |error: Error| match corner {
+            Some(edge)
+                if error.is_generic_kernel_failure()
+                    || matches!(
+                        error,
+                        Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
+                    ) =>
+            {
+                Error::LawCornerWhereItCloses {
+                    edge,
+                    cause: Box::new(error),
+                }
+            }
+            _ => error,
+        };
         let expect = blend_expect(k, b, contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
@@ -7361,9 +7482,9 @@ fn fillet_variable_impl(
             trim: &ConcaveTrim::on(),
         };
         if let Err(e) = pass_or_refuse(k, b, p)? {
-            return Ok(Err(e));
+            return Ok(Err(named(e)));
         }
-        done(k, b, expect, contract)
+        Ok(done(k, b, expect, contract)?.map_err(named))
     })?
 }
 
