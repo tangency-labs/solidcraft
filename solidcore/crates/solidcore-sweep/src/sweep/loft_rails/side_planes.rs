@@ -56,6 +56,21 @@
 //!   rails that size the station differently across and along them (a stretch toward a rail
 //!   along them) turn it.
 //!
+//! **Two planes crossing at a hair.** Sized along two crossing planes, the move parts a chord
+//! into the two ways across `d` by their dual ways, dividing by `n = e1 . (e2 x d)`, the sine
+//! `s` between the planes. `n` is a dot of computed unit vectors, off by about `2 EPSILON`, so
+//! the two parts (each up to the chord's length over `s`, cancelling back to the chord) carry
+//! about `4 EPSILON` times the chord over `s^2` of rounding, times the larger size: with normals
+//! (1, 2, 3) and (1.00001, 2, 3), `s` 2.6e-6, a chord of 2.2 lands 2.5e-5 off its rail, past
+//! every tolerance. So two directions of planes are moved as two only when that rounding over
+//! the longest length the move carries (the loft's size or the rails' chord) is within the
+//! loft's tolerance, `4 EPSILON reach <= s^2 FLAT size` (`crosses_well`): `s` at least about
+//! 9.4e-4 for a reach of the loft's size. Planes crossing closer are moved as one direction
+//! (along the first plane and its normal, an orthonormal frame, whose rounding is a few
+//! `EPSILON` of the lengths) and each is checked as a plane tilted from the first
+//! (`keeps_plane`), so the guided points land within the slack the planes are checked to,
+//! whichever move a station gets.
+//!
 //! What the turn refuses (a rail through the station's middle, rails coming together) is
 //! refused first, by the turn, in its words.
 //!
@@ -213,6 +228,14 @@ pub(super) fn kept_map(
     size: f64,
 ) -> Option<Affine> {
     let (p, q) = directions(planes)?;
+    // the longest a move carries: the station (within the loft's size) and the rails' chord
+    let reach = match pairs {
+        [(g1, r1), (g2, r2)] => size.max(g1.distance(*g2)).max(r1.distance(*r2)),
+        _ => size,
+    };
+    // two directions of planes only where they cross well enough to land the guided points
+    // ([`crosses_well`]); planes crossing at a hair are one direction, each checked below
+    let q = q.filter(|q| crosses_well(p.normal, q.normal, reach, size));
     // the line the planes run along, and the two ways across it the station is sized: along
     // the plane and its normal (one direction), or along each plane (two)
     let unit = |v: Vec3| (v.length() > ANGLE).then(|| v.unitize().ok()).flatten();
@@ -309,7 +332,8 @@ pub(super) fn kept_map(
     // Decided from the geometry, before a move is built ([`keeps_plane`]): the sizes keep every
     // plane or the station turns. The guided points land by construction (`from` goes to `to`,
     // the other point's chord to its rail's chord; a way neither chord runs is within `2 tol`
-    // either side), so only the planes decide.
+    // either side) and within `slack` of it in rounding ([`crosses_well`]), so only the planes
+    // decide.
     let sizing = Sizing {
         d,
         f1: f1 * (1.0 / n1),
@@ -394,6 +418,22 @@ fn keeps_plane(
     [at, at + tilt.dot(u) * size, at + tilt.dot(v) * size]
         .iter()
         .all(|h| h.abs() <= slack)
+}
+
+/// The rounding of a move sized along two crossing planes, per unit length it carries, times
+/// the square of the sine between the planes (module docs, "Two planes crossing at a hair"):
+/// the dot `n` of two computed unit vectors is off by at most about `2 EPSILON`, and the two
+/// parts that cancel are each that share of a length over the sine.
+const ROUNDING: f64 = 4.0 * f64::EPSILON;
+
+/// Whether the planes with unit normals `a` and `b` cross well enough for the move to size the
+/// station along each: the move's rounding over the longest length it carries, `ROUNDING reach
+/// / s^2` for the sine `s` between them, is within the loft's tolerance (`FLAT size`). Then the
+/// guided points land within `slack` of their rails (module docs).
+fn crosses_well(a: Vec3, b: Vec3, reach: f64, size: f64) -> bool {
+    let s = a.cross(b).length();
+    // refuses NaN too
+    ROUNDING * reach <= s * s * FLAT * size
 }
 
 /// The size of a way the plain chord does not span: the other way's with [`RailFit::Scale`],
@@ -780,6 +820,44 @@ mod tests {
                     "{:?}",
                     m.apply(p(0.0, 2.0, 5.0))
                 );
+            }
+        }
+    }
+
+    /// Two planes through the origin whose normals (1, 2, 3) and (1 + delta, 2, 3) cross at a
+    /// sine of about 2.6e-6 (delta 1e-5, the review's case) up to about 2.6e-2 (delta 1e-1), the
+    /// loft along the line they meet in, rails taking the guided point (1, 2, 0) to (1.5, 3, 0)
+    /// (scaled) or to (1.5, 2.5, 0) (unequal sizes) from the origin, which stays: whatever move
+    /// a station gets, its guided points land on their rails within the loft's tolerance
+    /// (1e-9 of its size). Resolved along two planes crossing at 2.6e-6 the second guided point
+    /// would land 2.5e-5 off (rounding over the sine squared); such planes are moved as one
+    /// direction instead, and each kept plane still maps into itself.
+    #[test]
+    fn planes_crossing_at_a_hair_still_land_the_guided_points() {
+        let o = p(0.0, 0.0, 0.0);
+        let n1 = Vec3::new(1.0, 2.0, 3.0).unitize().unwrap();
+        for delta in [1e-5, 1e-4, 1e-3, 1e-2, 1e-1] {
+            let n2 = Vec3::new(1.0 + delta, 2.0, 3.0).unitize().unwrap();
+            let planes = [plane(o, n1), plane(o, n2)];
+            let dir = n1.cross(n2).unitize().unwrap();
+            for to in [p(1.5, 3.0, 0.0), p(1.5, 2.5, 0.0)] {
+                let pairs = [(o, o), (p(1.0, 2.0, 0.0), to)];
+                for fit in [RailFit::Scale, RailFit::Stretch] {
+                    let m = station_map(&pairs, &planes, p(1.0, 1.0, 1.0), dir, fit, SIZE).unwrap();
+                    for (g, r) in pairs {
+                        let miss = m.apply(g).distance(r);
+                        assert!(miss <= 1e-9 * SIZE, "delta {delta} {to:?} {fit:?}: {miss}");
+                    }
+                    let Some(kept) = super::kept_map(&pairs, &planes, o, dir, fit, SIZE) else {
+                        continue;
+                    };
+                    for pl in planes {
+                        for x in [o + dir * 4.0, o + pl.normal.cross(dir) * 5.0] {
+                            let off = pl.height(kept.apply(x)).abs();
+                            assert!(off <= 1e-8 * SIZE, "delta {delta} {fit:?}: {off}");
+                        }
+                    }
+                }
             }
         }
     }
