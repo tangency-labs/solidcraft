@@ -6,17 +6,17 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// A map hashed by [`BitsHasher`].
-pub(crate) type BitsMap<K, V> = HashMap<K, V, BuildHasherDefault<BitsHasher>>;
+pub type BitsMap<K, V> = HashMap<K, V, BuildHasherDefault<BitsHasher>>;
 
 /// A set hashed by [`BitsHasher`].
-pub(crate) type BitsSet<K> = HashSet<K, BuildHasherDefault<BitsHasher>>;
+pub type BitsSet<K> = HashSet<K, BuildHasherDefault<BitsHasher>>;
 
 /// Each word folded in by a rotate, an xor and one multiply, a word at a time (as `simplify`'s
 /// welding hasher did). The product's low bits see only its factors' low bits, and a round float's
 /// bits end in zeros, so the words leave their differences in the high bits: `finish` mixes them
 /// all down (`SplitMix64`'s finaliser) to the low bits a table takes its bucket from.
 #[derive(Default)]
-pub(crate) struct BitsHasher(u64);
+pub struct BitsHasher(u64);
 
 impl Hasher for BitsHasher {
     fn finish(&self) -> u64 {
