@@ -450,7 +450,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    let kind = one.and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object)).filter(|kind| *kind != "revision_table");
+    // A table opens nothing when picked, as before: its editor waits for a double-click.
+    let kind = one
+        .and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object))
+        .filter(|kind| !matches!(*kind, "parts_list" | "revision_table"));
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
         app.drawing_workspace.shown_for = Some(object);
@@ -659,9 +662,9 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     true
 }
 
-/// Where object `object` of `drawing` is edited, by what it is: a page of the right panel, or for a
-/// table (`parts_list`, `revision_table`) the table window. The one rule a double-click, a Browser
-/// row's Open, the sheet menu's Edit and the selection follow.
+/// Where object `object` of `drawing` is edited, by what it is: a page of the right panel (a parts
+/// list's included), or for a revision table the table window. The one rule a double-click, a
+/// Browser row's Open, the sheet menu's Edit and the selection follow.
 pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
     use solidcraft_engine::doc::drawing::table::Kind;
     if drawing.view(object).is_some() {
@@ -716,10 +719,11 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "view" => Tool::Edit(Some(object)),
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
+        "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
         "datum_feature" => Tool::Datum(Some(object)),
-        // Either table's editor is the table window, in place of whatever the right panel showed.
-        "parts_list" | "revision_table" => {
+        // A revision table's editor is the table window, in place of whatever the right panel showed.
+        "revision_table" => {
             close_panel(app);
             return table_window::open(app, object);
         }
@@ -1537,7 +1541,12 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        panels::run_tool_body(app, ui, tool);
+        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
+            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
+            if let Err(error) = app.session.execute(command, &params) {
+                app.set_status(error.to_string(), true);
+            }
+        }
         if panels::footer(ui, tool) {
             close_panel(app);
         }

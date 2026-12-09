@@ -651,10 +651,14 @@ fn sheet_with_parts_list() -> (Harness, u64) {
     (h, solidcraft_engine::doc::ids::decode(added["table"].as_str().unwrap()).unwrap())
 }
 
-/// The table window shows a parts list: the parts list's own rows (its Heading row) are on screen
-/// and the right panel, where they were drawn before, is closed.
-fn parts_list_window_open(h: &Harness) -> bool {
-    !crate::drawing_workspace::inspector_visible(&h.app) && crate::scenario::handle_at("dialog:row:Heading").is_some()
+/// The parts list's options are open in the right panel, as on main and in #19023: the panel shows,
+/// headed Parts List, and its own rows (its Heading row) are on screen. The table window, which is
+/// the revision table's only, is not open.
+fn parts_list_panel_open(h: &Harness) -> bool {
+    crate::drawing_workspace::inspector_visible(&h.app)
+        && crate::drawing_workspace::inspector_title(&h.app) == h.app.tr("ui.drawing_panel.parts_list")
+        && crate::scenario::handle_at("dialog:row:Heading").is_some()
+        && !revision_page_open()
 }
 
 /// Where a click on the revision grid's `handle` lands as a user's would: the middle of the part of
@@ -707,50 +711,39 @@ fn a_revision_tables_page_adds_edits_and_removes_rows_one_undo_step_each() {
     }
 }
 
-/// A double-click on a parts list on the sheet opens its options in the table window, as the
-/// revision table's does: the sheet's double-click asks `page_for`, like the revision table's above.
+/// A double-click on a parts list on the sheet opens its options in the right panel, as on main:
+/// the table window is the revision table's only, and a parts list has one editor (#19023).
 #[test]
-fn a_double_click_on_a_parts_list_on_the_sheet_opens_its_options() {
+fn a_double_click_on_a_parts_list_on_the_sheet_opens_its_options_in_the_right_panel() {
     let (mut h, _) = sheet_with_parts_list();
     // In its first row, below the heading, as the revision table's test clicks its own.
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let at = [paper.left() + paper.width() * 233.0 / 420.0, paper.bottom() - paper.height() * 110.0 / 297.0];
-    assert!(!parts_list_window_open(&h));
+    assert!(!parts_list_panel_open(&h));
 
     h.step(&json!({"click": at, "double": true})).unwrap();
     h.frames(4);
-    assert!(parts_list_window_open(&h), "the double-click opens the parts list's options in the table window");
-    assert!(h.widget("Parts List").is_some() && !revision_page_open(), "the window is the parts list's");
+    assert!(parts_list_panel_open(&h), "the double-click opens the parts list's options in the right panel");
 }
 
-/// A parts list's Browser row and the sheet menu's Edit open its options in the table window, not the
-/// right panel, and Esc closes it. The window keeps to the app window it opened in (#20937), as the
-/// revision table's does: the host is one for both.
-#[cfg(not(target_arch = "wasm32"))]
+/// A parts list's Browser row and the sheet menu's Edit open its options in the right panel too,
+/// never the table window.
 #[test]
-fn a_parts_lists_browser_row_and_the_sheet_menu_open_the_table_window() {
+fn a_parts_lists_browser_row_and_the_sheet_menu_open_the_right_panel() {
     let (mut h, table) = sheet_with_parts_list();
     let id = solidcraft_engine::doc::ids::encode(table);
     let row = crate::scenario::handles("drawing:browser:").into_iter().find(|(name, _)| name.ends_with(&format!(":table:{id}")));
     let (_, at) = row.expect("the parts list's Browser row");
     h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
     h.frames(4);
-    assert!(parts_list_window_open(&h), "the Browser row opens the window");
-    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(parts_list_panel_open(&h), "the Browser row opens the right panel");
+    crate::drawing_workspace::close_panel(&mut h.app);
     h.frames(2);
-    assert!(!parts_list_window_open(&h), "Esc closes it");
+    assert!(!parts_list_panel_open(&h));
 
-    let windows = other_windows(&mut h);
     crate::drawing_workspace::edit(&mut h.app, table, egui::pos2(-1.0, -1.0));
     h.frames(4);
-    assert!(parts_list_window_open(&h), "the menu's Edit opens it, in the main window");
-    let title = h.app.tr("ui.drawing_panel.parts_list").to_owned();
-    for window in windows {
-        let (_, drawn) = paint_window(&mut h, window, &title);
-        assert!(!drawn, "window {window} draws no copy of it");
-    }
-    h.frames(2);
-    assert!(parts_list_window_open(&h), "and it is still open in the main window");
+    assert!(parts_list_panel_open(&h), "the menu's Edit opens the right panel");
 }
 
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes
@@ -861,7 +854,7 @@ fn a_gesture_longer_than_the_undo_history_is_all_or_none_and_one_undo_step() {
 }
 
 /// The Browser's revision table row and the sheet menu's Edit open its window, showing the revision
-/// table (a parts list opens in the same window), and Esc closes it. Shown off hides the row from the table on paper, and its box shows it again.
+/// table, and Esc closes it. Shown off hides the row from the table on paper, and its box shows it again.
 /// During a cell edit, Esc cancels the edit first, and with a range of cells it collapses the range:
 /// the window stays open.
 #[test]
@@ -878,7 +871,7 @@ fn the_browsers_revision_table_row_and_the_sheet_menu_open_its_page() {
     assert!(!revision_page_open(), "Esc closes it");
     crate::drawing_workspace::edit(&mut h.app, table, egui::pos2(-1.0, -1.0));
     h.frames(4);
-    assert!(revision_page_open() && !parts_list_window_open(&h), "the menu's Edit opens it too, showing the revision table");
+    assert!(revision_page_open() && !parts_list_panel_open(&h), "the menu's Edit opens it too, showing the revision table");
 
     let key = revision_rows(&h).1[0].clone();
     // Shown is column 0. Its handle is the whole cell and its box a small target at the cell's left, so the
