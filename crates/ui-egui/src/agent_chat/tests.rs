@@ -1046,6 +1046,27 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
 }
 
+#[test]
+fn merge_undo_counts_commands_across_a_second_merge() {
+    let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
+    let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
+    let docs: Vec<_> = (0..7).map(doc).collect();
+    let start = UndoMark { depth: 1, top: Some(Box::new(snap(&docs[0]))) };
+
+    // First merge collapses 3 single-command steps into one step counting 3 commands.
+    let mut undo: Vec<_> = docs[0..4].iter().map(snap).collect();
+    assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[1].steps, 3);
+
+    // Two more commands arrive and merge again from the same start mark: total is 5.
+    undo.push(snap(&docs[4]));
+    undo.push(snap(&docs[5]));
+    assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[1].steps, 5);
+}
+
 /// The user's own section step is theirs: a message that changed nothing does not take it over,
 /// and the chat's Undo of an agent's changes stops once the user has sectioned since.
 #[test]
@@ -5549,7 +5570,7 @@ fn a_huge_selection_is_counted_not_dropped_silently() {
         Sel::Face { body: "Nope".into(), index: usize::MAX, point: cad_values::Vec3::new(f64::NAN, f64::INFINITY, 0.0) },
         Sel::Edge { body: "Nope".into(), index: 7, point: cad_values::Vec3::new(0.0, 0.0, 0.0) },
         Sel::Feature { id: u64::MAX },
-        Sel::Plane { name: "XY".into() },
+        Sel::Plane { name: "XY".into(), feature: None },
         Sel::SketchCurve { id: "c1".into(), sketch: None },
     ];
     let described = context::describe(&mut session, &odd);
@@ -10835,6 +10856,57 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
     assert!(state.saw_parallel.load(Ordering::Acquire), "all tab backends must shut down concurrently");
     assert_eq!(app.agent_chat.state(), State::Off);
     assert_eq!(app.docs.slot(0).unwrap().agent_chat.state(), State::Off);
+}
+
+/// `sort` stands in for an agent's program: every system has it, and it runs until its input
+/// closes, as an agent does.
+#[cfg(not(target_arch = "wasm32"))]
+fn stand_in_agent() -> [String; 1] {
+    ["sort".to_string()]
+}
+
+/// The operating system gives no more threads (its thread limit is reached, #26214). An agent
+/// nobody can write to or read from is not started: the start fails with the system's reason, as
+/// when the program can't be run, and the app goes on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_whose_threads_the_system_refuses_does_not_start_and_says_why() {
+    let start = crate::worker::refused(|| process::AgentProcess::spawn(&stand_in_agent(), &std::env::temp_dir(), &[], || {}));
+    assert_eq!(start.err().as_deref(), Some("sort: failed to spawn thread"));
+}
+
+/// Stopping an agent ends its process on a thread of its own. Without a thread to spare (#26214)
+/// the process is ended in place, before the call returns: there is nothing left to wait for,
+/// and no agent is left running without an owner.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_stopped_without_a_spare_thread_is_ended_in_place() {
+    use process::{AgentProcess, FromAgent};
+    let agent = AgentProcess::spawn(&stand_in_agent(), &std::env::temp_dir(), &[], || {}).unwrap();
+    // Its input stays open, so it does not end by itself: ending it is the stop's own work.
+    let waiting = crate::worker::refused(|| agent.handle().shutdown_async());
+    assert!(waiting.is_none(), "no thread ends the agent, so no handle waits for one");
+    let ended = std::iter::repeat_with(|| agent.from_agent.recv_timeout(std::time::Duration::from_secs(20)))
+        .find(|line| !matches!(line, Ok(FromAgent::Line(_))));
+    assert!(matches!(ended, Some(Ok(FromAgent::Exited(_)))), "the agent's process has ended");
+
+    // The same for a whole backend, which stops its agent the same way when the app quits.
+    let start = backend::StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+    let mut backend = acp_client::AcpBackend::start(&stand_in_agent(), start).unwrap();
+    assert!(backend.pid().is_some());
+    let waiting = crate::worker::refused(|| backend.shutdown_async());
+    assert!(waiting.is_none() && backend.pid().is_none(), "the backend's agent was ended in place too");
+}
+
+/// Looking for installed agents runs on a thread too. Without one (#26214) no search is running,
+/// so the panel can ask again, instead of waiting for an answer that never comes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn looking_for_agents_without_a_spare_thread_leaves_no_search_running() {
+    let ctx = crate::fonts::test_context();
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    crate::worker::refused(|| refresh(&mut app, &ctx));
+    assert!(app.agent_chat.detecting.is_none(), "no search was started, so none is waited for");
 }
 
 #[test]

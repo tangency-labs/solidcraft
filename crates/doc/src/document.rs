@@ -1798,9 +1798,15 @@ pub enum FeatureKind {
         /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
-        /// To Object: drill down to the face (or point) here instead of `depth`.
+        /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
+        /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(pick_if = to_ref.is_none())]
         to: Option<FacePick>,
+        /// To Object on a construction plane or point (#8527), found again on each evaluation so
+        /// the hole follows it; `to` then holds a point on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ref: Option<ObjectRef>,
         /// Up to two straight edges of the face (#37): the hole's centre sits at each one's
         /// distance from its edge, measured in the face's plane, and follows the edges when the
         /// part changes. `position` keeps where it was placed.
@@ -3503,6 +3509,9 @@ pub enum FeatureKind {
         #[serde(default = "zero_expr")]
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+        /// Whether an open sheet is the intended result; does not change what gets sewn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_open: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
@@ -7251,53 +7260,81 @@ impl Document {
     /// that has not been through a command since then. `new` may be a reserved name: a rename
     /// is deliberate, and the body then has what the design keeps under it.
     pub fn rename_body_keys(&mut self, old: &str, new: &str) {
-        if is_counted_body_name(old) {
-            self.reserved_body_names.insert(old.to_string());
+        self.rename_body_keys_slice(&[(old, new)]);
+    }
+
+    /// Update all document maps, tables, and browser lists for a batch of accepted `(old, new)`
+    /// body renames in order, running one pass over list collections (`appearances.faces`,
+    /// `configs.columns`, `browser_groups`, `named_selections`, `browser_order`).
+    pub fn rename_body_keys_batch(&mut self, pairs: &[(String, String)]) {
+        if pairs.is_empty() {
+            return;
         }
-        if let Some(m) = self.materials.remove(old) {
-            self.materials.insert(new.to_string(), m);
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        self.rename_body_keys_slice(&refs);
+    }
+
+    fn rename_body_keys_slice(&mut self, pairs: &[(&str, &str)]) {
+        if pairs.is_empty() {
+            return;
         }
-        if let Some(shape) = self.collision_shapes.remove(old) {
-            self.collision_shapes.insert(new.to_string(), shape);
+        for &(old, new) in pairs {
+            if is_counted_body_name(old) {
+                self.reserved_body_names.insert(old.to_string());
+            }
+            if let Some(m) = self.materials.remove(old) {
+                self.materials.insert(new.to_string(), m);
+            }
+            if let Some(shape) = self.collision_shapes.remove(old) {
+                self.collision_shapes.insert(new.to_string(), shape);
+            }
+            if self.edgeless_bodies.remove(old) {
+                self.edgeless_bodies.insert(new.to_string());
+            }
+            if self.triangle_edge_bodies.remove(old) {
+                self.triangle_edge_bodies.insert(new.to_string());
+            }
+            if let Some(mut face) = self.print_faces.remove(old) {
+                face.body = new.to_string();
+                self.print_faces.insert(new.to_string(), face);
+            }
+            if let Some(rule) = self.plastic.assigned.remove(old) {
+                self.plastic.assigned.insert(new.to_string(), rule);
+            }
+            if let Some(c) = self.appearances.bodies.remove(old) {
+                self.appearances.bodies.insert(new.to_string(), c);
+            }
+            if let Some(o) = self.body_offsets.remove(old) {
+                self.body_offsets.insert(new.to_string(), o);
+            }
+            if let Some(c) = self.body_components.remove(old) {
+                self.body_components.insert(new.to_string(), c);
+            }
         }
-        if self.edgeless_bodies.remove(old) {
-            self.edgeless_bodies.insert(new.to_string());
-        }
-        if self.triangle_edge_bodies.remove(old) {
-            self.triangle_edge_bodies.insert(new.to_string());
-        }
-        if let Some(mut face) = self.print_faces.remove(old) {
-            face.body = new.to_string();
-            self.print_faces.insert(new.to_string(), face);
-        }
-        if let Some(rule) = self.plastic.assigned.remove(old) {
-            self.plastic.assigned.insert(new.to_string(), rule);
-        }
-        if let Some(c) = self.appearances.bodies.remove(old) {
-            self.appearances.bodies.insert(new.to_string(), c);
-        }
-        for f in self.appearances.faces.iter_mut().filter(|f| f.body == old) {
-            f.body = new.to_string();
+        let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
+        for f in &mut self.appearances.faces {
+            if let Some(&new) = renames.get(f.body.as_str()) {
+                f.body = new.to_string();
+            }
         }
         for column in &mut self.configs.columns {
             match column {
-                crate::config::Column::Material(body) | crate::config::Column::Appearance(body) if *body == old => {
-                    *body = new.to_string();
+                crate::config::Column::Material(body) | crate::config::Column::Appearance(body) => {
+                    if let Some(&new) = renames.get(body.as_str()) {
+                        *body = new.to_string();
+                    }
                 }
-                crate::config::Column::FaceAppearance(target) if target.body == old => {
-                    target.body = new.to_string();
+                crate::config::Column::FaceAppearance(target) => {
+                    if let Some(&new) = renames.get(target.body.as_str()) {
+                        target.body = new.to_string();
+                    }
                 }
                 _ => {}
             }
         }
-        if let Some(o) = self.body_offsets.remove(old) {
-            self.body_offsets.insert(new.to_string(), o);
-        }
-        if let Some(c) = self.body_components.remove(old) {
-            self.body_components.insert(new.to_string(), c);
-        }
         let rename = |e: &mut BrowserEntry| {
-            if e.is_item(old) {
+            if let Some(&new) = e.as_item().and_then(|name| renames.get(name)) {
                 *e = BrowserEntry::item(new);
             }
         };
@@ -7317,10 +7354,12 @@ impl Document {
             };
             let Some(o) = item.as_object_mut() else { continue };
             let named = o.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
-            if named.as_deref() == Some(old) {
-                o.insert(key.into(), serde_json::Value::from(new));
-            } else if named.as_deref() == Some(new) {
-                o.insert("gone".into(), serde_json::Value::Bool(true));
+            if let Some(named) = named.as_deref() {
+                if let Some(&new) = renames.get(named) {
+                    o.insert(key.into(), serde_json::Value::from(new));
+                } else if targets.contains(named) {
+                    o.insert("gone".into(), serde_json::Value::Bool(true));
+                }
             }
         }
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {

@@ -1805,7 +1805,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle plane XY
     h.step(&json!({"click": {"handle": "row:XY"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "XY"), "V hides XY plane");
     h.step(&json!({"key": "V"})).unwrap();
@@ -1813,7 +1813,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle axis Z
     h.step(&json!({"click": {"handle": "row:Z"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "Z".into() }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "Z"), "V hides Z axis");
     h.step(&json!({"key": "V"})).unwrap();
@@ -2271,7 +2271,11 @@ fn construction_plane_row_opens_its_menu() {
     );
     let reset = menu["items"].as_array().unwrap().iter().find(|i| i["label"] == "Reset Size").unwrap();
     assert_eq!(reset["enabled"], false, "a plane never resized has no size to reset: {reset}");
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "Cut".into() }], "the right-click picks the plane");
+    assert_eq!(
+        h.app.session.selection,
+        vec![solidcraft_engine::Sel::Plane { name: "Cut".into(), feature: Some(id) }],
+        "the right-click picks the plane"
+    );
     context_menu::close(&mut h.app);
 
     let t = Target::Plane { id };
