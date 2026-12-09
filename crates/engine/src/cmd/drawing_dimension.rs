@@ -81,7 +81,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
              nearest first; a target before the origin along the line, or in line with it, can't be measured} or {ordinate: as a \
              baseline's, with 1 to 64 targets: each target's distance at the end of a leader from it, the origin's as 0, numbers that \
-             would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
+             would overlap moved apart; a horizontal line runs right and a vertical one up, an aligned line or one along a direction runs from the origin \
+             toward the last target, and a target before the origin reads negative}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges]}, {centre: an edge that is a circle or an arc} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
              occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} \n             shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
@@ -353,6 +354,11 @@ pub(crate) fn placed(
             read = resolve(&dimension)?;
         }
     }
+    if let Some(resolved) = read.first()
+        && let Err(why) = super::drawing_break::check_dimension_anchors(record, &dimension, resolved, cmd)
+    {
+        return Ok(Err(Refused::NotDrawn(why)));
+    }
     if new.offset_mm.is_none()
         && let DimensionKind::Linear { direction, .. }
         | DimensionKind::Length { direction, .. }
@@ -386,7 +392,17 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let fits = |dimension: &Dimension| {
-        let paper = paper_group(dimension, resolved, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, Default::default())?;
+        let paper = paper_group(
+            dimension,
+            resolved,
+            &on.frame,
+            on.rotation,
+            on.breaks.as_ref(),
+            on.line_group,
+            TextDirection::of(d),
+            &fonts,
+            Default::default(),
+        )?;
         let bounds = crate::drawing_scene::group_bounds(&paper.group, &paper.fonts);
         if paper.pending || bounds.is_empty() {
             return None;
@@ -445,10 +461,14 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         let read = crate::drawing_view::ViewSessions::new(s)
             .read_on(copy, &[(id, view)], solidcraft_doc::Document::resolve_dimensions)
             .map_err(|e| bad(REPAIR, e.to_string()))?;
-        match read.first().map(|r| &r.status) {
-            Some(Status::Unmeasurable(why)) => Err(bad(REPAIR, why.clone())),
-            _ => Ok(()),
+        if let Some(resolved) = read.first() {
+            if let Status::Unmeasurable(why) = &resolved.status {
+                return Err(bad(REPAIR, why.clone()));
+            }
+            let dimension = copy.dimension(id).ok_or_else(unknown)?;
+            super::drawing_break::check_dimension_anchors(copy, dimension, resolved, REPAIR)?;
         }
+        Ok(())
     })?;
     answer(s, REPAIR, id)
 }
@@ -641,7 +661,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // dimension, where its view draws its parts (#13048); a drag places the dimension as the rest of
     // the edit leaves it.
     let mut placed = None;
-    if targets.is_some() || drag.is_some() {
+    let drawing = s.drawing(EDIT)?;
+    let view = drawing.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.view;
+    let broken = drawing.view(view).is_some_and(|view| view.breaks.is_some());
+    if targets.is_some() || drag.is_some() || broken {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, targets.clone(), None, tolerance.clone())?;
         if targets.is_some() {
@@ -652,6 +675,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 .map_err(|e| bad(EDIT, e.to_string()))?;
             if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
                 return Err(bad(EDIT, why.clone()));
+            }
+        }
+        // Baseline/ordinate targets are unsupported on broken views. Keep their existing
+        // validation separate from the exact anchor check for a broken linear dimension.
+        if broken {
+            let dimension = staged.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+            let read = crate::drawing_view::ViewSessions::new(s)
+                .read_on(&staged, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+                .map_err(|e| bad(EDIT, e.to_string()))?;
+            if let Some(resolved) = read.first() {
+                super::drawing_break::check_dimension_anchors(&staged, dimension, resolved, EDIT)?;
             }
         }
         if let Some(drag) = drag {
@@ -715,7 +749,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
-    dragged(dimension, &r, &on.frame, on.rotation, TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
+    dragged(dimension, &r, &on.frame, on.rotation, on.breaks.as_ref(), TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
             NotDragged::NoPlace => NO_PLACE,
             NotDragged::ChainText => "a chain's texts sit on its members: drag its line",
@@ -1081,7 +1115,8 @@ fn alone_on_sheet(
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, shape) else {
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, TextDirection::of(d), &fonts, shape)
+    else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;

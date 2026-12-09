@@ -17,7 +17,7 @@ use super::{
 };
 use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
-use solidcore_record::brep::{Curve, Frame};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::developables as hermite;
 use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::Box2;
@@ -192,7 +192,7 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
             let shift = Vec2::new(x - b.min.x, first.min.y - b.min.y);
             for &p in piece {
                 if let Some(Some(place)) = placements.get_mut(p) {
-                    place.shift += shift;
+                    *place = place.then_shift(shift);
                 }
             }
             x += b.max.x - b.min.x + gap;

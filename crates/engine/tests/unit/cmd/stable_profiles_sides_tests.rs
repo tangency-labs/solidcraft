@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 //! #27962: a pick by curves whose profile's outline is named by other curves than the pick's (a
 //! drawn side lying on the face's projected outline is named after the projected curve) saves no
-//! sides for that loop, so the design opens again.
+//! sides for that loop, so the design opens again; a design an older build saved with such sides
+//! opens again too (#28092).
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{FeatureKind, ProfileSel};
@@ -48,7 +49,7 @@ fn sides(pick: &ProfileSel) -> Vec<Vec<String>> {
 /// `corner` to `far` and, when `ring` is set, a circle of radius 4 around (25, 10). The rectangle,
 /// then the circle, are extruded 5 by their own curves by the extrusion "Boss" (a new body each).
 fn boss(corner: [f64; 2], far: [f64; 2], ring: bool) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "solid.box",
@@ -115,4 +116,41 @@ fn a_loop_inside_the_face_keeps_its_sides_beside_one_on_the_outline() {
     let sides = sides(&saved_pick(&s));
     assert_eq!(sides, vec![Vec::new(), vec!["ring".to_string()]], "the rectangle's loop is saved by its curves alone");
     reopens(s, "mixed");
+}
+
+/// #28092: a design a build before #27999 saved with the sides #27962 describes opens again: one
+/// entry naming the projected outline's curve in place of the rectangle's own side, and, as the
+/// reported design has, more entries than loops. The pick is read by its curves alone, as that
+/// build read it, and the boss is built as it was.
+#[test]
+fn a_design_saved_with_sides_naming_the_projected_outline_opens_again() {
+    let s = boss([0.0, 2.0], [10.0, 18.0], false);
+    let volume = boss_volume(&s);
+    let ProfileSel::Curves { loops, .. } = saved_pick(&s) else { panic!("saved as {:?}", saved_pick(&s)) };
+    let [rectangle] = loops.as_slice() else { panic!("{loops:?}") };
+    let side = |curve: &str| json!({"curve": curve, "side": "left"});
+    // the old build named the outline piece after the projected curve
+    let mut named_projected: Vec<Value> = rectangle.iter().skip(1).map(|c| side(c)).collect();
+    named_projected.push(side("projected-outline"));
+    for (tag, old_sides) in
+        [("projected curve", json!([named_projected.clone()])), ("more entries than loops", json!([named_projected, [side("projected-outline")]]))]
+    {
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let boss = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Boss").unwrap();
+        boss["profiles"]["sides"] = old_sides;
+        // as this build's validator reads them, those sides are damage...
+        assert!(solidcraft_doc::Document::from_json(&file.to_string()).is_err(), "{tag}: the check of a current design");
+        // ...but a design a release before the mend saved has them mended as it opens. The mend
+        // came in format 84 (`format/v84/curve-pick-sides-match-loops.rs`), so the file says 83:
+        // `FORMAT - 1` is 84 itself once a later change is pending, and 84 is not mended.
+        file["format"] = json!(solidcraft_doc::format::format_string(83));
+        file.as_object_mut().unwrap().remove("format_pending");
+        let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let mut t = crate::session_new(doc);
+        t.refresh();
+        assert!(t.model.results.iter().all(|result| result.error.is_none()), "{tag}: {:?}", t.model.results);
+        assert!(sides(&saved_pick(&t)).is_empty(), "{tag}: {:?}", saved_pick(&t));
+        let reopened = boss_volume(&t);
+        assert!((reopened - volume).abs() <= 1e-9 * volume, "{tag}: {reopened} vs {volume}");
+    }
 }

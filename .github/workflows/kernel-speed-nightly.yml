@@ -1,0 +1,313 @@
+# The speed gate, nightly (#26304): every kernel rig area and the ladder run on tonight's main and
+# on last night's main, both builds side by side on one runner, alternating the repeated runs
+# (xtask/src/kernel_perf.rs, `--base-cli`). A case that got dramatically slower or worse (more
+# than 2x and 0.25 s slower on every run, an open or much denser mesh, many more faces or kernel
+# calls) and that tests/kernel-cases/SLOWDOWNS_ACCEPTED does not accept opens one issue, or adds a
+# comment to it while it is open, listing the cases and the pull requests merged since last night.
+#
+# It runs here and not on pull requests: timing a pull request needed a second build of main and
+# repeated runs on every kernel change. Pull requests keep the rig's correctness checks and the
+# result-number check (kernel-rig.yml); before pushing a kernel speed change, run
+# `cargo xtask perf --area <area>` (or `--ladder`) locally, the same comparison against main.
+#
+# Each run keeps its CLI (kernel-speed-cli, 14 days) for the next night. A night whose main changed
+# nothing the rig grades (kernel-rig.yml's push paths) builds and runs nothing; the next night
+# compares with the last run that kept a CLI. A run by hand may name the run to compare with
+# (base_run); on a branch other than main it writes the issue text to the job summary only.
+name: Kernel speed nightly
+
+on:
+  schedule:
+    # 02:47 EST, after the day's merges and away from CI's own nightly (06:17 UTC).
+    - cron: "47 7 * * *"
+  workflow_dispatch:
+    inputs:
+      base_run:
+        description: "Compare with this Kernel speed nightly run (its id) instead of the last one on this branch (main for the nightly)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-speed-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The rig's build directory on a Blacksmith sticky disk, which main's rig pushes write
+  # (kernel-rig.yml); mounted read-only here.
+  WARM_TARGET: target-v2
+  SCCACHE_IDLE_TIMEOUT: "0"
+  # The runner the cases run on, the same type as the rig's shards. Both builds run on it, side by
+  # side; last night's CLI is compared only when it was recorded for the same type.
+  RUNNER_TYPE: blacksmith-4vcpu-ubuntu-2404
+
+jobs:
+  build:
+    name: Build tonight's CLI, fetch last night's
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      # Last night's CLI is another run's artifact.
+      actions: read
+    outputs:
+      # Whether tonight runs at all (main changed something the rig grades since last night).
+      run: ${{ steps.base.outputs.run }}
+      # Last night's commit, when its CLI was found ('' on the first night).
+      base_sha: ${{ steps.base.outputs.sha }}
+      groups: ${{ steps.groups.outputs.groups }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /home/runner/.cache/sccache
+      SCCACHE_CACHE_SIZE: 10G
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # History for the diff from last night's commit, without every file version.
+          fetch-depth: 0
+          filter: blob:none
+      - id: base
+        name: Find last night's CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_RUN: ${{ inputs.base_run }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          out="$RUNNER_TEMP/bin/base"
+          mkdir -p "$out" "$RUNNER_TEMP/base-download"
+          if [ -n "$BASE_RUN" ]; then
+            [[ "$BASE_RUN" =~ ^[0-9]+$ ]] || { echo "::error::base_run must be a run id, not '$BASE_RUN'"; exit 1; }
+            runs=$BASE_RUN
+          else
+            # This branch's last runs of this workflow (main's, nightly), newest first; the first that
+            # kept a CLI is last night's.
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/kernel-speed-nightly.yml/runs?branch=$GITHUB_REF_NAME&per_page=15" \
+              --jq '.workflow_runs[] | select(.id != '"$GITHUB_RUN_ID"') | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | .id') || runs=''
+          fi
+          found=''
+          for id in $runs; do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n kernel-speed-cli -D "$RUNNER_TEMP/base-download" 2>/dev/null; then
+              found=$id
+              break
+            fi
+          done
+          sha='' run=true
+          if [ -n "$found" ]; then
+            tar -xf "$RUNNER_TEMP/base-download/kernel-speed-cli.tar" -C "$out"
+            sha=$(cat "$out/SHA")
+            if [ "$(cat "$out/RUNNER")" != "$RUNNER_TYPE" ]; then
+              echo "::warning::Run $found recorded its CLI for $(cat "$out/RUNNER"), not $RUNNER_TYPE: nothing to compare with tonight."
+              sha=''
+            elif git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "Comparing with run $found, main at $sha"
+              # The paths whose change makes main run the rig: kernel-rig.yml's push filter.
+              mapfile -t paths < <(sed -n '/^  push:/,/^  workflow_call:/p' .github/workflows/kernel-rig.yml | sed -n 's/^      - "\(.*\)"$/:(glob)\1/p')
+              if [ "$EVENT_NAME" = schedule ] && [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$sha" HEAD -- "${paths[@]}"; then
+                echo "::notice::Nothing the kernel rig grades changed since last night ($sha): nothing to run."
+                run=false
+              fi
+              # Last night's accepted slowdowns: a line added since accepts a slowdown that came with it.
+              git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
+            else
+              echo "::warning::Last night's commit $sha could not be read: nothing to compare with tonight."
+              sha=''
+            fi
+          else
+            echo "::notice::No earlier run kept a CLI: tonight records one, and the next night compares with it."
+          fi
+          if [ -z "$sha" ]; then rm -rf "$out"; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - id: groups
+        name: Group the areas into shards
+        if: steps.base.outputs.run == 'true'
+        run: |
+          python3 -I scripts/ci/kernel_rig_plan.py --all --github-output "$RUNNER_TEMP/plan"
+          shards=$(sed -n 's/^shards=//p' "$RUNNER_TEMP/plan")
+          # Two builds per case take twice the rig's time: the ladder alone, the areas in four groups.
+          groups=$(jq -c '
+            ([.[] | select(. != "ladder")]) as $areas
+            | ([$areas | length, 4] | min) as $n
+            | (if index("ladder") then [{name: "ladder", areas: "ladder"}] else [] end)
+              + [range(0; $n) as $i | {name: "areas \($i + 1)/\($n)",
+                  areas: ([$areas | to_entries[] | select(.key % $n == $i) | .value] | join(" "))}]' <<<"$shards")
+          echo "groups=$groups" | tee -a "$GITHUB_OUTPUT"
+      - name: Size parallel compiles to the job's memory
+        if: steps.base.outputs.run == 'true'
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.99.1
+        if: steps.base.outputs.run == 'true'
+      # The rig's caches, read-only: only main's rig pushes write them.
+      - name: Mount the compiler cache
+        if: steps.base.outputs.run == 'true'
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-sccache-kernel-rig
+          path: /home/runner/.cache/sccache
+          commit: "false"
+      - name: Mount the build directory
+        if: steps.base.outputs.run == 'true'
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-kernel-rig
+          path: ${{ github.workspace }}/target
+          commit: "false"
+      - name: Mark what changed since the build directory's tree
+        if: steps.base.outputs.run == 'true'
+        run: python3 -I scripts/ci/warm_target.py prepare --target target
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.base.outputs.run == 'true'
+        with:
+          key: kernel-rig
+          cache-targets: "false"
+          save-if: "false"
+      - name: Set up compiler cache
+        id: sccache
+        if: steps.base.outputs.run == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+        continue-on-error: true
+      - name: Build without the compiler cache if it could not be set up
+        if: steps.base.outputs.run == 'true' && steps.sccache.outcome == 'failure'
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      # The profiling profile, as the rig builds it: release without LTO.
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
+        if: steps.base.outputs.run == 'true'
+        run: |
+          cargo build --profile profiling --locked -p solidcraft-cli
+          cargo build --locked -p xtask
+      - name: Pack the binaries
+        if: steps.base.outputs.run == 'true'
+        run: |
+          # Tonight's CLI for the next night, with its commit and runner type.
+          mkdir -p "$RUNNER_TEMP/keep/profiling"
+          cp target/profiling/solidcraft-cli "$RUNNER_TEMP/keep/profiling/"
+          git rev-parse HEAD > "$RUNNER_TEMP/keep/SHA"
+          echo "$RUNNER_TYPE" > "$RUNNER_TEMP/keep/RUNNER"
+          tar -cf "$RUNNER_TEMP/kernel-speed-cli.tar" -C "$RUNNER_TEMP/keep" profiling SHA RUNNER
+          # The shards' binaries: tonight's CLI and the runner, and last night's in base/ when found.
+          tar -cf "$RUNNER_TEMP/kernel-speed-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-speed-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.base.outputs.run == 'true'
+        with:
+          name: kernel-speed-cli
+          path: ${{ runner.temp }}/kernel-speed-cli.tar
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.base.outputs.run == 'true'
+        with:
+          name: kernel-speed-bin
+          path: ${{ runner.temp }}/kernel-speed-bin.tar
+          retention-days: 1
+
+  shard:
+    name: Speed (${{ matrix.group.name }})
+    needs: build
+    if: needs.build.outputs.run == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.build.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-speed-bin
+          path: ${{ runner.temp }}
+      - name: Unpack the binaries
+        run: mkdir -p target && tar -xf "$RUNNER_TEMP/kernel-speed-bin.tar" -C target
+      # Every area of the group runs, even after one fails. The speed verdict never fails the job
+      # (KERNEL_PERF_GATE=warn): it goes to perf.json and the report job; a case main now fails
+      # against its known-failing list (or the ladder's golden) does.
+      - name: Run tonight's and last night's builds side by side
+        env:
+          AREAS: ${{ matrix.group.areas }}
+          KERNEL_PERF_GATE: warn
+        run: |
+          failed=
+          perf=()
+          if [ -x target/base/profiling/solidcraft-cli ]; then
+            perf=(--base-cli target/base/profiling/solidcraft-cli --accepted-base target/base/SLOWDOWNS_ACCEPTED)
+          else
+            echo "::notice::No CLI from last night: the cases run on tonight's build only."
+          fi
+          for area in $AREAS; do
+            echo "::group::$area"
+            if [ "$area" = ladder ]; then
+              set -- --ladder --gate
+            else
+              set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
+            fi
+            target/debug/xtask kernel-cases "$@" --cli target/profiling/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-speed/$area" \
+              || failed="$failed $area"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Main fails the rig's own checks in:$failed"
+            exit 1
+          fi
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-speed-results-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/kernel-speed/**/results.json
+            ${{ runner.temp }}/kernel-speed/**/perf.json
+          if-no-files-found: ignore
+
+  report:
+    name: Open or update the speed issue
+    needs: [build, shard]
+    if: always() && needs.build.outputs.run == 'true' && needs.build.outputs.base_sha != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Self-test the report
+        run: python3 -I scripts/ci/kernel_speed_nightly.py --self-test
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernel-speed-results-*
+          path: ${{ runner.temp }}/results
+      - id: report
+        name: The cases slower or worse than last night
+        env:
+          BASE_SHA: ${{ needs.build.outputs.base_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          python3 -I scripts/ci/kernel_speed_nightly.py --perf-dir "$RUNNER_TEMP/results" --base "$BASE_SHA" --head "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" --run-url "$RUN_URL" --out "$RUNNER_TEMP/issue.md"
+          cat "$RUNNER_TEMP/issue.md" >> "$GITHUB_STEP_SUMMARY"
+      # Main only: a run by hand on another branch shows the text in the job summary above.
+      - name: Open the issue, or comment on the open one
+        if: steps.report.outputs.findings != '0' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Nightly speed gate: main got dramatically slower or worse"
+          issue=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            printf '\nThis issue is opened and updated by the nightly speed gate (.github/workflows/kernel-speed-nightly.yml). Close it once the cases are fixed or accepted; the next finding opens a new one.\n' >> "$RUNNER_TEMP/issue.md"
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          fi

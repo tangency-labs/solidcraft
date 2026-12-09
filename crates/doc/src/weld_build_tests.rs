@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -182,6 +182,36 @@ fn a_flare_v_groove_weld_builds_from_its_record() {
     same_moved(&here, &build(true, None).0, "flare-V");
     let (_, notices) = build(false, Some(0.5));
     assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
+}
+
+/// T348: the fillet round an M10 stud standing on a plate, throat 3, builds from its record with
+/// the parts laid out at (650, -550) as it does at the origin: flat, the volume Pappus gives;
+/// convex (the Weld panel's default), the bead at the origin moved. Away from the origin it was
+/// refused: "the blend could not be certified within its tolerance in the work allowed".
+#[test]
+fn a_fillet_round_a_stud_away_from_the_origin_builds_from_its_record() {
+    let build = |[cx, cy]: [f64; 2], contour: &str| -> f64 {
+        let plate = block([cx - 50.0, cy - 50.0, 0.0], [cx + 50.0, cy + 50.0, 10.0]);
+        let stud = solidcraft_kernel::cylinder([cx, cy, 10.0].into(), [0.0, 0.0, 1.0].into(), 5.0, 40.0).unwrap();
+        let (side, top) = ([cx + 5.0, cy, 30.0], [cx - 20.0, cy - 30.0, 10.0]);
+        let on_side = stud.face_at_point(side.into()).unwrap().unwrap();
+        let line = vec![face("stud", on_side, side), face("plate", face_at(&plate, UP, top), top)];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = contour.into());
+        let beads = built(&s, &[("stud", &stud), ("plate", &plate)]);
+        assert_eq!(beads.len(), 1, "one bead at ({cx}, {cy})");
+        beads.iter().map(|b| b.volume_at(1e-9).unwrap()).sum()
+    };
+    // flat: the legs' triangle swept round the stud's axis (Pappus), legs a √2; the section faces
+    // are fitted to the weld's fit tolerance (2e-5 of it here, measured), so held to 1e-4
+    let l = 3.0 * std::f64::consts::SQRT_2;
+    let want = l * l / 2.0 * TAU * (5.0 + l / 3.0);
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let got = build(at, "flat");
+        assert!((got - want).abs() <= 1e-4 * want, "flat at {at:?}: {got}, Pappus {want}");
+    }
+    // convex (the panel's default): the bead at the origin, moved
+    let (here, there) = (build([0.0, 0.0], "convex"), build([650.0, -550.0], "convex"));
+    assert!((there - here).abs() <= 1e-4 * here, "convex: at the origin {here}, at (650, -550) {there}");
 }
 
 #[test]
@@ -425,9 +455,10 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
             .iter()
             .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - p[2]).abs() < 1e-9 && ([q.x, q.y][fixed] - p[fixed]).abs() < 1e-9))
             .unwrap();
-        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None }
+        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None, source: None }
     };
-    let vertex = |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let vertex =
+        |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
     let near = |r: Result<f64, WeldBuildRefusal>, want: f64| matches!(r, Ok(v) if (v - want).abs() < 1e-9);
     let plate_edge = edge("base", &base, [12.0, 0.0, 8.0], 0);
     let plate_end = [12.0, 0.0, 4.0];

@@ -192,6 +192,13 @@ impl<O: Copy + PartialEq> CacheFace<O> for MappedCacheFace<'_, O> {
         self.inner.edgeuse_uv_trim_curve(self.entity(edgeuse)?)
     }
 
+    fn edgeuse_uv_trim_memo(
+        &self,
+        edgeuse: O,
+    ) -> Result<Option<crate::surface::trim_srf_cache::TrimCurveMemo>> {
+        self.inner.edgeuse_uv_trim_memo(self.entity(edgeuse)?)
+    }
+
     fn vertexuse_uv_point(&mut self, k: &Kernel, vertexuse: O) -> Result<Point2> {
         let entity = self.entity(vertexuse)?;
         self.inner.vertexuse_uv_point(k, entity)
