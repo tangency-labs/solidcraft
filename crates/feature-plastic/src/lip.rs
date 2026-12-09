@@ -4,7 +4,7 @@
 //! boolean union can't join: their faces would coincide).
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcore_record::brep::{Brep, Curve, Frame, Surface};
+use solidcore_record::brep::{Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
 pub use solidcraft_kernel::api::LipRefusal;
@@ -14,7 +14,7 @@ use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
-use solidcraft_kernel::offset::{Surf, surf_of};
+use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 fn fail(m: &str) -> KernelError {
@@ -60,8 +60,9 @@ impl Piece {
     }
 }
 
-/// The planar face of `body` at `at`: its index and outward normal.
-fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
+/// The planar face of `body` at `at`: its index and outward normal, from the body's surface of
+/// the face ([`crate::emboss::face_surf`]), not its record.
+fn face_at(body: &Body, at: Vec3) -> Result<(usize, Vec3)> {
     let size = body.size();
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-3).max(1e-3)))?;
     let near = mesh
@@ -80,7 +81,7 @@ fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
     if d > size * 1e-3 {
         return Err(fail("no face there"));
     }
-    match surf_of(rec, f) {
+    match crate::emboss::face_surf(body, f) {
         Some(Surf::Plane { n, .. }) => Ok((f, n)),
         _ => Err(fail("the face must be planar")),
     }
@@ -221,7 +222,7 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
     }
     // Solidcore's operation, on its own form of the body.
     let rec = solidcraft_kernel::shared_brep_record(body)?;
-    let (fi, n) = face_at(body, &rec, at)?;
+    let (fi, n) = face_at(body, at)?;
     guard("rim band", || {
         let asm = Assembly::from_record(&rec)?;
         let (outer, inner) = rim_loops(&asm, fi, n)?;
@@ -347,7 +348,7 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
     }
     let size = body.size();
     let tol = (size * 1e-7).max(1e-9) * 100.0;
-    let (fi, n) = face_at(body, &rec, at)?;
+    let (fi, n) = face_at(body, at)?;
     guard("lip", || {
         let mut asm = Assembly::from_record(&rec)?;
         let (outer, inner) = rim_loops(&asm, fi, n)?;

@@ -6442,13 +6442,24 @@ pub fn clearance_sizes() -> Vec<String> {
     clearance_table().iter().map(|r| format!("M{}", r.0)).collect()
 }
 
+/// The clearance table's row for a metric bolt size (`M4`, `m4`, `4` or `M4x0.7`). None outside it.
+fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
+    let t = size.trim().trim_start_matches(['M', 'm']);
+    let d: f64 = t.split(['x', 'X']).next()?.trim().parse().ok()?;
+    clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)
+}
+
+/// A bolt size as the clearance table lists it ([`clearance_sizes`]: `M4`), for any way
+/// `clearance` takes it. None outside the table.
+fn clearance_size_name(size: &str) -> Option<String> {
+    clearance_row(size).map(|r| format!("M{}", r.0))
+}
+
 /// ISO 273 clearance hole diameter (mm) for a metric bolt size (`M4`, or `M4x0.7` with the pitch)
 /// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). `None` for
 /// a size or fit outside the table.
 pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
-    let t = size.trim().trim_start_matches(['M', 'm']);
-    let d: f64 = t.split(['x', 'X']).next()?.trim().parse().ok()?;
-    let row = clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)?;
+    let row = clearance_row(size)?;
     match fit {
         "close" | "fine" => Some(row.1),
         "normal" | "medium" => Some(row.2),
@@ -6904,6 +6915,25 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => {}
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
+    // What a clearance hole was sized from, kept so that an edit can size it again for another bolt
+    // (#17948): a size and fit the table has (a diameter given with them is the hole's own), and
+    // the head its recess was sized to.
+    // A tapped hole is the thread's, whatever it was drilled to: it has none. The head is kept even
+    // when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
+    let clearance = str_(p, "clearance").filter(|_| tapped.is_none()).and_then(|size| {
+        let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
+        clearance_diameter(size, &fit)?;
+        let size = clearance_size_name(size)?;
+        // The fit by the name the Hole window lists it under.
+        let fit = match fit.as_str() {
+            "fine" => "close".to_string(),
+            "medium" => "normal".to_string(),
+            "coarse" => "loose".to_string(),
+            _ => fit,
+        };
+        let head = head.as_ref().and_then(|_| str_(p, "head")).and_then(super::parts::head_standard).map(str::to_string);
+        Some(solidcraft_doc::HoleClearance { size, fit, head })
+    });
     let to = match p.get("to") {
         Some(v) => {
             let point = vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?;
@@ -6991,6 +7021,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             saved_drill_for: None,
             hardware,
             far,
+            clearance,
         },
     )?;
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
@@ -7667,7 +7698,8 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
 
 /// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
 /// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`. The error is the message.
-pub(crate) fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
+#[doc(hidden)]
+pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
     match v {
         Value::String(o) if o.eq_ignore_ascii_case("perpendicular") => Ok(SweepOrientation::Perpendicular),
         Value::String(o) if o.eq_ignore_ascii_case("parallel") => Ok(SweepOrientation::Parallel),
@@ -8530,20 +8562,12 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
 mod patterns_tests;
 
 #[cfg(test)]
-#[path = "model_axis_tests.rs"]
-mod model_axis_tests;
-
-#[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
 mod solid_move_copy_tests;
 
 #[cfg(test)]
 #[path = "move_in_sketch_tests.rs"]
 mod move_in_sketch_tests;
-
-#[cfg(test)]
-#[path = "thin_extrude_tests.rs"]
-mod thin_extrude_tests;
 
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]

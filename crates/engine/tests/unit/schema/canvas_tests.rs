@@ -110,7 +110,7 @@ fn strict_keeps_todays_errors_with_a_canvas() {
     };
     for index in 0..13 {
         let error = |level: ParamCheck| {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             let c = s.execute("canvas.insert", &json!({"path": png()})).unwrap()["canvas"].as_u64().unwrap();
             let (id, p) = cases(c).into_iter().nth(index).unwrap();
             s.execute(id, &p).err().map(|e| e.to_string())
@@ -220,7 +220,7 @@ fn the_plane_and_face_types_read_like_the_handlers() {
 /// it.
 #[test]
 fn replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 10})).unwrap();
     let run = |s: &mut Session, id: &str, p: Value| {
         let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -316,7 +316,7 @@ fn picture() -> String {
 /// wording moves, because the handler reads it as absent.
 #[test]
 fn a_canvas_traced_into_a_sketch_replies_as_its_schema_says() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let placed =
         s.execute("canvas.insert", &json!({"path": picture(), "plane": "XY", "width": 60.0, "name": "Pic"})).unwrap_or_else(|e| panic!("{e}"));
     let canvas = placed["canvas"].as_u64().unwrap_or_else(|| panic!("{placed}"));

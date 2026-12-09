@@ -52,7 +52,7 @@ fn units_strict_keeps_todays_errors() {
 fn units_replies_match_the_output_schema() {
     let schema = output_schema_for::<DocumentUnitsResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |p: Value| s.execute("document.units", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     let mut check = |p: Value| {
         let reply = run(p.clone());
@@ -283,7 +283,7 @@ fn browser_strict_keeps_todays_errors_for_names() {
     ];
     for (id, p) in cases {
         let run = |level: ParamCheck| {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
             let g = s.execute("browser.group", &json!({"folder": "bodies", "name": "G"})).unwrap()["group"].clone();
             let p: Value = serde_json::from_str(&p.to_string().replace("\"@g\"", &g.to_string())).unwrap();
@@ -366,7 +366,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
 /// form it takes; a misspelt key's warning still matches.
 #[test]
 fn browser_commands_reply_with_their_schemas() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     // A placed component, for the placement forms.
     let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("component.activate", &json!({"component": 0})).unwrap_or_else(|e| panic!("{e}"));
@@ -566,7 +566,7 @@ fn view_strict_keeps_todays_errors_for_views() {
     ];
     for (id, p) in cases {
         let run = |level: ParamCheck| {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             for name in ["Front 2", "Other"] {
                 s.execute("view.save", &json!({"camera": CAMERA(), "name": name})).unwrap_or_else(|e| panic!("{e}"));
             }
@@ -740,7 +740,7 @@ fn the_view_schemas_take_what_the_handlers_read() {
 /// carries no warning, and the replies are the JSON the handlers have always returned.
 #[test]
 fn view_and_redefine_replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value, schema: schemars::Schema| {
         let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         let schema = schema.as_value();
@@ -813,7 +813,7 @@ fn view_and_redefine_replies_match_the_output_schema() {
 /// is now with `fixed`.
 #[test]
 fn redefine_sketch_onto_a_face_matches_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap_or_else(|e| panic!("{e}"));
     let sk = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"))["sketch"].clone();
     let mut run = |p: Value| {
@@ -831,7 +831,7 @@ fn redefine_sketch_onto_a_face_matches_the_output_schema() {
 /// A moved component: a world plane put into it says so in `note`, which the schema describes.
 #[test]
 fn redefine_sketch_note_matches_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let part = run("component.create", json!({"name": "Part", "grounded": false}));
     let sk = run("sketch.create", json!({"plane": "XY"}))["sketch"].clone();
@@ -917,7 +917,7 @@ fn view_frame_strict_keeps_todays_errors() {
 /// before anything changes.
 #[test]
 fn view_frame_refuses_an_unknown_key_in_strict() {
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     let error = s.execute("view.frame", &json!({"set": "front", "camera": FACING(), "sett": "top"})).err().map(|e| e.to_string());
     assert!(error.as_deref().is_some_and(|e| e.contains("`sett`")), "{error:?}");
     assert_eq!(s.doc.view_frame, None, "nothing ran");
@@ -932,7 +932,7 @@ fn view_frame_refuses_an_unknown_key_in_strict() {
 /// `{frame: null, camera}` after `reset`.
 #[test]
 fn view_frame_replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<ViewFrameResult>();
     let mut run = |p: Value| {
