@@ -390,12 +390,16 @@ impl Device {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
-            // Request a larger binding envelope only on the experimental Final
+            // Negotiate the binding envelope only on the experimental Final
             // device; this request does not allocate or relax job admission.
             let supported = adapter.limits();
-            let binding = super::geometry_admission::final_binding_request(supported.max_buffer_size, supported.max_storage_buffer_binding_size);
-            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
-            limits.max_buffer_size = limits.max_buffer_size.max(binding);
+            let (buffer, storage) = super::geometry_admission::final_device_limits(
+                limits.max_buffer_size,
+                supported.max_buffer_size,
+                supported.max_storage_buffer_binding_size,
+            );
+            limits.max_buffer_size = buffer;
+            limits.max_storage_buffer_binding_size = storage;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),

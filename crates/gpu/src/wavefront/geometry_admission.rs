@@ -2,11 +2,13 @@
 pub(super) const TRIANGLE_BYTES: u64 = 144;
 pub(super) const NODE_BYTES: u64 = 32;
 
-/// Request the adapter's common buffer/storage envelope, bounded by native
-/// addressability. This selects device limits, not an allocation or a memory
-/// reservation. Job admission separately charges geometry and film together.
-pub(super) fn final_binding_request(adapter_buffer: u64, adapter_storage: u64) -> u64 {
-    adapter_buffer.min(adapter_storage).min(isize::MAX as u64)
+/// Request the adapter's common storage envelope while leaving room for
+/// non-storage buffers. Every requested maximum must fit even on adapters
+/// below wgpu's default limits. This is not an allocation or a reservation.
+pub(super) fn final_device_limits(default_buffer: u64, adapter_buffer: u64, adapter_storage: u64) -> (u64, u64) {
+    let buffer_cap = adapter_buffer.min(isize::MAX as u64);
+    let storage = buffer_cap.min(adapter_storage);
+    (default_buffer.max(storage).min(buffer_cap), storage)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -44,11 +46,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn final_binding_request_uses_adapter_limits_not_256_mib() {
+    fn final_device_limits_use_adapter_limits_for_large_and_small_envelopes() {
+        const MIB: u64 = 1 << 20;
+        let default_buffer = 256 * MIB;
         let adapter = u64::from(u32::MAX);
-        assert_eq!(final_binding_request(adapter, adapter), adapter.min(isize::MAX as u64));
-        assert_eq!(final_binding_request(adapter, 128 << 20), 128 << 20);
-        assert_eq!(final_binding_request(128 << 20, adapter), 128 << 20);
+        let native = adapter.min(isize::MAX as u64);
+        assert_eq!(final_device_limits(default_buffer, adapter, adapter), (native, native));
+        assert_eq!(final_device_limits(default_buffer, adapter, 128 * MIB), (default_buffer, 128 * MIB));
+        assert_eq!(final_device_limits(default_buffer, 192 * MIB, 128 * MIB), (192 * MIB, 128 * MIB));
+        assert_eq!(final_device_limits(default_buffer, 96 * MIB, 128 * MIB), (96 * MIB, 96 * MIB));
+        assert_eq!(final_device_limits(default_buffer, adapter, 64 * MIB), (default_buffer, 64 * MIB));
     }
 
     #[test]
