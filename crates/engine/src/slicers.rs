@@ -360,7 +360,7 @@ pub(crate) fn busctl_program() -> String {
 /// [`detect`] over the folders in `env`. Every install of a slicer is listed: when there are
 /// several of one, each gets its own id (`prusa#<where it was found>`, the same on every run) and a
 /// name that says which it is (`PrusaSlicer (system)`, `PrusaSlicer (Flatpak, beta)`, for macOS
-/// bundles their version or folder: `PrusaSlicer (2.9.7)`, see [`tell_apart`]).
+/// bundles their version or folder: `PrusaSlicer 2.9.7`, see [`tell_apart`]).
 pub fn detect_in(env: &Env) -> Vec<Slicer> {
     // (slicer, which program it starts, where it was found)
     let mut found: Vec<(Slicer, String, PathBuf)> = Vec::new();
@@ -743,8 +743,9 @@ fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
     for dir in &env.app_dirs {
         let top = entries(dir);
         // Some installers put the application one folder down (`Original Prusa Drivers/PrusaSlicer.app`):
-        // every folder that is not itself an application is looked into once.
-        let nested: Vec<PathBuf> = top.iter().filter(|p| !file_name(p).ends_with(".app") && p.is_dir()).flat_map(|d| entries(d)).collect();
+        // a folder that is not itself an application, nor a link to one elsewhere, is looked into once.
+        let folder = |p: &&PathBuf| !file_name(p).ends_with(".app") && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        let nested: Vec<PathBuf> = top.iter().filter(folder).take(MAX_NESTED_FOLDERS).flat_map(|d| entries(d)).collect();
         for app in top.into_iter().chain(nested) {
             let name = file_name(&app);
             let Some(stem) = name.strip_suffix(".app") else { continue };
@@ -753,6 +754,9 @@ fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
         }
     }
 }
+
+/// Most folders looked into, one level down, in one folder of applications.
+const MAX_NESTED_FOLDERS: usize = 200;
 
 /// Largest `Info.plist` read.
 const MAX_PLIST_BYTES: u64 = 256 * 1024;
@@ -775,11 +779,13 @@ fn plist_version(xml: &str) -> Option<String> {
     ["CFBundleShortVersionString", "CFBundleVersion"].into_iter().find_map(|key| plist_string(xml, key).and_then(version_in))
 }
 
-/// The `<string>` value of `key` in an XML property list.
+/// The `<string>` value of `key` in an XML property list: the element right after the key, and
+/// only when it is a string with text in it.
 fn plist_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
-    let after_key = &xml[xml.find(&format!("<key>{key}</key>"))?..];
-    let value = &after_key[after_key.find("<string>")? + "<string>".len()..];
-    Some(value[..value.find("</string>")?].trim())
+    let tag = format!("<key>{key}</key>");
+    let after_key = xml[xml.find(&tag)? + tag.len()..].trim_start();
+    let value = after_key.strip_prefix("<string>")?;
+    Some(value[..value.find('<')?].trim())
 }
 
 /// The version in a version string, without any names in front of it: from the first digit that
@@ -796,6 +802,19 @@ fn app_bundle(slicer: &Slicer) -> Option<&Path> {
     match slicer.command.as_slice() {
         [open, a, app, ..] if open == "open" && a == "-a" => Some(Path::new(app)),
         _ => None,
+    }
+}
+
+/// The name a program the user added is listed under beside another install of the same slicer:
+/// `name` and its version (`PrusaSlicer 2.9.7`, read from a macOS bundle's `Info.plist`), else the
+/// name of the folder it is in (`PrusaSlicer (bin)`).
+pub fn added_name(slicer: &Slicer, name: &str) -> String {
+    if let Some(version) = app_bundle(slicer).and_then(bundle_version) {
+        return format!("{name} {version}");
+    }
+    match Path::new(slicer.program()).parent().map(file_name).filter(|f| !f.is_empty()) {
+        Some(folder) => format!("{name} ({folder})"),
+        None => name.to_string(),
     }
 }
 
@@ -1924,6 +1943,13 @@ mod tests {
         assert_eq!(plist_version(&plist("")), None);
         assert_eq!(plist_version(&plist(&"1".repeat(41))), None);
         assert_eq!(plist_version("<dict><key>CFBundleShortVersionString</key></dict>"), None);
+        // Only the key's own value: an empty string or another type is no version, whatever follows.
+        let after =
+            |value: &str| format!("<dict><key>CFBundleShortVersionString</key>{value}<key>CFBundleName</key><string>Tool 9.1</string></dict>");
+        assert_eq!(plist_version(&after("<string/>")), None);
+        assert_eq!(plist_version(&after("<integer>5</integer>")), None);
+        assert_eq!(plist_version(&after("<string></string>")), None);
+        assert_eq!(plist_version(&after("\n\t<string>2.9.7</string>")).as_deref(), Some("2.9.7"));
         assert_eq!(plist_version("bplist00\u{0}\u{1}"), None);
         assert_eq!(plist_version(""), None);
     }

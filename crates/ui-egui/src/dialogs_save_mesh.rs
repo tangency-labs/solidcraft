@@ -88,6 +88,9 @@ impl SaveMesh {
 struct Entry {
     key: String,
     slicer: Slicer,
+    /// What the list shows: the slicer's name, or one that tells it from another of the same name
+    /// (`PrusaSlicer 2.9.7`). The slicer keeps its own name, which says what kind of slicer it is.
+    label: String,
     /// Added by the user (can be deleted).
     user: bool,
 }
@@ -98,7 +101,7 @@ pub struct SlicerMenu {
     detected: Vec<Slicer>,
     custom: Vec<(String, Slicer)>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
-    /// The name an entry is listed under when another would read the same, by key ([`slicers::tell_apart`]).
+    /// The label an entry is listed under when its name would not tell it apart, by key ([`slicers::tell_apart`]).
     names: HashMap<String, String>,
     /// A program chosen in the Custom… file dialog, waiting for the open dialog to take it.
     picked: Option<String>,
@@ -117,21 +120,25 @@ impl SlicerMenu {
         // A program that has been uninstalled drops out of the list (it stays in the settings).
         self.custom = paths.iter().filter_map(|p| slicers::custom(p).map(|s| (p.clone(), s))).collect();
         self.names.clear();
-        // A program the user added and the found installs of the same slicer are compared by the
-        // slicer's own name: the found ones may already carry their version (`PrusaSlicer 3.0.0`),
-        // and the added one must get its own too. Found ones alone keep how detection named them.
+        // A program the user added, beside another install of the same slicer, gets its version or
+        // its folder (`PrusaSlicer 2.9.7`): the found ones may already read by version, so the plain
+        // name would not tell it apart. Found ones keep how detection named them. Any two that would
+        // still read the same are told apart last.
         let base = |s: &Slicer| match s.target().name {
             "" => s.name.clone(),
             known => known.to_string(),
         };
         let entries = self.entries();
-        let added: Vec<String> = entries.iter().filter(|e| e.user).map(|e| base(&e.slicer)).collect();
-        let compared: Vec<String> =
-            entries.iter().map(|e| if added.contains(&base(&e.slicer)) { base(&e.slicer) } else { e.slicer.name.clone() }).collect();
-        let mut list: Vec<Slicer> = entries.iter().zip(&compared).map(|(e, name)| Slicer { name: name.clone(), ..e.slicer.clone() }).collect();
+        let mut list: Vec<Slicer> = entries
+            .iter()
+            .map(|e| {
+                let others = entries.iter().any(|o| o.key != e.key && base(&o.slicer) == base(&e.slicer));
+                let name = if e.user && others { slicers::added_name(&e.slicer, &base(&e.slicer)) } else { e.slicer.name.clone() };
+                Slicer { name, ..e.slicer.clone() }
+            })
+            .collect();
         slicers::tell_apart(&mut list);
-        self.names =
-            entries.into_iter().zip(compared).zip(list).filter(|((_, before), s)| *before != s.name).map(|((e, _), s)| (e.key, s.name)).collect();
+        self.names = entries.into_iter().zip(list).filter(|(e, s)| e.slicer.name != s.name).map(|(e, s)| (e.key, s.name)).collect();
     }
 
     /// The list key for a remembered one: itself; or, for one remembered under another install
@@ -151,27 +158,30 @@ impl SlicerMenu {
         // `prusa#x` remembered while there were two installs, and one left: the plain `prusa`. Only
         // when it is exactly one: with several, nothing says which was meant, and another is not
         // picked in its place (the choice then starts from the first, as when nothing was remembered).
+        // Every found install counts, the one listed as the user's own included.
         let base = key.split('#').next().unwrap_or(key);
-        let mut same = entries.iter().filter(|e| !e.user && e.slicer.base_id() == base);
+        let mut same = self.detected.iter().filter(|s| s.base_id() == base);
         match (same.next(), same.next()) {
-            (Some(only), None) => Some(only.key.clone()),
+            (Some(only), None) => {
+                let twin = self.custom.iter().find(|(_, c)| c.command == only.command);
+                Some(twin.map_or_else(|| only.id.clone(), |(path, _)| path.clone()))
+            }
             _ => None,
         }
     }
 
     fn entries(&self) -> Vec<Entry> {
-        let user = self.custom.iter().map(|(path, s)| Entry { key: path.clone(), slicer: s.clone(), user: true });
+        let entry = |key: &String, slicer: &Slicer, user: bool| Entry {
+            label: self.names.get(key).cloned().unwrap_or_else(|| slicer.name.clone()),
+            key: key.clone(),
+            slicer: slicer.clone(),
+            user,
+        };
+        let user = self.custom.iter().map(|(path, s)| entry(path, s, true));
         // A program the user added that is also found is listed once, as theirs (it can be deleted).
         let added = |s: &Slicer| self.custom.iter().any(|(_, c)| c.command == s.command);
-        let found = self.detected.iter().filter(|s| !added(s)).map(|s| Entry { key: s.id.clone(), slicer: s.clone(), user: false });
-        user.chain(found)
-            .map(|mut e| {
-                if let Some(name) = self.names.get(&e.key) {
-                    e.slicer.name = name.clone();
-                }
-                e
-            })
-            .collect()
+        let found = self.detected.iter().filter(|s| !added(s)).map(|s| entry(&s.id, s, false));
+        user.chain(found).collect()
     }
 }
 
@@ -636,14 +646,14 @@ fn slicer_combo(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, 
     for entry in &entries {
         let image_key = format!("slicer:{}", entry.key);
         // The whole name and where the program is: a name in the list can be cut short.
-        let name_and_path = format!("{}\n{}", entry.slicer.name, entry.slicer.program());
+        let name_and_path = format!("{}\n{}", entry.label, entry.slicer.program());
         let tip = if entry.user { tr!("ui.slicer_delete_tip", program = &name_and_path) } else { name_and_path };
         items.push(CatalogItem {
             key: entry.key.clone(),
-            label: entry.slicer.name.clone(),
+            label: entry.label.clone(),
             tip,
             removable: entry.user,
-            target: format!("dialog:Slicer:{}", entry.slicer.name),
+            target: format!("dialog:Slicer:{}", entry.label),
             color: None,
             image: Some(image_key),
         });
@@ -1280,6 +1290,59 @@ mod tests {
         assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
     }
 
+    /// A program added by hand beside found installs that detection labelled (Linux and Windows
+    /// style): the added one gets its folder, the found ones keep their labels, every slicer keeps
+    /// its own name (which says what kind of slicer it is, whatever folder the label shows), and a
+    /// remembered install that is gone is not taken for another while two remain.
+    #[cfg(unix)]
+    #[test]
+    fn an_added_program_beside_labelled_installs_gets_its_folder_and_they_keep_theirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-linux-{}", std::process::id()));
+        let program = |dir: &str| {
+            let path = root.join(dir).join("prusa-slicer");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let found = |id: &str, name: &str, command: &[&str]| slicers::Slicer {
+            id: id.into(),
+            name: name.into(),
+            command: command.iter().map(|c| c.to_string()).collect(),
+            icon: None,
+            prusa_major: None,
+        };
+        let flatpak = found("prusa#comprusa3dprusaslicer", "PrusaSlicer (Flatpak)", &["flatpak", "run", "com.prusa3d.PrusaSlicer"]);
+        let appimage = found("prusa#appimage-1f", "PrusaSlicer (AppImage)", &["/home/me/Apps/PrusaSlicer.AppImage"]);
+        let added = program("Gcode tools");
+        let mut menu = SlicerMenu { detected: vec![flatpak, appimage.clone()], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&added));
+        let entries = menu.entries();
+        let listed: Vec<(&str, &str)> = entries.iter().map(|e| (e.key.as_str(), e.label.as_str())).collect();
+        assert_eq!(
+            listed,
+            [
+                (added.as_str(), "PrusaSlicer (Gcode tools)"),
+                ("prusa#comprusa3dprusaslicer", "PrusaSlicer (Flatpak)"),
+                ("prusa#appimage-1f", "PrusaSlicer (AppImage)")
+            ]
+        );
+        // The label is only shown: the added program is still PrusaSlicer, with its formats and flags.
+        assert_eq!((entries[0].slicer.name.as_str(), entries[0].slicer.target().id), ("PrusaSlicer", "prusa"));
+        // Two found installs, one of them listed as the user's: a remembered third that is gone is neither.
+        let twin = program("bin");
+        let twin_found = found("prusa#prusaslicer", "PrusaSlicer (system)", &[&twin]);
+        let mut menu = SlicerMenu { detected: vec![appimage, twin_found.clone()], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&twin));
+        assert_eq!(menu.key_for("prusa#gone"), None);
+        // With only the twin left, it is the one, under the user's key.
+        let mut menu = SlicerMenu { detected: vec![twin_found], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&twin));
+        assert_eq!(menu.key_for("prusa#gone"), Some(twin.clone()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// #29522 as on a real Mac: PrusaSlicer 3.0 found in /Applications, and 2.9.7 from the Original Prusa
     /// Drivers both found and added by hand. Detection has already named the found ones by version,
     /// so the added one, listed in place of its found twin, must get its version too.
@@ -1308,7 +1371,7 @@ mod tests {
             vec![found("prusa#prusaslicer", "PrusaSlicer 2.9.7", &drivers), found("prusa#prusaslicer2", "PrusaSlicer 3.0.0-alpha11", &alpha)];
         let mut menu = SlicerMenu { detected, ..Default::default() };
         menu.set_custom(std::slice::from_ref(&drivers));
-        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.slicer.name, e.user)).collect();
+        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.label, e.user)).collect();
         assert_eq!(
             listed,
             [
@@ -1320,13 +1383,13 @@ mod tests {
         let orca = found("orca", "OrcaSlicer", "/Applications/OrcaSlicer.app");
         let mut menu = SlicerMenu { detected: vec![orca], ..Default::default() };
         menu.set_custom(std::slice::from_ref(&drivers));
-        let names: Vec<String> = menu.entries().into_iter().map(|e| e.slicer.name).collect();
+        let names: Vec<String> = menu.entries().into_iter().map(|e| e.label).collect();
         assert_eq!(names, ["PrusaSlicer", "OrcaSlicer"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// #29522: a PrusaSlicer added by hand and another found are told apart by their versions, and a
-    /// found one the user also added is listed once, as theirs.
+    /// #29522: a PrusaSlicer added by hand beside another found one reads by its version, and a found
+    /// one the user also added is listed once, as theirs.
     #[test]
     fn slicers_with_the_same_name_are_told_apart_and_one_added_and_found_is_listed_once() {
         let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-{}", std::process::id()));
@@ -1348,17 +1411,16 @@ mod tests {
         };
         let mut menu = SlicerMenu { detected: vec![found("prusa#a", &other), found("prusa#b", &added)], ..Default::default() };
         menu.set_custom(std::slice::from_ref(&added));
-        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.slicer.name, e.user)).collect();
-        assert_eq!(
-            listed,
-            [(added.clone(), "PrusaSlicer 2.9.7".to_string(), true), ("prusa#a".to_string(), "PrusaSlicer 3.0.0-alpha11".to_string(), false)]
-        );
+        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.label, e.user)).collect();
+        // The added one gets its version; the found one keeps the name it was found under, which no
+        // longer reads the same (detection itself names two found bundles by version).
+        assert_eq!(listed, [(added.clone(), "PrusaSlicer 2.9.7".to_string(), true), ("prusa#a".to_string(), "PrusaSlicer".to_string(), false)]);
         // The found one, remembered from before it was added, is the user's entry now.
         assert_eq!(menu.key_for("prusa#b"), Some(added.clone()));
         // Deleted again, with the other install gone: the found one is back under its plain name.
         menu.detected.remove(0);
         menu.set_custom(&[]);
-        let listed: Vec<(String, String)> = menu.entries().into_iter().map(|e| (e.key, e.slicer.name)).collect();
+        let listed: Vec<(String, String)> = menu.entries().into_iter().map(|e| (e.key, e.label)).collect();
         assert_eq!(listed, [("prusa#b".to_string(), "PrusaSlicer".to_string())]);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1409,7 +1471,7 @@ mod tests {
 
     fn entries(ids: &[&str]) -> Vec<Entry> {
         let slicer = |id: &str| slicers::Slicer { id: id.into(), name: id.into(), command: vec![id.into()], icon: None, prusa_major: None };
-        ids.iter().map(|id| Entry { key: (*id).into(), slicer: slicer(id), user: false }).collect()
+        ids.iter().map(|id| Entry { key: (*id).into(), slicer: slicer(id), label: (*id).into(), user: false }).collect()
     }
 
     fn sending(slicer: &str) -> SaveMesh {
