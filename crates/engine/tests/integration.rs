@@ -26,17 +26,34 @@ mod sketch_drag_target;
 #[path = "step_merge_regressions.rs"]
 mod step_merge_regressions;
 
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
+
 // The engine's tests moved out of src/ (tests/unit/mod.rs). The library's public items and
 // these modules are in scope at the root, so `crate::Session` and `crate::cmd::...` still resolve.
 mod unit;
 #[allow(unused_imports)]
 use solidcraft_engine::*;
+
+/// The helpers the engine's tests share (src/test_helpers.rs), at the paths the tests in src/ use
+/// them by (`crate::tests::...`).
+#[path = "."]
+mod tests {
+    #[path = "../src/test_helpers.rs"]
+    mod helpers;
+    #[allow(unused_imports)]
+    pub(crate) use helpers::*;
+    pub(crate) mod mesh_convert {
+        #[allow(unused_imports)]
+        pub(crate) use super::helpers::{imported_box, subdivided_box};
+    }
+}
 #[allow(unused_imports)]
 use unit::{
     boolean_regression_tests, cmd, construct_tests, delete_face_tests, derived_units_tests, display_mesh_tests, drawing_dimension_tests,
-    exact_tool_tests, face_name_tests, generator, hole_face_tests, hole_matrix_tests, large_assembly_tests, loft_sheet_tests, measure_surface_tests,
-    midsurface_samples_tests, naming_history_tests, pattern_suppress_tests, profile_curves_tests, profile_fallback_tests, profile_refs_tests, schema,
-    sketch_edit_removed_tests, split_face_tests, view_bounds_tests,
+    exact_tool_tests, face_name_tests, generator, hole_face_tests, hole_matrix_tests, hole_reference_tests, large_assembly_tests, loft_sheet_tests,
+    measure_surface_tests, midsurface_samples_tests, naming_history_tests, panels, pattern_suppress_tests, profile_curves_tests,
+    profile_fallback_tests, profile_refs_tests, schema, sketch_edit_removed_tests, split_face_tests, view_bounds_tests,
 };
 
 /// Cargo builds only the test targets Cargo.toml lists (`autotests = false`), so a file in tests/

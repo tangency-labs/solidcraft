@@ -18,7 +18,7 @@ fn volume(s: &mut Session, b: &str) -> f64 {
 
 #[test]
 fn delete_a_fillet_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
     assert!(volume(&mut s, "B") < 24000.0 - 1.0);
@@ -35,7 +35,7 @@ fn delete_a_fillet_face() {
 /// A selection point stays in the viewport's frame even when its component is active.
 #[test]
 fn delete_a_selected_fillet_on_a_moved_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
@@ -69,7 +69,7 @@ fn delete_a_selected_fillet_on_a_moved_component() {
 /// closes up.
 #[test]
 fn delete_a_hole_through_the_selection() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.cylinder", json!({"base": [25, 15, -1], "radius": 4, "height": 12, "body_name": "Drill"}));
     run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"}));
@@ -82,7 +82,7 @@ fn delete_a_hole_through_the_selection() {
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
     let n = s.doc.features.len();
     let e = s.execute("face.delete", &json!({"faces": [[5, 5, 10]]})).unwrap_err().to_string();
@@ -94,7 +94,7 @@ fn a_box_face_cannot_be_deleted() {
 /// side extends up to the top plane to close the gap (#14938).
 #[test]
 fn delete_a_round_on_a_cylinder_edge() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Post"}));
     run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 2}));
     let full = std::f64::consts::PI * 10.0 * 10.0 * 20.0;
@@ -110,7 +110,7 @@ fn delete_a_round_on_a_cylinder_edge() {
 /// names merged faces differently) is still deleted by the point it was picked at (#14206).
 #[test]
 fn a_deleted_face_with_a_stale_name_is_found_by_its_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
     let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
@@ -127,7 +127,7 @@ fn a_deleted_face_with_a_stale_name_is_found_by_its_point() {
 #[test]
 fn a_stale_name_deletes_nothing_when_the_point_holds_no_face_or_several() {
     for point in [[35.0, 15.0, 20.0], [20.0, 15.0, 60.0]] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
         run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5}));
         let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
@@ -146,7 +146,7 @@ fn a_stale_name_deletes_nothing_when_the_point_holds_no_face_or_several() {
 /// A 60 x 40 x 10 plate with a blind hole, r3 and 5 deep from the top at (30, 20), and a point on
 /// the hole's wall. The wall alone leaves the floor with no edge, so the plain heal refuses it.
 fn blind_hole() -> (Session, Value) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.cylinder", json!({"base": [30, 20, 5], "radius": 3, "height": 6, "body_name": "Drill"}));
     run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"}));
@@ -210,7 +210,7 @@ fn deleting_a_blind_holes_wall_from_the_selection_takes_its_floor() {
 /// A pick that heals on its own deletes nothing more and says nothing of it.
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.cylinder", json!({"base": [25, 15, -1], "radius": 4, "height": 12, "body_name": "Drill"}));
     run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"}));

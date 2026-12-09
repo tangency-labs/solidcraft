@@ -219,6 +219,20 @@ impl Aabb3 {
             && p.y <= self.max.y
             && p.z <= self.max.z
     }
+    /// How far `p` lies from the box: 0 in it or on its sides, infinite from an empty box. Not
+    /// meaningful for a point or box that is not finite.
+    ///
+    /// ```
+    /// use cad_geom::Aabb3;
+    /// use cad_values::Vec3;
+    /// let b = Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) };
+    /// assert_eq!(b.distance_to(Vec3::new(0.5, 0.5, 1.0)), 0.0);
+    /// assert_eq!(b.distance_to(Vec3::new(4.0, 5.0, 0.5)), 5.0);
+    /// assert_eq!(Aabb3::EMPTY.distance_to(Vec3::ZERO), f64::INFINITY);
+    /// ```
+    pub fn distance_to(&self, p: Vec3) -> f64 {
+        len(max(max(self.min - p, p - self.max), Vec3::ZERO))
+    }
     /// The box both hold: empty when they do not meet.
     #[must_use]
     pub fn intersection(&self, o: &Aabb3) -> Aabb3 {

@@ -12,6 +12,7 @@
 //! | [`JoinTopology`]                      | its `NoteError` + `SER(SM_ERR)` refusal |
 //! | `unequal_blends` (private)            | not the fork's (#2905)             |
 //! | `rolled_sides` (private)              | not the fork's (solidcore-native: rails rolled over a smooth far edge) |
+//! | `cusp_sides` (private)                | not the fork's (solidcore-native: a blend's face coming to a point at the vertex) |
 //!
 //! Deviations: the caller resolves `GetFilletSolverOfEdgeuse` of the blended edge uses
 //! ([`JoinTopologyEnv::solver_eu_solvers`]) and notes the refusal's error
@@ -22,7 +23,9 @@
 //! (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a blend whose rail rolls over
 //! a smooth far edge of its face rolls on the face beyond, so where the one edge between the
 //! blends on a side is that edge and the other blend rolls on that face, nothing stands between
-//! them there (`rolled_sides`).
+//! them there (`rolled_sides`). Nor where that edge is smooth and leaves the vertex along one
+//! blend's edge, so that blend's face comes to a point there: that blend's ball touches the
+//! other's face across it (`cusp_sides`).
 
 use super::{
     defect, find_side_edgeuse, missing_defect, need, new_corner_vertex, radial, shape_not_built,
@@ -462,6 +465,87 @@ fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) ->
     Ok((side, between))
 }
 
+/// Not the fork's (solidcore-native): on each side where the one edge between the blends is
+/// smooth (its faces meet tangentially at the vertex, within `tol_deg`) and leaves the vertex
+/// along one blend's edge (within the kernel's angle tolerance), that blend's face there comes
+/// to a point at the vertex, between its edge and the smooth edge. A pocket whose walls stand
+/// on the outer rounds' tangent lines has such a face
+/// at each corner round's end: the round's flat cap, between the round and the tangent line,
+/// which runs on from the rim. That blend's ball at the vertex cannot touch its own face
+/// there: across the smooth edge it touches the other blend's face, as the other blend's ball
+/// does, so the two balls are one and the section's end on that side is on that face, not on
+/// the smooth edge, which no rail crosses there. That face is returned for the side and the
+/// edge is taken out of `between`; the blend rolls onto its own face, across the smooth edge,
+/// in its own rollover partway along (the rollover recovery). `None` on every other side.
+///
+/// # Errors
+/// Those of the topology queries and the evaluations.
+fn cusp_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: Option<crate::topology::VertexId>,
+    solver_eus: &[EdgeuseId],
+    side: &[[Option<FaceId>; 2]; 2],
+    between: &mut [Vec<EdgeuseId>; 2],
+    tol_deg: f64,
+) -> Result<[Option<FaceId>; 2]> {
+    let mut out = [None, None];
+    let (Some(vertex), &[eu_a, eu_b]) = (vertex, solver_eus) else {
+        return Ok(out);
+    };
+    let mut blended = [None, None];
+    for (slot, eu) in blended.iter_mut().zip([eu_a, eu_b]) {
+        let Some(e) = eu1::edge(target, eu)? else {
+            return Ok(out);
+        };
+        *slot = super::leaving_tangent(k, target, e, vertex)?;
+    }
+    let [Some(d_a), Some(d_b)] = blended else {
+        return Ok(out);
+    };
+    // a face comes to a point only where its two edges leave the vertex tangent to each other:
+    // within the kernel's angle tolerance, not the blends' tangency tolerance (degrees), within
+    // which a face opening at a small angle still has room for the rail's end on the edge
+    let cos_tol = det::cos(crate::geom::tol::ANG_TOL_RAD);
+    for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter_mut()) {
+        let &[only] = between.as_slice() else {
+            continue;
+        };
+        let [Some(f_a), Some(f_b)] = *own else {
+            continue;
+        };
+        if f_a == f_b {
+            continue;
+        }
+        let Some(e) = eu1::edge(target, only)? else {
+            continue;
+        };
+        let bounds = crate::topology::edge::faces(target, e, None)?;
+        if !bounds.contains(&f_a) || !bounds.contains(&f_b) {
+            continue;
+        }
+        let Some(d) = super::leaving_tangent(k, target, e, vertex)? else {
+            continue;
+        };
+        // the blend whose edge the smooth edge leaves the vertex along rolls onto the other's face
+        let onto = if d_a.dot(d) > cos_tol {
+            f_b
+        } else if d_b.dot(d) > cos_tol {
+            f_a
+        } else {
+            continue;
+        };
+        if !crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
+            k, target, only, vertex, tol_deg,
+        )? {
+            continue;
+        }
+        *slot = Some(onto);
+        between.clear();
+    }
+    Ok(out)
+}
+
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): on each side
 /// (`side`, `sm_JoinSides`'s faces), where two blends meet and the one (or two) edges between
 /// them are the smooth far edge(s) a rail rolls over onto the common face beyond, that face is
@@ -872,6 +956,16 @@ impl FilletCorner {
         }
         let (side, mut between) = join_sides(target, &solver_eus, &all_eus)?;
         let rolled = rolled_sides(target, solvers, &solver_eu_solvers, &side, &mut between)?;
+        let cusp = cusp_sides(
+            k,
+            target,
+            self.vertex,
+            &solver_eus,
+            &side,
+            &mut between,
+            crate::math::rad_to_deg(self.tangency_tol_radians),
+        )?;
+        let rolled = [rolled[0].or(cusp[0]), rolled[1].or(cusp[1])];
         self.seam_short_of_rails = seams_short_of_rails(
             k,
             target,
@@ -1091,6 +1185,15 @@ impl FilletCorner {
         };
         let (side, mut between) = join_sides(target, solver_eus, all_eus)?;
         rolled_sides(target, solvers, solver_eu_solvers, &side, &mut between)?;
+        cusp_sides(
+            k,
+            target,
+            self.vertex,
+            solver_eus,
+            &side,
+            &mut between,
+            crate::math::rad_to_deg(self.tangency_tol_radians),
+        )?;
         if between.iter().any(|b| b.len() > 1) {
             return Ok(None);
         }

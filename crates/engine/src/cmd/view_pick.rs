@@ -28,7 +28,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
         "rays: [{origin: [x,y,z], dir: [x,y,z]}] (at most 1024); all?: bool (every body and point cloud each ray meets, nearest first); \
          bodies?: [names] (only these of the shown bodies; default every shown body; a name that is no body is refused; [] meets no body; the running app takes it too); \
          clouds?: bool (pick visible point-cloud points too; default: only when cloud_radius or point_px is given), \
-         cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays) → frame: \"rays\", \
+         cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays), \
+         sketch?: id (each point-cloud hit also gets sketch_point [x, y], where it projects straight onto that sketch's plane, and off_plane mm) → frame: \"rays\", \
          hits: one per ray, null where it meets nothing, else for a body {pixel (the ray, echoed as the app echoes it), body, face, point, normal, depth} with edge or vertex (record index) where \
          the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them; without all, a body behind a ray's nearest hit is not tried, so its failure does not warn); decided on exact geometry, the same \
          answer headless as with the app. pixels, frame, width, height, edges, edge_px, point_px, include_ghosted: answered only by the running app",
@@ -70,6 +71,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let st = s.world_state()?;
+    let sketch_plane = crate::point_cloud_pick::requested_sketch_plane(&st, p).map_err(|e| bad(ID, e))?;
     // `bodies`: only these of the shown bodies, as `inspect.clearance` names them (a name or a
     // list of names; one that is no body is refused). Absent or `null`: every shown body; an
     // empty list names none, so the rays meet no body.
@@ -177,7 +179,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section_cuts()) else {
                 continue;
             };
-            let j = json!({
+            let mut j = json!({
                 "pixel": raw,
                 "body": null,
                 "face": null,
@@ -188,6 +190,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 "depth": h.depth,
                 "distance_mm": h.ray_dist,
             });
+            crate::point_cloud_pick::add_sketch_projection(&mut j, h.point, sketch_plane.as_ref());
             if !all {
                 // A body at the same depth keeps the pick, as before clouds could be picked.
                 if cover.is_none_or(|c| h.depth < c) && front_cloud.as_ref().is_none_or(|(t, _)| h.depth < *t) {

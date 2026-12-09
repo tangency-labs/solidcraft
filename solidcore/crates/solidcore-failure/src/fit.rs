@@ -88,10 +88,14 @@ impl From<FitKind> for FitMeasure {
 /// The size that builds where a refusal computed one, for the edge `E` of the caller's body
 /// whose blend it sizes. The kernel names that edge by its own type (`solidcore::error::Fit` is
 /// this with the kernel's `TargetEdge`); this crate names no topology.
+///
+/// A refusal whose check finds that no size builds has no fit: a fit's size is one that
+/// builds ([`Fit::names_a_size`]). One made with any other size names none.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Fit<E> {
-    /// The size: `> 0`, or `0` when no size builds (then `bound` and `inclusive` say nothing).
+    /// The size: one that builds where it is finite and positive ([`Fit::names_a_size`]); a
+    /// refusal keeps no other as its fit.
     pub size: f64,
     /// What it sizes.
     pub measure: FitMeasure,
@@ -129,6 +133,13 @@ impl<E> Fit<E> {
             edge,
         }
     }
+
+    /// True when the fit names a size: finite and positive. A check that finds no size builds
+    /// (a bound at or below 0) names none.
+    #[must_use]
+    pub fn names_a_size(&self) -> bool {
+        self.size.is_finite() && self.size > 0.0
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +161,21 @@ mod tests {
                 assert_eq!(fit.edge, Some(7));
             }
             assert_ne!(closed, open);
+        }
+    }
+
+    /// A fit names a size where it is finite and positive, open or closed: the least positive
+    /// float does; 0, a negative size and one not finite do not.
+    #[test]
+    fn a_fit_names_a_size_only_where_it_is_finite_and_positive() {
+        let fit = |size| Fit::closed(size, FitMeasure::Leg, Bound::AtMost, None::<u32>);
+        for size in [f64::MIN_POSITIVE, 2.5, f64::MAX] {
+            assert!(fit(size).names_a_size(), "{size}");
+            let open = Fit::open(size, FitMeasure::Leg, Bound::AtLeast, None::<u32>);
+            assert!(open.names_a_size(), "{size}");
+        }
+        for size in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!fit(size).names_a_size(), "{size}");
         }
     }
 

@@ -3216,12 +3216,13 @@ mod dump {
 mod bounded_drop_tests {
     use super::*;
 
-    /// These are the classification rows whose target omissions were originally
-    /// certified individually. They now pass through the caller's production check
+    /// These are the classification rows whose target omissions were certified
+    /// individually; their certified answers are kept in `certified/` (not results to
+    /// re-bless: answers proved right). They pass through the caller's production check
     /// of the returned bound, without a test hook or captured solver inputs.
     #[test]
-    fn target_bounded_classification_rows_keep_their_golden_answers() {
-        let golden = crate::golden::read(&crate::golden::default_dir(), Runner.id()).unwrap();
+    fn target_bounded_classification_rows_keep_their_certified_answers() {
+        let golden = crate::golden::read(&crate::golden::certified_dir(), Runner.id()).unwrap();
         let cases = Runner.cases(&CaseContext { root: crate::case::repo_root(), seeds: 16 }).unwrap();
         let names = [
             "gen0029", "gen0330", "gen0463", "gen0515", "gen0562",

@@ -78,7 +78,7 @@ fn strict_keeps_todays_errors() {
         json!({"body": "B", "target": "T", "edges": e}),
     ] {
         let error = |level: ParamCheck| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "B"}));
             run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 0, 0], "body_name": "T"}));
             s.param_check = level;

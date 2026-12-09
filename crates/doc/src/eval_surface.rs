@@ -60,7 +60,7 @@ pub(super) fn eval_refined_weld(
     history: &[FeatureResult],
 ) -> Result<()> {
     let invalid = |why: &str| DocError::Invalid(why.into());
-    let FeatureKind::Stitch { bodies, tolerance, form_seam: Some(seam) } = &feature.kind else {
+    let FeatureKind::Stitch { bodies, tolerance, form_seam: Some(seam), .. } = &feature.kind else {
         return Err(invalid("expected a qualified refined Weld"));
     };
     let [first_name, second_name] = bodies.as_slice() else {
@@ -163,7 +163,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, tolerance, form_seam: None } => {
+        FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let idx: Vec<usize> = bodies
                 .iter()
@@ -201,7 +201,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => (mb.name, mb.feature),
             };
             let open = sewn.open_edge_count()?;
-            if open > 0 {
+            if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
             let mut out = ModelBody::new(name, sewn, creator);
@@ -643,6 +643,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
                 return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
+            }
+            // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
+            if extent.to_next {
+                return Err(DocError::Invalid("a surface extrude saves To Next as `to_next` on the feature, not in its extent".into()));
             }
             if extent.taper2.is_some() {
                 return Err(DocError::Invalid("not supported yet: a second taper (`taper2`) on a surface extrude".into()));
@@ -1305,7 +1309,7 @@ fn sheet_to_next(
     // The bodies as this feature's component sees them, as To Object measures its target. A
     // component's envelope only stands in for its contents: it stops nothing.
     let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
-    let bodies: Vec<&kernel::Body> = tst.bodies.iter().filter(|b| !b.envelope).map(|b| &b.body).filter(|b| !b.is_mesh()).collect();
+    let bodies: Vec<&kernel::Body> = super::to_next_bodies(&tst).into_iter().filter_map(|i| tst.bodies.get(i)).map(|b| &b.body).collect();
     if bodies.is_empty() {
         return Err(DocError::Invalid("a surface extrude To Next needs a body in its way, and the model has none".into()));
     }

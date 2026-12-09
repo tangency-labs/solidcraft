@@ -594,14 +594,14 @@ fn create_refuses_an_unknown_key_as_before() {
         assert!(e.contains("unknown parameter `nme`") ^ (level == ParamCheck::Strict), "{level:?}: {e}");
         assert!(e.contains("nme"), "{e}");
     }
-    let mut s = Session::default();
+    let mut s = crate::session();
     let e = s.execute("component.create", &json!({"bodies": ["A"]})).unwrap_err().to_string();
     assert!(e.contains("use component.move_bodies or component.from_bodies"), "{e}");
 }
 
 #[test]
 fn editing_in_place_outside_the_window_only_checks_the_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let made = s.execute("component.create", &json!({"name": "Bracket"})).unwrap_or_else(|e| panic!("{e}"));
     let e = s.execute("component.edit_in_place", &json!({"component": made["component"]})).unwrap_err().to_string();
     assert!(e.contains("not linked"), "{e}");
@@ -611,7 +611,7 @@ fn editing_in_place_outside_the_window_only_checks_the_component() {
 
 #[test]
 fn finishing_an_edit_outside_the_window_changes_nothing() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     let (doc, undo) = (s.doc.clone(), s.undo.len());
     let r = s.execute("component.finish_edit", &json!({})).unwrap_or_else(|e| panic!("{e}"));
@@ -627,7 +627,7 @@ fn replies_match_the_output_schema() {
     assert!(!required.contains(&"param_warnings"));
     assert!(!required.contains(&"shared"), "`shared` is left out when nothing shared moved");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     let comp = s.execute("component.create", &json!({"name": "Extrusion"})).unwrap_or_else(|e| panic!("{e}"));
     let comp_id = comp["component"].as_u64().unwrap_or(0);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 40})).unwrap_or_else(|e| panic!("{e}"));
@@ -672,7 +672,7 @@ fn mirror_replies_match_the_output_schema() {
 fn a_mirror_plane_user_matches_the_parameter_users_schema() {
     let schema = output_schema_for::<crate::schema::parameters::ParamUsersResult>();
     let schema = schema.as_value();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0]})).unwrap();
     s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -693,7 +693,7 @@ fn sketch_square(s: &mut Session) {
 /// sketch "OnFace" on the box's top face and a sketch "OnXY" on XY. Returns the session, the
 /// part, its placement and the two sketches.
 fn sketch_on_a_part_face() -> (Session, u64, u64, u64, u64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
     let part = run(&mut s, "component.create", json!({"name":"Part","parent":0,"grounded":false}));
     let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
@@ -761,7 +761,7 @@ fn sketches_to_parts_moves_the_sketch_given_when_another_is_named_like_its_id() 
 fn sketches_moved_to_a_part_while_an_exploded_view_is_shown_save_what_they_save_without_it() {
     let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
     let moved = |exploded: bool| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let part = run(&mut s, "component.create", json!({"name":"Part","parent":0,"grounded":false}));
         let occurrence = part["occurrence"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));

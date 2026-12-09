@@ -1,4 +1,6 @@
+use cad_values::Vec2;
 use solidcraft_derive::json;
+use solidcraft_geom::Seg2Geom;
 
 #[test]
 fn a_saved_break_can_be_inspected_cleared_and_undone() {
@@ -255,4 +257,154 @@ fn editing_a_legacy_hidden_dimension_refuses_atomically() {
     assert!(why.contains("anchor inside a removed break span"), "{why}");
     assert_eq!(s.drawing("test").unwrap(), &before);
     assert_eq!((s.undo.len(), s.revision), (undo, revision));
+}
+
+/// A shaft along X from x = 0 to 900, seen from the front at 1:5 with the given visual style, and
+/// `parts` more cylinders joined or cut on it as [diameter, from x, to x, operation].
+fn round_shaft(diameter: f64, parts: &[(f64, f64, f64, &str)], style: &str) -> (crate::Session, serde_json::Value) {
+    let mut s = crate::Session::default();
+    s.execute("solid.cylinder", &json!({"diameter":diameter,"height":900,"axis":"X","body_name":"Shaft"})).unwrap();
+    for &(diameter, from, to, operation) in parts {
+        let part = json!({"diameter":diameter,"height":to - from,"base":[from,0,0],"axis":"X","operation":operation,"targets":["Shaft"]});
+        s.execute("solid.cylinder", &part).unwrap();
+    }
+    s.execute("drawing.create", &json!({})).unwrap();
+    let view = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:5","visual_style":style})).unwrap()["view"].clone();
+    (s, view)
+}
+
+/// One vertical band from x = 300 to 600 with a 5 mm paper gap: 60 mm of paper less the gap.
+fn cut_middle(view: &serde_json::Value, start: f64, end: f64) -> serde_json::Value {
+    json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":start,"end":end,"gap_mm":5}]})
+}
+
+/// What a broken view draws on its sheet: its zigzag break marks (as their two ends), its solid
+/// strokes and its dashed ones, each as its segments' ends.
+struct Drawn {
+    marks: Vec<[Vec2; 2]>,
+    solid: Vec<[Vec2; 2]>,
+    dashed: Vec<[Vec2; 2]>,
+    width_mm: f64,
+}
+
+fn drawn(s: &crate::Session, view: &serde_json::Value) -> Drawn {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let id = solidcraft_doc::ids::decode(view.as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let sheet = d.view(id).unwrap().sheet;
+    let built = crate::drawing_scene::build(s, &d, sheet).unwrap();
+    let state = built.views.iter().find(|state| state.view == id).unwrap();
+    assert_eq!(state.status, crate::drawing_scene::Status::Drawn, "{:?}", state.status);
+    let group = built.scene.groups.iter().find(|group| group.kind == ObjectKind::View && group.object == id).unwrap();
+    let (mut marks, mut solid, mut dashed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for item in &group.items {
+        let Item::Stroke { path, pattern, .. } = item else { continue };
+        let ends: Vec<[Vec2; 2]> = path.iter().map(|seg| [seg.start(), seg.end()]).collect();
+        for &[a, b] in &ends {
+            (low, high) = (low.min(a.x).min(b.x), high.max(a.x).max(b.x));
+        }
+        match (path.len(), pattern) {
+            // A zigzag is the only stroke of twelve segments.
+            (12, None) => marks.push([path[0].start(), path[11].end()]),
+            (_, None) => solid.extend(ends),
+            (_, Some(_)) => dashed.extend(ends),
+        }
+    }
+    Drawn { marks, solid, dashed, width_mm: high - low }
+}
+
+/// The horizontal strokes at height `y` on paper, relative to the view's top silhouette `top`.
+fn horizontal_at(lines: &[[Vec2; 2]], y: f64) -> Vec<[Vec2; 2]> {
+    lines.iter().copied().filter(|[a, b]| (a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 && (a.x - b.x).abs() > 1e-6).collect()
+}
+
+/// The height of the zigzags, which run square to the shaft across its outline.
+fn mark_heights(drawn: &Drawn) -> Vec<f64> {
+    drawn.marks.iter().map(|[a, b]| ((a.y - b.y).abs() * 1e6).round() / 1e6).collect()
+}
+
+/// A 900 mm by 30 mm shaft (#29148): the cut lines cross its two silhouettes, each silhouette is
+/// cut in two, the ends close up by the 55 mm removed, and its length between the end faces and
+/// its diameter between its silhouettes keep their model measurements.
+#[test]
+fn a_round_shaft_breaks_across_its_silhouettes() {
+    let (mut s, view) = round_shaft(30.0, &[], "visible");
+    let length = s
+        .execute("drawing.dimension.add", &json!({"view":view,"kind":{"faces":{"a":[0,0,0],"b":[900,0,0],"direction":"horizontal"}}}))
+        .unwrap()["dimension"]
+        .clone();
+    let across =
+        s.execute("drawing.dimension.add", &json!({"view":view,"kind":{"cylinder":{"face":[450,0,15]}},"offset_mm":10})).unwrap()["dimension"]
+            .clone();
+    let whole = drawn(&s, &view);
+    assert!((whole.width_mm - 180.0).abs() < 1e-6, "{}", whole.width_mm);
+    let result = s.execute(super::SAVE, &cut_middle(&view, 300.0, 600.0)).unwrap();
+    assert_eq!(result["shortening_mm"], 55.0);
+    let broken = drawn(&s, &view);
+    assert!((broken.width_mm - 125.0).abs() < 1e-6, "{}", broken.width_mm);
+    assert_eq!(mark_heights(&broken), [6.0, 6.0], "both cut lines span the 30 mm diameter at 1:5");
+    let top = broken.solid.iter().flatten().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    for y in [top, top - 6.0] {
+        let pieces = horizontal_at(&broken.solid, y);
+        assert_eq!(pieces.len(), 2, "each silhouette is cut in two: {pieces:?}");
+        let span: f64 = pieces.iter().map(|[a, b]| (a.x - b.x).abs()).sum();
+        assert!((span - 120.0).abs() < 1e-6, "600 mm of silhouette is left at 1:5: {span}");
+    }
+    let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":length})).unwrap();
+    // Measured between the end faces, to roundoff.
+    assert!((measured["value"].as_f64().unwrap() - 900.0).abs() < 1e-9, "{measured}");
+    assert_eq!(measured["text"], "900.00");
+    let arrows = measured["layout"]["arrows"].as_array().unwrap();
+    let width = (arrows[0]["tip"][0].as_f64().unwrap() - arrows[1]["tip"][0].as_f64().unwrap()).abs();
+    assert!((width - 125.0).abs() < 1e-6, "900 mm at 1:5 less 55 mm of shortening: {measured}");
+    let diameter = s.execute("drawing.dimension.inspect", &json!({"dimension":across})).unwrap();
+    assert!((diameter["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{diameter}");
+}
+
+/// A tube's bore, drawn hidden, is cut at the same lines as its outside; the break marks span the
+/// outside only.
+#[test]
+fn a_tube_breaks_its_hidden_bore_with_its_outline() {
+    let (mut s, view) = round_shaft(30.0, &[(20.0, 0.0, 900.0, "cut")], "visible_hidden");
+    s.execute(super::SAVE, &cut_middle(&view, 300.0, 600.0)).unwrap();
+    let broken = drawn(&s, &view);
+    assert!((broken.width_mm - 125.0).abs() < 1e-6, "{}", broken.width_mm);
+    assert_eq!(mark_heights(&broken), [6.0, 6.0]);
+    let top = broken.solid.iter().flatten().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    for y in [top - 1.0, top - 5.0] {
+        let pieces = horizontal_at(&broken.dashed, y);
+        assert_eq!(pieces.len(), 2, "each hidden bore line is cut in two at y {y}: {:?}", broken.dashed);
+        let span: f64 = pieces.iter().map(|[a, b]| (a.x - b.x).abs()).sum();
+        assert!((span - 120.0).abs() < 1e-6, "600 mm of bore is left at 1:5: {span}");
+    }
+}
+
+/// A shaft stepped from 30 mm to 20 mm at x = 300, cut in its thin part: the marks span the thin
+/// part only and both lengths read as modelled.
+#[test]
+fn a_stepped_shaft_breaks_in_its_thin_part() {
+    let (mut s, view) = round_shaft(20.0, &[(30.0, 0.0, 300.0, "join")], "visible");
+    let overall = s
+        .execute("drawing.dimension.add", &json!({"view":view,"kind":{"faces":{"a":[0,0,0],"b":[900,0,0],"direction":"horizontal"}}}))
+        .unwrap()["dimension"]
+        .clone();
+    let thin = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view":view,"kind":{"faces":{"a":[300,0,12],"b":[900,0,0],"direction":"horizontal"}},"offset_mm":-10}),
+        )
+        .unwrap()["dimension"]
+        .clone();
+    s.execute(super::SAVE, &cut_middle(&view, 450.0, 750.0)).unwrap();
+    let broken = drawn(&s, &view);
+    assert!((broken.width_mm - 125.0).abs() < 1e-6, "{}", broken.width_mm);
+    assert_eq!(mark_heights(&broken), [4.0, 4.0], "the cut lines span the 20 mm part at 1:5");
+    for (dimension, value, paper) in [(overall, 900.0, 125.0), (thin, 600.0, 65.0)] {
+        let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":dimension})).unwrap();
+        assert!((measured["value"].as_f64().unwrap() - value).abs() < 1e-9, "{measured}");
+        let arrows = measured["layout"]["arrows"].as_array().unwrap();
+        let width = (arrows[0]["tip"][0].as_f64().unwrap() - arrows[1]["tip"][0].as_f64().unwrap()).abs();
+        assert!((width - paper).abs() < 1e-6, "{value} mm keeps its anchors across the break: {measured}");
+    }
 }

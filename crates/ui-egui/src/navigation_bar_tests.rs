@@ -82,7 +82,7 @@ fn slot_catalogue_uses_registered_commands_and_existing_icons() {
     for slot in CATALOGUE {
         assert!(ids.insert(slot.id), "duplicate catalogue id {}", slot.id);
         match slot.command {
-            Some(command) => assert!(solidcraft_engine::find_command(command).is_some(), "{}", slot.id),
+            Some(command) => assert!(solidcraft_engine_app::find_command(command).is_some(), "{}", slot.id),
             None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate"].contains(&slot.id)),
         }
         if slot.kind != NavigationKind::Separator {

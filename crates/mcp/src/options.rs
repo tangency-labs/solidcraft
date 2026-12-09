@@ -26,6 +26,14 @@ pub const ALL_TOOLS_FLAG: &str = "--all-tools";
 /// The environment variable that does what [`ALL_TOOLS_FLAG`] does: `1`, `true`, `yes` or `on`.
 pub const ALL_TOOLS_ENV: &str = "SOLIDCRAFT_MCP_ALL_TOOLS";
 
+/// The command-line flag that turns on step mode: `execute`, `call_command` and `batch` add a
+/// `delta` (what each command did to the design) unless a call says `delta: false`. For local
+/// models and the in-app assistant, where checking every step costs compute, not tokens.
+pub const STEP_MODE_FLAG: &str = "--step-mode";
+
+/// The environment variable that does what [`STEP_MODE_FLAG`] does: `1`, `true`, `yes` or `on`.
+pub const STEP_MODE_ENV: &str = "SOLIDCRAFT_MCP_STEP_MODE";
+
 /// Output options of the MCP server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -45,6 +53,9 @@ pub struct Options {
     /// Set by the in-app Assistant's gated control channel (`mcp.options`): external-only
     /// [`crate::ASSISTANT_TOOLS`] are omitted from `tools/list`.
     pub in_app_assistant: bool,
+    /// Step mode: `delta` defaults to true on `execute`, `call_command` and `batch`
+    /// (`crate::step_delta`). Off: a call gets a delta only when it asks for one.
+    pub step_mode: bool,
 }
 
 impl Options {
@@ -59,20 +70,23 @@ impl Options {
     pub fn from_args_and_env(args: &[String]) -> Result<Self, String> {
         let structured = args.iter().any(|a| a == STRUCTURED_FLAG);
         let all_tools = args.iter().any(|a| a == ALL_TOOLS_FLAG) || switch(ALL_TOOLS_ENV, std::env::var(ALL_TOOLS_ENV).ok().as_deref())?;
+        let step_mode = args.iter().any(|a| a == STEP_MODE_FLAG) || switch(STEP_MODE_ENV, std::env::var(STEP_MODE_ENV).ok().as_deref())?;
         Self::resolve(args.iter().any(|a| a == COMPACT_FLAG), std::env::var(COMPACT_ENV).ok().as_deref()).map(|o| Self {
             structured,
             core_tools: !all_tools,
+            step_mode,
             ..o
         })
     }
 
     /// The options the app reports in its `mcp.options` reply (`{"compact": bool,
-    /// "in_app_assistant"?: bool}`); a field missing or of another type is off. Structured results
+    /// "in_app_assistant"?: bool, "step_mode"?: bool}`); a field missing or of another type is off. Structured results
     /// are the calling program's choice, never the app's.
     pub fn from_app(reply: &serde_json::Value) -> Self {
         Self {
             compact: reply.get("compact").and_then(serde_json::Value::as_bool).unwrap_or(false),
             in_app_assistant: reply.get("in_app_assistant").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            step_mode: reply.get("step_mode").and_then(serde_json::Value::as_bool).unwrap_or(false),
             ..Self::default()
         }
     }
@@ -84,6 +98,7 @@ impl Options {
             structured: self.structured || other.structured,
             core_tools: self.core_tools || other.core_tools,
             in_app_assistant: self.in_app_assistant || other.in_app_assistant,
+            step_mode: self.step_mode || other.step_mode,
         }
     }
 
@@ -160,5 +175,20 @@ mod tests {
         assert_eq!(Options::from_app(&serde_json::json!({"in_app_assistant": true})), in_app);
         assert!(!Options::from_app(&serde_json::json!({"in_app_assistant": "yes"})).in_app_assistant);
         assert!(off.or(in_app).in_app_assistant && in_app.or(off).in_app_assistant);
+
+        let step = Options { step_mode: true, ..Options::default() };
+        assert_eq!(Options::from_app(&serde_json::json!({"step_mode": true})), step);
+        assert!(!Options::from_app(&serde_json::json!({"step_mode": "yes"})).step_mode);
+        assert!(off.or(step).step_mode && step.or(off).step_mode);
+    }
+
+    #[test]
+    fn step_mode_from_the_flag_or_the_environment() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!Options::default().step_mode);
+        assert!(Options::from_args_and_env(&args(&["--headless", STEP_MODE_FLAG])).unwrap().step_mode);
+        assert!(!Options::from_args_and_env(&args(&["--headless"])).unwrap().step_mode || std::env::var(STEP_MODE_ENV).is_ok());
+        assert_eq!(switch(STEP_MODE_ENV, Some("on")), Ok(true));
+        assert!(switch(STEP_MODE_ENV, Some("maybe")).is_err_and(|e| e.contains(STEP_MODE_ENV)));
     }
 }

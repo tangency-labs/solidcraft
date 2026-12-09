@@ -81,7 +81,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             setting::report_on_github(app, ui);
         });
         ui_kit::settings_section(ui, "encryption", tr!(app, "prefs.security.encryption"), |ui| {
-            ui_kit::settings_inline_note(ui, tr!(app, "prefs.security.encryption_note"));
+            // A wrapping row: the note is a sentence, wider than the page (#29070).
+            let note = ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.security.encryption_note")));
+            crate::scenario::publish_rect("prefs:security:encryption_note", note.response.rect);
         });
     });
 }

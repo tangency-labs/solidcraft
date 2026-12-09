@@ -24,7 +24,7 @@ fn sketch(s: &Session) -> Sketch {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -260,7 +260,7 @@ fn text_edits_and_imports_return_the_ids_they_create() {
 
 #[test]
 fn projections_and_3d_curves_return_the_ids_they_create() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
     let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5}));
@@ -280,7 +280,7 @@ fn projections_and_3d_curves_return_the_ids_they_create() {
 
 #[test]
 fn a_new_sketch_reports_its_projected_face_edges() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
     let r = run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 10]}}));
     let c = check(&mut s, "sketch.create", &r, &Sketch::new());

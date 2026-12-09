@@ -15,9 +15,11 @@ use crate::{KernelError, Result};
 ///
 /// # Errors
 /// A solid that names an edge or vertex it does not have, has a coordinate that is not finite, does
-/// not close, or that the STEP import does not accept as one body.
+/// not close, is too large for the round trip ([`fits_the_reader`]), or that the STEP import does
+/// not accept as one body.
 pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
     let step = crate::guard("building a solid from its faces", || step_text(solid))?;
+    fits_the_reader(step.len(), crate::step_max_bytes())?;
     let read = crate::step_in::step_import(&step)?;
     let mut bodies = read.bodies.into_iter();
     match (bodies.next(), bodies.next()) {
@@ -26,6 +28,23 @@ pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
         (None, _) => Err(KernelError::Failed(format!("the solid's faces did not make a body: {}", read.warnings.join("; ")))),
         (Some(_), Some(_)) => Err(KernelError::Failed("the solid's faces made several bodies".into())),
     }
+}
+
+/// The faces written out (`bytes` of STEP text) must fit what the STEP reader takes now, `limit`
+/// ([`crate::step_max_bytes`]: the parser's default, or the larger Largest file to open). A dense
+/// mesh's Reconstruct can fit more faces than that (#29105): the refusal says so in Convert Mesh's
+/// terms, with the way round, rather than the reader's "STEP file too large", since the user
+/// opened no STEP file. The reader's limit is kept: it bounds the memory the read takes.
+fn fits_the_reader(bytes: usize, limit: usize) -> Result<()> {
+    if bytes <= limit {
+        return Ok(());
+    }
+    let mb = |b: usize| b.div_ceil(1 << 20);
+    Err(KernelError::Failed(format!(
+        "the reconstructed solid has too many faces to build ({} MB of faces, at most {} MB): reduce the mesh first (Reduce Mesh), then convert it",
+        mb(bytes),
+        mb(limit)
+    )))
 }
 
 fn s(text: &str) -> Param {

@@ -19,7 +19,7 @@ fn faces_volume(s: &mut Session, b: &str) -> (u64, f64) {
 }
 
 fn boxed() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
     s
 }
@@ -77,7 +77,7 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let split = doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap();
     split["drawn_polylines"] = Value::Bool(true);
-    let mut old = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     assert!(edges(&mut old) > 40, "{}", edges(&mut old));
     assert_eq!(faces_volume(&mut old, "B").0, 7);
 }
@@ -279,7 +279,7 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     // As an older build saved the Offset Face's pick: the disc by the top's bare name.
     let mut old: solidcraft_doc::Document = (*s.doc).clone();
     old.features[k].face_names = vec![top.clone()];
-    let mut t = Session::new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
     t.refresh();
     assert!(t.model.results.iter().all(|r| r.error.is_none()), "{:?}", t.model.results);
     assert!((faces_volume(&mut t, "B").1 - raised).abs() < 1e-9 * raised);
@@ -311,11 +311,11 @@ const SPLIT_TWICE_049: &str = r#"{"features":[{"axis":[0.0,0.0,1.0],"base":[0.0,
 #[test]
 fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
     let old = solidcraft_doc::Document::from_json(SPLIT_TWICE_049).unwrap();
-    let mut t = Session::new(old.clone());
+    let mut t = crate::session_new(old.clone());
     t.refresh();
     let errors: Vec<_> = t.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
     assert!(errors.is_empty(), "{errors:?}");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "body_name": "C"}));
     run(&mut s, "solid.box", json!({"corner": [15, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
     run(&mut s, "solid.box", json!({"corner": [-25, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
@@ -333,7 +333,7 @@ fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
     let k = old.features.iter().position(|f| f.name == "SplitFace3").unwrap();
     let mut both = old;
     both.features[k].face_names = vec!["F1:side#[F1:top,F2:-y,F3:-y]".to_string()];
-    let mut u = Session::new(both);
+    let mut u = crate::session_new(both);
     u.refresh();
     let error = u.model.results.get(k).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("reselect"), "{error}");
@@ -356,7 +356,7 @@ fn sheet_area() -> f64 {
 
 /// The sheet, and a sketch `Marks` with 3D Sketch on, left open for the curves.
 fn sheet() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, 8]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -551,7 +551,7 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     let (nu, nv) = (5, 4);
     let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
     let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create3d", json!({"name": "Net"}));
     for &t in &ts {
         run(&mut s, "sketch.spline3d", json!({"points": ss.iter().map(|&u| surface(u, t)).collect::<Vec<_>>()}));

@@ -1,0 +1,1 @@
+boolean: tiny box and torus cuts produce closed solids (tangency-labs/solidcore#3592)

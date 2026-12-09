@@ -255,7 +255,11 @@ pub(super) fn brep(
 /// edge use and its mate are checked once. Returns false for an end without vertex
 /// (upstream's `SM_ERR`), true otherwise.
 fn tolerances(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
-    validate_and_update(k, b, &mut cx.rep, true).map(|(ok, _)| ok)
+    let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
+    k.with_held_trim_raise(|k| {
+        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps)
+    })
+    .map(|(ok, _)| ok)
 }
 
 /// (not upstream) [`tolerances`] for the uses of `edges` and of no other edge: the same tests,
@@ -271,8 +275,11 @@ pub(super) fn edge_tolerances(
     edges: &[EdgeId],
 ) -> Result<bool> {
     let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    k.with_held_trim_raise(|k| validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only)))
-        .map(|(ok, _)| ok)
+    let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
+    k.with_held_trim_raise(|k| {
+        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
+    })
+    .map(|(ok, _)| ok)
 }
 
 /// The outputs of `SmBrep::ValidateAndUpdateTolerances` (see
@@ -309,9 +316,9 @@ pub(super) fn validate_and_update(
     // built during the pass raises no tolerance; here the pass's argument holds the raise on
     // the kernel for the pass instead, and the B-rep it checks is not written.
     if validate_only {
-        k.with_held_trim_raise(|k| validate_and_update_body(k, b, rep, true, None, None))
+        k.with_held_trim_raise(|k| validate_and_update_body(k, b, rep, true, None, None, None))
     } else {
-        validate_and_update_body(k, b, rep, false, None, None)
+        validate_and_update_body(k, b, rep, false, None, None, None)
     }
 }
 
@@ -330,11 +337,141 @@ pub(super) fn validate_and_update_remembering(
     rep: &mut Rep<'_>,
     salt: crate::geom::content::ContentId,
 ) -> Result<(bool, ToleranceGaps)> {
-    validate_and_update_body(k, b, rep, false, Some(salt), None)
+    validate_and_update_body(k, b, rep, false, Some(salt), None, None)
 }
 
 use super::super::pointers::{edge_tube_reaches, vertex_ball_reaches, GROWTH_PAST_RATIO};
 
+/// Attempts to certify a single-point vertex-face gap `<= limit` on a procedural surface via
+/// its certified B-spline net (triangle inequality) without evaluating the exact definition `S`.
+pub(super) fn try_certify_vertex_face_gap(
+    k: &Kernel,
+    b: &Brep,
+    f: crate::topology::FaceId,
+    v: VertexId,
+    vu: VertexuseId,
+    eu_hint: Option<EdgeuseId>,
+    limit: f64,
+    net_gaps: &mut super::NetGapCache,
+) -> Result<Option<f64>> {
+    if let Some(&upper) = net_gaps.certified_vertex_face.get(&(v, f)) {
+        if upper <= limit {
+            return Ok(Some(upper));
+        }
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
+        return Ok(None);
+    };
+    if bound > limit {
+        return Ok(None);
+    }
+    let v_pt = b.vertex(v)?.point;
+    let mut witnesses = Vec::new();
+    let vu_uv = b.vertexuse(vu)?.uv_point;
+    if vu_uv.x.is_finite() && vu_uv.y.is_finite() {
+        witnesses.push(vu_uv);
+    }
+    let eu_opt = match eu_hint {
+        Some(eu) => Some(eu),
+        None => tvu::edgeuse(b, vu)?,
+    };
+    if let Some(eu) = eu_opt {
+        if let (Some(e), Some(trim)) = (eu1::edge(b, eu)?, b.edgeuse(eu)?.uv_trim_curve.as_ref()) {
+            let ivl = b.edge(e)?.interval;
+            for t in [ivl.min(), ivl.max()] {
+                if trim
+                    .natural_interval()
+                    .contains_value(t, crate::math::EFF_ZERO)
+                {
+                    if let Some(p) = crate::error::ignored(trim.evaluate_point(k, t))? {
+                        witnesses.push(crate::geom::vector2d::Point2::new(p.x, p.y));
+                    }
+                }
+            }
+        }
+    }
+    let Some(upper) =
+        crate::heal::gap::certified_pt_srf_upper_bound(k, surface, v_pt, &witnesses, bound, limit)?
+    else {
+        return Ok(None);
+    };
+    net_gaps
+        .certified_vertex_face
+        .entry((v, f))
+        .and_modify(|u| *u = u.min(upper))
+        .or_insert(upper);
+    Ok(Some(upper))
+}
+
+/// Net-accelerated sampled upper bound for an edge-face gap check against `limit`: bounds
+/// each of the 20 sample parameters of `GapFunction::crv_srf` via the face's certified
+/// B-spline net `N` (`|C(u_i) - N(uv_i)| + bound <= limit`) without evaluating exact `S`.
+///
+/// This is a sampled measurement matching `max_edge_face_gap`'s sample set, NOT a full-span
+/// edge-to-face certificate (`docs/validity-and-tolerances.md` §10).
+pub(super) fn try_bound_sampled_edge_face_gap_on_net(
+    k: &Kernel,
+    b: &Brep,
+    f: crate::topology::FaceId,
+    e: EdgeId,
+    eu: EdgeuseId,
+    mate: Option<EdgeuseId>,
+    limit: f64,
+    net_gaps: &mut super::NetGapCache,
+) -> Result<Option<f64>> {
+    if let Some(&upper) = net_gaps.sampled_edge_face.get(&eu) {
+        if upper <= limit {
+            return Ok(Some(upper));
+        }
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
+        return Ok(None);
+    };
+    if bound > limit {
+        return Ok(None);
+    }
+    let edge = b.edge(e)?;
+    let interval = edge.interval;
+    if interval.min() == interval.max() {
+        return Ok(None);
+    }
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(None);
+    };
+    let uv_trim = match b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+        Some(t) => Some(t),
+        None => match mate {
+            Some(m) => b.edgeuse(m)?.uv_trim_curve.as_ref(),
+            None => None,
+        },
+    };
+    let xsect_tol = tol::context_xsect_tol_3d(k, None, tol::SmallTopoType::NormalSize);
+    let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
+    let Some(upper) = gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)? else {
+        return Ok(None);
+    };
+    net_gaps
+        .sampled_edge_face
+        .entry(eu)
+        .and_modify(|u| *u = u.min(upper))
+        .or_insert(upper);
+    if let Some(m) = mate {
+        net_gaps
+            .sampled_edge_face
+            .entry(m)
+            .and_modify(|u| *u = u.min(upper))
+            .or_insert(upper);
+    }
+    Ok(Some(upper))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
     b: &mut Brep,
@@ -342,6 +479,7 @@ fn validate_and_update_body(
     validate_only: bool,
     memo: Option<crate::geom::content::ContentId>,
     only: Option<&BTreeSet<EdgeId>>,
+    mut net_gaps: Option<&mut super::NetGapCache>,
 ) -> Result<(bool, ToleranceGaps)> {
     // init outputs
     let mut out = ToleranceGaps::default();
@@ -452,6 +590,34 @@ fn validate_and_update_body(
             // every use of the vertex on the same face / edge, e.g. both ends of a
             // closed edge) shows in an earlier gap
             let start_edge_gap = tvu::vertex_edge_gap(k, b, start_vu, false)?.is_some();
+            // When validating only on a procedural surface with a certified net, prove
+            // vertex-face gaps <= tol / 2 directly against the net before invoking S.
+            let mut cert_start_face: Option<f64> = None;
+            let mut cert_end_face: Option<f64> = None;
+            if let Some(gaps) = net_gaps.as_deref_mut() {
+                if !b.vertexuse(start_vu)?.vertex_face_gap.is_init()
+                    && tvu::has_vertex_face_gap(b, start_vu)?
+                {
+                    let lim = b.vertex(start_v)?.tolerance / 2.0;
+                    cert_start_face = try_certify_vertex_face_gap(
+                        k,
+                        b,
+                        f,
+                        start_v,
+                        start_vu,
+                        Some(eu),
+                        lim,
+                        gaps,
+                    )?;
+                }
+                if !b.vertexuse(end_vu)?.vertex_face_gap.is_init()
+                    && tvu::has_vertex_face_gap(b, end_vu)?
+                {
+                    let lim = b.vertex(end_v)?.tolerance / 2.0;
+                    cert_end_face =
+                        try_certify_vertex_face_gap(k, b, f, end_v, end_vu, Some(mate), lim, gaps)?;
+                }
+            }
             // On a closed edge (`start_v == end_v`), `end_vu`'s calculation below clears
             // `start_vu`'s cached vertex/face gap on the same face. When `end_vu` is already
             // cached and `start_vu` is already reset, computing `start_vu` only to wipe
@@ -463,18 +629,24 @@ fn validate_and_update_body(
                 && !b.vertexuse(start_vu)?.vertex_face_gap.is_init()
                 && b.vertexuse(start_vu)?.vertex_face_gap.gap_3d == -UNDEF_DOUBLE
                 && b.vertexuse(end_vu)?.vertex_face_gap.is_init();
-            let start_face_gap = if closed_end_face_cached {
+            let start_face_gap = if cert_start_face.is_some() || closed_end_face_cached {
                 true
             } else {
                 tvu::vertex_face_gap(k, b, start_vu, false)?.is_some()
             };
             let end_edge_gap = tvu::vertex_edge_gap(k, b, end_vu, false)?.is_some();
-            let end_face_gap = tvu::vertex_face_gap(k, b, end_vu, false)?.is_some();
+            let end_face_gap = if cert_end_face.is_some() {
+                true
+            } else {
+                tvu::vertex_face_gap(k, b, end_vu, false)?.is_some()
+            };
             let (start, end) = (b.vertexuse(start_vu)?, b.vertexuse(end_vu)?);
             let start_edge = start_edge_gap.then_some(start.vertex_edge_gap.gap_3d);
-            let start_face = start_face_gap.then_some(start.vertex_face_gap.gap_3d);
+            let start_face =
+                cert_start_face.or_else(|| start_face_gap.then_some(start.vertex_face_gap.gap_3d));
             let end_edge = end_edge_gap.then_some(end.vertex_edge_gap.gap_3d);
-            let end_face = end_face_gap.then_some(end.vertex_face_gap.gap_3d);
+            let end_face =
+                cert_end_face.or_else(|| end_face_gap.then_some(end.vertex_face_gap.gap_3d));
 
             // when there are bad edgeuse start, then end, vertex gaps: remember we've
             // seen a bad gap and, when asked, fix them by increasing the vertex tolerance
@@ -559,14 +731,35 @@ fn validate_and_update_body(
             }
 
             // get edgeuse Edge/Surface Max gaps
-            let max_gap = eu1::max_edge_face_gap(k, b, eu, false)?;
-            let max_gap = max_gap.map_or(0.0, |g| g.gap_3d);
+            let e = super::super::required(eu1::edge(b, eu)?)?;
+            let eu_tol_initial = tedge::tolerance(b, e)?;
+            let sampled_net_max_gap = if let Some(gaps) = net_gaps.as_deref_mut() {
+                if !b.edgeuse(eu)?.max_edge_face_gap.is_init() && eu1::has_edge_face_gap(b, eu)? {
+                    try_bound_sampled_edge_face_gap_on_net(
+                        k,
+                        b,
+                        f,
+                        e,
+                        eu,
+                        Some(mate),
+                        eu_tol_initial,
+                        gaps,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let max_gap = match sampled_net_max_gap {
+                Some(upper) => upper,
+                None => eu1::max_edge_face_gap(k, b, eu, false)?.map_or(0.0, |g| g.gap_3d),
+            };
 
             // when edge/surface gaps are bad: remember the violation and, when asked,
             // fix it by increasing the edge tolerance when the gap is small (less than
             // ModelSize/800)
-            let e = super::super::required(eu1::edge(b, eu)?)?;
-            if max_gap > tedge::tolerance(b, e)? {
+            if max_gap > eu_tol_initial {
                 out.violated_or_updated = true;
                 grew_or_violated = true;
                 // (its vertices grow with it, so under the vertices' bound as well)

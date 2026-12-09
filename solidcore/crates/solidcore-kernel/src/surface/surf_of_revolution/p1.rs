@@ -2025,6 +2025,61 @@ pub(crate) fn end_angle_conditioning(
     s.is_finite().then_some(s)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Iso curves [`test_for_iso_circles`] made on this thread, for the tests' work counts.
+    pub(crate) static ISO_CURVES_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`test_for_iso_circles`] in both directions, as a sphere's and a torus's fit from their
+/// NURB ask for it: `None` when either direction's iso curves are not all circles, else the
+/// u and the v results. Each direction tests an iso curve at every knot of its own and two
+/// between, and stops at the first that is no circle; both must find circles, and the test
+/// changes nothing, so the order does not change the answer. The direction with fewer knots
+/// goes first: a tube swept along a helix (a 40-turn coil, #25640) has a circle at each of
+/// its hundreds of knots along the helix and no circle the other way, and testing the
+/// helix's knots first made about 190 circles for each of the sphere and the torus before
+/// the other direction refused at its first curve.
+///
+/// One difference only in what is raised: where the first direction finds no circles, an
+/// error the other one would have raised (an iso curve it cannot make) is no longer reached,
+/// as it was not before when the order was the other way.
+///
+/// # Errors
+///
+/// Those of [`test_for_iso_circles`] and of the knots.
+pub(crate) fn iso_circles_both_ways(
+    k: &Kernel,
+    surface: &BSplineSurface,
+    tol_3d: f64,
+    ang_tol_rad: f64,
+) -> Result<Option<(IsoCircles, IsoCircles)>> {
+    let (u_knots, _) = surface.knots(SurfParamType::U, None)?;
+    let (v_knots, _) = surface.knots(SurfParamType::V, None)?;
+    let v_first = v_knots.len() < u_knots.len();
+    let order = if v_first {
+        [SurfParamType::V, SurfParamType::U]
+    } else {
+        [SurfParamType::U, SurfParamType::V]
+    };
+    let mut found = [None, None];
+    for (slot, dir) in found.iter_mut().zip(order) {
+        let iso = test_for_iso_circles(k, surface, dir, tol_3d, ang_tol_rad)?;
+        if !iso.found_circles {
+            return Ok(None);
+        }
+        *slot = Some(iso);
+    }
+    let [Some(first), Some(second)] = found else {
+        return Ok(None);
+    };
+    Ok(Some(if v_first {
+        (second, first)
+    } else {
+        (first, second)
+    }))
+}
+
 /// Tests whether the iso curves of `surface` in `surf_param`'s direction are circular
 /// arcs sharing a frame (`sm_TestForIsoCircles`): at every knot and two points in each
 /// knot span, the non-degenerate (within `tol_3d`) iso curves must be arcs; the first
@@ -2101,6 +2156,8 @@ pub fn test_for_iso_circles(
         let iso = surface
             .create_iso_parametric_curve(k, surf_param, val, IsoCurveOptions::default())?
             .curve;
+        #[cfg(test)]
+        ISO_CURVES_TESTED.with(|n| n.set(n.get().saturating_add(1)));
 
         // skip degenerate curves
         if iso.is_degenerate(k, tol_3d, None)? {

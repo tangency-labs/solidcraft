@@ -140,7 +140,7 @@ fn cast(
     for (t, &(lo, hi)) in shell.iter().zip(boxes) {
         budget.charge(1)?;
         *visits += 1;
-        if *visits % 1024 == 0 {
+        if visits.is_multiple_of(1024) {
             cancel.check()?;
         }
         if p[axis] > hi[axis] || (0..3).any(|k| k != axis && (p[k] < lo[k] || p[k] > hi[k])) {

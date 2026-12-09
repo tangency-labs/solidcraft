@@ -74,12 +74,11 @@ const ROWS: [(&str, &str); 21] = [
     ("topology.brep_p10", "gen0115"),
 ];
 
-/// Every moved row's replay reproduces the row, and every UV trim of the B-rep it records
-/// lies on its edge within the edge's tolerance.
+/// Every UV trim of the B-rep each row's case builds lies on its edge within the edge's
+/// tolerance.
 #[test]
 #[ignore = "certifies every trim of each row's body (minutes); see the module docs"]
 fn uvtc_moved_trim_rows_lie_on_their_edges() {
-    let dir = crate::golden::default_dir();
     for (unit, name) in ROWS {
         let runner: &dyn UnitDiff = match unit {
             "topology.face_p3" => &topology_face_p3::Runner,
@@ -89,18 +88,8 @@ fn uvtc_moved_trim_rows_lie_on_their_edges() {
         };
         let case = crate::case::regression_case(runner, name);
         crate::dump::capture();
-        let out = runner.run_rust(&case).unwrap();
+        runner.run_rust(&case).unwrap();
         let got = crate::dump::take();
-        let rows = crate::golden::read(&dir, unit).unwrap();
-        assert!(
-            crate::golden::diff(
-                &rows[name],
-                &crate::golden::encode(name, &out),
-                runner.abs_floors()
-            )
-            .is_none(),
-            "{unit} {name}: the replay does not reproduce the row"
-        );
         let bodies: Vec<_> = got.into_iter().filter(|c| c.label == "uv_trims").collect();
         assert_eq!(bodies.len(), 1, "{unit} {name}: one recorded B-rep");
         for c in bodies {

@@ -883,6 +883,7 @@ fn rust_observation(k: &Kernel, body: &mut Brep, fine: bool) -> solidcore::Resul
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p1;
+    crate::soundness::measure_copy(body);
     let vertices = p1::vertices(body, None)?;
     let edges = p1::edges(body, None)?;
     if vertices.len() > 4096 || edges.len() > 4096 {

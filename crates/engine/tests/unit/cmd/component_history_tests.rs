@@ -1,10 +1,9 @@
 // Per-component History hiding (#10393) through the same commands the Browser menu runs.
-use crate::Session;
 use solidcraft_derive::json;
 
 #[test]
 fn hide_and_show_history_mark_the_component_flag_and_undo() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({ "name": "Copy" })).unwrap();
     s.execute("component.activate", &json!({ "component": "root" })).unwrap();
     assert_eq!(s.execute("component.hide_history", &json!({ "component": "Copy" })).unwrap()["history_hidden"], json!(true));
@@ -20,7 +19,7 @@ fn hide_and_show_history_mark_the_component_flag_and_undo() {
 
 #[test]
 fn hide_history_needs_a_real_component_and_survives_a_save_round_trip() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({ "name": "Copy" })).unwrap();
     assert!(s.execute("component.hide_history", &json!({ "component": "root" })).is_err());
     s.execute("component.hide_history", &json!({ "component": "Copy" })).unwrap();
@@ -29,6 +28,6 @@ fn hide_history_needs_a_real_component_and_survives_a_save_round_trip() {
     let read = solidcraft_doc::Document::from_json(&json).unwrap();
     assert!(read.components.iter().find(|c| c.name == "Copy").unwrap().history_hidden);
     // A design without the flag reads as shown, as always.
-    let plain = solidcraft_doc::Document::from_json(&Session::default().doc.to_json()).unwrap();
+    let plain = solidcraft_doc::Document::from_json(&crate::session().doc.to_json()).unwrap();
     assert!(!plain.components.iter().any(|c| c.history_hidden));
 }

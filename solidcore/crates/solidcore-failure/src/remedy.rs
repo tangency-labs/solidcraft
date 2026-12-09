@@ -63,8 +63,10 @@ impl ErrorKind {
     /// - Otherwise a fit that names a size (finite and positive) is the remedy:
     ///   [`Remedy::Resize`] with it, whatever the kind.
     /// - A kind a size is the way out of ([`ErrorKind::sized`]) with no fit is a resize with
-    ///   no size named. With a fit that names no size (`0`, "no size builds") it has no
-    ///   remedy: no size builds, and the kind names nothing else to change.
+    ///   no size named. Where its check found that no size builds
+    ///   ([`ErrorKind::remedy_where_none_builds`]; a fit that names no size,
+    ///   [`Fit::names_a_size`], says the same) it has no remedy: no size builds, and the kind
+    ///   names nothing else to change.
     /// - Every other kind has its own: a change of the input it names, or
     ///   [`Remedy::Unsupported`] for a refusal no named change is the way out of and for the
     ///   two kinds whose name says the kernel does not build it ([`ErrorKind::Unsupported`],
@@ -74,8 +76,20 @@ impl ErrorKind {
     ///   send a caller to fix an input it did not write.
     #[must_use]
     pub fn remedy<E: Copy>(self, fit: Option<Fit<E>>) -> Option<Remedy<E>> {
-        let asked = fit.is_some();
-        let sized = fit.filter(|f| f.size.is_finite() && f.size > 0.0);
+        self.rule(fit.is_some(), fit.filter(Fit::names_a_size))
+    }
+
+    /// What to do about a failure of this kind whose refusing check found that no size
+    /// builds: as [`ErrorKind::remedy`] with a fit that names no size. A kind a size is the way
+    /// out of has none; every other kind has its own.
+    #[must_use]
+    pub fn remedy_where_none_builds<E: Copy>(self) -> Option<Remedy<E>> {
+        self.rule(true, None)
+    }
+
+    /// The rule of [`ErrorKind::remedy`]: `asked` when the check computed a fit, `sized` that
+    /// fit where it names a size.
+    fn rule<E: Copy>(self, asked: bool, sized: Option<Fit<E>>) -> Option<Remedy<E>> {
         // the kind's own remedy, unless a fit names a size
         let own = |remedy: Option<Remedy<E>>| match sized {
             Some(fit) => Some(Remedy::Resize { fit: Some(fit) }),
@@ -274,7 +288,7 @@ mod tests {
     /// A fit that names a size is the remedy of every kind but a defect and a stop, and it is
     /// carried whole (its bound, whether it builds, its edge). A fit that names no size (0,
     /// negative or not finite) leaves a sized kind with no remedy and every other kind with
-    /// its own.
+    /// its own, as a check that found no size builds does.
     #[test]
     fn a_fit_that_names_a_size_is_the_remedy() {
         let open = Fit::open(2.0, FitMeasure::Setback, Bound::AtLeast, Some(5_u32));
@@ -289,6 +303,7 @@ mod tests {
             for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert_eq!(kind.remedy(Some(fit(size))), zero, "{kind:?} {size}");
             }
+            assert_eq!(kind.remedy_where_none_builds::<u32>(), zero, "{kind:?}");
         }
     }
 }

@@ -109,6 +109,12 @@ thread_local! {
     static DETACH_PREVIEW: RefCell<Option<DetachPreview>> = const { RefCell::new(None) };
     /// Active automatic constraint/snap badges and target entities at the cursor.
     static SNAP: RefCell<Option<SnapState>> = const { RefCell::new(None) };
+    /// The point-cloud sample the cursor snapped to (#14352): the measured sample, where it
+    /// projects onto the sketch plane, and how far off the plane it lies, for the snap feedback.
+    static CLOUD_SNAP: Cell<Option<solidcraft_engine::point_cloud_pick::SketchProjection>> = const { Cell::new(None) };
+    /// Set while a sketch point query places something other than drawn geometry (pasted
+    /// geometry, a dimension's text): a point-cloud sample takes no snap then (#14352).
+    static NO_CLOUD_SNAP: Cell<bool> = const { Cell::new(false) };
     /// The comb tool's options: comb length (a multiplier on the automatic length) and teeth.
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
     /// Project to Surface's direction (#6994): along this sketch's normal (false, the default) or
@@ -825,6 +831,39 @@ pub(crate) fn clear_snap() {
     crate::inference::clear();
     SNAP.with(|s| *s.borrow_mut() = None);
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// The snap badge of a point-cloud sample (#14352); painted as `sketch.cloud_snap_badge`.
+pub(crate) const CLOUD_SNAP_BADGE: &str = "Scan";
+
+/// The point-cloud sample the last drawing snap took (#14352), if it took one.
+pub(crate) fn cloud_snap() -> Option<solidcraft_engine::point_cloud_pick::SketchProjection> {
+    CLOUD_SNAP.with(Cell::get)
+}
+
+/// Forget the point-cloud sample of the last snap (#14352). Each sketch point query starts with
+/// it, so a query that returns before `refine_snap` (an existing sketch point under the cursor,
+/// snapping suppressed) can't leave the ring and offset of a sample it no longer uses.
+pub(crate) fn clear_cloud_snap() {
+    CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// Run a sketch point query that places something other than drawn geometry (pasted geometry, a
+/// dimension's text): the Snap to point-cloud samples preference is for drawing, so a sample
+/// takes no snap and the point stays under the cursor's other snaps (#14352).
+pub(crate) fn without_cloud_snap<R>(f: impl FnOnce() -> R) -> R {
+    let before = NO_CLOUD_SNAP.with(|c| c.replace(true));
+    let out = f();
+    NO_CLOUD_SNAP.with(|c| c.set(before));
+    out
+}
+
+/// Whether the point `p` a drawing tool is about to place is the last snap's point-cloud
+/// projection (#14352): it goes exactly there, so no axis snap moves it off the sample the
+/// view marks.
+pub(crate) fn is_cloud_snap_point(p: Vec2) -> bool {
+    cloud_snap().is_some_and(|c| c.local.dist(p) < 1e-9)
 }
 
 /// Whether `cmd` is an extra sketch constraint-picking tool (`Mode::Entities(_)`).
@@ -844,6 +883,7 @@ pub fn refine_snap(
 ) -> Option<(Vec2, Option<String>)> {
     crate::inference::clear();
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
     // Millimetres per pixel here.
     let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
     let px = 1.0 / (a.distance(b) as f64).max(1e-9);
@@ -890,7 +930,8 @@ pub fn refine_snap(
     // crossings, off-circle tangent points, and circle centers/rims.
     let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
-    for h in pick(app, proj, a) {
+    let hits = pick(app, proj, a);
+    for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
             let vertex = Some(format!("vertex:{},{},{}", point.x, point.y, point.z));
@@ -932,6 +973,26 @@ pub fn refine_snap(
         if let Some((_, id, m)) = best_mid {
             locked = Some((m, "Mid", Some(format!("mid:{id}")), vec![SnapTarget::Curve(id)], None));
         }
+    }
+    // A shown point-cloud sample under the cursor (#14352), when the Sketch Palette asks for it:
+    // the point goes where the sample projects straight onto the sketch plane, not where the
+    // cursor's ray meets the plane. The model's vertices and the sketch's own crossings and
+    // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
+    // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
+    // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
+    // The snap is for drawing: the Dimension tool and paste don't take it.
+    if locked.is_none()
+        && !mid_only
+        && app.preferences.sketch_snap_to_point_clouds
+        && !NO_CLOUD_SNAP.with(Cell::get)
+        && !app.tool.as_ref().is_some_and(|t| t.kind == Kind::Dimension)
+        && let Some(projection) = hits.iter().find_map(|h| match h {
+            Hit::PointCloudPoint { point, .. } => solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane),
+            _ => None,
+        })
+    {
+        CLOUD_SNAP.with(|c| c.set(Some(projection)));
+        locked = Some((projection.local, CLOUD_SNAP_BADGE, None, vec![SnapTarget::Point(projection.local)], None));
     }
     // The two most recent midpoints or centres: snap where their axes meet. Off unless Sketch
     // preferences ask for it. One reference stays a visual guide. Shift skips this. With
@@ -1586,6 +1647,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_handles: Vec::new(),
         brush: Default::default(),
         dimension_orientation: Default::default(),
+        radial: None,
     })
 }
 
@@ -1777,8 +1839,10 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name } => json!({"axis": name}),
-        Hit::Plane { name, .. } => json!({"plane": name}),
+        // A construction axis or plane by its id when the pick carries one: another can share its
+        // name (#28984); an origin axis or plane by its name.
+        Hit::Axis { name, feature } => json!({"axis": solidcraft_engine::Sel::pick_key(name, *feature)}),
+        Hit::Plane { name, feature, .. } => json!({"plane": solidcraft_engine::Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -1992,7 +2056,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
             let (_, ray) = proj.ray(pos);
-            let seen = |name: &str| crate::dialogs::plane_by_name(&app.session, name).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len());
+            // The picked plane by its id when it carries one (#28984), else by name.
+            let seen = |name: &str, feature: Option<u64>| {
+                crate::dialogs::plane_of_pick(&app.session, name, feature).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len())
+            };
             let target = hits.iter().find_map(|h| match h {
                 // The picked body and face, as Create Sketch sends them: a point alone makes the
                 // engine search every face of every body, which gives up on a large design.
@@ -2003,7 +2070,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, feature } if !decal && seen(name, *feature) => {
+                    Some((json!(solidcraft_engine::Sel::pick_key(name, *feature)), *point))
+                }
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -2115,7 +2184,12 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     } else {
                         tool.picks.clear();
                         tool.point_picks.clear();
-                        let _ = app.run(cmd, json!({"curve": id, "at": at_val}));
+                        // A cut of a projected curve stays live: say so (#8979).
+                        if let Ok(done) = app.run(cmd, json!({"curve": id, "at": at_val}))
+                            && (done.pointer("/result/follows").or_else(|| done.get("follows"))).is_some_and(Value::is_string)
+                        {
+                            app.set_tool_hint(tr!(app, "sketch.hint.trim-follows").to_string());
+                        }
                     }
                 }
             }
@@ -2368,7 +2442,8 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
 /// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
 /// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
-/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// line; a `mid:<line>` pick stands while its line does (#23903). A node of a drawn 3D curve
+/// (`<wire>.<index>`) stands for the tools that take one (#29210). An origin axis pick (`x`, `y` or
 /// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
@@ -2388,6 +2463,8 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
+            || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
@@ -2786,6 +2863,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }
@@ -3505,11 +3594,18 @@ fn paint_badge_row(
     let glyph = glyph_px(app.preferences.constraint_glyph_scale);
     let scale = glyph / GLYPH;
     let gap = (3.0 * scale).round();
-    let badges: Vec<(&'static str, Option<&'static str>, f32)> = items
+    let font = egui::FontId::proportional(tk.font_micro * scale);
+    let badges: Vec<(String, Option<&'static str>, f32)> = items
         .iter()
         .map(|&(label, icon)| {
-            let w = if icon.is_some() { glyph } else { (24.0 * scale).max(glyph) };
-            (label, icon, w)
+            if icon.is_some() {
+                return (String::new(), icon, glyph);
+            }
+            // A word on a badge is said in the app's language; a symbol ("+") is not a word.
+            let text = if label == CLOUD_SNAP_BADGE { tr!(app, "sketch.cloud_snap_badge").to_string() } else { label.to_string() };
+            let text_w = painter.layout_no_wrap(text.clone(), font.clone(), tk.accent).size().x + 6.0 * scale;
+            let w = (24.0 * scale).max(glyph).max(text_w);
+            (text, icon, w)
         })
         .collect();
     let total_w: f32 = badges.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * badges.len().saturating_sub(1) as f32;
@@ -3524,7 +3620,7 @@ fn paint_badge_row(
         match icon {
             Some(icon) => crate::icons::paint_accented(painter, badge.shrink(2.0 * scale), icon, None, 1.0),
             None => {
-                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(tk.font_micro * scale), tk.accent);
+                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, font.clone(), tk.accent);
             }
         }
         x += w + gap;
@@ -3580,7 +3676,57 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.add(egui::Shape::dashed_line(&[from, sp], Stroke::new(1.0, tk.rubber_band), 5.0, 4.0));
     }
     crate::scenario::publish_count("sketch_align_guides", guides.len() as f64);
+    if let Some(cloud) = cloud_snap().filter(|c| snap.labels.contains(&CLOUD_SNAP_BADGE) && c.local.dist(snap.at) < 1e-9) {
+        paint_cloud_snap(app, painter, proj, sp, &cloud);
+    }
     paint_snap_badges(app, painter, proj.rect, sp, &snap.labels, true);
+}
+
+/// The point-cloud snap's feedback (#14352): the measured sample in 3D, a dashed line from it
+/// straight down to where the sketch point goes (`at`, on screen), and how far off the plane the
+/// sample lies, so the projection is never read as a measurement on the plane.
+fn paint_cloud_snap(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &Proj,
+    at: egui::Pos2,
+    cloud: &solidcraft_engine::point_cloud_pick::SketchProjection,
+) {
+    let Some(sample) = proj.to_screen(cloud.sample) else { return };
+    let view = solidcraft_theme::Tokens::view();
+    let tk = solidcraft_theme::Tokens::get();
+    // The sample: a ring, so it reads apart from the filled point the sketch will get.
+    painter.circle_stroke(sample, 5.0, Stroke::new(2.0, view.sketch_projected));
+    // Where the sample lies on the plane's normal through the point, the line has no length and
+    // draws nothing. Only the part inside the view is dashed: in a grazing view the projection
+    // can lie far off screen, and every dash is a shape.
+    painter.extend(crate::ui_kit::dashed_line(&[sample, at], proj.rect, Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
+    crate::tools::highlight_point(painter, at);
+    let label = cloud_snap_label(app, cloud.off_plane);
+    let font = egui::FontId::proportional(tk.font_micro);
+    let anchor = sample + egui::vec2(9.0, -9.0);
+    let galley = painter.layout_no_wrap(label, font, tk.text);
+    // Kept inside the view, so the offset still reads with the sample by an edge or corner.
+    let rect = keep_inside(egui::Align2::LEFT_BOTTOM.anchor_size(anchor, galley.size()), proj.rect.shrink(3.0));
+    painter.rect_filled(rect.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
+    painter.galley(rect.min, galley, tk.text);
+    crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
+    crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
+}
+
+/// How far the snapped sample lies off the sketch plane, as the view says it. It is a reading, so
+/// it is rounded to the Length decimals preference as other lengths in the view are.
+pub(crate) fn cloud_snap_label(app: &SolveApp, off_plane_mm: f64) -> String {
+    let distance = crate::prefs::format_length(off_plane_mm.abs(), &app.session.doc.units, app.preferences.length_decimals);
+    tr!(app, "sketch.cloud_snap_off_plane", distance = &distance).to_string()
+}
+
+/// `rect` moved the least that puts it inside `within` (its top left corner when it is larger).
+fn keep_inside(rect: egui::Rect, within: egui::Rect) -> egui::Rect {
+    let dx = (within.right() - rect.right()).min(0.0) + (within.left() - rect.left()).max(0.0);
+    let dy = (within.bottom() - rect.bottom()).min(0.0) + (within.top() - rect.top()).max(0.0);
+    let moved = rect.translate(egui::vec2(dx, dy));
+    moved.translate(egui::vec2((within.left() - moved.left()).max(0.0), (within.top() - moved.top()).max(0.0)))
 }
 
 /// Per frame, after the viewport is drawn: constraint glyphs, snap hints and analysis marks.
@@ -3917,6 +4063,7 @@ mod glyph_zoom_tests {
             ("+", None),
             ("Ext", None),
             ("Ctr", None),
+            ("Scan", None),
         ] {
             assert_eq!(crate::icons::markers::snap_icon(snap), expected, "snap label {snap}");
             if let Some(icon) = expected {
@@ -3927,6 +4074,7 @@ mod glyph_zoom_tests {
 
     #[test]
     fn is_constraint_pick_tool_matches_pick_hv_and_entity_constraint_tools() {
+        solidcraft_engine_app::install();
         for cmd in [
             "sketch.constraint.parallel",
             "sketch.constraint.coincident",

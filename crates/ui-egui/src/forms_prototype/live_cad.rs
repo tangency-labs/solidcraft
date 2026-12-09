@@ -943,7 +943,7 @@ mod tests {
         use super::super::face_pick::{Answer, CaptureError, Owner, Query};
         use solidcraft_engine::doc::forms::Definition;
         use solidcraft_feature_forms::primitives::Parameters;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let parameters = Parameters { kind: kind.into(), dimensions: [10.0; 3], segments: [4, 4, 2], radii: [5.0, 2.0], ..Default::default() };
@@ -975,7 +975,7 @@ mod tests {
             let mut found = 0;
             for (native, face) in faces.iter().enumerate().step_by(faces.len().div_ceil(16).max(1)) {
                 let [[u0, u1], [v0, v1]] = face.domain;
-                let chart = SurfaceEval::new(face.parameters()).unwrap();
+                let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
                 let Some(p) = chart.partials(u0 + 0.37 * (u1 - u0), v0 + 0.63 * (v1 - v0)) else { continue };
                 let Some(normal) = p[1][0].cross(p[0][1]).normalized() else { continue };
                 // A local ray checks native chart ownership independently of

@@ -2,6 +2,8 @@
 //! behind the parameters dialog — list, add, rename, favourite, comment, users, dependency
 //! graph, CSV/JSON import and export, expression evaluation and autocomplete.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
@@ -499,11 +501,23 @@ fn construction_offset_hold(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
     }
 }
 
+/// Each parameter's expression by name, read once per change instead of a `Document::param` scan
+/// per dimension (#28857). The first parameter of a name wins, as in `Document::param`.
+fn param_exprs(doc: &solidcraft_doc::Document) -> HashMap<&str, &str> {
+    let mut exprs = HashMap::new();
+    for p in &doc.params {
+        #[cfg(test)]
+        tests::count_param_row();
+        exprs.entry(p.name.as_str()).or_insert(p.expr.as_str());
+    }
+    exprs
+}
+
 /// The points to hold while `name` changes. The first dimension whose parameter is `name` wins,
 /// as it did before, including when that dimension holds nothing. An earlier dimension that only
 /// mentions `name` in its expression is skipped when it holds no points, so it cannot hide that
 /// direct dimension. A construction offset is the expression match that does hold its reference.
-fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &str) -> Option<Vec<usize>> {
+fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) -> Option<Vec<usize>> {
     let mut offset = None;
     for c in sketch.constraints.iter().filter(|c| !c.driven) {
         let Some(param) = c.param.as_deref() else { continue };
@@ -511,7 +525,7 @@ fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &st
             let points = dimension_held_points(sketch, &c.kind);
             return (!points.is_empty()).then_some(points);
         }
-        let mentions = doc.param(param).is_some_and(|p| expr::references(&p.expr).iter().any(|r| r == name));
+        let mentions = exprs.get(param).is_some_and(|e| expr::references(e).iter().any(|r| r == name));
         if !mentions {
             continue;
         }
@@ -534,12 +548,13 @@ fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &st
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
+    let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
         .doc
         .features
         .iter()
         .filter_map(|f| match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => held_for_parameter(sketch, &s.doc, name).map(|points| (f.id, points)),
+            FeatureKind::Sketch { sketch, .. } => held_for_parameter(sketch, &exprs, name).map(|points| (f.id, points)),
             _ => None,
         })
         .collect();

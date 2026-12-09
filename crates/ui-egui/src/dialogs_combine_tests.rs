@@ -1,6 +1,6 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::{Sel, Session};
+use solidcraft_engine::Sel;
 
 use super::*;
 use crate::Services;
@@ -9,7 +9,7 @@ use crate::dialogs::{Kind, apply_commands};
 /// A 100 × 60 × 10 plate with a 4 mm pilot hole at (30, 20), and a 10 mm pin 30 tall standing far
 /// off at (200, 200).
 fn plate_and_pin() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run("solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
     run("solid.cylinder", json!({"radius": 2, "height": 12, "base": [30, 20, -1], "operation": "cut", "targets": ["Plate"], "name": "Pilot"}));

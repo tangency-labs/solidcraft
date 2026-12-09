@@ -664,7 +664,7 @@ receipt, not a completed native render.
 
 ### Native final tiled geometry and atlas capacity
 
-The separate tiled final executor accepts up to 750,000 triangles, while
+The separate tiled final executor accepts up to 1,250,000 triangles, while
 the ordinary image host retains its existing 150,000 triangle envelope.
 The new lane keeps the global pixel/sample checks and independent GPU
 binding checks, and enforces a 131,072-sampled-pixel limit per tile.

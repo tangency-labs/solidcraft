@@ -360,8 +360,8 @@ impl crate::walk::Walk for ProfileSpec {
 
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns, members_cross,
-    members_of_bodies, overlap_parent, section_view,
+    is_member_wire, is_straight_curve, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns,
+    members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -410,7 +410,8 @@ pub enum MemberProfile {
 /// when its body is rebuilt or renamed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TrimMemberRef {
-    pub feature: crate::FeatureName,
+    /// The Frame Member feature, by id (#28953).
+    pub feature: crate::FeatureId,
     pub line: String,
 }
 

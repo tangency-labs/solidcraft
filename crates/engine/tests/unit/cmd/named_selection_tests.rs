@@ -22,7 +22,7 @@ fn parts(s: &mut Session) -> Vec<u64> {
 /// holds; applying it selects them all again, with a component deleted since skipped.
 #[test]
 fn a_saved_selection_selects_its_items_again() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let placed = parts(&mut s);
     s.selection = placed.iter().map(|o| Sel::Occurrence { path: vec![*o] }).chain([Sel::Body { name: "Board".into() }]).collect();
     let saved = run(&mut s, "named_selection.save", json!({}));
@@ -43,7 +43,7 @@ fn a_saved_selection_selects_its_items_again() {
 /// reopen; names are checked.
 #[test]
 fn named_selections_update_rename_delete_undo_and_are_saved() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let placed = parts(&mut s);
     let two: Vec<Value> = placed[..2].iter().map(|o| json!({"type": "occurrence", "path": [o]})).collect();
     run(&mut s, "named_selection.save", json!({"name": "LEDs", "items": two}));
@@ -70,7 +70,7 @@ fn named_selections_update_rename_delete_undo_and_are_saved() {
 /// update; a typed name stays.
 #[test]
 fn default_names_count_faces_and_edges_and_follow_an_update() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let placed = parts(&mut s);
     let faces = json!([
         {"type": "face", "body": "Board", "index": 0},
@@ -90,7 +90,7 @@ fn default_names_count_faces_and_edges_and_follow_an_update() {
 /// and a renamed body keeps its place in a saved selection; a typed name survives an update.
 #[test]
 fn saved_faces_follow_edits_and_bodies_follow_renames() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "Block", "point": [5.0, 5.0, 10.0]}, {"type": "body", "name": "Block"}]}));
     let saved = run(&mut s, "named_selection.save", json!({"name": "Selection7 – Top"}));
@@ -130,7 +130,7 @@ fn saved_faces_follow_edits_and_bodies_follow_renames() {
 /// stops following once the user renames the selection.
 #[test]
 fn a_typed_name_that_looks_like_a_default_stays_on_update() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     parts(&mut s);
     let faces = json!([{"type": "face", "body": "Board", "index": 0}, {"type": "face", "body": "Board", "index": 1}]);
     run(&mut s, "named_selection.save", json!({"name": "Selection7 – 2 faces", "items": faces}));
@@ -153,7 +153,7 @@ fn a_typed_name_that_looks_like_a_default_stays_on_update() {
 /// after a fillet renumbers the body's faces the same ones are selected again.
 #[test]
 fn partial_face_and_edge_picks_follow_edits() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "Block", "point": [5.0, 5.0, 0.0]}]}));
     let Some(Sel::Face { index: bottom, .. }) = s.selection.first().cloned() else { panic!("{:?}", s.selection) };
@@ -189,7 +189,7 @@ fn partial_face_and_edge_picks_follow_edits() {
 /// then given to another body: applying skips it rather than selecting the other body.
 #[test]
 fn a_deleted_body_is_not_replaced_by_one_given_its_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     parts(&mut s);
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [60, 0, 0], "body_name": "Spare"}));
     let items = json!([{"type": "body", "name": "Board"}, {"type": "face", "body": "Board", "point": [20.0, 35.0, 2.0]}]);
@@ -211,7 +211,7 @@ fn a_deleted_body_is_not_replaced_by_one_given_its_name() {
 /// Undo brings the copy back, and with it the selection.
 #[test]
 fn a_removed_pattern_copy_is_not_replaced_by_a_copy_given_its_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let names = |s: &Session| -> Vec<String> { s.model.state().bodies.iter().map(|b| b.name.clone()).collect() };
     run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));

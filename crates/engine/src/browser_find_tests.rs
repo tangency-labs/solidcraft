@@ -363,17 +363,17 @@ fn a_body_removed_later_is_not_found_while_a_sketch_is_edited() {
 #[test]
 fn construction_axes_and_points_are_found_and_select_as_their_rows() {
     let mut s = Session::default();
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
-    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
-    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}));
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}))["feature"].as_u64();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64();
+    let peg = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Peg"}))["feature"].as_u64();
     let found = find(&s, None, &[Kind::Construction]);
     let items: Vec<(&str, Option<Sel>)> = found.found.iter().map(|f| (f.name.as_str(), f.item.clone())).collect();
     assert_eq!(
         items,
         [
-            ("Shelf", Some(Sel::Plane { name: "Shelf".into() })),
-            ("Spine", Some(Sel::Axis { name: "Spine".into() })),
-            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into() })),
+            ("Shelf", Some(Sel::Plane { name: "Shelf".into(), feature: shelf })),
+            ("Spine", Some(Sel::Axis { name: "Spine".into(), feature: spine })),
+            ("Peg", Some(Sel::ConstructionPoint { name: "Peg".into(), feature: peg })),
         ]
     );
     assert_eq!(names(&s, "peg", &[]), [(Kind::Construction, "Peg".to_string(), vec![])]);

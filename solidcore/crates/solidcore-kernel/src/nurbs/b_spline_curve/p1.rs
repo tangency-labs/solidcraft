@@ -146,7 +146,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{
     allocate_nurb_curve, copy_nurb_curve, crv_derivs, crv_derivs_into, crv_eval, crv_remove_knots,
-    extract_frame, fixup_knot_vector, get_knots, to_euclid, MAX_DERIV,
+    extract_frame, fixup_curve_knots, fixup_knot_vector, get_knots, to_euclid, MAX_DERIV,
 };
 
 const OP_DATA: &str = "nurbs::b_spline_curve::p1::BSplineCurve::from_data";
@@ -663,7 +663,7 @@ impl BSplineCurve {
     pub fn from_nurb(mut nurb: Curve, dim: u64, borrowed: bool) -> Self {
         // when m_pNurb is locally owned - tune it
         if !borrowed {
-            fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+            fixup_curve_knots(&mut nurb, EFF_ZERO, false);
         }
         Self {
             nurb: Some(nurb),
@@ -711,7 +711,7 @@ impl BSplineCurve {
     #[must_use]
     pub fn from_gw_nurb(dim: u64, gw_nurb: &Curve) -> Self {
         let mut nurb = copy_nurb_curve(gw_nurb);
-        fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+        fixup_curve_knots(&mut nurb, EFF_ZERO, false);
         Self {
             nurb: Some(nurb),
             ..Self::new(dim)
@@ -755,11 +755,9 @@ impl BSplineCurve {
         let mut unchanged = true;
         let nurb = self.nurb.as_ref().map(|src| {
             let mut nurb = copy_nurb_curve(src);
+            let preserved = fixup_curve_knots(&mut nurb, EFF_ZERO, collect_source);
             if collect_source {
-                unchanged =
-                    crate::nurbs::nurbs_crv::fixup_knot_vector_observed(nurb.knots_mut(), EFF_ZERO);
-            } else {
-                fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+                unchanged = preserved;
             }
             nurb
         });

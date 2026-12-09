@@ -294,6 +294,9 @@ pub struct PickList<'a> {
     pub label: &'a dyn Fn(usize) -> String,
     /// The first `missing` rows are saved picks that no longer find their geometry: drawn as errors.
     pub missing: usize,
+    /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
+    /// a button that turns it another 90°.
+    pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
@@ -306,6 +309,8 @@ pub struct PickOutcome {
     pub chain: Option<bool>,
     pub hovered: Option<usize>,
     pub removed: Option<usize>,
+    /// A row's own turn set, in degrees.
+    pub turned: Option<(usize, f64)>,
 }
 pub enum Accessory<'a> {
     TextAction {

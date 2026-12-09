@@ -17,7 +17,7 @@
 //! - [`unproved`] on every body the runner hands to [`crate::dump`].
 //!
 //! Each test runs its unit's moved rows again and asserts, row by row:
-//! 1. the encoded row agrees with its committed line, as the goldens compare them;
+//! 1. (retired with the committed goldens: the row is no longer compared with a stored line);
 //! 2. the bodies are sound exactly where main's are, with main's check line counts and
 //!    manifold result. Their counts are main's, except in [`ONE_CIRCLE`]. There, main split an
 //!    inner circle into two arcs at a degree-2 vertex. This branch keeps it as one closed
@@ -59,7 +59,7 @@ use solidcore::Kernel;
 
 use crate::case::regression_case;
 use crate::dump::Captured;
-use crate::golden::{default_dir, encode, read};
+use crate::golden::encode;
 use crate::soundness::Soundness;
 use crate::UnitDiff;
 
@@ -346,17 +346,10 @@ fn overlap((a, b): (f64, f64), (c, d): (f64, f64)) -> bool {
 /// Asserts each of `rows` of unit `id` (module docs, steps 1 to 4).
 fn assert_rows(id: &str, rows: &[Row]) {
     let u = unit(id);
-    let golden = read(&default_dir(), id).unwrap();
     let mut failures = Vec::new();
     for row in rows {
         let case = row.case;
         let (encoded, found, bodies) = replay(u.as_ref(), case);
-        let line = golden
-            .get(case)
-            .unwrap_or_else(|| panic!("{case}: no committed line"));
-        if let Some(change) = crate::golden::diff(line, &encoded, u.abs_floors()) {
-            failures.push(format!("{case}: not its committed line: {change:?}"));
-        }
         match (&row.fact, found.as_slice()) {
             (None, []) => {}
             (Some(_), []) if CROSSING_INSETS.contains(&case) => {

@@ -25,10 +25,10 @@
 //! two overlapping 10 x 5 mm rectangles. The built-in profile leaves the trimming marks out, as
 //! they take a lot of ink.
 //!
-//! Sizes: ISO 216 A0 to A5, Letter and Legal, ANSI A to F (ASME Y14.1), the architectural A to E
-//! and E1, and custom sizes, finite, above 0 and at most [`MAX_SIDE_MM`] a side. Title blocks sit on
-//! the drawing border ([`crate::title_block`]). The elongated ISO sizes and the extra centring marks a
-//! sheet larger than A0 needs (one in the middle of each section to be filmed) are not here yet.
+//! Sizes: ISO 216 A0 to A5, the elongated formats in GOST 2.301-68 table 2, Letter and Legal,
+//! ANSI A to F (ASME Y14.1), architectural A to E and E1, and custom sizes up to [`MAX_SIDE_MM`]
+//! a side. Title blocks sit on the drawing border ([`crate::title_block`]). ISO 5457's extra
+//! centring marks for filming a sheet larger than A0 are not implemented.
 
 use serde::{Deserialize, Serialize};
 
@@ -74,13 +74,38 @@ pub enum PaperSize {
     ArchD,
     ArchE,
     ArchE1,
+    A0x2,
+    A0x3,
+    A1x3,
+    A1x4,
+    A2x3,
+    A2x4,
+    A2x5,
+    A3x3,
+    A3x4,
+    A3x5,
+    A3x6,
+    A3x7,
+    A4x3,
+    A4x4,
+    A4x5,
+    A4x6,
+    A4x7,
+    A4x8,
+    A4x9,
 }
 
 impl PaperSize {
-    pub const ALL: [PaperSize; 20] = {
+    pub const ALL: [PaperSize; 39] = {
         use PaperSize::*;
-        [A0, A1, A2, A3, A4, A5, Letter, Legal, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE, AnsiF, ArchA, ArchB, ArchC, ArchD, ArchE, ArchE1]
+        [
+            A0, A1, A2, A3, A4, A5, Letter, Legal, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE, AnsiF, ArchA, ArchB, ArchC, ArchD, ArchE, ArchE1, A0x2, A0x3,
+            A1x3, A1x4, A2x3, A2x4, A2x5, A3x3, A3x4, A3x5, A3x6, A3x7, A4x3, A4x4, A4x5, A4x6, A4x7, A4x8, A4x9,
+        ]
     };
+
+    /// The 19 elongated formats in GOST 2.301-68, table 2.
+    pub const GOST_EXTENDED: &[Self] = Self::ALL.split_at(20).1;
 
     /// The short and the long side, in millimetres (the US sizes from their inches).
     pub fn sides_mm(self) -> (f64, f64) {
@@ -106,6 +131,25 @@ impl PaperSize {
             ArchD => inches(24.0, 36.0),
             ArchE => inches(36.0, 48.0),
             ArchE1 => inches(30.0, 42.0),
+            A0x2 => (1189.0, 1682.0),
+            A0x3 => (1189.0, 2523.0),
+            A1x3 => (841.0, 1783.0),
+            A1x4 => (841.0, 2378.0),
+            A2x3 => (594.0, 1261.0),
+            A2x4 => (594.0, 1682.0),
+            A2x5 => (594.0, 2102.0),
+            A3x3 => (420.0, 891.0),
+            A3x4 => (420.0, 1189.0),
+            A3x5 => (420.0, 1486.0),
+            A3x6 => (420.0, 1783.0),
+            A3x7 => (420.0, 2080.0),
+            A4x3 => (297.0, 630.0),
+            A4x4 => (297.0, 841.0),
+            A4x5 => (297.0, 1051.0),
+            A4x6 => (297.0, 1261.0),
+            A4x7 => (297.0, 1471.0),
+            A4x8 => (297.0, 1682.0),
+            A4x9 => (297.0, 1892.0),
         }
     }
 }
@@ -300,7 +344,7 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
 }
 
 impl PaperSize {
-    /// The size as a sheet's label writes it: `A3`, `Letter`, `ANSI B`, `Arch E1`.
+    /// The size as a sheet's label writes it: `A3`, `Letter`, `ANSI B`, `Arch E1`, `A3×4`.
     pub fn label(self) -> &'static str {
         use PaperSize::*;
         match self {
@@ -324,6 +368,25 @@ impl PaperSize {
             ArchD => "Arch D",
             ArchE => "Arch E",
             ArchE1 => "Arch E1",
+            A0x2 => "A0×2",
+            A0x3 => "A0×3",
+            A1x3 => "A1×3",
+            A1x4 => "A1×4",
+            A2x3 => "A2×3",
+            A2x4 => "A2×4",
+            A2x5 => "A2×5",
+            A3x3 => "A3×3",
+            A3x4 => "A3×4",
+            A3x5 => "A3×5",
+            A3x6 => "A3×6",
+            A3x7 => "A3×7",
+            A4x3 => "A4×3",
+            A4x4 => "A4×4",
+            A4x5 => "A4×5",
+            A4x6 => "A4×6",
+            A4x7 => "A4×7",
+            A4x8 => "A4×8",
+            A4x9 => "A4×9",
         }
     }
 }

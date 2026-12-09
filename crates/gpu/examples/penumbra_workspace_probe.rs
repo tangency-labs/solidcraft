@@ -34,6 +34,7 @@ fn request(plan: Plan, settings: &Value) -> Result<Value, &'static str> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("usage: penumbra_workspace_probe NEW_OUTPUT_DIR")?;
     fs::create_dir(&output)?;
     let out = fs::canonicalize(output)?;

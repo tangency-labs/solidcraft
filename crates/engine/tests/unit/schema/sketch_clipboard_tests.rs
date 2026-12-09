@@ -48,7 +48,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.paste", json!({"sketch": "Nope"})),
     ] {
         let error = |level: ParamCheck| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             drawing(&mut s);
             s.param_check = level;
             s.execute(id, &p).err().map(|e| e.to_string())

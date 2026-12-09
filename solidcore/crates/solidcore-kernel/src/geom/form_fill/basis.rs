@@ -1,11 +1,11 @@
 //! Fixed tensor weights and one-sided rational derivative rows for guided fitting, moved to
-//! [`cad_nurbs::form_fill::basis`]; the kernel's [`TensorBasis`] wraps it in its vectors.
+//! [`solidcore_nurbs::form_fill::basis`]; the kernel's [`TensorBasis`] wraps it in its vectors.
 use super::error;
 use crate::{Result, Vec3};
-use cad_nurbs::form_fill::basis as moved;
+use solidcore_nurbs::form_fill::basis as moved;
 
 /// The U index, V index and scalar coefficient of a tensor derivative row.
-pub use cad_nurbs::form_fill::basis::Term;
+pub use solidcore_nurbs::form_fill::basis::Term;
 
 /// Validated immutable basis shared by a guided patch's repeated coordinate solves.
 #[derive(Clone)]

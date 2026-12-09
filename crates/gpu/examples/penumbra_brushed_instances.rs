@@ -116,6 +116,7 @@ fn saved_view(s: &mut Session) -> R<Value> {
     Ok(s.execute("render.settings.get", &json!({"name":SETUP}))?["setup"]["surfaces"].clone())
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: assembly_brush NEW_OUT all|quick".into());

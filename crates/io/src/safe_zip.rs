@@ -112,6 +112,14 @@ impl Names {
     }
 }
 
+/// The entry names of the `.zip` that `reader` reads, from its central directory only: no entry
+/// is inflated and the file is not read whole, so it suits a file too large to [`read`]. The names
+/// are as stored, unchecked: for telling what the archive is, never for unpacking it.
+pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>, Error> {
+    let archive = zip::ZipArchive::new(reader).map_err(|e| Error::NotAZip(e.to_string()))?;
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
+}
+
 /// Every file of `zip`, after the checks above. Directory entries are checked and left out.
 pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| Error::NotAZip(e.to_string()))?;

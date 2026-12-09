@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(base, opaque, "background composition altered the lighting/master");
     capture("double-exposure", env(0., 2.)?, true)?;
     if !beauty {
-        let sky = SkyGradient { zenith: [0.35; 3], horizon: [0.35; 3], ground: [0.35; 3], ..Default::default() };
+        let sky = SkyGradient { zenith: [0.35; 3], horizon: [0.35; 3], ground: [0.35; 3] };
         capture("constant-sky", EnvironmentSource::sky(sky, 0., 1.)?, true)?;
     }
     Ok(())

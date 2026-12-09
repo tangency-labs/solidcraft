@@ -389,6 +389,7 @@ pipe
     Diameter = pipe.diameter (Length)
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
+cable_body
 frame_member
   inputs:
     Height = 40 (Length)

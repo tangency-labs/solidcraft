@@ -764,6 +764,21 @@ fn hostile_input_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn an_adaptive_run_that_cannot_fit_the_step_cap_is_refused_up_front() {
+    // 10 s in steps of at most 1e-8 s is at least 1e9 steps, over MAX_STEPS: the fixed-step run
+    // is refused before any work, and so is the adaptive one, not after 2 million steps.
+    let adaptive = |max_step: f64| Settings {
+        integrator: Integrator::Adaptive { rel_tol: 1e-6, abs_tol: 1e-6, min_step: 1e-9, max_step },
+        ..Settings::rk4(10.0, 1.0, 1.0)
+    };
+    assert!(matches!(Settings::rk4(10.0, 1e-8, 1.0).validate(), Err(DynamicsError::TooLarge(_))));
+    let refused = adaptive(1e-8).validate();
+    assert!(matches!(&refused, Err(DynamicsError::TooLarge(m)) if m.contains("1000000000 steps")), "{refused:?}");
+    // 10 s at most 1e-5 s a step is 1e6 steps: it fits.
+    assert_eq!(adaptive(1e-5).validate(), Ok(()));
+}
+
+#[test]
 fn models_round_trip_through_json() {
     let mut model = spring_mass(1.5);
     model.forces.push(Force::Load { body: 0, point: Vec3::new(1.0, 0.0, 0.0), force: Vec3::new(0.0, 5.0, 0.0), torque: Vec3::ZERO });

@@ -94,6 +94,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         align: Some(HAlign::Left),
         branches: Vec::new(),
         hardware: Some(hole),
+        format: false,
     };
     if let Some(view) = note.anchor.view() {
         check_drawn(s, &record, view, note.references(), ADD)?;

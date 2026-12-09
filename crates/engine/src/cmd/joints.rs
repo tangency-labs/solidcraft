@@ -452,8 +452,12 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
 fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
-        let mut next = (*s.doc).clone();
-        if next.apply_joint_solution(sol) {
+        // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
+        // makes, as built) move nothing, and copying the whole design for each made the command
+        // quadratic (#28896).
+        if let Some(mut next) = s.doc.with_joint_solution(sol) {
+            #[cfg(test)]
+            solve_counts::copied();
             let mut moved = BTreeSet::new();
             // A part an exploded view shows apart that the joints move keeps being shown apart:
             // the view's own shift, its shown placement over the design's in the parent's frame,
@@ -936,7 +940,7 @@ fn axis_side(s: &Session, name: &str, cmd: &str) -> Result<solidcraft_doc::joint
     let st = s.model.state();
     if let Some(c) = st.construct.iter().find(|c| c.name == trimmed) {
         if matches!(c.geom, solidcraft_doc::construct::ConstructGeom::Axis { .. }) {
-            return Ok(solidcraft_doc::joints::AxisRef::construction(trimmed.to_string()));
+            return Ok(solidcraft_doc::joints::AxisRef::construction(c.feature));
         }
         return Err(bad(cmd, format!("`{trimmed}` is not a construction axis")));
     }
@@ -990,7 +994,7 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
                 x: None,
             },
             solidcraft_doc::construct::ConstructGeom::Axis { .. } => {
-                Snap::Axis { axis: Box::new(solidcraft_doc::joints::AxisRef::construction(name_trim.to_string())), pick: None, x: None }
+                Snap::Axis { axis: Box::new(solidcraft_doc::joints::AxisRef::construction(c.feature)), pick: None, x: None }
             }
             _ => return Ok(None),
         };
@@ -1118,6 +1122,12 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 
     let axis_ref = match a_val {
         Value::String(name) => axis_side(s, name, cmd)?,
+        // A construction axis by name, as designs and scripts wrote it before it was kept by id
+        // (#28953).
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("construction") && o.get("feature").is_none() => {
+            let name = o.get("name").and_then(Value::as_str).ok_or_else(|| bad(cmd, "a construction axis needs its `feature` id"))?;
+            axis_side(s, name, cmd)?
+        }
         Value::Object(_) => serde_json::from_value(a_val.clone()).map_err(|e| bad(cmd, format!("invalid axis definition: {e}")))?,
         _ => return Err(bad(cmd, "`axis` must be an axis name (e.g. \"Z\", \"o:2/origin/X\", \"Axis1\") or an axis definition object")),
     };
@@ -3839,7 +3849,11 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let kept = joints::keep_in_place_params(&s.doc, &st, &candidate, &q_cur, forbids_lateral).map_err(|e| bad(cmd, e))?;
         check_alignment_offsets(&candidate.a, &candidate.b, kept.offset_xy, cmd)?;
         if candidate.constraint.is_some() && kept.offset_xy != [0.0, 0.0] {
-            return Err(bad(cmd, "lateral offsets require a plain joint; assembly constraints keep their reference geometry"));
+            let lat_err = f64::hypot(kept.offset_xy[0], kept.offset_xy[1]);
+            return Err(bad(
+                cmd,
+                format!("lateral offsets require a plain joint; assembly constraints keep their reference geometry (lateral offset {lat_err:.4} mm)"),
+            ));
         }
         candidate.flip = kept.flip;
         candidate.offset_xy = kept.offset_xy;
@@ -4361,6 +4375,17 @@ pub(super) mod solve_counts {
 
     thread_local! {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `apply_solution` copied the design to write a solution to it.
+    pub fn copied() {
+        COPIES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The copies since the last call.
+    pub fn take_copies() -> usize {
+        COPIES.with(|c| c.replace(0))
     }
 
     pub fn record(analysis: Analysis) {

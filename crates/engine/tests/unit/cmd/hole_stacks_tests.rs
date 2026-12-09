@@ -38,7 +38,7 @@ fn close(a: f64, b: f64) -> bool {
 
 #[test]
 fn three_plates_with_coaxial_holes_are_one_stack() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Bottom", 0.0, 2.0, Some((20.0, 15.0, 5.2)));
     plate(&mut s, "Middle", 2.0, 3.0, Some((20.0, 15.0, 5.2)));
     plate(&mut s, "Top", 5.0, 2.0, Some((20.0, 15.0, 5.2)));
@@ -69,7 +69,7 @@ fn three_plates_with_coaxial_holes_are_one_stack() {
 
 #[test]
 fn a_hole_offset_by_two_tenths_is_no_stack() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Lower", 0.0, 2.0, Some((20.0, 15.0, 5.0)));
     plate(&mut s, "Upper", 2.0, 2.0, Some((20.2, 15.0, 5.0)));
     let r = run(&mut s, "inspect.hole_stacks", json!({}));
@@ -82,7 +82,7 @@ fn a_hole_offset_by_two_tenths_is_no_stack() {
 
 #[test]
 fn a_round_hole_over_a_slot_is_a_stack() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Slotted", 0.0, 3.0, None);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3}));
     run(&mut s, "sketch.slot.overall", json!({"p0": [14, 15], "p1": [26, 15], "width": 6}));
@@ -105,7 +105,7 @@ fn a_round_hole_over_a_slot_is_a_stack() {
 
 #[test]
 fn a_slot_over_the_same_slot_is_a_stack() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z0) in [("Lower", 0.0), ("Upper", 2.0)] {
         plate(&mut s, name, z0, 2.0, None);
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z0 + 2.0}));
@@ -124,7 +124,7 @@ fn a_slot_over_the_same_slot_is_a_stack() {
 
 #[test]
 fn a_hole_in_one_plate_is_lone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Plate", 0.0, 4.0, Some((10.0, 10.0, 4.2)));
     // A plate on top without a hole: no stack either.
     plate(&mut s, "Cover", 4.0, 2.0, None);
@@ -143,7 +143,7 @@ fn a_hole_in_one_plate_is_lone() {
 /// where cos = -3/4, leaving 277 degrees). A half hole on the far edge is a notch, not a hole.
 #[test]
 fn a_keyway_hole_and_an_edge_breakout_are_lone_but_a_notch_is_not() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Plate", 0.0, 4.0, None);
     for x in [20.0, 1.5, 40.0] {
         run(&mut s, "solid.cylinder", json!({"base": [x, 15, -1], "radius": 2, "height": 6, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
@@ -162,7 +162,7 @@ fn a_keyway_hole_and_an_edge_breakout_are_lone_but_a_notch_is_not() {
 
 #[test]
 fn a_blind_hole_is_lone_with_its_depth() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Plate", 0.0, 4.0, None);
     run(&mut s, "solid.hole", json!({"position": [10.0, 10.0, 4.0], "diameter": 4.2, "depth": 2.5}));
     let r = run(&mut s, "inspect.hole_stacks", json!({}));
@@ -175,7 +175,7 @@ fn a_blind_hole_is_lone_with_its_depth() {
 #[test]
 fn a_solid_cylinder_is_not_a_hole() {
     // A pin: its cylindrical wall faces the material inside it, so it is no bore.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 10, "body_name": "Pin"}));
     let r = run(&mut s, "inspect.hole_stacks", json!({}));
     assert_eq!((r["stacks"].clone(), r["lone"].clone()), (json!([]), json!([])), "{r}");
@@ -183,7 +183,7 @@ fn a_solid_cylinder_is_not_a_hole() {
 
 #[test]
 fn plates_apart_are_no_stack_and_bad_params_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "A", 0.0, 2.0, Some((20.0, 15.0, 5.0)));
     plate(&mut s, "B", 2.5, 2.0, Some((20.0, 15.0, 5.0)));
     let r = run(&mut s, "inspect.hole_stacks", json!({}));
@@ -201,7 +201,7 @@ fn plates_apart_are_no_stack_and_bad_params_are_refused() {
 fn holes_on_a_nearly_diagonal_axis_are_one_stack() {
     // Two rings on a 45° axis, each drawn along its own axis a hair to either side of 45°, so
     // the two hole axes come out of the kernel pointing opposite ways.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let k = std::f64::consts::FRAC_1_SQRT_2;
     for (name, axis, at) in [("A", [1.0, 0.0, -1.00001], 0.0), ("B", [1.00001, 0.0, -1.0], 1.5)] {
         let base = [at * k, 0.0, -at * k];
@@ -218,7 +218,7 @@ fn holes_on_a_nearly_diagonal_axis_are_one_stack() {
 
 #[test]
 fn placed_standard_parts_are_no_layers() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Lower", 0.0, 2.0, Some((20.0, 15.0, 6.4)));
     plate(&mut s, "Upper", 2.0, 2.0, Some((20.0, 15.0, 6.4)));
     // A washer lying on the top plate over the hole: its hole lines up but it is a part.
@@ -232,7 +232,7 @@ fn placed_standard_parts_are_no_layers() {
 fn a_folded_part_drilled_through_both_flanges_makes_a_stack_at_each() {
     // A channel whose two upright flanges are drilled together, one hole through both, with a
     // plate outside each flange: two stacks, one at each flange, none across the channel.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 25, "corner": [0, 0, 0], "operation": "new", "body_name": "Channel"}));
     run(&mut s, "solid.box", json!({"length": 57, "width": 30, "height": 23.5, "corner": [1.5, 0, 1.5], "operation": "cut", "targets": ["Channel"]}));
     run(&mut s, "solid.box", json!({"length": 1.5, "width": 30, "height": 25, "corner": [-1.5, 0, 0], "operation": "new", "body_name": "Left"}));
@@ -268,7 +268,7 @@ fn a_folded_part_drilled_through_both_flanges_makes_a_stack_at_each() {
 fn two_components_placed_as_occurrences_form_a_stack_across_components() {
     // The assembly case: the two plates are one component placed twice, and the holes line up
     // through the two placements.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Plate"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2}));
     run(&mut s, "solid.hole", json!({"position": [20, 15, 2], "diameter": 5, "depth": 2}));
@@ -285,7 +285,7 @@ fn two_components_placed_as_occurrences_form_a_stack_across_components() {
 fn a_countersunk_top_plate_counts_its_whole_thickness_in_the_grip() {
     // 2 + 2 mm, Ø5 through both, a Ø8 x 90° countersink (1.5 mm deep) on top: the grip runs
     // from the top plate's top face, not from where its cylinder starts.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Bottom", 0.0, 2.0, Some((20.0, 15.0, 5.0)));
     countersunk_plate(&mut s, "Top", 2.0, 2.0, (20.0, 15.0, 5.0), 8.0);
     let r = run(&mut s, "inspect.hole_stacks", json!({}));
@@ -303,7 +303,7 @@ fn a_countersunk_top_plate_counts_its_whole_thickness_in_the_grip() {
 fn a_countersink_on_a_mating_face_does_not_split_the_stack() {
     // 2 / 3 / 2 mm, the middle hole countersunk on top (under the top plate): the countersink's
     // cone closes the gap it would otherwise leave between the top and middle walls.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, "Bottom", 0.0, 2.0, Some((20.0, 15.0, 5.0)));
     countersunk_plate(&mut s, "Middle", 2.0, 3.0, (20.0, 15.0, 5.0), 8.0);
     plate(&mut s, "Top", 5.0, 2.0, Some((20.0, 15.0, 5.0)));
@@ -318,7 +318,7 @@ fn a_countersink_on_a_mating_face_does_not_split_the_stack() {
 #[test]
 fn a_hole_near_a_sheet_metal_bend_is_still_a_bore() {
     // The assembly case the command is for: a sheet part, a hole near its bend.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
     run(&mut s, "sketch.finish", json!({}));

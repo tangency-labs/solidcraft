@@ -112,6 +112,11 @@ pub struct UndoParams {}
 pub struct UndoResult {
     /// The name of the step taken back, as the undo history labels it.
     pub undone: String,
+    /// How many commands this one step took back, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    /// `edit.redo` puts them all back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -127,6 +132,10 @@ pub struct RedoParams {}
 pub struct RedoResult {
     /// The name of the step done again, as the undo history labels it.
     pub redone: String,
+    /// How many commands this one step did again, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redone_steps: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

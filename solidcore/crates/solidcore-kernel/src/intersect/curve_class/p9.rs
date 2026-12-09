@@ -7,6 +7,7 @@
 //! | [`CurveClassification::intersect_edges`] | `SmCurveClassification::IntersectEdges` |
 //! | [`CurveClassification::intersect_edges_mut`] | `SmCurveClassification::IntersectEdges` over a mutable adapter |
 //! | [`CurveClassification::intersect_ts_bound`] | `SmCurveClassification::IntersectTSBound` |
+//! | [`CurveClassification::ts_bound_edgeuse_hits`], [`CurveClassification::insert_edgeuse_hits_mut`] | one edge use of `IntersectTSBound`, inserted over a mutable adapter |
 //!
 //! Deviations: topology is supplied as borrowed views resolved from arena ids, and
 //! the caller supplies the face's trim cache (in its own handle space, mapped to the
@@ -17,7 +18,11 @@
 //! clearing is represented by a private copy for a lifted 2D source. Concrete
 //! curve-on-surface dispatch is preserved; [`CurveClassification::intersect_edges`]
 //! inserts through a read-only adapter (its mutable edits defer) and
-//! [`CurveClassification::intersect_edges_mut`] through a mutable one. Each target
+//! [`CurveClassification::intersect_edges_mut`] through a mutable one.
+//! [`CurveClassification::intersect_ts_bound`] also inserts through a read-only
+//! adapter; a caller that holds the face's B-rep mutably solves each edge use with
+//! [`CurveClassification::ts_bound_edgeuse_hits`] and inserts with
+//! [`CurveClassification::insert_edgeuse_hits_mut`]. Each target
 //! edge's curve cache is built at that edge's live zone tolerance, as upstream's
 //! `SmTol::GetApproxTol3d(&m_crCurve)` reads it from the curve's owning edge; the
 //! classification curve's cache has no owner in reach through the caller's geometry and
@@ -44,6 +49,7 @@ use crate::geom::context::ALL_MARKS;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
 };
@@ -60,7 +66,10 @@ use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
 use crate::surface::trim_srf_cache::TrimSrfCache;
+use crate::surface::volume::Volume;
+use crate::topology::{Brep, BrepId};
 use crate::EntityRef;
+use std::cell::OnceCell;
 
 use super::p1::missing_defect;
 use crate::error::intersect::IntersectFailure;
@@ -575,6 +584,90 @@ fn golden_touch(
     Ok(())
 }
 
+/// (not upstream) A [`ClassGeometryMut`] that hands every call on to `geometry` and records
+/// in `wrote` whether any call could have written a curve: every mutable curve, every
+/// mutable B-rep entity but a vertex, and every edge curve set. A mutable vertex is not
+/// counted: the insertion writes a vertex only to raise its tolerance
+/// (`Mutable::set_vertex_tolerance` in `p5`), which no curve depends on. `wrote` is set
+/// when the access is handed out, written to or not, so it never misses a write.
+struct WriteWatch<'g, G> {
+    geometry: &'g mut G,
+    wrote: bool,
+}
+
+impl<O, G: ClassGeometry<O>> ClassGeometry<O> for WriteWatch<'_, G> {
+    fn curve(&self, o: O) -> Option<&Curve> {
+        self.geometry.curve(o)
+    }
+    fn intersect_curve(&self, o: O) -> Option<&Curve> {
+        self.geometry.intersect_curve(o)
+    }
+    fn surface(&self, o: O) -> Option<&Surface> {
+        self.geometry.surface(o)
+    }
+    fn volume(&self, o: O) -> Option<&Volume> {
+        self.geometry.volume(o)
+    }
+    fn point(&self, o: O) -> Option<Point3> {
+        self.geometry.point(o)
+    }
+    fn classification_vertex_point(&self, vertex: O) -> Option<Point3> {
+        self.geometry.classification_vertex_point(vertex)
+    }
+    fn topology_zone_tol_3d(&self, object: O) -> Option<f64> {
+        self.geometry.topology_zone_tol_3d(object)
+    }
+    fn vertex_face_gap(&self, vertex: O, surface: &Surface, face: Option<O>) -> Option<f64> {
+        self.geometry.vertex_face_gap(vertex, surface, face)
+    }
+    fn topology_entity(&self, object: O) -> Option<(&Brep, EntityRef)> {
+        self.geometry.topology_entity(object)
+    }
+    fn topology_handle(&self, entity: EntityRef) -> Option<O> {
+        self.geometry.topology_handle(entity)
+    }
+    fn topology_handle_in(&self, brep: &Brep, entity: EntityRef) -> Option<O> {
+        self.geometry.topology_handle_in(brep, entity)
+    }
+    fn topology_intersector_mate(&self, ti: O, entity: O) -> Option<Option<O>> {
+        self.geometry.topology_intersector_mate(ti, entity)
+    }
+    fn brep_id(&self, brep: &Brep) -> Option<BrepId> {
+        self.geometry.brep_id(brep)
+    }
+    fn owner_entity(&self, owner: ObjectRef) -> Option<(&Brep, EntityRef)> {
+        self.geometry.owner_entity(owner)
+    }
+    fn owner_of(&self, owner: ObjectRef) -> Option<ObjectRef> {
+        self.geometry.owner_of(owner)
+    }
+}
+
+impl<O, G: ClassGeometryMut<O>> ClassGeometryMut<O> for WriteWatch<'_, G> {
+    fn curve_mut(&mut self, o: O) -> Option<&mut Curve> {
+        self.wrote = true;
+        self.geometry.curve_mut(o)
+    }
+    fn topology_entity_mut(&mut self, o: O) -> Option<(&mut Brep, EntityRef)> {
+        let r = self.geometry.topology_entity_mut(o);
+        if !matches!(r, Some((_, EntityRef::Vertex(_)))) {
+            self.wrote = true;
+        }
+        r
+    }
+    fn set_filleting_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()> {
+        self.wrote = true;
+        self.geometry.set_filleting_edge_curve(edge, curve)
+    }
+    fn topology_entity_for_query(&mut self, o: O) -> Option<(&mut Brep, EntityRef)> {
+        let r = self.geometry.topology_entity_for_query(o);
+        if !matches!(r, Some((_, EntityRef::Vertex(_)))) {
+            self.wrote = true;
+        }
+        r
+    }
+}
+
 impl<O: ClassObject> CurveClassification<O> {
     /// Intersects the source curve with each edge, appending classifications in order.
     /// A shared curve uses the exact interval-overlap shortcut before insertion.
@@ -606,14 +699,17 @@ impl<O: ClassObject> CurveClassification<O> {
             geometry.intersect_curve(source_handle).unwrap_or(source)
         };
         let source_zone = src_zone_tol_3d_of(k, Some(self));
-        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        // the source curve's cache and native support, kept across the edges (see
+        // `edge_solutions`)
         let mut source_cache = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             if edge.seam.is_some() && self.source_reach().is_none() {
                 // read once, for the first seam
                 let reach = self.source_reach_in(k, geometry, working)?;
                 self.set_source_reach(reach);
             }
+            let had_cache = source_cache.is_some();
             let (mut solutions, tolerance) = self.edge_solutions(
                 k,
                 geometry,
@@ -623,9 +719,15 @@ impl<O: ClassObject> CurveClassification<O> {
                 edge,
                 options,
                 &mut source_cache,
+                &mut source_support,
             )?;
+            if !had_cache && source_cache.is_some() {
+                k.work_counters.add_edge_source_cache_built();
+            }
             if !solutions.is_empty() {
-                source_cache = None;
+                // (the source curve's cache and native support stay: this insertion reads
+                // the geometry only, its edits deferred, so the curve and the interval they
+                // were built on are the same for the next edge)
                 insert_solutions(
                     k,
                     geometry,
@@ -675,8 +777,10 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         };
         let source_zone = src_zone_tol_3d_of(k, Some(self));
-        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        // the source curve's cache and native support, kept across the edges (see
+        // `edge_solutions`)
         let mut source_cache = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
@@ -693,6 +797,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     let reach = self.source_reach_in(k, &*geometry, working)?;
                     self.set_source_reach(reach);
                 }
+                let had_cache = source_cache.is_some();
                 let (mut solutions, tolerance) = self.edge_solutions(
                     k,
                     &*geometry,
@@ -702,7 +807,11 @@ impl<O: ClassObject> CurveClassification<O> {
                     edge,
                     options,
                     &mut source_cache,
+                    &mut source_support,
                 )?;
+                if !had_cache && source_cache.is_some() {
+                    k.work_counters.add_edge_source_cache_built();
+                }
                 // not upstream (WR-647, #18064): a face/face curve's tangency range at an
                 // end vertex of the edge is the one contact at that vertex
                 if self.tangency_partner().is_some() {
@@ -728,16 +837,28 @@ impl<O: ClassObject> CurveClassification<O> {
                 (solutions, tolerance)
             };
             if !solutions.is_empty() {
-                // the insertion's surf/surf/surf refinement may edit the source curve
-                source_cache = None;
+                // the insertion's surf/surf/surf refinement may edit the source curve,
+                // so the cache built on it goes when the insertion wrote to the
+                // geometry; when it only read it, the next edge reuses the cache (on a
+                // swept STEP seam, rebuilding it was most of the import check, #25640)
+                // the native support borrows the curve from the geometry the insertion
+                // writes to, so it goes here whatever the insertion does
+                source_support = OnceCell::new();
+                let mut watched = WriteWatch {
+                    geometry: &mut *geometry,
+                    wrote: false,
+                };
                 insert_solutions_mut(
                     k,
-                    geometry,
+                    &mut watched,
                     self,
                     &mut solutions,
                     edge.edge,
                     Some(tolerance),
                 )?;
+                if watched.wrote {
+                    source_cache = None;
+                }
             }
         }
         Ok(())
@@ -746,25 +867,33 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.
     /// `source_cache` keeps the source curve `working`'s cache across the edges, as
     /// upstream keeps it on the curve; the caller drops it whenever an insertion may
-    /// have edited the curve.
+    /// have edited the curve. `source_support` keeps the native support of `working` over
+    /// the classification's interval (its hull points for a B-spline) the same way: both
+    /// are read only from the curve and that interval, so a kept one is the one a fresh
+    /// read would build.
     #[allow(clippy::too_many_arguments)]
-    fn edge_solutions(
+    fn edge_solutions<'w>(
         &self,
         k: &Kernel,
         geometry: &impl ClassGeometry<O>,
-        working: &Curve,
+        working: &'w Curve,
         source_handle: O,
         source_zone: f64,
         edge: &BoundaryEdge<O>,
         options: IntersectEdgesOptions,
         source_cache: &mut Option<CurveCache<Side>>,
+        source_support: &mut OnceCell<Option<NativeSupport<'w>>>,
     ) -> Result<(Vec<Solution<O>>, f64)> {
         let target = curve(geometry, edge.curve)?;
         let edge_zone = edge.zone_tol_3d;
         // Not upstream: a seam is where the face's parametrisation ends, not a boundary of
         // material, so its tolerance adds nothing; a curve meets a seam edge only within
         // its own reach (docs/booleans.md, "Seams and poles").
-        let summed = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let unwidened = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let summed = match self.source_edge_zone {
+            Some(z) if z > source_zone => xsect_tol_3d_from_zones(k, edge_zone, z),
+            _ => unwidened,
+        };
         let reach = if edge.seam.is_some() {
             self.source_reach_in(k, geometry, working)?
         } else {
@@ -789,10 +918,12 @@ impl<O: ClassObject> CurveClassification<O> {
             ) | (CurveKind::BSpline(_), CurveKind::Ellipse(_))
         );
         if ordinary && edge.seam.is_none() && native_pair {
-            if let (Some(source), Some(target)) = (
-                NativeSupport::curve(working, &self.interval()),
-                NativeSupport::curve(target, &edge.interval),
-            ) {
+            let source = source_support
+                .get_or_init(|| NativeSupport::curve(working, &self.interval()))
+                .as_ref();
+            if let (Some(source), Some(target)) =
+                (source, NativeSupport::curve(target, &edge.interval))
+            {
                 // Both are pure proofs; the curves' own separation is the cheaper one and
                 // settles most edges (a plate's holes against a new hole's curve), so the
                 // band test runs only for an edge it leaves open.
@@ -816,7 +947,6 @@ impl<O: ClassObject> CurveClassification<O> {
                 (edge.seam, geometry.topology_entity(edge.edge))
             {
                 let (start, end) = crate::topology::edge::start_end_vertices(brep, native_edge)?;
-                let mut source = None;
                 for (((slot, end), vertex), parameter) in excluded_target_ends
                     .iter_mut()
                     .zip(ends)
@@ -846,8 +976,8 @@ impl<O: ClassObject> CurveClassification<O> {
                         else {
                             continue;
                         };
-                        let Some(source) = source
-                            .get_or_insert_with(|| NativeSupport::curve(working, &self.interval()))
+                        let Some(source) = source_support
+                            .get_or_init(|| NativeSupport::curve(working, &self.interval()))
                         else {
                             continue;
                         };
@@ -931,6 +1061,31 @@ impl<O: ClassObject> CurveClassification<O> {
                 let mut s = *s;
                 collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
                 solutions.push(named(&s, source_handle, edge.curve));
+            }
+            // Not upstream (#13645): the copied edge's own tolerance finds where it crosses
+            // the face's edges along it. Its ends are its face's vertices, which meet those
+            // edges within the faces' tolerance as before: a point there met only in the
+            // wider band is a neighbouring edge passing the vertex, not a crossing.
+            if summed > unwidened && tolerance <= summed {
+                let ivl = self.interval();
+                let ends = [
+                    working.evaluate_point(k, ivl.min())?,
+                    working.evaluate_point(k, ivl.max())?,
+                ];
+                let mut kept = Vec::new();
+                for s in solutions {
+                    if s.solution_type == SolutionType::SingleValue {
+                        let at = working.evaluate_point(k, s.start.param(0)?)?;
+                        let on_edge = target.evaluate_point(k, s.start.param(1)?)?;
+                        if at.distance(on_edge) > unwidened
+                            && ends.iter().any(|end| end.distance(at) <= unwidened)
+                        {
+                            continue;
+                        }
+                    }
+                    kept.push(s);
+                }
+                solutions = kept;
             }
             if reach.has_region() {
                 // A point the intersector found within the reach across the curve is a
@@ -1062,7 +1217,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// cache's leaf nodes that meet the source curve's UV box, each once, in the order
     /// upstream visits (marks) them. The caller claims the context mark when there are
     /// nodes ([`CachedVisits::no_nodes`] is false), then intersects them with
-    /// [`Self::ts_bound_vertex`] and [`Self::ts_bound_edgeuse`].
+    /// [`Self::ts_bound_vertex`] and [`Self::ts_bound_edgeuse`] (or, holding the B-rep
+    /// mutably, [`Self::ts_bound_edgeuse_hits`] and [`Self::insert_edgeuse_hits_mut`]).
     ///
     /// # Errors
     /// Missing geometry or cache records; a source curve whose curve cache cannot be
@@ -1215,6 +1371,56 @@ impl<O: ClassObject> CurveClassification<O> {
         self.p9_edgeuse(k, geometry, source_handle, surface, edgeuse, true)
     }
 
+    /// The hits of one edge use of `IntersectTSBound`, without their insertion: those of
+    /// [`Self::ts_bound_edgeuse`] when `cached`, else those of the loop-use branch of
+    /// [`Self::intersect_ts_bound`]. A caller that holds the face's B-rep mutably inserts
+    /// them with [`Self::insert_edgeuse_hits_mut`], so the insertion's edit (an edge-end
+    /// vertex raised to its edge's tolerance) is made on that B-rep.
+    ///
+    /// # Errors
+    /// As [`Self::intersect_ts_bound`].
+    pub fn ts_bound_edgeuse_hits(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        surface: &Surface,
+        edgeuse: BoundaryEdgeuse<O>,
+        cached: bool,
+    ) -> Result<EdgeuseHits<O>> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        self.p9_edgeuse_hits(k, geometry, source_handle, surface, edgeuse, cached)
+    }
+
+    /// `sm_InsertSolutions` of [`Self::ts_bound_edgeuse_hits`] through a mutable adapter
+    /// ([`insert_solutions_mut`]), with upstream's edits that the read-only adapter
+    /// defers: an edge-end vertex whose tolerance is below its edge's is raised to the
+    /// edge's (`SmVertex::SetTolerance`, when [`Self::ok_to_set_tolerance`]), and a hit
+    /// with large gaps is refined onto the surfaces, rewriting the curves through it
+    /// (`sm_RefineCCIToSurfaces`), as upstream's `IntersectTSBound` does.
+    ///
+    /// # Errors
+    /// As [`insert_solutions_mut`].
+    pub fn insert_edgeuse_hits_mut(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        hits: EdgeuseHits<O>,
+    ) -> Result<()> {
+        let Some(mut solutions) = hits.solutions else {
+            return Ok(());
+        };
+        insert_solutions_mut(
+            k,
+            geometry,
+            self,
+            &mut solutions,
+            hits.edge,
+            Some(hits.tol2d),
+        )
+    }
+
     fn p9_vertex(
         &mut self,
         k: &Kernel,
@@ -1285,6 +1491,29 @@ impl<O: ClassObject> CurveClassification<O> {
         eu: BoundaryEdgeuse<O>,
         cached: bool,
     ) -> Result<()> {
+        let hits = self.p9_edgeuse_hits(k, geometry, source_handle, surface, eu, cached)?;
+        let Some(mut solutions) = hits.solutions else {
+            return Ok(());
+        };
+        insert_solutions(
+            k,
+            geometry,
+            self,
+            &mut solutions,
+            hits.edge,
+            Some(hits.tol2d),
+        )
+    }
+
+    fn p9_edgeuse_hits(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        source_handle: O,
+        surface: &Surface,
+        eu: BoundaryEdgeuse<O>,
+        cached: bool,
+    ) -> Result<EdgeuseHits<O>> {
         let trim_handle = eu.trim_curve.ok_or_else(|| {
             if !cached {
                 return SolidError::intersect(OP, IntersectFailure::EdgeuseWithoutTrimCurve);
@@ -1334,7 +1563,8 @@ impl<O: ClassObject> CurveClassification<O> {
                 ..CurveIntersectOptions::default()
             },
         )?;
-        if !solutions.is_empty() {
+        let met = !solutions.is_empty();
+        if met {
             cull_or_refine_cci_in_3d(
                 k,
                 surface,
@@ -1345,22 +1575,34 @@ impl<O: ClassObject> CurveClassification<O> {
                 tol3d,
                 &mut solutions,
             )?;
-            let mut named_solutions: Vec<_> = solutions
-                .as_slice()
-                .iter()
-                .map(|s| named(s, source_handle, trim_handle))
-                .collect();
-            insert_solutions(
-                k,
-                geometry,
-                self,
-                &mut named_solutions,
-                eu.edge.edge,
-                Some(tol2d),
-            )?;
         }
-        Ok(())
+        Ok(EdgeuseHits {
+            solutions: met.then(|| {
+                solutions
+                    .as_slice()
+                    .iter()
+                    .map(|s| named(s, source_handle, trim_handle))
+                    .collect()
+            }),
+            edge: eu.edge.edge,
+            tol2d,
+        })
     }
+}
+
+/// The hits of one edge use's UV trim curve with the 2D source of `IntersectTSBound`
+/// ([`CurveClassification::ts_bound_edgeuse_hits`]), for `sm_InsertSolutions`.
+#[derive(Debug, Clone)]
+pub struct EdgeuseHits<O> {
+    /// The solutions, culled or refined in 3D and named by the source and the trim
+    /// curve; `None` when the trim curve met nothing in 2D (nothing is inserted).
+    /// When the 3D cull removes every hit the list is empty but still inserted, as
+    /// upstream calls `sm_InsertSolutions` after the cull either way.
+    solutions: Option<Vec<Solution<O>>>,
+    /// The edge use's edge, the insertion's target.
+    edge: O,
+    /// The 2D intersection tolerance the solutions were found at.
+    tol2d: f64,
 }
 
 #[cfg(test)]
@@ -1605,6 +1847,72 @@ mod tests {
         }
     }
 
+    impl ClassGeometryMut<E> for Edges {
+        fn curve_mut(&mut self, h: E) -> Option<&mut Curve> {
+            match h {
+                E::Source => Some(&mut self.source),
+                E::Target(i) => self.targets.get_mut(i),
+                E::Edge(_) => None,
+            }
+        }
+        fn topology_entity_mut(&mut self, _: E) -> Option<(&mut Brep, EntityRef)> {
+            None
+        }
+    }
+
+    /// The watch the mutable edge loop puts around the geometry for an insertion (#25640)
+    /// hands every read on as it is and records nothing for it; it records a possible write
+    /// for a mutable curve and for a mutable entity that is not a vertex (one it cannot
+    /// resolve counted too, so a write is never missed), and for an edge curve set.
+    #[test]
+    fn the_write_watch_records_every_way_a_curve_could_be_written() {
+        let line = |a: Vec3| {
+            Curve::from(Line::bounded(
+                a,
+                Vec3::new(1., 0., 0.),
+                &Extent1d::from_min_max(0., 1.),
+                &BoundedLineOptions {
+                    scale: 1.,
+                    dim: 3,
+                    ..Default::default()
+                },
+            ))
+        };
+        let mut geometry = Edges {
+            source: line(Vec3::ZERO),
+            targets: vec![line(Vec3::new(0., 1., 0.))],
+        };
+        let read = |g: &WriteWatch<'_, Edges>| {
+            (
+                g.curve(E::Source).is_some(),
+                g.curve(E::Target(0)).is_some(),
+                g.topology_zone_tol_3d(E::Edge(0)),
+            )
+        };
+        let mut watched = WriteWatch {
+            geometry: &mut geometry,
+            wrote: false,
+        };
+        assert_eq!(read(&watched), (true, true, Some(1e-6)));
+        assert!(!watched.wrote, "a read writes nothing");
+        assert!(watched.curve_mut(E::Target(0)).is_some());
+        assert!(watched.wrote, "a mutable curve");
+
+        let mut watched = WriteWatch {
+            geometry: &mut geometry,
+            wrote: false,
+        };
+        assert!(watched.topology_entity_mut(E::Edge(0)).is_none());
+        assert!(watched.wrote, "an entity it cannot resolve");
+
+        let mut watched = WriteWatch {
+            geometry: &mut geometry,
+            wrote: false,
+        };
+        let _ = watched.set_filleting_edge_curve(E::Edge(0), line(Vec3::ZERO));
+        assert!(watched.wrote, "an edge curve set");
+    }
+
     /// The source curve's cache kept across the edges (and dropped after an edge with
     /// hits, as the edge loops do) gives the solutions of a fresh cache for each edge.
     #[test]
@@ -1657,6 +1965,7 @@ mod tests {
         let source_zone = src_zone_tol_3d_of(&k, Some(&cc));
         let working = &geometry.source;
         let mut kept = None;
+        let mut kept_support = OnceCell::new();
         let (mut hits, mut reused) = (0, 0);
         for (i, target) in geometry.targets.iter().enumerate() {
             let interval = target.natural_interval();
@@ -1668,7 +1977,7 @@ mod tests {
                 zone_tol_3d: 1e-6,
                 seam: None,
             };
-            let solve = |cache: &mut Option<CurveCache<Side>>| {
+            let solve = |cache: &mut Option<CurveCache<Side>>, support: &mut OnceCell<_>| {
                 cc.edge_solutions(
                     &k,
                     &geometry,
@@ -1678,19 +1987,21 @@ mod tests {
                     &edge,
                     IntersectEdgesOptions::default(),
                     cache,
+                    support,
                 )
                 .unwrap()
             };
-            let fresh = solve(&mut None);
+            let fresh = solve(&mut None, &mut OnceCell::new());
             if kept.is_some() {
                 reused += 1;
             }
-            let with_kept = solve(&mut kept);
+            let with_kept = solve(&mut kept, &mut kept_support);
             assert!(kept.is_some());
             assert_eq!(format!("{with_kept:?}"), format!("{fresh:?}"), "edge {i}");
             if !with_kept.0.is_empty() {
                 hits += 1;
                 kept = None;
+                kept_support = OnceCell::new();
             }
         }
         assert_eq!(hits, 3);

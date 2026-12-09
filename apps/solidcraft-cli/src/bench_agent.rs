@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn a_small_bicycle_builds() {
         let script = bicycle(0.03);
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for c in script["commands"].as_array().into_iter().flatten() {
             let id = c["command"].as_str().unwrap_or_default();
             if let Err(e) = s.execute(id, &c["params"]) {

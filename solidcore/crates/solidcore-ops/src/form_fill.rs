@@ -1,6 +1,6 @@
 //! Portable controls for compatible homogeneous Coons blending and quad-cap fill charts. The Coons
-//! blend, its tensor basis, the fairing weight and the linkage jets moved to cad-nurbs
-//! (`cad_nurbs::form_fill`), which these paths re-export.
+//! blend, its tensor basis, the fairing weight and the linkage jets moved to solidcore-nurbs
+//! (`solidcore_nurbs::form_fill`), which these paths re-export.
 use solidcore::geom::form_fill as kernel;
 
 pub mod linkage;
@@ -8,10 +8,10 @@ pub mod quad_cap;
 pub mod rechart;
 pub mod regularity;
 
-#[doc = "moved to cad-nurbs"]
-pub use cad_nurbs::form_fill::basis::TensorBasis;
-#[doc = "moved to cad-nurbs"]
-pub use cad_nurbs::form_fill::{coons, guide_regularization, CoonsNet};
+#[doc = "moved to solidcore-nurbs"]
+pub use solidcore_nurbs::form_fill::basis::TensorBasis;
+#[doc = "moved to solidcore-nurbs"]
+pub use solidcore_nurbs::form_fill::{coons, guide_regularization, CoonsNet};
 
 pub use kernel::rechart::Tensor;
 

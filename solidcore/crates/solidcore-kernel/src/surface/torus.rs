@@ -135,7 +135,7 @@ use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::plane::p2::PlaneOwner;
 use crate::surface::plane::Plane;
 use crate::surface::surf_of_revolution::{
-    test_for_iso_circles, RevolutionIsoCurve, Revolved, SurfOfRevolution,
+    iso_circles_both_ways, test_for_iso_circles, RevolutionIsoCurve, Revolved, SurfOfRevolution,
 };
 use crate::surface::surface::p1::convert_domain_from_nurbs_to_step_with;
 use crate::surface::surface::p2::{
@@ -1457,21 +1457,12 @@ impl Torus {
             * (1.0 + nurb_min_point.max_dimension() + nurb_max_point.max_dimension());
         let ang_tol = EFF_ZERO_SQRT * tolerance_scale;
 
-        // test sequence of V Direction (U Constant) isoCurves for circularity and
-        // parallelism
-        let iso_u = test_for_iso_circles(k, test, SurfParamType::U, scaled_zero, ang_tol)?;
-        // quit when not a torus
-        if !iso_u.found_circles {
+        // test the sequences of V Direction (U Constant) and U Direction (V Constant)
+        // isoCurves for circularity and parallelism; quit when not a torus (not upstream:
+        // the direction with fewer knots first, #25640)
+        let Some((iso_u, iso_v)) = iso_circles_both_ways(k, test, scaled_zero, ang_tol)? else {
             return Ok(None);
-        }
-
-        // test sequence of U Direction (V Constant) isoCurves for circularity and
-        // parallelism
-        let iso_v = test_for_iso_circles(k, test, SurfParamType::V, scaled_zero, ang_tol)?;
-        // quit when not a torus
-        if !iso_v.found_circles {
-            return Ok(None);
-        }
+        };
 
         // see if we have a U or a V oriented torus
         let is_torus_with_swap_uv = iso_u.parallel_planes && !iso_u.same_plane && iso_v.common_axis;
@@ -3560,5 +3551,131 @@ mod tests {
     fn spindle_minor_iso_circle_from_folded_start_keeps_the_tube_centre() {
         assert_spindle_minor_iso_circle(150.0, 210.0);
         assert_spindle_minor_iso_circle(140.0, 200.0);
+    }
+
+    /// A straight tube of radius 2 and length 40, degree 2 and rational both ways, with 40
+    /// spans along its length and a full circle (four spans) around: every iso curve at a
+    /// fixed length parameter is a circle, every one at a fixed angle a straight line.
+    fn long_tube() -> BSplineSurface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let r = 2.0;
+        let ring = [
+            (r, 0.0, 1.0),
+            (r, r, w),
+            (0.0, r, 1.0),
+            (-r, r, w),
+            (-r, 0.0, 1.0),
+            (-r, -r, w),
+            (0.0, -r, 1.0),
+            (r, -r, w),
+            (r, 0.0, 1.0),
+        ];
+        let spans = 40usize;
+        let net = (0..spans + 2)
+            .map(|i| {
+                let x = 40.0 * (i as f64) / ((spans + 1) as f64);
+                ring.iter()
+                    .map(|&(y, z, wt)| CPoint::new(x * wt, y * wt, z * wt, wt))
+                    .collect()
+            })
+            .collect();
+        let mut u = vec![0.0, 0.0];
+        u.extend((0..=spans).map(|i| i as f64));
+        u.extend([spans as f64, spans as f64]);
+        let v = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        BSplineSurface::from_gw_nurb(&NurbSurface::new(net, 2, 2, u, v).expect("a tube"))
+    }
+
+    /// #25640: a tube along a path is no sphere and no torus, and the fits refuse it after
+    /// one iso curve the other way, not after a circle at each of the path's knots. The
+    /// tube has 40 spans along its length (u) and 4 around (v); the u test makes a circle
+    /// at every u knot and two between (121 here, about 190 on the 40-turn coil of the
+    /// issue) before the v test refuses at its first, straight, iso curve. The fits now
+    /// test the direction with fewer knots first: one line, and the answer is the same.
+    #[test]
+    fn a_long_tube_is_refused_as_sphere_and_torus_after_few_iso_curves() {
+        use crate::surface::surf_of_revolution::p1::ISO_CURVES_TESTED;
+        let k = Kernel::default();
+        let tube = long_tube();
+        let (u_knots, _) = tube.knots(SurfParamType::U, None).unwrap();
+        assert_eq!(u_knots.len(), 41, "the fixture's spans along the tube");
+        let made = |f: &dyn Fn() -> bool| {
+            ISO_CURVES_TESTED.with(|n| n.set(0));
+            let refused = f();
+            (refused, ISO_CURVES_TESTED.with(std::cell::Cell::get))
+        };
+        let (torus_refused, torus_curves) = made(&|| {
+            Torus::is_nurb_surface_torus(&k, &tube, 1.0)
+                .unwrap()
+                .is_none()
+        });
+        let (sphere_refused, sphere_curves) = made(&|| {
+            crate::surface::sphere::Sphere::is_nurb_surface_sphere(&k, &tube, 1.0)
+                .unwrap()
+                .is_none()
+        });
+        assert!(
+            torus_refused && sphere_refused,
+            "a straight tube is no torus and no sphere"
+        );
+        // the v direction first: its first iso curve is a line; testing u first made 121
+        for (what, n) in [("torus", torus_curves), ("sphere", sphere_curves)] {
+            assert!(
+                n <= 3,
+                "{what}: {n} iso curves made to refuse a straight tube"
+            );
+        }
+    }
+
+    /// The order of the two directions changes nothing in what is found: a torus with
+    /// sixteen more knots in u than in v (so v is now tested first) is found with the same
+    /// radii, axis and centre as the same torus without them, its u and v results not
+    /// swapped.
+    #[test]
+    fn a_torus_with_more_u_knots_is_found_as_without_them() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let t =
+            Torus::create_canonical(&k, &frame, 10.0, 3.0, TorusOptions::default(), None).unwrap();
+        let nurbs = plain(&t);
+        let mut refined = nurbs.clone();
+        let d = refined.natural_uv_domain();
+        let (u0, u1) = (d.min().x, d.max().x);
+        let extra: Vec<f64> = (1..17)
+            .map(|j| u0 + (u1 - u0) * f64::from(j) / 17.0)
+            .collect();
+        refined.insert_knots(SurfParamType::U, &extra).unwrap();
+        let (ku, _) = refined.knots(SurfParamType::U, None).unwrap();
+        let (kv, _) = refined.knots(SurfParamType::V, None).unwrap();
+        assert!(
+            kv.len() < ku.len(),
+            "the fixture must have v tested first: {kv:?} {ku:?}"
+        );
+        let found = |s: &BSplineSurface| {
+            let f = Torus::is_nurb_surface_torus(&k, s, 1.0)
+                .unwrap()
+                .expect("a torus");
+            let p = f.base().position();
+            (f.major_radius(), f.minor_radius(), p.z_axis(), p.origin())
+        };
+        let (maj, min, z, o) = found(&refined);
+        let (maj0, min0, z0, o0) = found(&nurbs);
+        assert!(
+            (maj - 10.0).abs() < 1e-9 && (min - 3.0).abs() < 1e-9,
+            "{maj} {min}"
+        );
+        assert!((maj - maj0).abs() < 1e-9 && (min - min0).abs() < 1e-9);
+        assert!(
+            z.is_parallel_to(z0, 1e-9) && (o - o0).length() < 1e-9,
+            "{z:?} {o:?}"
+        );
     }
 }

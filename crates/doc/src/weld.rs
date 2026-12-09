@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
+/// The longest id or system name a point's [`PickSource`] holds, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
@@ -25,6 +27,42 @@ pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PJ", "PK"];
 /// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
 pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1", "ISO 13919-2"];
+
+/// A design's execution class to EN 1090-2 (#24180 W43): the class name only; the app derives no
+/// requirement from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionClass {
+    #[serde(rename = "EXC1")]
+    Exc1,
+    #[serde(rename = "EXC2")]
+    Exc2,
+    #[serde(rename = "EXC3")]
+    Exc3,
+    #[serde(rename = "EXC4")]
+    Exc4,
+}
+impl ExecutionClass {
+    pub const ALL: [ExecutionClass; 4] = [Self::Exc1, Self::Exc2, Self::Exc3, Self::Exc4];
+    /// Its name, `EXC1` to `EXC4`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exc1 => "EXC1",
+            Self::Exc2 => "EXC2",
+            Self::Exc3 => "EXC3",
+            Self::Exc4 => "EXC4",
+        }
+    }
+    /// The class named `name`, if it is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+/// A saved execution class, read leniently: a name this build does not know is dropped rather than
+/// refusing the design.
+pub fn deserialize_execution_class<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExecutionClass>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).and_then(ExecutionClass::named))
+}
 pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
 /// A label shown in place of W<n>.
 pub const MAX_LABEL_BYTES: usize = 16;
@@ -84,6 +122,40 @@ pub struct WeldPick {
     /// the weld follows its parts; older designs and places on curved faces have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_edges: Option<FromEdges>,
+    /// The id a spot weld's point has in the system it came from (#24180), kept for good: on the
+    /// point, so spots that share one weld keep their own ids, and apart from the weld's label,
+    /// which the user may change. On a fixed point of a spot weld only. Older designs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PickSource>,
+}
+/// Where a spot weld's point came from ([`WeldPick::source`]): its id there, and the system (the
+/// originating program or data set, as the user named it; never a file's path). The two together
+/// identify the spot: one id is used once in a system, and once among the points with no system.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickSource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+impl PickSource {
+    pub fn validate(&self) -> Result<(), String> {
+        let text = |t: &str| !t.is_empty() && t.len() <= MAX_SOURCE_BYTES && t.trim() == t && !t.chars().any(char::is_control);
+        if !text(&self.id) || self.system.as_deref().is_some_and(|system| !text(system)) {
+            return Err(format!(
+                "a point's source id and system are 1 to {MAX_SOURCE_BYTES} bytes of text, with no control characters or spaces around them"
+            ));
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Display for PickSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.system {
+            Some(system) => write!(f, "`{}` of `{system}`", self.id),
+            None => write!(f, "`{}`", self.id),
+        }
+    }
 }
 /// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +182,12 @@ impl WeldPick {
         {
             return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
         }
+        if let Some(source) = &self.source {
+            source.validate()?;
+            if self.point.is_none() {
+                return Err("a source id belongs to a fixed point".into());
+            }
+        }
         if self.point.is_some() {
             if self.body.is_some() || self.index.is_some() || self.name.is_some() {
                 return Err("a fixed point has no body, index or name".into());
@@ -119,6 +197,21 @@ impl WeldPick {
         }
         Ok(())
     }
+}
+/// A weld's treatment, in the user's words: what the WPS or drawing asks for, not values the app
+/// picks or checks (#24180 W39).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldTreatment {
+    /// Pre-heat, e.g. `min 100 °C, interpass max 250 °C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, e.g. `stress relief 580 °C 2 h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub low_hydrogen: bool,
 }
 /// Non-destructive testing: each method's extent in per cent of the weld, and a free note.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -202,6 +295,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, post-weld heat treatment, low
+    /// hydrogen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<WeldTreatment>,
     /// This weld's process texture switched off (Q266); otherwise its process's look shows
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -268,6 +365,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            treatment: None,
             plain_texture: false,
             stretch: None,
             contact: None,
@@ -345,6 +443,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// The source ids its points carry ([`WeldPick::source`]).
+    pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
+        self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
@@ -367,6 +470,13 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
+            return Err("a source id belongs to a spot weld's point".into());
+        }
+        let mut sources = BTreeSet::new();
+        if let Some(twice) = self.sources().find(|source| !sources.insert(*source)) {
+            return Err(format!("the source id {twice} is on two points"));
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
@@ -434,6 +544,13 @@ impl WeldSettings {
         }
         for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128)] {
             plain(name, value.as_deref(), max)?;
+        }
+        if let Some(t) = &self.treatment {
+            plain("pre-heat", t.preheat.as_deref(), 64)?;
+            plain("post-weld heat treatment", t.pwht.as_deref(), 128)?;
+            if t.preheat.is_none() && t.pwht.is_none() && !t.low_hydrogen {
+                return Err("treatment needs a pre-heat, a post-weld heat treatment or low hydrogen".into());
+            }
         }
         if let Some(ndt) = &self.ndt {
             plain("ndt note", ndt.note.as_deref(), 256)?;
@@ -550,6 +667,15 @@ impl WeldRecord {
         self.label.clone().unwrap_or_else(|| format!("W{}", self.number))
     }
 }
+/// The weld among `welds` that already has a point with one of `settings`' source ids, and that
+/// id: a source id names one spot in the design, so a weld that repeats one is refused.
+pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<(&'a WeldRecord, &'a PickSource)> {
+    let wanted: BTreeSet<&PickSource> = settings.sources().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    welds.iter().find_map(|weld| weld.settings.sources().find(|source| wanted.contains(source)).map(|source| (weld, source)))
+}
 /// The number a new weld gets: one past the highest; None past the limit.
 pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
     welds.iter().map(|w| w.number).max().unwrap_or(0).checked_add(1).filter(|n| *n <= MAX_NUMBER)
@@ -593,11 +719,13 @@ pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Res
             let mut ids = BTreeSet::new();
             let mut numbers = BTreeSet::new();
             let mut labels = BTreeSet::new();
+            let mut sources = BTreeSet::new();
             while let Some(record) = seq.next_element::<WeldRecord>()? {
                 if records.len() >= MAX_WELDS
                     || !ids.insert(record.id)
                     || !numbers.insert(record.number)
                     || record.label.as_ref().is_some_and(|l| !labels.insert(l.clone()))
+                    || record.settings.sources().any(|source| !sources.insert(source.clone()))
                 {
                     return Err(serde::de::Error::custom("too many welds or repeated weld identity"));
                 }

@@ -119,7 +119,7 @@ fn unreadable_limits_and_an_empty_pair_list_are_refused_not_defaulted() {
 /// so its rebuild judges by the same limit, and the warning asks for no decision.
 #[test]
 fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let reply =
         s.execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "11 mm", "min_aspect": 0})).unwrap_or_else(|e| panic!("{e}"));
@@ -148,7 +148,7 @@ fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
         .cloned()
         .unwrap_or_else(|| panic!("{analysis}"));
     for (aspect, asks) in [(5.0, true), (0.0, false)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
         let reply = s
             .execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "41 mm", "min_aspect": aspect, "pairs": [wall]}))
@@ -166,7 +166,7 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
     use cad_values::Vec3;
     use solidcraft_geom::MeshGeom;
     // A body's own placement applies within a component (a part), as an inserted part's does.
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     s.doc_mut().body_offsets.insert("Plate".into(), solidcraft_doc::rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
@@ -192,7 +192,7 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
 
 /// A session that ran `commands`, each a command and its parameters.
 fn design(commands: &[(&str, Value)]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (cmd, p) in commands {
         s.execute(cmd, p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
     }
@@ -345,7 +345,7 @@ fn replies_match_the_output_schemas() {
 /// form, and the midsurface builds its sheet.
 #[test]
 fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 3, "width": 30, "height": 40, "body_name": "Wall"})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("solid.draft", &json!({"body": "Wall", "faces": [[3, 15, 20]], "angle": "2 deg", "neutral": "XY"})).unwrap_or_else(|e| panic!("{e}"));
     let reply = s.execute("surface.midsurface_analyze", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
@@ -376,7 +376,7 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
 /// the decisions that are real for review; the confident pairs build.
 #[test]
 fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_stiffened_panel.json")))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -460,7 +460,7 @@ fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts(
 /// that runs along the joint line): the build says so.
 #[test]
 fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_isogrid_drafted.json")))
             .unwrap_or_else(|e| panic!("{e}"));

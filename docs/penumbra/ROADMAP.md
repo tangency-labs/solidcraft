@@ -1,5 +1,14 @@
 # Penumbra Render product roadmap
 
+### Product decisions (2026-12-06)
+
+- Penumbra should become the default image renderer for eligible new shots. Keep saved jobs and explicit legacy selections intact, with a compatibility fallback when Penumbra is unavailable. The CAD viewport stays separate.
+- Penumbra is a single progressive experience. Render presets select quality, not an engine or tile layout. The renderer chooses the whole-frame or tiled film path from admitted scene/output requirements. Final and high-resolution jobs must show the whole composition during rendering; previews must never change the exported pixels or force a lower final resolution.
+- Animation editing/scrubbing uses the normal CAD viewport. Final video uses Penumbra for each frame; current GIF/APNG viewport export is not that final-video path. The delivery gate is a native timeline-to-Penumbra sequence test with moving joints, camera and lighting.
+- The standalone Render Workspace usability draft [#27306] stays separate (environment and quality presets); Animation Workspace [#27304] remains a separate stack item. The isolated Andromeda candidate is built on a pinned main revision; advance it only after composing and testing the new stack. Keep the existing executable as a rollback.
+- Sequence: #27294 (desktop adapter) → automatic layout and progressive preview → default rollout. Desktop tests, saved-shot compatibility, 4K full-frame preview and final-output equivalence gate the default. Do not remove legacy renderers or enqueue the umbrella.
+
+
 This draft PR tracks development on an experimental branch. Penumbra is an opt-in image renderer. Switching the application default is a later migration milestone. The product goal is one image-rendering engine for stills and sequences, with the interactive CAD viewport remaining separate. Cycles and Substance are quality references, not parity claims for this draft.
 
 ### Implemented / verified / pending

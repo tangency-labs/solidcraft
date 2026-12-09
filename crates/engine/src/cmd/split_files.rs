@@ -156,7 +156,8 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = Vec::new();
     for (component, name, file) in chosen {
         let path = file.to_string_lossy().into_owned();
-        let done = super::component_link::extract_component(s, &json!({"component": component, "path": path}))
+        // The reply has no copies: they are not searched for (#28831).
+        let done = super::component_link::extract_for_split(s, &json!({"component": component, "path": path}))
             .map_err(|e| bad(cmd, format!("{name}: {}", message(e))))?;
         warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
         parts.push(SplitPart { component, name, path });

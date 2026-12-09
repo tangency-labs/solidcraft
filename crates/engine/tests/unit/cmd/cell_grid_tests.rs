@@ -14,7 +14,7 @@ fn volume(s: &Session) -> f64 {
 
 /// A `side` x `side` plate, `thick` thick, and a sketch of the same square on its bottom face.
 fn plate(side: f64, thick: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": side, "width": side, "height": thick, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [side, side]}));
@@ -52,7 +52,7 @@ fn through_all_cuts_the_whole_plate_and_gives_the_same_as_a_deep_depth() {
 #[test]
 fn a_keep_out_loses_the_cells_it_touches() {
     // A 12 mm square keep-out at 20..32 touches the cells centred 18 and 30 in both axes.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
@@ -144,7 +144,7 @@ fn every_body_as_the_target_is_reached_by_a_through_all_cut() {
 #[test]
 fn a_grid_that_cuts_nothing_says_so() {
     // The field is a sketch 10 mm above the plate and the cells run up from it, away from the plate.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
@@ -246,7 +246,7 @@ fn a_built_in_shape_still_needs_its_size() {
 
 #[test]
 fn the_grid_is_rebuilt_when_the_sketch_changes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "62 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
@@ -265,7 +265,7 @@ fn the_grid_is_rebuilt_when_the_sketch_changes() {
 #[test]
 fn a_grid_over_the_warning_size_says_it_is_slow() {
     // 8 mm cells on a 12 mm pitch from (6, 6): 12 columns by 10 rows, 120 cells.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 146, "width": 122, "height": 3, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [146, 122]}));
@@ -284,7 +284,7 @@ fn more_cells_than_the_cap_are_refused_with_the_count_and_the_limit() {
 
 #[test]
 fn sheet_metal_is_refused_and_points_to_perforate() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -340,7 +340,7 @@ fn raised_and_cut_cells_have_the_same_shape_and_count_in_every_clip() {
 #[test]
 fn raised_cells_with_no_body_to_join_are_a_new_body() {
     let field = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -369,7 +369,7 @@ fn raised_cells_stand_as_deep_as_depth_and_never_through_all() {
 /// Two plates 3 thick side by side, `a` long from x = 0 and the rest of 62 from `b_from`, 62 wide, and the
 /// 62 x 62 field sketched over both: 25 whole 10 mm cells on a 12 mm pitch, centred at 6 + 12k.
 fn two_plates(a: f64, b_from: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": 62, "height": 3, "body_name": "A"}));
     run(
         &mut s,
@@ -424,7 +424,7 @@ fn cell_grid_speed() {
             panic!("CELL_GRID_SPEED wants cols x rows, got {grid:?}");
         };
         let (w, h) = (12.0 * cols as f64, 12.0 * rows as f64);
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": w, "width": h, "height": 3, "body_name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [w, h]}));
@@ -463,7 +463,7 @@ fn a_grid_over_the_old_cap_is_cut_and_one_over_the_cap_is_refused() {
 
     let over = solidcraft_doc::MAX_CUT_CELLS + 1;
     let len = 12.0 * over as f64;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": len, "width": 12, "height": 3, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [len, 12]}));
@@ -475,7 +475,7 @@ fn a_grid_over_the_old_cap_is_cut_and_one_over_the_cap_is_refused() {
 #[test]
 fn keepout_clip_trims_round_a_keep_out_and_defaults_to_clip() {
     let build = |extra: Value| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
@@ -871,7 +871,7 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
 #[test]
 fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
     let make_plate_with_top_sketch = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(
             &mut s,
             "solid.box",
@@ -930,7 +930,7 @@ fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
 #[test]
 fn voronoi_corners_a_bit_of_the_corner_radius_cannot_cut_are_warned_of() {
     let grid = |clip: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"body_name":"Plate","corner":[0,0,0],"length":200,"width":120,"height":6,"operation":"new_body"}));
         run(&mut s, "sketch.create", json!({"name":"Field","plane":"XY","offset":6}));
         run(&mut s, "sketch.rectangle.rounded", json!({"p0":[15,15],"p1":[185,105],"radius":8}));

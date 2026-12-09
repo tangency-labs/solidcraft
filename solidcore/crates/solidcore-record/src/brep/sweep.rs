@@ -51,6 +51,21 @@ pub struct SweepDefinition {
     /// with the rounding of any motion of the net since. A reader never takes it as proof: the
     /// kernel certifies the net again and keeps the larger of the two.
     pub bound: f64,
+    /// The exact affine source, when `profile` is a fit of its normal offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_offset: Option<NormalOffset>,
+}
+
+/// Exact source of a fitted normal-offset screw profile in its original parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalOffset {
+    /// Original line endpoints in world coordinates.
+    pub points: [[f64; 3]; 2],
+    /// Profile parameter at each endpoint, strictly ascending.
+    pub parameters: [f64; 2],
+    /// Signed normal displacement in the source orientation.
+    pub distance: f64,
 }
 
 /// How a sweep carries its profile.
@@ -147,6 +162,14 @@ impl SweepDefinition {
                 numbers([*pitch])?;
                 require(unit(*axis), "a sweep's axis is a unit vector")?;
                 require(*pitch != 0.0, "a screw's pitch is not zero")?;
+                if let Some(normal) = self.normal_offset {
+                    budget.add(1)?;
+                    super::points(&normal.points, budget)?;
+                    numbers(normal.parameters.into_iter().chain([normal.distance]))?;
+                    let [lo, hi] = normal.parameters;
+                    require(lo < hi, "a normal screw source has increasing parameters")?;
+                    require(law.is_none(), "a normal screw source has no radial law")?;
+                }
                 if let Some(l) = law {
                     require(
                         !l.angles.is_empty()

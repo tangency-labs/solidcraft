@@ -1283,7 +1283,7 @@ mod tests {
                     let i = (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().dot(dir).abs() > 1.0 - 1e-9))?;
                     let picked = b.body.planar_face(i)?;
                     let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
-                    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+                    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
                     let member = crate::end_cap::member(&doc, &st, &plane).unwrap();
                     Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }))
                 })
@@ -1363,7 +1363,7 @@ mod tests {
             .unwrap();
         let picked = b.body.planar_face(i).unwrap();
         let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
-        let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+        let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
         let member = crate::end_cap::member(doc, st, &plane).unwrap();
         End { plane, member, number }
     }
@@ -1800,7 +1800,7 @@ mod tests {
     fn end_plate_feature_round_trips() {
         let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
         let end = End {
-            plane: PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None },
+            plane: PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None, centred: false },
             member: crate::end_cap::Member { feature: crate::FeatureId(3), line: "l1".into() },
             number: 1,
         };

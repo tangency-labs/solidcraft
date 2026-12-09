@@ -726,7 +726,7 @@ mod tests {
             ("comment parameter", "parameters.comment"),
             ("activate configuration", "config.activate"),
         ] {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");
             assert_eq!(ids(&search(&app, id)).first(), Some(&id), "typing the id {id} finds it first");
         }
@@ -780,7 +780,7 @@ mod tests {
         let hidden = hidden_now(&app);
         let mut checked = 0;
         for quoted in body.split('"').skip(1).step_by(2) {
-            if let Some(c) = solidcraft_engine::find_command(quoted) {
+            if let Some(c) = solidcraft_engine_app::find_command(quoted) {
                 checked += 1;
                 assert!(!hidden.contains(c.id), "start handles {} by name, but search leaves it out", c.id);
             }
@@ -1014,7 +1014,7 @@ mod tests {
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
         assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
-        assert!(!solidcraft_engine::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
+        assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
     #[test]
@@ -1023,7 +1023,7 @@ mod tests {
         for q in ["solve", "sketch.solve", ""] {
             assert!(!search(&app, q).iter().any(|x| x.0 == "sketch.solve"), "{q:?}");
         }
-        assert!(solidcraft_engine::find_command("sketch.solve").is_some(), "agents and MCP keep it");
+        assert!(solidcraft_engine_app::find_command("sketch.solve").is_some(), "agents and MCP keep it");
     }
 
     /// The box shows each command's label and place in the current language, and finds a name
@@ -1046,7 +1046,7 @@ mod tests {
         for (id, tab, panel) in
             [("solid.extrude", "MODEL", "CREATE"), ("inspect.draft", "INSPECT", "CHECK"), ("sketch.constraint.parallel", "SKETCH", "CONSTRAIN")]
         {
-            let c = solidcraft_engine::find_command(id).unwrap();
+            let c = solidcraft_engine_app::find_command(id).unwrap();
             let label = ja.label(c.label);
             let place = Some((ja.label(tab), ja.label(panel)));
             for query in [label, c.label, id, ja.label(tab), tab, ja.label(panel), panel] {
@@ -1095,6 +1095,7 @@ mod tests {
     }
     #[test]
     fn command_mode_preserves_parser_and_keeps_invalid_input_editable() {
+        solidcraft_engine_app::install();
         crate::i18n::install();
         assert!(typed("solid.box").is_none());
         assert_eq!(typed(r#"solid.box {"length":10}"#).unwrap().1.unwrap(), json!({"length":10}));
@@ -1214,6 +1215,7 @@ mod tests {
 
     #[test]
     fn command_search_rejects_weak_matches_and_unrelated_suggestions() {
+        solidcraft_engine_app::install();
         assert_eq!(command_score("fillet", "Delete Settings Profile"), 0);
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);

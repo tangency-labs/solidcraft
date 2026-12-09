@@ -636,12 +636,21 @@ fn positive(x: f64) -> bool {
 /// blossoms and maps (a few units in the last place), far below the bound's floor.
 const LEADER_REL: f64 = 1.0e3 * f64::EPSILON;
 
+/// Additional allowance per unit of the blend's distance from the origin before moving to
+/// its own frame: moving the stored wall, plane and leader to coordinates of magnitude
+/// `reach` rounds each control point independently by `O(u * reach)` (at most `gamma_6` per
+/// rigid motion), which convex-combination blossoming and elevation preserve without
+/// amplifying; subtracting the centre does not erase those rounded bits. Matches the
+/// 64-ulp coordinate-rounding allowance in `station` / `recertify` (#25627).
+const LEADER_WORLD_REL: f64 = 64.0 * f64::EPSILON;
+
 /// The certified distance of a blend's net from its definition where the definition is a
 /// round of one radius between such a pair, its leader the wall's profile at the centre's
 /// height on an increasing affine map of the profile's parameter (the closed form's build);
 /// `None` where it is not, or where the net is not proved within `bound` this way (the
 /// caller then proves it as a traced net). The blend is in its own frame
-/// ([`super::recertify`]); `shift` is that move's rounding.
+/// ([`super::recertify`]); `shift` is that move's rounding, and `reach` is the blend's
+/// farthest control point from the origin before moving to its own frame.
 ///
 /// There the definition's rows at s are exact: the wall's foot is the leader `L(s)` (the
 /// ball's section is square to it, and the wall's normal there is the profile's), the
@@ -660,8 +669,9 @@ const LEADER_REL: f64 = 1.0e3 * f64::EPSILON;
 ///   convex in t, `W` a convex parabola); `|F - O|` is the offset's certificate
 ///   ([`certify_offset_piece`], the build's) plus the row's height off the plane.
 ///
-/// The bound is the largest over the pieces of those, the floor
-/// ([`super::recertify::precision_floor`], above the rows' rounding) and `shift`.
+/// The bound is the largest over the pieces of those, the leader's distance from the wall
+/// profile `apart`, the floor ([`super::recertify::precision_floor`], above the rows'
+/// rounding) and `shift`.
 ///
 /// # Errors
 ///
@@ -671,6 +681,7 @@ pub(super) fn closed_form_distance(
     pb: &ProceduralBlend,
     bound: f64,
     shift: f64,
+    reach: f64,
 ) -> Result<Option<f64>> {
     use super::recertify::{extrapolate_curve, net_distance, pieces, precision_floor, Hpt};
     let def = pb.definition();
@@ -679,6 +690,8 @@ pub(super) fn closed_form_distance(
         || def.chamfer.is_some()
         || def.offsets[0] != def.offsets[1]
         || !positive(bound)
+        || !reach.is_finite()
+        || reach < 0.0
     {
         return Ok(None);
     }
@@ -761,7 +774,11 @@ pub(super) fn closed_form_distance(
             apart = apart.max(crate::math::det::hypot(p.x - q.x, p.y - q.y));
         }
     }
-    if apart > LEADER_REL * size {
+    let leader_tol = LEADER_REL * size + LEADER_WORLD_REL * reach;
+    if !matches!(
+        apart.partial_cmp(&leader_tol),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(None);
     }
     // the net, piece by piece
@@ -864,7 +881,7 @@ pub(super) fn closed_form_distance(
         let height = free.iter().fold(0.0_f64, |m, &x| {
             m.max((x - cf.plane.o).dot(cf.plane.n).abs())
         });
-        let target = (bound - dist - shift - floor) / share - height;
+        let target = (bound - dist - apart - shift - floor) / share - height;
         if !positive(target) {
             return Ok(None);
         }
@@ -872,7 +889,7 @@ pub(super) fn closed_form_distance(
         let Some(cert) = certify_offset_piece(&exact, &fz, cf.d, target) else {
             return Ok(None);
         };
-        let total = dist + share * (cert + height) + shift + floor;
+        let total = dist + share * (cert + height) + apart + shift + floor;
         if total.partial_cmp(&bound) == Some(core::cmp::Ordering::Greater) || total.is_nan() {
             return Ok(None);
         }
@@ -1043,6 +1060,85 @@ mod tests {
         let far = pb.translated(&k, Vec3::new(4.0e3, -2.5e3, 7.0e2)).unwrap();
         let proved_far = super::super::recertify::recertify(&k, &far).expect("proved far");
         assert!(proved_far <= far.bound());
+    }
+
+    #[test]
+    fn small_closed_form_round_moved_far_from_origin_recertifies() {
+        let (k, faces, inputs) = blob_round();
+        let mut pb = built(&k, &faces, &inputs);
+        // Scale to 0.2x (size ~2.0, radius 0.2) like #29322 so moving >= 9000 mm puts
+        // world-coordinate rounding past LEADER_REL * local_size.
+        pb.transform_at_depth(
+            &k,
+            &crate::geom::axis2_placement::Axis2Placement::default(),
+            Some(Vec3::new(0.2, 0.2, 0.2)),
+            0,
+        )
+        .unwrap();
+        let rx = Vec3::new(0.6, 0.72, 0.348_711_915_483_253_86)
+            .unitize()
+            .unwrap();
+        let ry = Vec3::new(-0.72, 0.6, 0.0).unitize().unwrap();
+        for &(dx, dy, dz, rotated) in &[
+            (9.0e3, 0.0, 0.0, false),
+            (1.0e4, 0.0, 0.0, false),
+            (-1.0e4, 0.0, 0.0, false),
+            (0.0, 1.0e4, 0.0, false),
+            (0.0, 0.0, 1.0e4, false),
+            (1.0e5, 0.0, 0.0, false),
+            (1.0e4, -5.0e3, 3.0e3, true),
+            (1.0e5, -5.0e4, 3.0e4, true),
+        ] {
+            let mut moved = pb.clone();
+            let (xd, yd) = if rotated {
+                (rx, ry)
+            } else {
+                (Vec3::X, Vec3::Y)
+            };
+            let place = crate::geom::axis2_placement::Axis2Placement::from_stored(
+                Vec3::new(dx, dy, dz),
+                xd,
+                yd,
+            );
+            moved.transform_at_depth(&k, &place, None, 0).unwrap();
+            let proved = super::super::recertify::recertify(&k, &moved).unwrap_or_else(|e| {
+                panic!("moved ({dx}, {dy}, {dz}, rotated={rotated}) should recertify: {e}")
+            });
+            assert!(
+                proved <= moved.bound(),
+                "moved ({dx}, {dy}, {dz}, rotated={rotated}): proved {proved} > bound {}",
+                moved.bound()
+            );
+        }
+
+        // A genuinely perturbed leader at 10 000 mm is still refused.
+        let mut tampered = pb.clone();
+        let place = crate::geom::axis2_placement::Axis2Placement::from_stored(
+            Vec3::new(1.0e4, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+        );
+        tampered.transform_at_depth(&k, &place, None, 0).unwrap();
+        let lc = tampered.def.leader.canonical().unwrap();
+        let mut pts = lc.control_points.clone();
+        let mid = pts.len() / 2;
+        pts[mid] += Vec3::new(1.0e-5, 0.0, 0.0);
+        tampered
+            .def
+            .leader
+            .set_canonical(&CanonicalData {
+                dim: lc.dim,
+                degree: lc.degree,
+                control_points: &pts,
+                form: lc.form,
+                knot_multiplicities: &lc.knot_multiplicities,
+                knots: &lc.knots,
+                knot_type: lc.knot_type,
+                weights: (!lc.weights.is_empty()).then_some(lc.weights.as_slice()),
+                trim: None,
+            })
+            .unwrap();
+        assert!(super::super::recertify::recertify(&k, &tampered).is_err());
     }
 
     #[test]

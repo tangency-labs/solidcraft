@@ -90,6 +90,9 @@ pub(super) struct SourceTree {
     pub nested: Vec<u64>,
     /// What of the design's joints a flexible link cannot carry, in words.
     pub notes: Vec<String>,
+    /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
+    /// hides them here too (#29358).
+    pub hidden: Vec<Vec<u64>>,
 }
 
 /// How a link is to keep its linked design, as a command asks.

@@ -419,7 +419,7 @@ const MOST_ROUND_DEPTH: usize = 4;
 
 /// A worker's stack: the fills' frames are not deep, but a plain thread's 2 MiB leaves
 /// little room.
-const WORKER_STACK: usize = 16 << 20;
+pub(super) const WORKER_STACK: usize = 16 << 20;
 
 impl Model<'_> {
     /// The fill at index `i` of the grid.
@@ -594,6 +594,46 @@ mod tests {
                     certified_scale_on(&kernel, &faces, &edges, &setbacks, most, depth).unwrap();
                 assert_eq!(one, ahead, "{radii:?} {setbacks:?} depth {depth}");
                 assert_eq!(one.scale.to_bits(), ahead.scale.to_bits());
+            }
+        }
+    }
+
+    /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
+    /// degrees one at a time: the same fill or refusal and the same work, built or certify
+    /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
+    #[test]
+    fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
+        let kernel = Kernel::default();
+        for (radii, setbacks) in [
+            ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0]),
+            ([2.0, 3.0, 4.0], [4.25; 3]),
+            ([5.0; 3], [8.0; 3]),
+            ([5.0; 3], [5.5; 3]),
+        ] {
+            let (faces, edges) = corner(radii, 0, false);
+            for k in [1.0, 1.03, 1.06, 1.11, 1.3, 2.0] {
+                let ks: Vec<f64> = setbacks.iter().map(|s| s * k).collect();
+                let surfaces = model_rounds(&faces, &edges, &ks).unwrap();
+                let rounds: Vec<_> = surfaces.iter().map(ModelRound::round).collect();
+                for certify_only in [false, true] {
+                    let run = |lower_beside| {
+                        let mut probe = Probe {
+                            fill: true,
+                            certify_only,
+                            lower_beside,
+                            ..Probe::default()
+                        };
+                        let mut stats = FillStats::default();
+                        let made =
+                            fill_hole_probe(&kernel, &faces, &rounds, 1e-9, &mut probe, &mut stats);
+                        (format!("{made:?}"), stats)
+                    };
+                    assert_eq!(
+                        run(false),
+                        run(true),
+                        "{radii:?} {setbacks:?} at {k}, certify only {certify_only}"
+                    );
+                }
             }
         }
     }

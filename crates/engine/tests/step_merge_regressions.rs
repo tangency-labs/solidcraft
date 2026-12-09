@@ -33,7 +33,7 @@ fn round_trips(s: &Session) {
 /// quarter sheet as its surface; the body read back closed, with no warning, 7% too small.
 #[test]
 fn shelled_thin_three_quarter_tube_keeps_its_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -55,7 +55,7 @@ fn shelled_thin_three_quarter_tube_keeps_its_volume() {
 fn shelled_thin_wide_tube_keeps_its_volume() {
     for turn in [300.0_f64, 330.0, 350.0] {
         let mid = (turn / 2.0).to_radians();
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(
             &mut s,
             json!([

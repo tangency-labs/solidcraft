@@ -20,6 +20,19 @@ In `$SKILL/scripts/`:
 - `uv run --no-project --with build123d python $SKILL/scripts/compare_step.py actual.step expected.step` gives the exact volume of the difference between two STEP files and where it sits. It and the tests run OpenCASCADE through build123d as a separate tool, the way `tools/freecad-oracle` runs FreeCAD: SolidCraft does not use, link, vendor or ship any of it.
 - `solidcraft-cli snapshot <design or script> --out shot.png --view iso` renders a PNG to look at.
 
+## Checks in Python
+
+When you can run Python, a check that walks values or compares many numbers is shorter as a script with the `solidcraft` package from PyPI (`pip install solidcraft`) than as MCP tool calls, and its asserts can go straight into a test. Use the MCP tools directly without Python or for a single look. It runs an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer, and downloads its own version's CLI once without one ([docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md)):
+
+```python
+import solidcraft as sc
+
+with sc.headless("bracket.sc") as d:
+    d.mark()
+    d.call("parameters.change", name="L", expression="80")
+    print(d.changes())  # ~ Plate: vol 19200 -> 25600  bbox [0, 0, 0]..[80, 40, 8]  faces 6
+```
+
 ## Steps to add
 
 1. **Parameters and features.** Each parameter comment states the allowed range ("whole number, 4 or more"): the user reads it in the Parameters table, and SolidCraft enforces no range. Derive sizes from measured values, so that a count parameter changes how many features there are, not how big they are. An expression that more than one sketch or feature uses becomes a named parameter. Add the derived numbers the user needs (parts to print) and mark the driving parameters favourite (`parameters.favorite`). Give each thing the user thinks of (a port, a row of standoffs) its own feature, named after it, so it can be found and changed on its own. Choose the origin so that no sketch dimension reaches 0 for any allowed value (trap 1).

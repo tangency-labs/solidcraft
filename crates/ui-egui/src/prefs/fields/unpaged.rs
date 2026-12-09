@@ -121,6 +121,12 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
+            /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
+            /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or
+            /// resets it. The point keeps plain coordinates: moving, reloading or deleting the cloud
+            /// leaves it where it is. Off (the default): clouds take no snap.
+            sketch_snap_to_point_clouds: bool = false;
             /// The variant last started in each split tool family (Rectangle, Circle, Arc, Slot, Polygon, Line,
             /// Spline): the family's button and shortcut start it again (`sketch_families`).
             sketch_variants: crate::sketch_families::Choices = crate::sketch_families::Choices::default();

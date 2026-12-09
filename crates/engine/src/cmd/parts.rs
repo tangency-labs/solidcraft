@@ -960,6 +960,17 @@ fn metric(size: &str) -> Option<(f64, f64)> {
     thread_numbers(&listed)
 }
 
+/// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1` or
+/// `ISO 10642`, by that name or the family name `parts.insert` takes, in any case. None for any
+/// other text.
+pub(crate) fn head_standard(head: &str) -> Option<&'static str> {
+    let h = head.trim();
+    [("ISO 4762", "socket_head_cap_screw"), ("ISO 7380-1", "button_head_cap_screw"), ("ISO 10642", "countersunk_socket_screw")]
+        .into_iter()
+        .find(|(standard, family)| h.eq_ignore_ascii_case(standard) || h.eq_ignore_ascii_case(family))
+        .map(|(standard, _)| standard)
+}
+
 /// The head a counterbore seats, for `solid.hole`'s `head`: (head diameter dk, head height k)
 /// of a metric cap screw, by its standard (`ISO 4762`, `ISO 7380-1`) or the family name
 /// `parts.insert` takes. The size is written as `clearance` takes it (`M4`, or `M4x0.7` with the

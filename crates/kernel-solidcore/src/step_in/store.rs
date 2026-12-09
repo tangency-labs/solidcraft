@@ -431,14 +431,29 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     for h in kept.check.iter().flat_map(|c| &c.healed) {
         heal_breps.push(take(&mut rest, h.bytes)?);
     }
-    let shares = kept
-        .shares
-        .iter()
-        .map(|len| Ok(crate::DisplayShare::new(crate::decode_native_body(&take(&mut rest, *len)?)?)))
-        .collect::<Result<Vec<_>>>()?;
+    // The shares' B-reps up to the first one cut short: a share before it that does not decode
+    // is still the error, as when each share was decoded as it was taken.
+    let mut share_breps = Vec::new();
+    let mut cut = None;
+    for len in &kept.shares {
+        match take(&mut rest, *len) {
+            Ok(brep) => share_breps.push(brep),
+            Err(e) => {
+                cut = Some(e);
+                break;
+            }
+        }
+    }
+    let shares = decode_breps(&share_breps).into_iter().map(|r| r.map(crate::DisplayShare::new)).collect::<Result<Vec<_>>>()?;
+    if let Some(e) = cut {
+        return Err(e);
+    }
     if !rest.is_empty() {
         return Err(invalid("bytes after the last body"));
     }
+    // The bodies' and healed parts' B-reps, each decoded on its own, taken below in order.
+    let mut decoded = decode_breps(body_breps.iter().chain(&heal_breps)).into_iter();
+    let mut next_decoded = || decoded.next().unwrap_or_else(|| Err(invalid("missing body")));
     let shared = |body: crate::Body, share: Option<(usize, [[f64; 4]; 4])>| -> Result<crate::Body> {
         Ok(match share {
             Some((index, t)) => body.with_display_share(shares.get(index).ok_or_else(|| invalid("shared part index"))?, t),
@@ -446,8 +461,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         })
     };
     let mut bodies = Vec::with_capacity(count);
-    for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
-        let body = shared(crate::decode_native_body(&brep)?, b.share)?;
+    for b in kept.bodies {
+        let body = shared(next_decoded()?, b.share)?;
         b.measure.seed(&body)?;
         bodies.push(ImportedBody {
             source_item: b.source_item,
@@ -468,11 +483,126 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     let checks = match kept.check {
         Some(check) => {
             let mut healed = Vec::with_capacity(check.healed.len());
+            for h in check.healed {
+                if h.index >= count {
+                    return Err(invalid("healed body index"));
+                }
+                let body = shared(next_decoded()?, h.share)?;
+                h.measure.seed(&body)?;
+                healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
+            }
+            ImportChecks::ended(check.issues, healed)
+        }
+        None => ImportChecks::default(),
+    };
+    Ok(StepImport {
+        bodies,
+        tree: kept.tree,
+        warnings: kept.warnings,
+        report: ImportReport { checks, ..kept.report },
+        schema: kept.schema,
+        system: kept.system,
+        preprocessor: kept.preprocessor,
+        description: kept.description,
+        author: kept.author,
+        organization: kept.organization,
+        authors: kept.authors,
+        organizations: kept.organizations,
+        file_name: kept.file_name,
+        time_stamp: kept.time_stamp,
+        authorization: kept.authorization,
+    })
+}
+
+/// Each B-rep decoded as the model cache decodes its bodies, on threads, in order: a decode
+/// reads only its own bytes, so the bodies and the first error are those of a serial decode.
+fn decode_breps<'a>(breps: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<Result<crate::Body>> {
+    let breps: Vec<&[u8]> = breps.into_iter().map(Vec::as_slice).collect();
+    crate::par::map_on_threads(&breps, super::parallel::workers(), |brep| {
+        #[cfg(test)]
+        if std::thread::current().name() == Some("solidcraft-each") {
+            DECODED_ON_HELPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::decode_native_body(brep)
+    })
+    .into_iter()
+    .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("kept STEP import: a B-rep decode failed".into()))))
+    .collect()
+}
+
+/// B-reps [`decode_breps`] decoded on a helper thread, not the caller's.
+#[cfg(test)]
+pub(super) static DECODED_ON_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`decode`] as it was before it decoded on threads, one B-rep after another: the reference of
+/// the tests, kept beside the record types it reads, which are private here.
+#[cfg(test)]
+pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
+    let mut rest = bytes;
+    let mut magic = [0u8; 8];
+    rest.read_exact(&mut magic).map_err(invalid)?;
+    if &magic != MAGIC {
+        return Err(invalid("another format"));
+    }
+    let take = |rest: &mut &[u8], len: u64| -> Result<Vec<u8>> {
+        let len = usize::try_from(len).ok().filter(|n| *n <= rest.len()).ok_or_else(|| invalid("cut short"))?;
+        let (head, tail) = rest.split_at(len);
+        *rest = tail;
+        Ok(head.to_vec())
+    };
+    let mut len = [0u8; 8];
+    rest.read_exact(&mut len).map_err(invalid)?;
+    let record = take(&mut rest, u64::from_le_bytes(len))?;
+    let kept: Kept = serde_json::from_slice(&record).map_err(invalid)?;
+    let (count, healed) = (kept.bodies.len(), kept.check.as_ref().map_or(0, |c| c.healed.len()));
+    if count > super::MAX_BODIES || healed > count || kept.shares.len() > count + healed {
+        return Err(invalid("too many bodies"));
+    }
+    let body_breps = kept.bodies.iter().map(|b| take(&mut rest, b.bytes)).collect::<Result<Vec<_>>>()?;
+    let heal_breps = kept.check.iter().flat_map(|c| &c.healed).map(|h| take(&mut rest, h.bytes)).collect::<Result<Vec<_>>>()?;
+    let shares = kept
+        .shares
+        .iter()
+        .map(|len| Ok(crate::DisplayShare::new(crate::decode_native_body(&take(&mut rest, *len)?)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if !rest.is_empty() {
+        return Err(invalid("bytes after the last body"));
+    }
+    let shared = |brep: &[u8], share: Option<(usize, [[f64; 4]; 4])>| -> Result<crate::Body> {
+        let body = crate::decode_native_body(brep)?;
+        Ok(match share {
+            Some((index, t)) => body.with_display_share(shares.get(index).ok_or_else(|| invalid("shared part index"))?, t),
+            None => body,
+        })
+    };
+    let mut bodies = Vec::new();
+    for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
+        let body = shared(&brep, b.share)?;
+        b.measure.seed(&body)?;
+        bodies.push(ImportedBody {
+            source_item: b.source_item,
+            face_origin: b.face_origin,
+            name: b.name,
+            common_face_name: b.common_face_name,
+            body,
+            color: b.color,
+            path: b.path,
+            instance: b.instance,
+            closed: b.closed,
+            file_faces: b.file_faces,
+            refused: b.refused,
+            hidden: b.hidden,
+            layer: b.layer,
+        });
+    }
+    let checks = match kept.check {
+        Some(check) => {
+            let mut healed = Vec::new();
             for (h, brep) in check.healed.into_iter().zip(heal_breps) {
                 if h.index >= count {
                     return Err(invalid("healed body index"));
                 }
-                let body = shared(crate::decode_native_body(&brep)?, h.share)?;
+                let body = shared(&brep, h.share)?;
                 h.measure.seed(&body)?;
                 healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
             }

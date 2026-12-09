@@ -42,6 +42,11 @@ BASENAME="solidcraft-$VERSION-linux-$ARCH"
 
 echo "==> SolidCraft $VERSION for Linux $ARCH ($FORMATS)"
 
+# The package ships stripped, so the line tables the release profile keeps (for Windows' .pdb)
+# would be thrown away here: leave them out. Measured on a clean 16-vCPU build of the app and the
+# CLI: 14m20s with them, 12m41s without, and 2.3 GB instead of 0.6 GB for the unstripped app the
+# linker writes. The crash symbol index reads the symbol table, which stays (docs/crash-reports.md).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 if [ "$SKIP_BUILD" = 0 ]; then
   if [ -n "${CROSS_TARGET:-}" ]; then
     (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli --target "$CROSS_TARGET")

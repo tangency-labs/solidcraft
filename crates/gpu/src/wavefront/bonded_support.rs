@@ -125,7 +125,10 @@ fn bounds(mesh: &[Face]) -> (Pt, Pt) {
 }
 fn hull(mut ids: Vec<P2>) -> Result<[P2; 4]> {
     // All coordinates finite, signed zero is one geometric coordinate.
-    ids.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap().then(a[1].partial_cmp(&b[1]).unwrap()));
+    ids.sort_by(|a, b| {
+        let cmp = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+        cmp(a[0], b[0]).then(cmp(a[1], b[1]))
+    });
     ids.dedup();
     if ids.len() != 4 {
         return Err(invalid("Bond carrier requires four distinct projected corners"));
@@ -173,11 +176,13 @@ fn certify_prism(carrier: &[Face], axis: usize, min: f64, max: f64) -> Result<[P
         let Some((facet, corners)) = facets.iter().enumerate().find(|(_, f)| ids.iter().all(|i| f.contains(i))) else {
             return Err(bad());
         };
-        let [a, b, c] = ids.map(|id| corners.iter().position(|i| *i == id).unwrap());
+        let [Some(a), Some(b), Some(c)] = ids.map(|id| corners.iter().position(|i| *i == id)) else {
+            return Err(bad());
+        };
         if a == b || b == c || c == a || (b + 4 - a) % 4 + (c + 4 - b) % 4 + (a + 4 - c) % 4 != 4 {
             return Err(bad());
         }
-        let missing = (0..4).find(|j| *j != a && *j != b && *j != c).unwrap();
+        let missing = (0..4).find(|j| *j != a && *j != b && *j != c).ok_or_else(bad)?;
         let bit = 1 << missing;
         if masks[facet] & bit != 0 {
             return Err(bad());

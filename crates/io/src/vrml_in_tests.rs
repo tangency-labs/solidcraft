@@ -68,7 +68,7 @@ fn refuses_a_model_without_geometry() {
 #[test]
 fn repeated_use_shares_the_definition_payload() {
     let source = "DEF points Coordinate { point [ 0 1 2 3 4 5 ] } USE points USE points";
-    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, defs: HashMap::new() };
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, used: 0, defs: HashMap::new() };
     let definition = parser.node(0).unwrap().unwrap();
     let cost = parser.defs.get("points").unwrap().1;
     let before = parser.nodes;
@@ -80,10 +80,34 @@ fn repeated_use_shares_the_definition_payload() {
     assert!(parser.node(0).is_err(), "sharing does not remove the expanded-node limit");
 }
 
+/// A use shares its definition's node, but every walk reads the node's lists whole. One face set
+/// with a long index list stayed under the node limit however often it was used, while its
+/// walks read the list again each time: minutes of work for a file of a few megabytes.
+#[test]
+fn refuses_uses_that_repeat_too_many_tokens() {
+    let model = |indices: usize, uses: usize| {
+        let mut source =
+            String::from("#VRML V2.0 utf8\nDEF long Shape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0 ] } coordIndex [ ");
+        source.push_str(&"-1 ".repeat(indices));
+        source.push_str("] } }\n");
+        source.push_str(&"USE long ".repeat(uses));
+        source
+    };
+    // 200 uses of 400,000 indices repeat 80 million tokens, over the 64 million allowed.
+    let error = read_vrml(model(400_000, 200).as_bytes(), "uses.wrl").unwrap_err();
+    assert!(error.to_string().contains("tokens through USE"), "{error}");
+    // A use inside a definition counts each time that definition is used.
+    let nested = format!("{}DEF ten Group {{ children [ {} ] }}\n{}", model(400_000, 0), "USE long ".repeat(10), "USE ten ".repeat(20));
+    let error = read_vrml(nested.as_bytes(), "nested.wrl").unwrap_err();
+    assert!(error.to_string().contains("tokens through USE"), "{error}");
+    // Uses under the limit read: one point for the definition and one for each use.
+    assert_eq!(read_vrml(model(100_000, 50).as_bytes(), "uses.wrl").unwrap().positions.len(), 51);
+}
+
 #[test]
 fn nested_definitions_reuse_the_same_nodes() {
     let source = "DEF box Shape { geometry Box {} } DEF group Group { children [ USE box USE box ] } USE group";
-    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, defs: HashMap::new() };
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, used: 0, defs: HashMap::new() };
     let shape = parser.node(0).unwrap().unwrap();
     let group = parser.node(0).unwrap().unwrap();
     let reused = parser.node(0).unwrap().unwrap();

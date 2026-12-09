@@ -1,7 +1,9 @@
 //! Circles and arcs for the view drawing. The drawing's curved edges come from a tessellation, so
 //! a round hole arrives as a ring of short straight lines. A machining program or a CAD program
 //! can't pick that as a circle. This finds the chains of visible lines that are a tessellated
-//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line.
+//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line. A
+//! chain that is neither as a whole is read run by run, so a rounded corner between two straight
+//! edges is an `ARC` too.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,16 +50,77 @@ pub(super) fn recognise(mut segments: Vec<(Vec2, Vec2)>, tolerance: f64) -> Vec<
         let chain = chain_from(start, &segments, &nodes, &mut used, &key);
         match fit(&chain.points, chain.closed, tolerance) {
             Some(shape) => out.push(shape),
-            None => {
-                for w in chain.points.windows(2) {
-                    if let [a, b] = w {
-                        out.push(DxfShape::Line(*a, *b));
-                    }
-                }
-            }
+            None => runs(chain, tolerance, &mut out),
         }
     }
     out
+}
+
+/// A chain that is no circle or arc as a whole, in its parts: each run of it that is an arc as an
+/// `ARC`, every other segment a line. An outline of straight edges and rounded corners is one
+/// chain, so its arcs are found run by run (#29064).
+fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
+    // A closed chain may begin in the middle of an arc. It is turned to begin where its first arc
+    // ends, a point no arc runs through, so no arc is cut in two at the seam. The first arc is
+    // looked for round the seam too (the points twice over): the chain may begin inside its only one.
+    if chain.closed {
+        chain.points.pop();
+        let around = chain.points.len();
+        let twice: Vec<Vec2> = chain.points.iter().chain(chain.points.iter()).copied().collect();
+        if let Some((_, end)) =
+            (0..around).find_map(|from| arc_from(twice.get(..=(from + around).min(twice.len().saturating_sub(1)))?, from, tolerance))
+        {
+            chain.points.rotate_left(end % around.max(1));
+        }
+        if let Some(first) = chain.points.first().copied() {
+            chain.points.push(first);
+        }
+    }
+    let mut from = 0;
+    while from + 1 < chain.points.len() {
+        match arc_from(&chain.points, from, tolerance) {
+            Some((shape, end)) => {
+                out.push(shape);
+                from = end;
+            }
+            None => {
+                if let (Some(a), Some(b)) = (chain.points.get(from), chain.points.get(from + 1)) {
+                    out.push(DxfShape::Line(*a, *b));
+                }
+                from += 1;
+            }
+        }
+    }
+}
+
+/// The longest arc that begins at point `from` of `points`, with the index of its last point. A
+/// run that is an arc stays one when it is cut short, so the end is found by doubling the run's
+/// length and then halving the gap, not by trying every length.
+fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, usize)> {
+    let arc_to = |end: usize| points.get(from..=end).and_then(|run| fit(run, false, tolerance));
+    let last = points.len().checked_sub(1)?;
+    // `good` is the longest run known to be an arc, `bad` the shortest known not to be one.
+    let mut good = from + MIN_OPEN;
+    let mut found = arc_to(good)?;
+    let mut bad = last + 1;
+    while good < last {
+        let next = (from + 2 * (good - from)).min(last);
+        match arc_to(next) {
+            Some(longer) => (found, good) = (longer, next),
+            None => {
+                bad = next;
+                break;
+            }
+        }
+    }
+    while bad - good > 1 {
+        let middle = good + (bad - good) / 2;
+        match arc_to(middle) {
+            Some(longer) => (found, good) = (longer, middle),
+            None => bad = middle,
+        }
+    }
+    Some((found, good))
 }
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the

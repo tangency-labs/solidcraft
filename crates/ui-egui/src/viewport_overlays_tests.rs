@@ -2248,7 +2248,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.preferences.escape_closes_analyses = escape_closes;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
@@ -3667,4 +3667,46 @@ fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fa
     h.app.set_status("Posted on a fresh app", false);
     h.frame();
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
+}
+
+/// Project to Surface keeps a curve picked from another sketch lit in the selection colour, as it
+/// does a curve of the open sketch, through the right-click that ends the picks (#15083).
+#[test]
+fn a_curve_picked_from_another_sketch_stays_lit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+    // On XZ the sketch's y runs along world -Z: l0 runs x -8..8 at z 10, y 40.
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.app.viewport.hover = None;
+    let proj = display_proj(&h.app);
+    let sel = Tokens::view().sel_edge;
+    let middle = proj.to_screen(cad_values::Vec3::new(0.0, 40.0, 10.0)).unwrap();
+    fn lit(shape: &Shape, sel: Color32, at: Pos2) -> bool {
+        let near =
+            |pts: &[Pos2]| pts.windows(2).any(|w| ((w[0].x + w[1].x) / 2.0 - at.x).abs() < 20.0 && ((w[0].y + w[1].y) / 2.0 - at.y).abs() < 20.0);
+        match shape {
+            Shape::LineSegment { points, stroke } => stroke.color == sel && stroke.width >= 3.0 && near(points),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == sel) && p.stroke.width >= 3.0 && near(&p.points),
+            Shape::Vec(shapes) => shapes.iter().any(|s| lit(s, sel, at)),
+            _ => false,
+        }
+    }
+    let paint = |h: &Harness| {
+        let tool = h.app.tool.clone().unwrap();
+        draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj))
+    };
+    assert!(!paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "nothing is picked yet");
+    h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l0"}).to_string());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
+    h.app.tool.as_mut().unwrap().picks.push("|".into());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
 }

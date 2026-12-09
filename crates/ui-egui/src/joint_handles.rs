@@ -893,7 +893,7 @@ mod tests {
         let (mut h, _) = assembly("revolute", Vec3::Z, false);
         assert!(!visible(&h.app));
         assert!(
-            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine::command_specs())
+            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine_app::command_specs())
                 .unwrap()
                 .0
                 .iter()
@@ -1377,11 +1377,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let (base_file, arm_file, hinge_file) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
         for (file, size, body) in [(&base_file, [40, 20, 5], "Base"), (&arm_file, [30, 4, 4], "Arm")] {
-            let mut part = solidcraft_engine::Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "body_name": body})).unwrap();
             part.execute("file.save", &json!({"path": file})).unwrap();
         }
-        let mut design = solidcraft_engine::Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": base_file})).unwrap();
         design.execute("component.insert_design", &json!({"path": arm_file, "translate": [0, 8, 5]})).unwrap();
         let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});

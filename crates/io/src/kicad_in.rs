@@ -477,6 +477,10 @@ pub fn kicad_file_thickness(path: &str) -> Option<f64> {
     kicad_board_thickness(&bytes)
 }
 
+/// The most files [`kicad_board_path`] reads from a project's folder to learn how its board's name
+/// is written; a larger folder falls back to opening the board under each name.
+const MAX_LISTED_FILES: usize = 10_000;
+
 /// Resolve a selected KiCad project to its same-stem board, or keep a directly selected board.
 ///
 /// The board keeps the case the project's own extension has (`DEMO.KICAD_PRO` stands for
@@ -492,7 +496,19 @@ pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
             // The board beside the project in its own case, else the one in the other case: a
             // case-sensitive filesystem has one of them. With neither there, the first stands, so
             // the failure names the board the project is expected to have.
-            Ok(candidates.iter().find(|board| crate::vfs::is_file(&board.to_string_lossy())).unwrap_or(&candidates[0]).clone())
+            // A case-insensitive filesystem (Windows, macOS) finds a board under either name, so
+            // a name the folder lists as written comes first: the board is then named as it is
+            // on disk. A listing holds regular files only, so a board that is a link (or a
+            // folder that cannot be listed) is found as before, by opening each name.
+            let listed = path.parent().and_then(|dir| {
+                let dir = dir.to_string_lossy();
+                crate::vfs::files_in(if dir.is_empty() { "." } else { &dir }, MAX_LISTED_FILES).ok()
+            });
+            let as_listed = listed
+                .as_ref()
+                .and_then(|files| candidates.iter().find(|board| files.iter().any(|file| Path::new(file).file_name() == board.file_name())));
+            let found = as_listed.or_else(|| candidates.iter().find(|board| crate::vfs::is_file(&board.to_string_lossy())));
+            Ok(found.unwrap_or(&candidates[0]).clone())
         }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
         _ => Err(IoError::Format(extension.unwrap_or("unknown").to_string())),

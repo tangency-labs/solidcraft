@@ -62,7 +62,7 @@ fn red(p: [u8; 4]) -> bool {
 }
 
 fn session(script: &[(&str, serde_json::Value)]) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (c, p) in script {
         s.execute(c, p).unwrap();
     }

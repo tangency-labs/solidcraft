@@ -58,6 +58,7 @@ fn optical(b: &mut ProductMesh, roughness: f64, disperse: bool) -> Result<(), Bo
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 3 {
         return Err("usage: probe original-opus output".into());

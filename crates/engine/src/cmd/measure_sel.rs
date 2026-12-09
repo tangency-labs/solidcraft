@@ -73,10 +73,11 @@ struct Item {
     exact: Option<Exact>,
 }
 
-/// A picked item's record edges or faces, point, or bounded sketch line.
+/// A picked item's record edges or faces, whole body, point, or bounded sketch line.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
+    Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
 }
@@ -335,10 +336,9 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
     match sel {
-        Sel::Plane { name } => {
-            let (point, normal) = plane_named(s, name)?;
+        Sel::Plane { name, feature } => {
+            let (point, normal) = plane_named(s, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![point]),
                 dir: Some(normal),
@@ -348,8 +348,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 exact: None,
             })
         }
-        Sel::Axis { name } => {
-            let (origin, dir) = axis_named(s, name)?;
+        Sel::Axis { name, feature } => {
+            let (origin, dir) = axis_named(s, name, *feature)?;
             let (a, b) = (origin - dir * 1e6, origin + dir * 1e6);
             Some(Item {
                 geo: Geo::Points(vec![origin, a, b]),
@@ -360,12 +360,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 exact: None,
             })
         }
-        Sel::ConstructionPoint { name } => {
-            let p = if let Some(p) = s.origin_point(name) {
-                Some(p)
-            } else {
-                crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)
-            }?;
+        Sel::ConstructionPoint { name, feature } => {
+            let p = construction_point_at(s, name, *feature)?;
             Some(Item {
                 geo: Geo::Points(vec![p]),
                 dir: None,
@@ -482,7 +478,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Err(_) if !perforated => m.measure().volume,
                 Err(_) => return None,
             };
-            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
+            let exact = Some(Exact::Body { body: name.clone() });
+            Some(Item {
+                geo: Geo::Tris(tris),
+                dir: None,
+                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}),
+                shape: Shape::Other,
+                slot: None,
+                exact,
+            })
         }
         Sel::SketchCurve { id, sketch } => {
             sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
@@ -548,21 +552,36 @@ fn sample<T: Copy>(v: &[T], max: usize) -> Vec<T> {
 }
 
 /// An origin plane (XY, XZ, YZ) or a construction plane's point and normal.
-pub(super) fn plane_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
-    match name {
-        "XY" => Some((Vec3::ZERO, Vec3::Z)),
-        "XZ" => Some((Vec3::ZERO, Vec3::Y)),
-        "YZ" => Some((Vec3::ZERO, Vec3::X)),
-        _ => crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
+pub(super) fn plane_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+    match (name, feature) {
+        ("XY", None) => Some((Vec3::ZERO, Vec3::Z)),
+        ("XZ", None) => Some((Vec3::ZERO, Vec3::Y)),
+        ("YZ", None) => Some((Vec3::ZERO, Vec3::X)),
+        // The construction plane picked, by its id: another can share its name (#28984).
+        _ => crate::view::construction_planes(s)
+            .into_iter()
+            .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
+            .map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
     }
 }
 
+/// Where a construction point pick sits: the picked feature by its id (another can share its
+/// name, #28984), else a component origin's point or a construction point by name.
+pub(super) fn construction_point_at(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+    if let Some(id) = feature {
+        return crate::view::construction_points(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, p)| p);
+    }
+    s.origin_point(name).or_else(|| crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p))
+}
+
 /// An origin axis (X, Y, Z) or a construction axis's point and unit direction.
-pub(super) fn axis_named(s: &Session, name: &str) -> Option<(Vec3, Vec3)> {
-    match name {
-        "X" => Some((Vec3::ZERO, Vec3::X)),
-        "Y" => Some((Vec3::ZERO, Vec3::Y)),
-        "Z" => Some((Vec3::ZERO, Vec3::Z)),
+pub(super) fn axis_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+    match (name, feature) {
+        // The construction axis picked, by its id: another can share its name (#28984).
+        (_, Some(id)) => crate::view::construction_axes(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, origin, dir)| (origin, dir)),
+        ("X", None) => Some((Vec3::ZERO, Vec3::X)),
+        ("Y", None) => Some((Vec3::ZERO, Vec3::Y)),
+        ("Z", None) => Some((Vec3::ZERO, Vec3::Z)),
         _ => crate::view::construction_axes(s).into_iter().find(|(_, n, _, _)| n == name).map(|(_, _, origin, dir)| (origin, dir)),
     }
 }
@@ -626,8 +645,9 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, and bounded sketch lines against trimmed body faces.
-/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
+/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
+/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -660,6 +680,13 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
+        // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
+        (Some(Exact::Body { body: x }), Some(Exact::Body { body: y })) => {
+            let (a, b) = (body(x)?, body(y)?);
+            let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+            faces_closest(a, &faces, b, &to)
         }
         _ => Ok(None),
     };

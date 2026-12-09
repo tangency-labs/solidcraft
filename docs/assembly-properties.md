@@ -104,9 +104,9 @@ as its volume and center of mass, so a round body's moments are as accurate as i
 body (an imported STL, say) has its tensor summed instead over the tetrahedra its welded mesh's
 triangles make with one of the mesh's own vertices, scaled to the body's measured mass so it agrees
 with the mass and center of mass shown; planar mesh bodies are exact. Either way a body far from
-the origin keeps its digits. (URDF, SDF and MJCF export still take
-their inertia from the welded export mesh.) Each body is measured once, however many times the
-assembly places it; each placement turns its tensor. A closed body whose inertia is unknown (a
+the origin keeps its digits. URDF, MJCF and articulated SDF export use this measurement for
+each link. A single-link dynamic SDF uses its exported mesh. Each body is measured once,
+however many times the assembly places it. Each placement turns its tensor. A closed body whose inertia is unknown (a
 mesh body whose mesh does not close, or a body whose exact integration failed, which a warning
 names) has `inertia_g_mm2: null`, and so does the total. Open bodies have no volume, so they have no tensor either, and the total leaves them
 out.

@@ -688,6 +688,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
 /// The design `sc` makes on its own, called `stem`, evaluated and checked to build the bodies it
 /// has here, with notes on what stays behind and where its link belongs in the original timeline.
 fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Session, Vec<String>, usize)> {
+    #[cfg(test)]
+    tests::PART_DESIGNS.with(|n| n.set(n.get() + 1));
     let source = &s.doc;
     let (comp, name) = (sc.comp, &sc.name);
     // Its bodies, and those of the linked parts placed inside it and elsewhere
@@ -1150,6 +1152,16 @@ impl Session {
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
 pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
+    extract_finding_copies(s, p, true)
+}
+
+/// [`extract`] without its search for identical copies, which builds each component alike as a
+/// part design of its own: Split into Part Files replies without them (#28831).
+pub(in crate::cmd) fn extract_for_split(s: &mut Session, p: &Value) -> Result<Value> {
+    extract_finding_copies(s, p, false)
+}
+
+fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Result<Value> {
     let comp = component_key(s, p, "component", CMD)?;
     let sc = scope(s, comp, CMD)?;
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(CMD, "`path` is required"))?;
@@ -1224,7 +1236,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
     let d = s.doc_mut();
-    let id = d.add_feature(sf.kind, Some(&stem))?;
+    let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
         && i != at
     {
@@ -1233,7 +1245,6 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
-        f.component = comp;
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
     }
@@ -1248,7 +1259,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh();
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name)?);
-    let copies = copies_of(s, comp)?;
+    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
 
     part.path = s.path.clone();
     part.execute("file.save", &json!({"path": shown}))?;
@@ -1724,7 +1735,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-extract-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+        // it names its links by their real path; the folder's own real path keeps the two alike.
+        // (Windows' real path is a `\\?\` path, so only macOS.)
+        if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
     }
 
     fn volumes(s: &Session) -> BTreeMap<String, i64> {
@@ -3476,5 +3490,83 @@ mod tests {
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part designs built on this thread: one per extraction, and one per component alike that
+    // the search for identical copies builds.
+    thread_local! {
+        pub(super) static PART_DESIGNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `n` boxes, each in a component of its own, moved apart: all alike, or each one taller.
+    fn alike_boxes(n: usize, alike: bool) -> Session {
+        let mut s = Session::default();
+        for i in 0..n {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let made = run(&mut s, "component.create", json!({"name": format!("P{i}"), "grounded": false}));
+            let height = if alike { 10 } else { 10 + i };
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": format!("Body{i}")}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [20 * i, 0, 0]}));
+        }
+        s
+    }
+
+    /// Split into Part Files as it was before #28831: `component.extract`, identical copies
+    /// searched, for each top-level component in turn. Its parts, warnings and copies.
+    fn split_finding_copies(s: &mut Session, dir: &Path) -> (Vec<Value>, Vec<String>, Vec<Value>) {
+        let chosen: Vec<(u64, String)> = s.doc.components.iter().filter(|c| c.id != 0 && c.parent == 0).map(|c| (c.id, c.name.clone())).collect();
+        let (mut parts, mut warnings, mut copies) = (Vec::new(), Vec::new(), Vec::new());
+        for (component, name) in chosen {
+            let path = dir.join(format!("{name}.scprt")).to_string_lossy().into_owned();
+            let done = run(s, "component.extract", json!({"component": component, "path": path}));
+            warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
+            copies.push(done["copies"].clone());
+            parts.push(json!({"component": component, "name": name, "path": path}));
+        }
+        (parts, warnings, copies)
+    }
+
+    /// Split into Part Files builds one part design per part, where searching each part's
+    /// identical copies built one more for every part alike still in the design (#28831), and
+    /// splits as before: the same parts, warnings and design, and part files with the same
+    /// content.
+    #[test]
+    fn split_all_builds_no_part_design_for_copies_and_splits_as_before() {
+        let n = 4;
+        for alike in [true, false] {
+            let dir = folder(if alike { "split-alike" } else { "split-unlike" });
+            let mut s = alike_boxes(n, alike);
+            PART_DESIGNS.with(|c| c.set(0));
+            let out = run(&mut s, "component.split_all", json!({"folder": dir, "overwrite": true}));
+            let built = PART_DESIGNS.with(std::cell::Cell::get);
+            // Each part file's document.json and other authored parts, as a link fingerprints
+            // them: each save writes its caches anew, so the bytes of two saves can differ.
+            let read = |s: &Session| {
+                s.doc.links.values().map(|l| solidcraft_io::design_content_sha256(&std::fs::read(&l.path).unwrap()).unwrap()).collect::<Vec<_>>()
+            };
+            let files = read(&s);
+
+            let mut old = alike_boxes(n, alike);
+            PART_DESIGNS.with(|c| c.set(0));
+            let (parts, warnings, copies) = split_finding_copies(&mut old, &dir);
+            let built_before = PART_DESIGNS.with(std::cell::Cell::get);
+            assert_eq!(out["parts"], json!(parts), "{out}");
+            assert_eq!(out["warnings"], json!(warnings), "{out}");
+            assert!(*s.doc == *old.doc, "alike: {alike}");
+            assert_eq!(files.len(), n);
+            assert!(files == read(&old), "alike: {alike}");
+
+            assert_eq!(built, n, "alike: {alike}");
+            if alike {
+                // The first part has the three others as copies; each later one, those left.
+                assert_eq!(copies.iter().map(|c| c.as_array().unwrap().len()).collect::<Vec<_>>(), [3, 2, 1, 0]);
+                assert_eq!(built_before, 10);
+            } else {
+                assert!(copies.iter().all(|c| c == &json!([])));
+                assert_eq!(built_before, n);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

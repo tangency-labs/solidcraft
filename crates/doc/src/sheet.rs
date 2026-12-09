@@ -840,6 +840,13 @@ impl Letters {
 /// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a sheet made from surfaces
 /// reports what each face of its body was made for, and the model names the face, #7990), so such
 /// a name finds no face: a sketch attached by one has lost its face.
+/// Why `body` is refused by a sheet metal command or feature: it is no sheet metal body, and a
+/// plain solid of even thickness (modelled or imported) becomes one with Recognize Sheet Metal
+/// (#29495), so the refusal says so instead of reading as a fault of the command.
+pub fn not_sheet_metal(body: &str) -> String {
+    format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }

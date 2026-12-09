@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.weld.import_points": "Import Weld Points" },
+  "ar": { "cmd.weld.import_points": "استيراد نقاط اللحام" },
+  "he": { "cmd.weld.import_points": "ייבוא נקודות ריתוך" },
+  "ja": { "cmd.weld.import_points": "溶接点のインポート" },
+  "vi": { "cmd.weld.import_points": "Nhập điểm hàn" },
+  "zh": { "cmd.weld.import_points": "导入焊点" }
+}

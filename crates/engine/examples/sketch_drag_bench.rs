@@ -56,6 +56,7 @@ fn frame(s: &mut Session) -> Result<Value> {
 }
 
 fn main() -> Result<()> {
+    solidcraft_engine_app::install();
     let mut size = 14usize;
     let mut repeats = 10usize;
     let mut out: Option<PathBuf> = None;

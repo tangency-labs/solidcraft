@@ -1500,3 +1500,235 @@ fn an_undecided_face_has_no_plane_normal() {
     assert_eq!(super::flat_normal(rod.sketch_plane_of_face(side)), None);
     assert_eq!(super::flat_normal(SketchPlane::Undecided), None);
 }
+
+/// A face extrude cut on a pad's top face. Widening the slot `w` past the pad splits a 1 x 30
+/// strip off the face, and both pieces keep the face's name: the extrude follows the piece it was
+/// picked on (840 mm2, 0.5 deep), as it does when built at the new width. The second pick lies
+/// nearer the strip's centre than the piece's: the piece holding the pick decides, not nearness.
+#[test]
+fn a_face_extrude_follows_the_picked_piece_when_a_slot_splits_its_face() {
+    let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    let build = |w: &str, pick: [f64; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": w}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 30, "width": 30, "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1, "width": "w", "height": 1, "center": [13.5, 0, 6.5], "operation": "cut", "targets": ["B"], "name": "slot"}),
+        );
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"faces": [pick], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+        );
+        s
+    };
+    let clean = |s: &mut Session| {
+        s.refresh();
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    };
+    for pick in [[0., 0., 7.], [12., 10., 7.]] {
+        let mut s = build("20 mm", pick);
+        // 40 x 40 x 5 + 30 x 30 x 2, less the slot (1 x 20 x 1) and the face (900 - 20) 0.5 deep.
+        assert!((volume(&s) - 9340.).abs() < 1e-6, "{pick:?}: {}", volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "34 mm"}));
+        clean(&mut s);
+        // The slot (1 x 30 x 1) runs through the pad; the picked piece is 28 x 30, cut 0.5 deep.
+        assert!((volume(&s) - 9350.).abs() < 1e-6, "{pick:?}: {}", volume(&s));
+        let mut fresh = build("34 mm", pick);
+        clean(&mut fresh);
+        assert!((volume(&fresh) - 9350.).abs() < 1e-6, "{pick:?}: {}", volume(&fresh));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+        clean(&mut s);
+        assert!((volume(&s) - 9340.).abs() < 1e-6, "{pick:?}: {}", volume(&s));
+    }
+}
+
+/// A face extrude cut on a pad's top face with a hole in it. Growing the pad `s` from 20 to 30
+/// brings its side onto a trim that cuts it back, so the face's edge there has another name, and
+/// the hole is a smaller share of the face: the outline can no longer be matched to the link's,
+/// though the face is still the one face its anchor finds. Nothing in the extrude's sketch holds
+/// the link's curves, so the extrude follows the face as it is now, as one built at 30 does.
+#[test]
+fn a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched() {
+    let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    let build = |size: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "s", "expression": size}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "s", "width": "s", "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": 2, "base": [0, 0, 5], "axis": "Z", "operation": "cut", "targets": ["B"], "name": "hole"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 13, "width": 50, "height": 3, "corner": [12, -25, 4.5], "operation": "cut", "targets": ["B"], "name": "trim"}),
+        );
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"faces": [[-7, 0, 7]], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+        );
+        s
+    };
+    let clean = |s: &mut Session| {
+        s.refresh();
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    };
+    // The base less the trim's 8 x 40 x 0.5 notch, the pad less the hole (r 5, 2 deep), less the
+    // pad's top face (less the hole's 25 pi) cut 0.5 deep: at 20 the pad is 20 x 20, at 30 the
+    // trim leaves 27 x 30 of it.
+    let at = |side: f64, width: f64| 8000. - 160. + side * width * 2. - 50. * PI - 0.5 * (side * width - 25. * PI);
+    let mut s = build("20 mm");
+    assert!((volume(&s) - at(20., 20.)).abs() < 1e-6, "{}", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "30 mm"}));
+    clean(&mut s);
+    assert!((volume(&s) - at(27., 30.)).abs() < 1e-6, "{}", volume(&s));
+    let mut fresh = build("30 mm");
+    clean(&mut fresh);
+    assert!((volume(&fresh) - at(27., 30.)).abs() < 1e-6, "{}", volume(&fresh));
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "20 mm"}));
+    clean(&mut s);
+    assert!((volume(&s) - at(20., 20.)).abs() < 1e-6, "{}", volume(&s));
+}
+
+/// [`a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched`]'s part at pad size
+/// `size`, with the id of the face extrude's sketch.
+fn trimmed_pad(size: &str) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": size}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "s", "width": "s", "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 2, "base": [0, 0, 5], "axis": "Z", "operation": "cut", "targets": ["B"], "name": "hole"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 13, "width": 50, "height": 3, "corner": [12, -25, 4.5], "operation": "cut", "targets": ["B"], "name": "trim"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[-7, 0, 7]], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+    );
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap().id;
+    (s, sketch)
+}
+
+/// The ids of the points and curves of `sketch`'s projection as the evaluated model has them.
+fn projected_ids(s: &Session, sketch: u64) -> (Vec<String>, Vec<String>) {
+    let st = s.model.state();
+    let sk = &st.sketch(sketch).unwrap().sketch;
+    (
+        sk.points.iter().filter(|p| p.link.is_some()).map(|p| p.id.clone()).collect(),
+        sk.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect(),
+    )
+}
+
+/// Whether a face extrude's sketch may make its projection again depends on the features after
+/// it: one that projects a curve of it names that curve. Its result then follows, warm or cold.
+#[test]
+fn a_face_extrude_sketch_whose_curve_a_later_sketch_projects_is_evaluated_alike_warm_and_cold() {
+    let (mut s, sketch) = trimmed_pad("20 mm");
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "30 mm"}));
+    s.refresh();
+    let (_, curves) = projected_ids(&s, sketch);
+    let name = s.doc.feature(sketch).unwrap().name.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "project_edges": false}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": name, "curve": curves[0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let mut cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    let warning = |s: &Session| s.model.result(sketch).and_then(|r| r.warning.clone());
+    let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    assert_eq!(warning(&s), warning(&cold));
+    assert!((volume(&s) - volume(&cold)).abs() < 1e-6, "{} vs {}", volume(&s), volume(&cold));
+}
+
+/// Editing the sketch of [`a_face_extrude_follows_its_face_when_the_outline_cannot_be_matched`]
+/// starts from its projection as evaluation made it again: a command names its new points, and
+/// Finish keeps them.
+#[test]
+fn editing_a_face_extrude_sketch_starts_from_the_projection_evaluation_made_again() {
+    let (mut s, sketch) = trimmed_pad("20 mm");
+    run(&mut s, "parameters.change", json!({"name": "s", "expression": "30 mm"}));
+    s.refresh();
+    let (points, curves) = projected_ids(&s, sketch);
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.line", json!({"points": [points[0], [-30, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(projected_ids(&s, sketch).1, curves);
+    let stored = match &s.doc.feature(sketch).unwrap().kind {
+        FeatureKind::Sketch { sketch, .. } => sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect::<Vec<_>>(),
+        _ => panic!("not a sketch"),
+    };
+    assert_eq!(stored, curves);
+}
+
+/// [`a_face_extrude_follows_the_picked_piece_when_a_slot_splits_its_face`]'s part with a later
+/// sketch that projects a curve of the face extrude's sketch. That curve is named outside the
+/// sketch, so when the slot splits the face the link is not read again from the picked piece,
+/// which could change its curves: it keeps its last outline, and the extrude says so.
+#[test]
+fn a_face_extrude_sketch_whose_curve_a_later_sketch_projects_keeps_its_outline_when_its_face_splits() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 30, "width": 30, "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"], "name": "pad"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": "w", "height": 1, "center": [13.5, 0, 6.5], "operation": "cut", "targets": ["B"], "name": "slot"}),
+    );
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[0, 0, 7]], "face_body": "B", "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["B"], "name": "C"}),
+    );
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap().id;
+    let (_, curves) = projected_ids(&s, sketch);
+    let name = s.doc.feature(sketch).unwrap().name.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "project_edges": false}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": name, "curve": curves[0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.refresh();
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "34 mm"}));
+    s.refresh();
+    assert!(s.model.state().sketch(sketch).unwrap().sketch.links.iter().any(|l| l.lost), "the sketch keeps its last outline");
+    let cut = s.doc.find_feature("C").unwrap().id;
+    let result = s.model.result(cut).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.warning.as_deref().is_some_and(|w| w.contains("last outline")), "{:?}", result.warning);
+}

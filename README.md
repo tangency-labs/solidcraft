@@ -108,6 +108,9 @@ Claude Code: `claude mcp add solidcraft -- solidcraft-cli mcp`. If a terminal do
 `"C:\\Program Files\\SolidCraft\\solidcraft-cli.exe"`). Tools, access rules and an example session:
 [docs/mcp.md](docs/mcp.md).
 
+Agents and scripts that run Python can use the typed client on PyPI instead: `pip install solidcraft`
+([python/README.md](python/README.md), [docs/python-api.md](docs/python-api.md)).
+
 ## Scripts
 
 A script is a JSON list of the same commands the UI runs, executed with `solidcraft-cli run`.

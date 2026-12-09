@@ -17,6 +17,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         align: None,
         branches: Vec::new(),
         hardware: None,
+        format: false,
     }
 }
 

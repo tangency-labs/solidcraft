@@ -70,18 +70,24 @@ impl ProcessHandle {
         let Some(child) = self.take_child() else { return };
         if wait {
             end_tree(child);
-        } else {
+        } else if let Some(cleanup) = end_tree_on_a_thread(child) {
             let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             cleanups.retain(|cleanup| !cleanup.is_finished());
-            cleanups.push(std::thread::spawn(move || end_tree(child)));
+            cleanups.push(cleanup);
         }
     }
     /// Begin ending the process tree on a worker thread and return its join handle when a child
-    /// was still running (#25422).
+    /// was still running (#25422) and a thread could be started for it.
     pub fn shutdown_async(&self) -> Option<std::thread::JoinHandle<()>> {
-        let child = self.take_child()?;
-        Some(std::thread::spawn(move || end_tree(child)))
+        end_tree_on_a_thread(self.take_child()?)
     }
+}
+
+/// [`end_tree`] on a thread of its own: the handle to wait for it on. When the operating system
+/// gives no thread (its thread limit is reached, #26214), the tree is ended here instead, before
+/// this returns: the app goes on, and no agent is left running without an owner.
+fn end_tree_on_a_thread(child: Child) -> Option<std::thread::JoinHandle<()>> {
+    crate::worker::spawn_or_run("agent cleanup", move || end_tree(child))
 }
 
 /// Start the agent in a process group of its own (Unix) or without a console window (Windows).
@@ -193,7 +199,7 @@ impl AgentProcess {
             return Err("the agent's pipes could not be opened".into());
         };
         let (to_agent, rx) = channel::<String>();
-        std::thread::spawn(move || {
+        let input = crate::worker::spawn("agent input", move || {
             for line in rx {
                 if stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()).is_err() {
                     break;
@@ -203,7 +209,7 @@ impl AgentProcess {
         });
         let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<String>::new()));
         let tail_w = tail.clone();
-        std::thread::spawn(move || {
+        let errors = crate::worker::spawn("agent errors", move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Ok(mut t) = tail_w.lock() {
                     if t.len() >= STDERR_LINES {
@@ -215,7 +221,7 @@ impl AgentProcess {
         });
         let (tx, from_agent) = channel::<FromAgent>();
         let wake = std::sync::Arc::new(wake);
-        std::thread::spawn(move || {
+        let output = crate::worker::spawn("agent output", move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut buf = Vec::new();
@@ -242,6 +248,14 @@ impl AgentProcess {
             let _ = tx.send(FromAgent::Exited(lines));
             wake();
         });
+        // A thread the operating system refuses (its thread limit is reached, #26214): an agent
+        // nobody can write to or read from is ended, and the start fails as when the program
+        // itself can't be started.
+        if let Err(e) = input.and(errors).and(output) {
+            drop(to_agent);
+            end_tree(child);
+            return Err(format!("{program}: {e}"));
+        }
         Ok(AgentProcess { child: ProcessHandle(std::sync::Arc::new(std::sync::Mutex::new(Some(child)))), to_agent: Some(to_agent), from_agent })
     }
 

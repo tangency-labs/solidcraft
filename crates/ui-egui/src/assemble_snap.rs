@@ -104,15 +104,20 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> Vec<Point>
 pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face: usize, at: Vec3) -> Points {
     let Some(inv) = app.session.occurrence_placement(path).ok().and_then(|x| mat_inverse(&x.world)) else { return Points::default() };
     let world = crate::open_meshing::session_world(&app.session);
-    let placed = |name: &str| crate::occurrence_drag::placement_of(app, name);
+    // Each body's placement path: a body under `path` moves with the drag, as does one under a
+    // member of `group`.
+    let paths: std::collections::HashMap<String, Vec<u64>> =
+        app.session.doc.body_frames(&app.session.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+    let placed = |name: &str| paths.get(name);
     let mut own = face_points(app, body, face, at);
     let mut targets = Vec::new();
     let (mut own_left, mut left) = (MAX_OWN_FACES, MAX_FACES);
     for b in &world.bodies {
         let place = placed(&b.name);
-        let budget = if place.as_deref() == Some(path) {
+        let mine = place.is_some_and(|p| p.starts_with(path));
+        let budget = if mine {
             &mut own_left
-        } else if place.as_ref().is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
+        } else if place.is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
             continue;
         } else {
             &mut left
@@ -121,7 +126,7 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
         *budget -= faces;
         // The face's point only says where it was picked; its points come from its exact shape.
         let found = (0..faces).flat_map(|f| face_points(app, &b.name, f, Vec3::ZERO));
-        if place.as_deref() == Some(path) { own.extend(found) } else { targets.extend(found) }
+        if mine { own.extend(found) } else { targets.extend(found) }
     }
     let own = own
         .into_iter()
@@ -172,15 +177,22 @@ pub(crate) fn presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
 pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let k = app.viewport.assemble_snap;
     let top = ui.cursor().top();
+    // The same inset as the sketch palette's body, so the rows and checkboxes clear the panel's
+    // edges and rounded corners.
     let clicked = crate::ui_kit::scope(ui, |ui| {
-        crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
-            [
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
-                crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
-            ]
-        })
+        egui::Frame::NONE
+            .inner_margin(crate::sketch_palette::body_inset())
+            .show(ui, |ui| {
+                crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
+                    [
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
+                        crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
+                    ]
+                })
+            })
+            .inner
     });
     // The section sizes to its own rows, not the column or a sketch's height left from before.
     crate::panel_runtime::report_content_extent(ui, top, ui.min_rect().bottom() - top, false);

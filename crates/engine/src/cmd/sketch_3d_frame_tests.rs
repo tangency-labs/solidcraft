@@ -2391,7 +2391,7 @@ fn a_3d_attachment_follows_a_named_planes_owner_placement_and_rename() {
     let mut s = Session::default();
     let owner = run(&mut s, "component.create", json!({"name":"Plane owner","grounded":false}));
     let occurrence = owner["occurrence"].as_u64().unwrap();
-    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Shelf"}));
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Shelf"}))["feature"].as_u64().unwrap();
     run(&mut s, "component.activate", json!({"component":0}));
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,10],"capture":true}));
     let sketch = sketch_3d_on_xy(&mut s);
@@ -2403,7 +2403,7 @@ fn a_3d_attachment_follows_a_named_planes_owner_placement_and_rename() {
     near(solved_fit(&s, sketch, &q, 0), Vec3::new(3.0, 4.0, 20.0));
     run(&mut s, "timeline.rename", json!({"feature":"Shelf","name":"Deck"}));
     let source = &s.doc.sketch(sketch).unwrap().wire_constraints[0].kind.model_plane().unwrap().source;
-    assert!(matches!(source, solidcraft_sketch::LinkSource::Plane { name } if name == "Deck"));
+    assert_eq!(*source, solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf });
     let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     near(solved_fit(&reopened, sketch, &q, 0), Vec3::new(3.0, 4.0, 20.0));
     run(&mut reopened, "timeline.edit", json!({"feature":"Deck","set":{"plane.distance":"8"}}));

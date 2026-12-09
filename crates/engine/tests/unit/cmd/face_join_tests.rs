@@ -13,7 +13,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 }
 
 fn assembly(cap_first: bool) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let wall = json!({"length":40,"width":30,"height":20,"body_name":"Wall"});
     let cap = json!({"corner":[0,0,20],"length":40,"width":30,"height":5,"body_name":"Cap"});
     for params in if cap_first { [cap, wall] } else { [wall, cap] } {
@@ -54,7 +54,7 @@ fn face_join_and_press_pull_leave_the_edge_touching_cap_in_either_body_order() {
             assert!(s.model.state().body("Wall").unwrap().body.same(&before.body("Wall").unwrap().body));
             run(&mut s, "edit.redo", json!({}));
             assert_eq!(s.doc.to_json(), saved);
-            check_wall(&Session::new(Document::from_json(&saved).unwrap()), 2);
+            check_wall(&crate::session_new(Document::from_json(&saved).unwrap()), 2);
         }
     }
 }
@@ -93,7 +93,7 @@ fn press_pull_selects_either_body_at_a_shared_flat_face() {
                 run(&mut s, "edit.redo", json!({}));
                 assert_eq!(s.doc.to_json(), saved);
                 check(&s);
-                check(&Session::new(Document::from_json(&saved).unwrap()));
+                check(&crate::session_new(Document::from_json(&saved).unwrap()));
             }
         }
     }
@@ -135,7 +135,7 @@ fn face_join_respects_explicit_targets_and_participants() {
 #[test]
 fn face_join_maps_the_picked_instance_body_and_point_together() {
     for (command, key) in [("solid.extrude", "face_body"), ("solid.press_pull", "body"), ("solid.press_pull", "face_body")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let component = run(&mut s, "component.create", json!({"name":"Repeated"}))["component"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Wall"}));
         run(&mut s, "component.activate", json!({"component":0}));
@@ -177,13 +177,13 @@ fn face_join_of_a_step_import_keeps_all_32_neighbours_unchanged() {
     let mut doc = Document::new("Imported assembly");
     let feature = doc.add_feature(imported.kind, None).unwrap();
     doc.feature_mut(feature).unwrap().body_names = imported.body_names;
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     assert_eq!(s.doc.features.len(), 1);
     let before = s.model.state();
     let result = run(&mut s, "solid.extrude", json!({"face":[40,15,10],"distance":"10 mm","direction":"positive","operation":"join"}));
     assert_eq!(result["changed_bodies"], json!(["Wall"]));
     check_wall(&s, 33);
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     check_wall(&reopened, 33);
     for body in before.bodies.iter().filter(|body| body.name != "Wall") {
         let after = s.model.state();
@@ -203,7 +203,7 @@ fn face_join_of_a_step_import_keeps_all_32_neighbours_unchanged() {
 /// the same local place. The pick lands on the leaf that is shown there.
 #[test]
 fn a_face_pick_on_an_assembly_leaf_is_resolved_where_the_leaf_is_shown() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for leaf in ["Leaf A", "Leaf B"] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": leaf}));
@@ -243,7 +243,7 @@ fn a_face_pick_on_an_assembly_leaf_is_resolved_where_the_leaf_is_shown() {
 #[test]
 fn join_of_a_profile_sketched_on_a_face_leaves_a_neighbour_it_lies_on() {
     for targets in [None, Some(json!(["Bracket", "Motor"]))] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Motor"}));
         run(&mut s, "solid.box", json!({"corner":[0,0,20],"length":40,"width":30,"height":5,"body_name":"Bracket"}));
         let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [40, 15, 22.5]}}))["sketch"].as_u64().unwrap();
@@ -322,7 +322,7 @@ fn join_scope(s: &Session, id: &Value) -> (Vec<String>, bool) {
 /// its stored targets, next to the face's body, so the Extrude window shows it.
 #[test]
 fn join_extrude_to_another_body_joins_that_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join"}))["feature"].clone();
     check_target_joined(&s, true);
@@ -333,12 +333,12 @@ fn join_extrude_to_another_body_joins_that_body() {
 /// sets where it ends, and stays its own body unless it is one of them.
 #[test]
 fn join_extrude_to_another_body_with_targets_joins_only_them() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"]}))["feature"].clone();
     check_target_joined(&s, false);
     assert_eq!(join_scope(&s, &extrude), (vec!["Base".to_string()], true));
-    check_target_joined(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), false);
+    check_target_joined(&crate::session_new(Document::from_json(&s.doc.to_json()).unwrap()), false);
     // Naming the body it runs to joins it.
     run(
         &mut s,
@@ -354,7 +354,7 @@ fn join_extrude_to_another_body_with_targets_joins_only_them() {
 #[test]
 fn join_extrude_with_all_bodies_touched_takes_hidden_bodies_too() {
     for all in [true, false] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let sketch = base_and_target(&mut s);
         run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
         let extrude =
@@ -376,7 +376,7 @@ fn join_extrude_with_all_bodies_touched_takes_hidden_bodies_too() {
 #[test]
 fn a_revolve_from_a_face_with_all_bodies_touched_joins_every_body_it_touches() {
     for all in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Base"}));
         // Crossed by the ring on the other side of the Z axis, apart from Base.
         run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[-12,-2,3],"body_name":"Target"}));
@@ -410,7 +410,7 @@ fn a_revolve_from_a_face_with_all_bodies_touched_joins_every_body_it_touches() {
 /// scope of it. A redefine that doesn't ask for All keeps them.
 #[test]
 fn redefining_an_extrude_as_all_drops_its_old_participants() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
     let params = json!({"sketch":sketch,"distance":5,"direction":"negative","operation":"cut"});
@@ -428,7 +428,7 @@ fn redefining_an_extrude_as_all_drops_its_old_participants() {
 /// plane's origin, sits on a corner of the target here, and the target is still no default target.
 #[test]
 fn a_join_to_a_construction_plane_adds_no_body_to_its_targets() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":40,"name":"Lid"}));
     let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":"Lid","operation":"join"}))["feature"].clone();
@@ -444,7 +444,7 @@ fn a_join_to_a_construction_plane_adds_no_body_to_its_targets() {
 #[test]
 fn the_body_an_edit_finds_a_join_to_object_runs_to_is_the_one_it_joins() {
     for (apart, hidden) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let sketch = base_and_target(&mut s);
         // A block whose top meets the target's bottom corner at the picked point.
         run(&mut s, "solid.box", json!({"corner":[40,0,30],"length":10,"width":10,"height":10,"body_name":"Block"}));
@@ -474,7 +474,7 @@ fn the_body_an_edit_finds_a_join_to_object_runs_to_is_the_one_it_joins() {
 /// `to_body_apart: true`, makes its targets alone decide.
 #[test]
 fn join_extrude_to_another_body_made_before_it_was_a_target_still_joins_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     let params = json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"],"to_body_apart":false});
     let extrude = run(&mut s, "solid.extrude", params.clone())["feature"].clone();
@@ -483,7 +483,7 @@ fn join_extrude_to_another_body_made_before_it_was_a_target_still_joins_it() {
     assert!(saved["features"].as_array().unwrap().iter().all(|f| f["extent"].get("to_body_apart").is_none()), "saved as older designs are");
     saved["format"] = json!("solidcraft/61");
     saved.as_object_mut().unwrap().remove("format_pending");
-    let mut old = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
+    let mut old = crate::session_new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
     check_target_joined(&old, true);
     let mut unsaid = params.clone();
     unsaid.as_object_mut().unwrap().remove("to_body_apart");
@@ -501,7 +501,7 @@ fn join_extrude_to_another_body_made_before_it_was_a_target_still_joins_it() {
 /// stays its own body, and the design keeps two bodies.
 #[test]
 fn join_extrude_to_another_body_keeps_that_body_apart() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     // The face to run to is on the target body: the join takes the profile into the base and
     // stops there, leaving the target its own body.
@@ -516,14 +516,14 @@ fn join_extrude_to_another_body_keeps_that_body_apart() {
     };
     check(&s);
     // The design saves the choice and opens with it again.
-    check(&Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
+    check(&crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
 }
 
 /// #19671: `to_body_apart: false` joins the body the extrusion runs to even when the call names
 /// its targets, which is what every Join To Object did before (#6424).
 #[test]
 fn join_extrude_to_another_body_joins_that_body_on_request() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"],"to_body_apart":false}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
@@ -538,7 +538,7 @@ fn join_extrude_to_another_body_joins_that_body_on_request() {
 /// bodies the edit names are the ones it joins.
 #[test]
 fn a_redefine_that_adds_the_to_object_keeps_the_body_it_runs_to_apart() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     // The plain extrude: a distance, no object to run to.
     let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":10,"operation":"join","targets":["Base"]}))["feature"].clone();
@@ -561,7 +561,7 @@ fn a_redefine_that_adds_the_to_object_keeps_the_body_it_runs_to_apart() {
 /// operation that never joins that body, is refused with the reason.
 #[test]
 fn to_body_apart_needs_a_join_to_an_object() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     // No To Object: nothing to keep apart.
     let error = s
@@ -582,7 +582,7 @@ fn to_body_apart_needs_a_join_to_an_object() {
 #[test]
 fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
     let start = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let sketch = base_and_target(&mut s);
         run(&mut s, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
         (s, sketch)
@@ -649,7 +649,7 @@ fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
 /// of the extrude keeps it apart too.
 #[test]
 fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = base_and_target(&mut s);
     // A feature after the extrude names the body it runs to, as the lid's sketch and moves did.
     // A join that took that body in would leave no such body to name, so the move is made
@@ -667,7 +667,7 @@ fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     features.push(feature);
     saved["format"] = json!("solidcraft/39");
     saved.as_object_mut().unwrap().remove("format_pending");
-    let mut old = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
+    let mut old = crate::session_new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
     let check = |s: &Session| check_target_joined(s, false);
     check(&old);
     run(
@@ -677,7 +677,7 @@ fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     );
     check(&old);
     // The design saves the choice and opens with it again.
-    check(&Session::new(solidcraft_doc::format::read(&old.doc.to_json()).unwrap()));
+    check(&crate::session_new(solidcraft_doc::format::read(&old.doc.to_json()).unwrap()));
 }
 
 /// Press Pull with `body` or `face_body` on a curved face touching a planar face of another body

@@ -236,7 +236,7 @@ fn a_json_design_a_case_runs_on_is_not_read_as_a_case() {
     let scratch = Scratch::new();
     let on_plate = json!({"entry":"make","design":"plate.json","expect":{"model":{"body_count":2,"total":{"volume_mm3":1024}}}});
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("on-plate", on_plate)]);
-    let mut made = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+    let mut made = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Plate"));
     made.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     std::fs::write(Path::new(&path).join("tests/plate.json"), serde_json::to_vec(&*made.doc).unwrap()).unwrap();
     let output = cli(&["plugin", "test", &path, "--json"]);
@@ -328,7 +328,7 @@ fn an_importers_cases_open_their_files_and_check_the_loss_report() {
     let cases = [("open", open), ("traps", traps), ("refuses", refuses)];
     let path = package(&scratch.0, &importer_manifest(), &wat::parse_str(fixture("importer")).unwrap(), &cases);
     // The fixture copies the file into the design: give it a design's bytes. A file starting with T traps.
-    let mut made = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Bracket"));
+    let mut made = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Bracket"));
     made.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
     std::fs::write(Path::new(&path).join("tests/bracket.smp"), solidcraft_engine::io::write_design(&made.doc).unwrap()).unwrap();
     std::fs::write(Path::new(&path).join("tests/trap.smp"), b"T").unwrap();

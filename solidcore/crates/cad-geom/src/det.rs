@@ -185,13 +185,13 @@ pub fn powf(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
 
-/// `x^n` for an integer `n`: `cad_nurbs::powi`, binary exponentiation, which needs no libm.
+/// `x^n` for an integer `n`: `solidcore_numerics::powi`, binary exponentiation, which needs no libm.
 /// Not `f64::powi`: with an exponent that is not a constant that calls `__powidf2` on Linux
 /// and macOS but the C runtime's `pow` on `*-pc-windows-msvc`, and the two round differently.
 #[inline]
 #[must_use]
 pub fn powi(x: f64, n: i32) -> f64 {
-    cad_nurbs::powi(x, n)
+    solidcore_numerics::powi(x, n)
 }
 
 /// The cube root.

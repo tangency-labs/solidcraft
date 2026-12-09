@@ -24,7 +24,7 @@ fn run(s: &mut Session, id: &str, p: serde_json::Value) {
 
 /// The box on a box, overhanging the lower box's back face by `o`.
 fn box_on_box(o: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"height": 35.0, "length": 25.0, "width": 17.5}));
     run(&mut s, "solid.box", json!({"corner": [7.5, 0.0, 35.0], "height": 7.5, "length": 15.0, "operation": "join", "width": 17.5 + o}));
     s
@@ -79,6 +79,24 @@ fn shell_saddle_corner_with_an_overhang_thinner_than_the_wall() {
     assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
 }
 
+/// #17065: a 40 × 20 × 10 box with a 3 × 10 rib along the middle of its top (y 8.5 to 11.5, its
+/// whole length), shelled with the bottom open and a wall thicker than half the rib, was refused
+/// ("its walls meet", status 1042). The rib stays solid and the cavity is the box less its
+/// walls, `(40 - 2t) × (20 - 2t) × (10 - t)`.
+#[test]
+fn a_shell_thicker_than_half_a_rib_in_the_middle_of_a_face_keeps_the_rib_solid() {
+    for t in [1.6, 2.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40.0, "width": 20.0, "height": 10.0}));
+        run(&mut s, "solid.box", json!({"corner": [0.0, 8.5, 10.0], "length": 40.0, "width": 3.0, "height": 10.0, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20.0, 10.0, 0.0]], "thickness": t}));
+        sound(&s);
+        let want = 40.0 * 20.0 * 10.0 + 40.0 * 3.0 * 10.0 - (40.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "thickness {t}: shell volume {got}, want {want}");
+    }
+}
+
 fn volume(s: &Session) -> f64 {
     s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN)).sum()
 }
@@ -94,13 +112,49 @@ fn sound(s: &Session) {
     }
 }
 
+/// #18091: a loft from a 100 × 50 rectangle with 5 mm rounded corners on XY up to a 120 × 70 one
+/// 100 mm above, guided by two rails through (±50, 0), (±40, 60) and (±60, 100) in XZ, shelled
+/// 2 mm with its top open, was refused ("Bad CurveCusp"). It shells into one closed sound body:
+/// the loft's nine faces left, each offset inward, and the rim between them (19 faces). The
+/// walls hold at most 2 mm times the outside they line, and the curved, narrowing inner walls
+/// a little less.
+#[test]
+fn a_shell_of_a_railed_loft_between_rounded_rectangles_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-50, -25], "p1": [50, 25], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 100, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-60, -35], "p1": [60, 35], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rails"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[50, 0], [40, 60], [60, 100]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-50, 0], [-40, 60], [-60, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rails = json!([{"sketch": "Rails", "curves": ["s1"]}, {"sketch": "Rails", "curves": ["s2"]}]);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "rails": rails, "body_name": "Body1"}));
+    let solid = volume(&s);
+    let (outside, top) = {
+        let st = s.model.state();
+        let b = &st.bodies[0].body;
+        // the open top: 120 × 70 less its corners' (4 - pi) 5²
+        (solidcraft_kernel::measure(b).unwrap().area, 120.0 * 70.0 - (4.0 - std::f64::consts::PI) * 25.0)
+    };
+    run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[10, 9, 100]], "tangent_chain": true, "thickness": "2 mm"}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    assert_eq!(m["bodies"][0]["faces"], json!(19), "{m}");
+    let (got, most) = (volume(&s), 2.0 * (outside - top));
+    assert!(got < solid && got < most && got > 0.9 * most, "shell volume {got}: at most {most}, the loft {solid}");
+}
+
 /// A shell that opens no face (rig shell/4009): a closed hollow body, the void sealed inside. A
 /// 40 × 30 × 12.5 box with a 2.5 wall inside leaves a 35 × 25 × 7.5 void; grown 2.5 outside, the
 /// walls are a 45 × 35 × 17.5 box less the original.
 #[test]
 fn a_shell_that_opens_no_face_seals_its_void() {
     for (direction, want, shells) in [("inside", 15000.0 - 35.0 * 25.0 * 7.5, 2), ("outside", 45.0 * 35.0 * 17.5 - 15000.0, 2)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40.0, "width": 30.0, "height": 12.5}));
         run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2.5, "direction": direction}));
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
@@ -120,7 +174,7 @@ fn a_shell_that_opens_no_face_seals_its_void() {
 /// neighbours extend to meet it has no certified bound`); it builds one closed sound body.
 #[test]
 fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
     run(&mut s, "sketch.circle.center", json!({"center": [35, 5], "radius": 10}));
@@ -132,6 +186,39 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
+/// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
+/// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
+/// shell for this geometry". It builds one closed sound body. The wall is about 2 mm everywhere,
+/// so its volume is close to 2 × the area left closed (the solid's area less the top's
+/// π · 26.5²): a little less, since the surface is convex but for the base's step.
+#[test]
+fn an_inward_shell_of_a_turned_cup_open_at_its_top_builds() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "CupProfile"}));
+    // XZ's second axis points down: v = -z. The axis is the line x = -55.
+    let (flare_top, bulge_bottom) = ([-96.33883476483184, -23.08916523516816], [-99.18784819126171, -36.36017831974531]);
+    run(&mut s, "sketch.line", json!({"points": [flare_top, [-81.5, -8.25], [-81.5, -6.5], [-55, -6.5], [-55, -83], [-81.5, -83], bulge_bottom]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-87.5, -31.928], "start": flare_top, "end": bulge_bottom}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "CupProfile", "axis": {"origin": [-55, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "body_name": "Cup"}),
+    );
+    sound(&s);
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    let closed = area - std::f64::consts::PI * 26.5 * 26.5;
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"body": "Cup", "faces": [[-47.87092139840698, -7.380682529403202, 83.0]], "tangent_chain": true, "thickness": "2 mm"}),
+    );
+    sound(&s);
+    let shelled = volume(&s);
+    assert!(shelled > 0.9 * 2.0 * closed && shelled < 2.0 * closed, "{shelled} vs 2 × {closed}");
+}
+
 /// #17210: a disc with two circles swept down slanting lines onto it from either side, both
 /// ending on one circle on the disc's top (oblique cylinders, mirror images, tangent to each
 /// other where their crossing curve meets the disc). Shelled with the bottom open, the two
@@ -141,7 +228,7 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
 /// The join itself is the kernel's `intersection_pieces_through_a_tangent_point_are_one_curve`.
 #[test]
 fn a_shell_of_two_sweeps_from_one_circle_meets_past_their_tangent_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
     feature(
         &mut s,
@@ -193,7 +280,7 @@ fn a_shell_of_two_sweeps_from_one_circle_meets_past_their_tangent_point() {
 /// body that weighs less than the solid.
 #[test]
 fn shell_of_a_box_with_a_lofted_tunnel() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 30, "corner": [-30, -25, 0], "body_name": "Body1"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 15], "radius": 8}));
@@ -274,7 +361,7 @@ fn railed_loft_sketches(s: &mut Session) {
 #[test]
 fn shell_of_a_railed_loft_open_at_its_far_end() {
     let lofted = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         railed_loft_sketches(&mut s);
         let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
         feature(
@@ -308,7 +395,7 @@ fn shell_of_a_railed_loft_open_at_its_far_end() {
 #[test]
 fn shell_of_a_stitched_railed_loft_with_split_rims() {
     for faces in [json!([[75.0, 8.371383540684064, 76.49014543438062]]), json!([[10.0, 0.0, 0.0]])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         railed_loft_sketches(&mut s);
         let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
         feature(
@@ -339,7 +426,7 @@ fn shell_of_a_stitched_railed_loft_with_split_rims() {
 /// the solid; the export must omit void-void partition faces rather than failing.
 #[test]
 fn cut_into_shelled_spline_extrusion_void() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
     run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
     run(

@@ -49,6 +49,7 @@ fn settings(spec: &[serde_json::Value], n: u32, seed: u32) -> Result<JobOptions,
       "lighting":{"environment":[0,0,0],"area_lights":spec}}))
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let argv: Vec<_> = std::env::args_os().collect();
     if argv.len() != 3 {
         return Err("usage: importance NEW_OUTPUT all|quick".into());

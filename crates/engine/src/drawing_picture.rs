@@ -16,14 +16,14 @@
 //! find a view's pictures by one rule ([`view_pictures`]) and draw each the one way ([`PictureRows`]).
 
 use std::cell::{Cell, OnceCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::{Item, Picture, Pictures};
+use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_render::job::{
     BodyRole, CancelToken, MAX_PICTURE_PIXEL_TESTS, OrthoFrame, Phase, PicturePoll, PictureRequest, PictureTask, PixelWindow, Projection, Supersample,
@@ -85,9 +85,15 @@ fn source(view: u64, index: usize, count: usize) -> u64 {
     if index + 1 == count { view } else { view ^ UNDER }
 }
 
-/// View `view`'s pictures as scene items over `rect`, its boundary, bottom first.
-pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2) -> Vec<Item> {
-    (0..parts.len()).map(|i| Item::Picture(Picture { source: source(view, i, parts.len()), rect, opacity: 1.0 })).collect()
+/// Every source the pictures of the views on sheet `sheet` of `d` can have ([`source`]): a sheet's
+/// image takes none of them, as the page and the writers tell pictures apart by source.
+pub(crate) fn sources_on(d: &Drawing, sheet: u64) -> BTreeSet<u64> {
+    d.views.iter().filter(|view| view.sheet == sheet).flat_map(|view| [view.id, view.id ^ UNDER]).collect()
+}
+
+/// View `view`'s pictures as scene items over `rect`, its boundary, bottom first, each cut to `clip`.
+pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<Clip>) -> Vec<Item> {
+    (0..parts.len()).map(|i| Item::Picture(Picture { source: source(view, i, parts.len()), rect, opacity: 1.0, clip })).collect()
 }
 
 /// The bodies one picture draws, of those `chosen` holds with their `parts`: each by its place among

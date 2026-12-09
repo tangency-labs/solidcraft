@@ -1,6 +1,5 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
@@ -25,7 +24,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
 fn plate_and_block() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     for (name, size, corner) in [("Plate", [100, 100, 10], [0, 0, 0]), ("Block", [20, 20, 20], [30, 40, 50])] {
         run("component.activate", json!({"component": "root"}));
@@ -274,7 +273,7 @@ fn a_datum_reference_names_its_part() {
     app.start("assembly.constraint.create");
     let mut d = app.dialog.take().unwrap();
     d.active = 0;
-    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into() });
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
     d.active = 1;
     // The block now stands on the plate's XY plane (z 0 to 20, through the plate): its top, at z 20,
     // is its own face (its bottom lies on the plate's).

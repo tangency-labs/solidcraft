@@ -29,7 +29,7 @@ fn scene(path: &Path, ior: f64, absorb: [f64; 3]) -> R<ProductScene> {
         return Err("unexpected M2 witness length".into());
     }
     let mut m = Mesh::default();
-    for row in data[8..].chunks_exact(36) {
+    for row in data[8..].as_chunks::<36>().0 {
         let coord = |i: usize| f64::from(f32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap()));
         add(&mut m, std::array::from_fn(|i| Vec3::new(coord(i * 3), coord(i * 3 + 1), coord(i * 3 + 2))))?;
     }

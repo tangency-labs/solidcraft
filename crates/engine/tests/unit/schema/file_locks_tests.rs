@@ -6,7 +6,6 @@ use solidcraft_io::design_lock::{self, Lock, ProcessState, STALE_SECS};
 use solidcraft_io::vfs::{PathScope, scoped};
 
 use super::{FileLocksParams, FileLocksResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
 
@@ -81,7 +80,7 @@ fn lock_file(dir: &Path, design: &str) -> PathBuf {
 }
 
 fn run(params: Value) -> Value {
-    Session::default().execute("file.locks", &params).unwrap_or_else(|e| panic!("{params}: {e}"))
+    crate::session().execute("file.locks", &params).unwrap_or_else(|e| panic!("{params}: {e}"))
 }
 
 fn matches_schema(reply: &Value) {
@@ -310,7 +309,7 @@ fn the_folder_scope_is_respected() {
     let now = design_lock::now_secs();
     put(&dir, "Dead.sc", &dead(now));
     let params = json!({"folder": dir.to_string_lossy(), "prune_stale": true});
-    let call = |scope: Option<PathScope>| scoped(scope, || Session::default().execute("file.locks", &params));
+    let call = |scope: Option<PathScope>| scoped(scope, || crate::session().execute("file.locks", &params));
 
     // Outside the folders the caller may use: refused, and nothing is read or deleted.
     let e = call(Some(PathScope::default())).unwrap_err().to_string();
@@ -347,7 +346,7 @@ fn opening_a_design_clears_a_stale_lock_and_says_so() {
     let open = |design: &str, extra: Value| {
         let mut params = json!({"path": dir.join(design).to_string_lossy()});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        Session::default().execute("doc.open", &params).unwrap_or_else(|e| panic!("{params}: {e}"))
+        crate::session().execute("doc.open", &params).unwrap_or_else(|e| panic!("{params}: {e}"))
     };
     for name in ["Dead.sc", "Expired.sc", "Recycled.sc", "Mine.sc", "Away.sc", "Quiet.sc"] {
         saved(&dir, name);
@@ -389,7 +388,7 @@ fn opening_a_design_clears_a_stale_lock_and_says_so() {
 
     // A scope that keeps hidden files out of reach: said, and not removed.
     let reply = scoped(Some(PathScope::new([dir.clone()]).without_hidden()), || {
-        Session::default().execute("doc.open", &json!({"path": dir.join("Dead.sc").to_string_lossy()})).unwrap()
+        crate::session().execute("doc.open", &json!({"path": dir.join("Dead.sc").to_string_lossy()})).unwrap()
     });
     assert!(warnings(&reply).iter().any(|w| w.contains("stale lock") && w.contains("it was not removed")), "{reply}");
     assert!(lock_file(&dir, "Dead.sc").exists());

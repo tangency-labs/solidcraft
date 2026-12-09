@@ -159,13 +159,17 @@ fn at(p: Road, y: f64, z: f64) -> Vec3 {
 fn ribbon(m: &mut Part, a: Road, b: Road, y0: f64, y1: f64, z: f64) {
     m.quad([at(a, y0, z), at(b, y0, z), at(b, y1, z), at(a, y1, z)]);
 }
+/// For a forward segment, forward × up points towards negative lateral.
+fn wall(m: &mut Part, a: Road, b: Road, y: f64, low: f64, high: f64, positive_lateral: bool) {
+    let [p, q, r, s] = [at(a, y, low), at(b, y, low), at(b, y, high), at(a, y, high)];
+    m.quad(if positive_lateral { [p, s, r, q] } else { [p, q, r, s] });
+}
 fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
     let inside = sign * (width * 0.5 - 2.);
     let outside = sign * (width * 0.5 + 0.9);
-    ribbon(m, a, b, inside, outside, 5.);
-    for y in [inside, outside] {
-        m.quad([at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)]);
-    }
+    ribbon(m, a, b, inside.min(outside), inside.max(outside), 5.);
+    wall(m, a, b, inside, -1.7, 5., sign < 0.);
+    wall(m, a, b, outside, -1.7, 5., sign > 0.);
 }
 fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut Part; 4]) -> R<()> {
     for (bin, (label, color, roughness, metallic)) in bins.into_iter().zip([
@@ -220,7 +224,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
         ribbon(&mut road, b, a, -outer, outer, -3.);
         for s in [-1., 1.] {
             let y = outer * s;
-            road.quad([at(a, y, 0.), at(b, y, 0.), at(b, y, -3.), at(a, y, -3.)]);
+            wall(&mut road, a, b, y, -3., 0., s > 0.);
             guard(&mut rails, a, b, s, width);
         }
         if i % 7 < 3 {
@@ -260,22 +264,89 @@ fn shell(m: &mut Part, p: Vec3, f: Basis, stations: &[(f64, [[f64; 2]; 8])]) {
         }
         if i == 0 {
             for j in 1..7 {
-                m.tri([0, j + 1, j].map(|x| shell_point(p, f, a, profile_a[x])));
+                m.tri([0, j, j + 1].map(|x| shell_point(p, f, a, profile_a[x])));
             }
         }
         if i + 2 == stations.len() {
             for j in 1..7 {
-                m.tri([0, j, j + 1].map(|x| shell_point(p, f, b, profile_b[x])));
+                m.tri([0, j + 1, j].map(|x| shell_point(p, f, b, profile_b[x])));
             }
         }
     }
 }
 fn profile(w: f64, bottom: f64, top: f64) -> [[f64; 2]; 8] {
-    [[-w * 0.78, bottom], [-w, bottom + 1.5], [-w, top - 3.], [-w * 0.8, top], [w * 0.8, top], [w, top - 3.], [w, bottom + 1.5], [w * 0.78, bottom]]
+    // Keep a nonzero vertical side in thin sections. Scale both bevels by
+    // the same amount, preserving their ratio and the authored thick shapes.
+    let bevel = ((top - bottom) / 6.).min(1.);
+    let side_bottom = bottom + 1.5 * bevel;
+    let side_top = top - 3. * bevel;
+    [[-w * 0.78, bottom], [-w, side_bottom], [-w, side_top], [-w * 0.8, top], [w * 0.8, top], [w, side_top], [w, side_bottom], [w * 0.78, bottom]]
+}
+
+const WHEEL_STATIONS: [(f64, f64); 4] = [(25., 22.), (25., -22.), (-25., 22.), (-25., -22.)];
+const TREAD_HEIGHT: f64 = 0.1;
+
+struct VehiclePose {
+    origin: Vec3,
+    frame: Basis,
+    wheel_radius: f64,
+    ride_height: f64,
+    angle: f64,
+    spring: [f64; 4],
+}
+
+impl VehiclePose {
+    fn read(v: &Value, q: &Value) -> R<Self> {
+        let wheel_radius = v["wheel_radius_mm"].as_f64().filter(|x| (6. ..=17.).contains(x)).ok_or("invalid wheel radius")?;
+        let ride_height = v["ride_height_mm"].as_f64().filter(|x| (10. ..=25.).contains(x)).ok_or("invalid ride height")?;
+        let origin = vec(&q["position_mm"])?;
+        let frame = basis(vec(&q["forward"])?, vec(&q["up"])?)?;
+        let angle = q["wheel_angle_rad"].as_f64().filter(|x| x.is_finite()).ok_or("invalid rolling angle")?;
+        let spring: [f64; 4] = serde_json::from_value(q["suspension_mm"].clone())?;
+        if spring.iter().any(|x| !x.is_finite() || x.abs() > 12.) {
+            return Err("invalid suspension travel".into());
+        }
+        Ok(Self { origin, frame, wheel_radius, ride_height, angle, spring })
+    }
+
+    fn axle_height(&self, corner: usize) -> f64 {
+        -self.ride_height + self.wheel_radius + self.spring[corner]
+    }
+
+    fn audit_half_extents(&self) -> (f64, f64, f64) {
+        let tread_radius = self.wheel_radius + TREAD_HEIGHT;
+        let mut forward = 46.0_f64;
+        let mut low = -22.0_f64;
+        let mut high = 27.0_f64;
+        for (corner, (x, _)) in WHEEL_STATIONS.iter().enumerate() {
+            let axle = self.axle_height(corner);
+            forward = forward.max(x.abs() + tread_radius);
+            low = low.min(axle - tread_radius);
+            high = high.max(axle + tread_radius);
+        }
+        // The ±30 lateral margin covers ±22 axle centres and the 5.4 mm
+        // shoulder. The springs and rims stay inside the body/wheel bounds.
+        (forward, low, high)
+    }
+
+    fn audit_local_corner(&self, i: usize) -> (f64, f64, f64) {
+        let (forward, low, high) = self.audit_half_extents();
+        (if i & 1 != 0 { forward } else { -forward }, if i & 2 != 0 { 30. } else { -30. }, if i & 4 != 0 { high } else { low })
+    }
+}
+
+pub fn audit_pose_corners(v: &Value, q: &Value) -> R<[Vec3; 8]> {
+    let pose = VehiclePose::read(v, q)?;
+    Ok(std::array::from_fn(|i| {
+        let (x, y, z) = pose.audit_local_corner(i);
+        pose.frame.offset(pose.origin, x, y, z)
+    }))
 }
 fn wheel(tire: &mut Part, rim: &mut Part, tread: &mut Part, p: Vec3, f: Basis, a: f64, r: f64, side: f64) -> R<()> {
     let ring = |s: f64, rad: f64, k: usize, n: usize| {
-        let angle = a + TAU * (k % n) as f64 / n as f64;
+        // Telemetry accumulates forward distance/radius. In this X/Z ring
+        // convention a positive ring phase moves the contact patch forward.
+        let angle = TAU * (k % n) as f64 / n as f64 - a;
         f.offset(p, rad * angle.cos(), s, rad * angle.sin())
     };
     let section = [(-5., r * 0.74), (-5.4, r * 0.91), (-4.2, r), (4.2, r), (5.4, r * 0.91), (5., r * 0.74)];
@@ -292,7 +363,8 @@ fn wheel(tire: &mut Part, rim: &mut Part, tread: &mut Part, p: Vec3, f: Basis, a
         rim.beam(hub, ring(side * 5.05, r * 0.78, k, 6), 0.65, 5)?;
     }
     for k in (0..32).step_by(2) {
-        tread.quad([ring(-4.5, r + 0.1, k, 32), ring(4.5, r + 0.1, k, 32), ring(4.5, r + 0.1, k + 1, 32), ring(-4.5, r + 0.1, k + 1, 32)]);
+        let tip = r + TREAD_HEIGHT;
+        tread.quad([ring(-4.5, tip, k, 32), ring(4.5, tip, k, 32), ring(4.5, tip, k + 1, 32), ring(-4.5, tip, k + 1, 32)]);
     }
     Ok(())
 }
@@ -301,16 +373,8 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
     if frames.len() < 2 || frames.len() > 4096 || index >= frames.len() {
         return Err("invalid car frame number".into());
     }
-    let q = &frames[index];
-    let radius = v["wheel_radius_mm"].as_f64().filter(|x| (6. ..=17.).contains(x)).ok_or("invalid wheel radius")?;
-    let ride = v["ride_height_mm"].as_f64().filter(|x| (10. ..=25.).contains(x)).ok_or("invalid ride height")?;
-    let p = vec(&q["position_mm"])?;
-    let f = basis(vec(&q["forward"])?, vec(&q["up"])?)?;
-    let a = q["wheel_angle_rad"].as_f64().filter(|x| x.is_finite()).ok_or("invalid rolling angle")?;
-    let spring: [f64; 4] = serde_json::from_value(q["suspension_mm"].clone())?;
-    if spring.iter().any(|x| !x.is_finite() || x.abs() > 12.) {
-        return Err("invalid suspension travel".into());
-    }
+    let pose = VehiclePose::read(v, &frames[index])?;
+    let VehiclePose { origin: p, frame: f, wheel_radius: radius, angle: a, .. } = pose;
     let mut chassis = Part::default();
     let mut shell_mesh = Part::default();
     let mut window = Part::default();
@@ -347,11 +411,12 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
         decals.box_at(f.offset(p, 20., side * 3.4, 11.45), f, 12., 1.3, 0.6);
         lamps.box_at(f.offset(p, 41., side * 9., 7.), f, 2.4, 7., 1.4);
     }
-    for (i, (x, y)) in [(25., 22.), (25., -22.), (-25., 22.), (-25., -22.)].into_iter().enumerate() {
-        let p_wheel = f.offset(p, x, y, -ride + radius + spring[i]);
+    for (i, (x, y)) in WHEEL_STATIONS.into_iter().enumerate() {
+        let axle = pose.axle_height(i);
+        let p_wheel = f.offset(p, x, y, axle);
         wheel(&mut tire, &mut rim, &mut tread, p_wheel, f, a, radius, y.signum())?;
         let upper = f.offset(p, x, y * 0.67, 5.25);
-        let lower = f.offset(p, x, y * 0.84, -ride + radius + spring[i] + 1.0);
+        let lower = f.offset(p, x, y * 0.84, axle + 1.0);
         springs.beam(upper, lower, 1.0, 7)?;
         let d = unit(upper - lower)?;
         let u = unit(f.x.cross(d))?;
@@ -411,4 +476,97 @@ pub fn station_on_floor(v: &Value, index: usize, overview: bool, backdrop: bool,
         {"center":[x+125.,y+170.,z+170.],"u":[108.,0.,0.],"v":[0.,-82.,0.],"radiance":[2.3,3.8,5.1]}
     ]}}))?;
     Ok((scene(parts), camera, opts))
+}
+
+#[cfg(test)]
+mod orientation_tests {
+    use super::*;
+
+    fn assert_normals(part: &Part, quads: &[(usize, Vec3)]) {
+        for &(first_vertex, dir) in quads {
+            assert!(part.0.normals[first_vertex..first_vertex + 6].iter().all(|n| n.dot(dir) > 0.999_999));
+        }
+    }
+
+    #[test]
+    fn road_and_rail_winding_remains_outward_on_both_banked_sides() {
+        let y = Vec3::new(0., 0.8, 0.6);
+        let z = Vec3::new(0., -0.6, 0.8);
+        let a = Road { p: Vec3::ZERO, y, z, grounded: true };
+        let b = Road { p: Vec3::X * 12., ..a };
+        for sign in [-1., 1.] {
+            let mut road = Part::default();
+            wall(&mut road, a, b, sign * 31., -3., 0., sign > 0.);
+            assert_normals(&road, &[(0, y * sign)]);
+            let mut rail = Part::default();
+            guard(&mut rail, a, b, sign, 62.);
+            assert_normals(&rail, &[(0, z), (6, -y * sign), (12, y * sign)]);
+        }
+    }
+
+    #[test]
+    fn shell_end_caps_face_outward() {
+        let mut mesh = Part::default();
+        let f = Basis { x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let shape = profile(10., -4., 6.);
+        shell(&mut mesh, Vec3::ZERO, f, &[(-3., shape), (3., shape)]);
+        assert_eq!(mesh.0.triangles.len(), 28);
+        assert!(mesh.0.normals[48..66].iter().all(|n| n.dot(-Vec3::X) > 0.999_999));
+        assert!(mesh.0.normals[66..84].iter().all(|n| n.dot(Vec3::X) > 0.999_999));
+    }
+
+    #[test]
+    fn forward_rolling_moves_bottom_tread_backwards_relative_to_axle() {
+        let f = Basis { x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let point = |a| {
+            let (mut tire, mut rim, mut tread) = (Part::default(), Part::default(), Part::default());
+            wheel(&mut tire, &mut rim, &mut tread, Vec3::ZERO, f, a, 12., 1.).unwrap();
+            // Sample k=24 (bottom) starts quad 12, six emitted vertices per quad.
+            tread.0.positions[72]
+        };
+        let start = point(0.);
+        let delta = point(0.01) - start;
+        assert!(start.z < -12. && start.x.abs() < 1e-9);
+        assert!(delta.x < -0.12 && delta.z > 0.);
+    }
+
+    #[test]
+    fn thin_glazing_profiles_keep_convex_caps_and_ordered_side_edges() {
+        for profile in [profile(16., 13., 15.), profile(15., 10.5, 11.8)] {
+            assert!(profile[1][1] < profile[2][1] && profile[6][1] < profile[5][1]);
+            for i in 0..8 {
+                let [a, b, c] = [profile[i], profile[(i + 1) % 8], profile[(i + 2) % 8]];
+                let turn = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+                assert!(turn < 0., "{profile:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn audit_contains_emitted_mesh_at_admitted_extreme_suspension() -> R<()> {
+        for ride in [10., 25.] {
+            for radius in [6., 17.] {
+                let frame = json!({
+                    "position_mm": [20.,1.,7.], "forward": [1.,0.,0.], "up": [0.,-0.6,0.8],
+                    "wheel_angle_rad": 0.7, "suspension_mm": [-12.,12.,3.,-4.]
+                });
+                let config = json!({"frames":[frame.clone(),frame.clone()],"wheel_radius_mm":radius,"ride_height_mm":ride});
+                let (parts, p, f) = car(&config, 0)?;
+                let corners = audit_pose_corners(&config, &frame)?;
+                let (low, high) = ((corners[0] - p).dot(f.z), (corners[4] - p).dot(f.z));
+                assert!(low <= -ride - 12. - TREAD_HEIGHT + 1e-9);
+                let max_x = (corners[1] - p).dot(f.x);
+                let max_y = (corners[2] - p).dot(f.y);
+                for part in parts {
+                    for vertex in &part.mesh.positions {
+                        let d = *vertex - p;
+                        let z = d.dot(f.z);
+                        assert!(d.dot(f.x).abs() <= max_x + 1e-9 && d.dot(f.y).abs() <= max_y + 1e-9, "{}", part.name);
+                        assert!(z >= low - 1e-9 && z <= high + 1e-9, "{} at {z}, [{low}, {high}]", part.name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

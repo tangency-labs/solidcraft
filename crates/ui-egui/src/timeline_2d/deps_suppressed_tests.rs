@@ -8,7 +8,7 @@ thread_local! {
     static REFERENCE_STEPS: Cell<usize> = const { Cell::new(0) };
     /// A design with one box, built once per test thread: its feature is the template of `doc_of`.
     static BOX_DOC: Document = {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).expect("box");
         s.doc.as_ref().clone()
     };
@@ -56,6 +56,7 @@ impl Rng {
 
 /// A document of `(id, suppressed)` features, all copies of one box.
 fn doc_of(features: &[(u64, bool)]) -> Document {
+    solidcraft_engine_app::install();
     let mut doc = BOX_DOC.with(Document::clone);
     let template = doc.features[0].clone();
     doc.features = features
@@ -151,6 +152,7 @@ fn counts(n: u64, fan: u64) -> (usize, usize) {
 
 #[test]
 fn feature_visits_drop_by_a_large_factor() {
+    solidcraft_engine_app::install();
     let (before, after) = counts(300, 20);
     assert_eq!(after, 300, "one pass over the features per frame");
     assert!(before >= 50 * after, "before {before}, after {after}");

@@ -114,6 +114,7 @@ fn save(s: &Session, out: &Path, key: &str) -> R<Session> {
     Ok(Session::new(solidcraft_io::read_design(&bytes)?))
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: machined NEW_OUT all|quick".into());

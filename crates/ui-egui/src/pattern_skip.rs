@@ -451,7 +451,7 @@ mod tests {
         h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Seed".into() }];
         h.app.start("solid.pattern.rectangular");
         let dialog = h.app.dialog.as_mut().ok_or("rectangular pattern dialog did not open")?;
-        dialog.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        dialog.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         dialog.set_pattern_skipped(
             vec![PatternAddress::Steps(vec![solidcraft_engine::doc::PatternStep(solidcraft_engine::doc::FeatureId::DANGLING, 2, 0)])],
             Vec::new(),

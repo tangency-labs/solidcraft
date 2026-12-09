@@ -237,7 +237,7 @@ impl Prepared<'_> {
                         items.push(GridItem::Fill { loops });
                     }
                     Item::Picture(picture) => {
-                        let clip = self.clips.get(&group.object).filter(|clip| !clip.holds_all(&picture.rect)).copied();
+                        let clip = picture.clip.or(self.clips.get(&group.object).copied()).filter(|clip| !clip.holds_all(&picture.rect));
                         let shown = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
                         items.push(GridItem::Picture { picture: *picture, clip, visible: picture.rect.intersection(&shown) });
                     }

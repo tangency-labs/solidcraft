@@ -64,6 +64,6 @@ apps/solidcraft-cli/src/kernel_cases.rs
 scripts/ci/kernel_rig_plan.py
 xtask/src/kernel_cases.rs
 xtask/src/kernel_ladder.rs
-# The speed and quality gate (every area runs on two builds) and the slowdowns it accepts.
-tests/kernel-cases/SLOWDOWNS_ACCEPTED
+# The result-number check every area runs (and the speed gate, nightly and local, beside it).
+# SLOWDOWNS_ACCEPTED is not here: pull requests compare no time, so it changes no rig result.
 xtask/src/kernel_perf.rs

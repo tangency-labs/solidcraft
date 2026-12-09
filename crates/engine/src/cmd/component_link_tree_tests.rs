@@ -17,7 +17,10 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-link-tree-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+    // it names its links by their real path; the folder's own real path keeps the two alike.
+    // (Windows' real path is a `\\?\` path, so only macOS.)
+    if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
 }
 
 fn open(path: &Path) -> Session {
@@ -2742,5 +2745,53 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     assert_eq!(wing_groups[0].name, "Framing");
     assert_eq!(wing_groups[0].item_keys().collect::<Vec<_>>(), vec!["Beam"]);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29358: with `structure`, a linked assembly shows each placement as it saved it. A hidden copy
+/// of its part stays hidden, a hidden first placement hides that one only, and either comes as
+/// a hidden placement, which its own eye shows again.
+#[test]
+fn a_linked_assembly_shows_each_placement_as_it_saved_it() {
+    let dir = scratch("hidden-placements");
+    let shown = |s: &Session| -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut out: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| s.body_visible(&b.name))
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z, x.max.x, x.max.y, x.max.z].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut unit = Session::default();
+    run(&mut unit, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let first = run(&mut unit, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+    run(&mut unit, "solid.box", json!({"length": 4, "width": 6, "height": 10, "corner": [5, 5, 5], "body_name": "Pin"}));
+    run(&mut unit, "component.activate", json!({"component": 0}));
+    let second = run(&mut unit, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let all = mm(&[[0, 0, 0, 40, 20, 5], [5, 5, 5, 9, 11, 15], [25, 5, 5, 29, 11, 15]]);
+    for hidden in [second, first] {
+        let path = dir.join(format!("unit-{hidden}.sc"));
+        run(&mut unit, "browser.visibility", json!({"visible": false, "paths": [[hidden]]}));
+        run(&mut unit, "file.save_as", json!({"path": path}));
+        run(&mut unit, "browser.visibility", json!({"visible": true, "paths": [[hidden]]}));
+        let saved = shown(&open(&path));
+        assert_eq!(saved.len(), 2, "the plate and one pin: {saved:?}");
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": path, "translate": [100, 0, 0], "structure": true}))["occurrence"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(shown(&s), shifted(&saved, [100, 0, 0]), "placement {hidden} hidden in the design");
+        let placement = s.visibility.hidden_occurrences.clone();
+        assert!(placement.len() == 1 && placement[0].len() == 2 && placement[0][0] == top, "{placement:?}");
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.visibility", json!({"visible": true, "paths": placement}));
+        assert_eq!(shown(&s), shifted(&all, [100, 0, 0]));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

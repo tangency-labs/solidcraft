@@ -104,7 +104,7 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
 /// #26389: one body and no `against` makes no pair; the reply says so rather than looking clear.
 #[test]
 fn one_body_alone_says_nothing_was_checked() {
-    let mut s = crate::Session::default();
+    let mut s = crate::session();
     for (name, corner) in [("A", [0, 0, 0]), ("B", [15, 0, 0])] {
         let p = serde_json::json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new_body","body_name":name});
         s.execute("solid.box", &p).unwrap();

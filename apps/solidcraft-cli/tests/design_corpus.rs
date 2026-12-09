@@ -18,7 +18,7 @@ fn corpus() -> Vec<PathBuf> {
 }
 
 fn open(path: &Path) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     s
 }
@@ -278,7 +278,7 @@ fn at_mut<'a>(v: &'a mut Value, path: &[Value]) -> Option<&'a mut Value> {
 /// Open a file's bytes as File → Open does and evaluate them; any panic is a failure.
 fn try_bytes(bytes: &[u8]) {
     if let Ok(doc) = solidcraft_engine::io::read_design(bytes) {
-        let mut s = Session::new(doc);
+        let mut s = solidcraft_engine_app::session_new(doc);
         let _ = s.execute("inspect.measure", &json!({}));
         let _ = s.execute("document.inspect", &json!({}));
     }
