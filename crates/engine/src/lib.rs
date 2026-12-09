@@ -771,6 +771,9 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub label: String,
+    /// How many commands this one step takes back: 1, or more for a step that grouped several (an
+    /// agent chat message's changes, Move/Copy).
+    pub steps: usize,
     pub doc: Arc<Document>,
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -807,6 +810,7 @@ impl Snapshot {
     pub fn of(s: &Session, label: &str) -> Snapshot {
         Snapshot {
             label: label.to_string(),
+            steps: 1,
             doc: s.doc.clone(),
             active_sketch: s.active_sketch,
             sketching_view: s.sketching_view,
@@ -828,6 +832,7 @@ impl Snapshot {
     pub fn with_doc(doc: Arc<Document>) -> Snapshot {
         Snapshot {
             label: String::new(),
+            steps: 1,
             doc,
             active_sketch: None,
             sketching_view: None,
@@ -850,6 +855,7 @@ impl Snapshot {
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
         Snapshot {
             label: self.label.clone(),
+            steps: self.steps,
             doc: self.doc.clone(),
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -1121,9 +1127,10 @@ impl ComputedCommands {
             return;
         }
         let part = self.computed.undo[0].part;
+        let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, steps, ..Snapshot::of(&self.source, label) };
         }
     }
 
