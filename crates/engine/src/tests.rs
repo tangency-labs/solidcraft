@@ -5303,6 +5303,25 @@ fn split_body_of_a_body_of_two_pieces_splits_both() {
     }
 }
 
+/// #11226, #7514: a plane that lies on a face of the body, or misses the body, has the whole body
+/// on one side, so nothing is split off. The refusal said only "the tool does not split the
+/// body"; it names the body and says that all of it is on one side of the plane.
+#[test]
+fn split_body_by_a_plane_that_does_not_cut_the_body_says_the_body_is_on_one_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    // The box stands on z = 0 and ends at z = 30: on its top, above it, on its bottom, below it.
+    for z in [30.0, 45.0, 0.0, -5.0] {
+        let plane = json!({"origin": [0, 0, z], "normal": [0, 0, 1]});
+        let e = s.execute("solid.split_body", &json!({"body": "Block", "plane": plane})).unwrap_err().to_string();
+        assert!(e.contains("the splitting plane does not cut `Block`: the whole body is on one side of it"), "z = {z}: {e}");
+    }
+    // The body is as it was, and a plane through it still splits it.
+    assert_eq!(s.world_state().unwrap().bodies.len(), 1);
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
+    assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+}
+
 /// A cap: a plate, a skirt round its edge and a tube through a hole in the plate.
 fn cap(s: &mut Session) {
     run(s, "solid.cylinder", json!({"radius": 50, "height": 15, "base": [0, 0, 0], "body_name": "Cap"}));
