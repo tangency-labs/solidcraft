@@ -4938,7 +4938,7 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 
 /// `file.export` through an exporter plugin: the whole design, with the slot's options.
 fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::plugin::FormatSlot, p: &Value) -> Result<Value> {
-    for key in ["bodies", "quality", "chord", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
+    for key in ["bodies", "quality", "chord", "flat_faces", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
         }
@@ -7199,6 +7199,24 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
         let e = s.execute("file.export", &json!({"path": path("bad.stl"), "flat_faces": "flat"})).unwrap_err().to_string();
         assert!(e.contains("`flat_faces` must be shaped or compact"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: `file.save_mesh` reads `flat_faces` as `file.export` does, so its contract declares
+    /// it: under strict checking the box saves with `flat_faces: compact` as 12 triangles (an
+    /// undeclared key was refused as unknown before the handler ran), and a value that is neither
+    /// mode is refused.
+    #[test]
+    fn save_mesh_takes_flat_faces_under_strict_checking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("box.stl").to_string_lossy().to_string();
+        s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "compact"})).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(u32::from_le_bytes([b[80], b[81], b[82], b[83]]), 12);
+        assert!(s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "flat"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

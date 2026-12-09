@@ -840,12 +840,19 @@ pub(crate) fn prepare(
         Purpose::Display => (sizes, None),
         Purpose::Mesh(shape) => {
             let side = shape.side.unwrap_or(rules.max_len);
-            // A flat face asks for no size (infinite): compact, it keeps none.
-            let flat_kept = |h: f64| shape.planar == Planar::Compact && h.is_infinite();
+            // A flat face asks for no size (infinite): compact, a face on a plane keeps none, as
+            // only a plane is meshed from its boundary alone. A flat spline face is shaped as
+            // every curved face is, so it takes the side as they do.
+            let flat_kept = |h: f64, s: &EvalSurface| {
+                shape.planar == Planar::Compact
+                    && h.is_infinite()
+                    && matches!(s, EvalSurface::Plane { .. })
+            };
             (
                 sizes
                     .into_iter()
-                    .map(|(h, speed)| (if flat_kept(h) { h } else { h.min(side) }, speed))
+                    .zip(&evals)
+                    .map(|((h, speed), s)| (if flat_kept(h, s) { h } else { h.min(side) }, speed))
                     .collect(),
                 shape.size_at,
             )
@@ -3128,6 +3135,9 @@ fn plan_face(
     // Ruppert refinement.
     let planar = matches!(**s, EvalSurface::Plane { .. });
     let bare = planar && h.is_infinite();
+    // A compact face is its boundary's constrained Delaunay alone: no seeds, no refinement and
+    // no shaping, the flat fill's included.
+    let compact = matches!(purpose, Purpose::Mesh(shape) if planar && shape.planar == Planar::Compact);
     let polys: Vec<&[[f64; 2]]> = ranges.iter().filter_map(|r| uvs.get(r.clone())).collect();
     let step = [h / speed[0], h / speed[1]];
     let delaunay = || {
@@ -3153,7 +3163,7 @@ fn plan_face(
             refine: if bare { None } else { Some((sag, MAX_REFINE)) },
             shape: !matches!(**s, EvalSurface::Plane { .. }),
             lenient: lenient == Lenient::Yes,
-            flat: (bare && lenient == Lenient::No).then(|| cdt::Flat {
+            flat: (bare && !compact && lenient == Lenient::No).then(|| cdt::Flat {
                 min_angle: FLAT_MIN_ANGLE_DEG,
                 max_points: uvs.len(),
                 min_area: cdt::smallest_area(tol),
@@ -3166,7 +3176,6 @@ fn plan_face(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    let compact = matches!(purpose, Purpose::Mesh(shape) if planar && shape.planar == Planar::Compact);
     if compact {
         stats.planar += 1;
     }

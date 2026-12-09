@@ -1287,6 +1287,72 @@ fn a_box_with_compact_planar_faces_is_twelve_triangles() {
     assert!((enclosed_volume(&w) - 1000.0).abs() < 1e-9);
 }
 
+/// #24520: a compact cap is its boundary's nodes alone. A cylinder's two discs, their rims
+/// sampled finely, are fanned without one interior point (the flat fill's refinement towards 15
+/// degrees would add some to such slivers): every node of a disc lies on its rim, and each disc
+/// has two triangles fewer than its rim has nodes.
+#[test]
+fn a_compact_disc_is_its_rims_nodes_alone() {
+    let b = record(&make_cylinder([0.0; 3], 10.0, 5.0).expect("cylinder"));
+    let size = (det::powi(20f64, 2) + det::powi(20f64, 2) + det::powi(5f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 1e-5);
+    let (plan, _) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "compact cylinder");
+    let discs: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
+    assert_eq!(discs.len(), 2);
+    for f in discs {
+        let mut nodes = std::collections::BTreeSet::new();
+        let mut triangles = 0;
+        for (t, face) in w.triangles.iter().zip(&w.tri_face) {
+            if *face != f {
+                continue;
+            }
+            triangles += 1;
+            for &i in t {
+                let p = w.positions[i as usize];
+                let r = (p.x * p.x + p.y * p.y).sqrt();
+                assert!((r - 10.0).abs() < 1e-6, "disc {f}: a node at radius {r}");
+                nodes.insert(i);
+            }
+        }
+        assert!(nodes.len() > 16, "disc {f}: {} rim nodes", nodes.len());
+        assert_eq!(triangles + 2, nodes.len(), "disc {f}");
+    }
+}
+
+/// #24520: a flat face that is a spline, not a plane, is shaped in compact mode as every curved
+/// face is, at the side every such face takes: the box with its top face a bilinear spline on the
+/// same plane meshes closed, of its exact volume, and no face is reported short of its shape for
+/// lack of seeds (an infinite side gave the shaped fill no lattice, and the face was named
+/// stopped at `ShapeLimit::Seeds`).
+#[test]
+fn a_flat_spline_face_is_shaped_in_compact_mode_as_a_curved_face() {
+    let mut b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let top = b
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, brep::Surface::Plane { origin, .. } if origin[2] == 5.0))
+        .expect("the top face");
+    let brep::Surface::Plane { origin, u_axis, v_axis } = b.faces[top].surface.clone() else { unreachable!() };
+    // linear in each parameter over [-100, 100]: the plane's own (u, v), so the trims still fit
+    let at = |u: f64, v: f64| [0, 1, 2].map(|i| origin[i] + u * u_axis[i] + v * v_axis[i]);
+    b.faces[top].surface = brep::Surface::Spline {
+        u_knots: vec![-100.0, -100.0, 100.0, 100.0],
+        v_knots: vec![-100.0, -100.0, 100.0, 100.0],
+        points: vec![vec![at(-100.0, -100.0), at(-100.0, 100.0)], vec![at(100.0, -100.0), at(100.0, 100.0)]],
+    };
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (plan, stats) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    assert!(!stats.unshaped.iter().any(|u| u.limits.contains(&crate::ShapeLimit::Seeds)), "{:?}", stats.unshaped);
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "box with a spline top");
+    assert!((enclosed_volume(&w) - 1000.0).abs() < 1e-6, "{}", enclosed_volume(&w));
+}
+
 /// #24520: compact planar faces beside curved ones: the plate with a ball sunk into it. The
 /// curved faces are meshed as on the default path (the same triangles, face by face), the plate's
 /// faces take fewer, and the mesh is closed: the edges the ball shares with the plate keep the
