@@ -623,8 +623,16 @@ fn shared_memo(net: &Nurbs) -> std::rc::Rc<MiddleMemo> {
 }
 
 /// The exact net of a surface the certified pass runs on, with its parameter range.
+pub(crate) type LineNet = LineNetOf<NetMemo>;
+
+/// A [`LineNet`] without its memo, only whether it keeps one ([`LineNet::parts`]): what a
+/// worker thread makes a net of its own from ([`LineNetParts::on_this_thread`]), as a memo is
+/// kept for the thread that made it.
+pub(crate) type LineNetParts = LineNetOf<bool>;
+
+/// [`LineNet`] and [`LineNetParts`], with the memo `M`.
 #[derive(Debug, Clone)]
-pub(crate) struct LineNet {
+pub(crate) struct LineNetOf<M> {
     net: Nurbs,
     /// The knots' range in u and in v.
     range: [[f64; 2]; 2],
@@ -648,14 +656,51 @@ pub(crate) struct LineNet {
     /// ([`MiddleMemo`]): a box is enclosed at its middle and over itself, by its search and
     /// again by its exclusion, drop and typing, all about one middle. Each enclosure is the
     /// one computed afresh, bit for bit.
-    memo: NetMemo,
+    memo: M,
+}
+
+impl<M> LineNetOf<M> {
+    /// The same net with the memo `memo`.
+    fn with_memo<N>(self, memo: N) -> LineNetOf<N> {
+        let LineNetOf {
+            net,
+            range,
+            creases,
+            breaks,
+            revolved,
+            form,
+            closes,
+            memo: _,
+        } = self;
+        LineNetOf {
+            net,
+            range,
+            creases,
+            breaks,
+            revolved,
+            form,
+            closes,
+            memo,
+        }
+    }
+}
+
+impl LineNetParts {
+    /// The net with the memo this thread keeps for it ([`shared_memo`]), where it keeps one:
+    /// its enclosures are the ones computed afresh, bit for bit, on any thread.
+    fn on_this_thread(&self) -> LineNet {
+        let keeps = self.memo;
+        let net = self.clone();
+        let memo = NetMemo(keeps.then(|| shared_memo(&net.net)));
+        net.with_memo(memo)
+    }
 }
 
 /// A [`LineNet`]'s [`MiddleMemo`], shared with every net of the same words on this thread
 /// ([`shared_memo`]); none with [`Kernel::memoize_curve_caches`] off, where every enclosure
 /// is computed in full. A clone starts a memo of its own: a clone may be changed after.
 #[derive(Debug)]
-struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
+pub(crate) struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
 
 impl Clone for NetMemo {
     fn clone(&self) -> Self {
@@ -720,6 +765,12 @@ impl LineNet {
             closes,
             memo,
         }))
+    }
+
+    /// The net without its memo ([`LineNetParts`]), for worker threads.
+    pub(crate) fn parts(&self) -> LineNetParts {
+        let keeps = self.memo.0.is_some();
+        self.clone().with_memo(keeps)
     }
 
     /// The certified bounds of [`side_bounds`] over the net's Bézier patches, for its
@@ -6586,6 +6637,7 @@ pub(crate) struct SolvedLeaf {
 ///
 /// A cancel.
 pub(crate) fn search(
+    k: &Kernel,
     net: &LineNet,
     line: &PassLine,
     leaves: &[SolvedLeaf],
@@ -6607,8 +6659,12 @@ pub(crate) fn search(
     // the records the drop and the components read, bounded (`MAX_SOLVE_BOXES`)
     let mut records = 0_usize;
     let mut over_budget = false;
+    let mut ahead = isolated_ahead(k, net, line, leaves, &sides, cancel).map(Vec::into_iter);
     for (job, job_sides) in leaves.iter().zip(&sides) {
-        let found = isolate(net, line, &job.domain, &job.interval, job_sides, cancel)?;
+        let found = match ahead.as_mut().and_then(Iterator::next) {
+            Some(found) => found?,
+            None => isolate(net, line, &job.domain, &job.interval, job_sides, cancel)?,
+        };
         counters.add_line_pass(count(found.boxes), count(found.unshown), found.stop);
         counters.add_line_exclusion(count(found.exclusion.boxes), found.exclusion.out_of_budget);
         records = records.saturating_add(found.floor.len());
@@ -6682,6 +6738,46 @@ pub(crate) fn search(
         leaves: searched,
         components: comps,
     })
+}
+
+/// Not upstream: every leaf of `leaves` searched ([`isolate`]) on worker threads beside each
+/// other ([`crate::beside::work_beside`]), in their order. A leaf's search reads the net, the
+/// line, its domain, its line interval and its sides alone, each worker on a net of its own
+/// with the memo its thread keeps ([`LineNetParts::on_this_thread`]: the enclosures computed
+/// afresh, bit for bit), so it finds what [`search`] finds itself; [`search`] takes them in
+/// its order and stops at the first that fails, as before. `None`, before anything is made,
+/// for fewer than two leaves, where the helper declines ([`crate::beside::declines`]) or
+/// `cancel` counts its polls (polls on several threads would count in another order), or
+/// where nothing is worked out beside each other: [`search`] then searches every leaf itself.
+fn isolated_ahead(
+    k: &Kernel,
+    net: &LineNet,
+    line: &PassLine,
+    leaves: &[SolvedLeaf],
+    sides: &[LeafSides],
+    cancel: Option<&CancelToken>,
+) -> Option<Vec<Result<Isolation>>> {
+    if leaves.len() < 2
+        || crate::beside::declines(k)
+        || cancel.is_some_and(CancelToken::counts_polls)
+    {
+        return None;
+    }
+    let parts = net.parts();
+    // (a leaf's search takes no kernel: nothing is counted on the workers')
+    let made = crate::beside::work_beside(k, leaves.len(), |_, i| {
+        let (job, job_sides) = (leaves.get(i)?, sides.get(i)?);
+        let own = parts.on_this_thread();
+        Some(isolate(
+            &own,
+            line,
+            &job.domain,
+            &job.interval,
+            job_sides,
+            cancel,
+        ))
+    })?;
+    made.into_iter().map(|(found, _)| found).collect()
 }
 
 /// The inputs a [`Search`] is a function of, bit for bit (module docs, "Reuse within an
@@ -6992,6 +7088,49 @@ mod tests {
     /// the unit cylinder where `x = ±√(1 − y²)`, at `t = 0.5 ± √(1 − y²) / 2`.
     fn across(y: f64) -> (Vec3, Vec3) {
         (Vec3::new(-1.0, y, 0.5), Vec3::new(2.0, 0.0, 0.0))
+    }
+
+    /// A solve's leaves searched beside each other ([`isolated_ahead`]) find what they find
+    /// one after another, leaf for leaf, and count the same work: the unit cylinder's domain
+    /// in four leaves along u, crossed twice by a line (a kernel whose cancel token counts
+    /// its polls searches every leaf itself, [`crate::beside::declines`]).
+    #[test]
+    fn leaves_searched_beside_each_other_find_what_they_find_one_by_one() {
+        let k = Kernel::default();
+        let s = cylinder(&k);
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let (p, d) = across(0.3);
+        let line = PassLine {
+            point: p,
+            vector: d,
+            span: [0.0, 1.0],
+            solve_domain: domain,
+            tol: TOL,
+        };
+        let leaves: Vec<SolvedLeaf> = (0..4)
+            .map(|i| {
+                let at = |j: u32| lo.x + (hi.x - lo.x) * f64::from(j) / 4.0;
+                SolvedLeaf {
+                    domain: Extent2d::from_bounds(at(i), lo.y, at(i + 1), hi.y),
+                    interval: Extent1d::from_min_max(0.0, 1.0),
+                    inside: true,
+                }
+            })
+            .collect();
+        let searched = |k: &Kernel| {
+            let net = LineNet::of(k, &s).unwrap().unwrap();
+            let _ = k.work_counters.take_counted();
+            let found = search(k, &net, &line, &leaves, &[], None, &k.work_counters).unwrap();
+            (found, format!("{:?}", k.work_counters.take_counted()))
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = searched(&alone);
+        let roots: usize = one_by_one.0.leaves.iter().map(|l| l.roots.len()).sum();
+        assert_eq!(roots, 2, "{:?}", one_by_one.0.leaves);
+        assert_eq!(searched(&k), one_by_one);
     }
 
     /// The tolerance and the step of upstream's `my_test_csi_tangency`.
