@@ -2860,6 +2860,43 @@ fn twisted_ruled_faces_are_meshed_to_the_chord_tolerance() {
     assert!(rel(volume.abs(), exact) < 2e-3, "mesh {volume} against B-rep {exact}");
 }
 
+/// #29313: a loft keeps every vertex of a section where the lines turn, however little. K1's
+/// vertex at (5, -0.01309) turns by 0.3 degrees; the walls were one face over it (the kernel read a
+/// turn under half a degree as carried straight on), so the loft had 6 faces, not the 5 walls and 2
+/// caps of vertex-to-vertex ruling, and a volume 2.5e-4 mm³ short.
+///
+/// The ruled solid joins vertex i of K1 (z = 0) to vertex i of K2 (z = 2), so its section at
+/// height 2t is the square with its bottom vertex at y = -0.01309 (1 - t). That section is 100 mm²
+/// plus the triangle (0, 0), (5, -d), (10, 0), 10 d / 2 with d = 0.01309 (1 - t), so the volume is
+/// 2 * integral over t from 0 to 1 of (100 + 0.06545 (1 - t)) = 2 * (100 + 0.032725) = 200.06545.
+#[test]
+fn loft_keeps_a_vertex_with_a_small_turn() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K1"}));
+    for points in [
+        [[0.0, 0.0], [5.0, -0.01309]],
+        [[5.0, -0.01309], [10.0, 0.0]],
+        [[10.0, 0.0], [10.0, 10.0]],
+        [[10.0, 10.0], [0.0, 10.0]],
+        [[0.0, 10.0], [0.0, 0.0]],
+    ] {
+        run(&mut s, "sketch.line", json!({ "points": points }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K2"}));
+    for points in
+        [[[0.0, 0.0], [5.0, 0.0]], [[5.0, 0.0], [10.0, 0.0]], [[10.0, 0.0], [10.0, 10.0]], [[10.0, 10.0], [0.0, 10.0]], [[0.0, 10.0], [0.0, 0.0]]]
+    {
+        run(&mut s, "sketch.line", json!({ "points": points }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "K1"}, {"sketch": "K2"}], "operation": "new", "body_name": "B"}));
+    let faces = s.model.state().bodies.iter().find(|b| b.name == "B").map(|b| b.body.face_count());
+    assert_eq!(faces, Some(7), "five walls and two caps");
+    let got = volume(&mut s);
+    assert!((got - 200.06545).abs() < 2e-5, "{got} against 200.06545");
+}
+
 /// #1633: to an object, the extrude goes to it on whichever side it is, whatever its
 /// `direction`: through the body to its far face is a Cut, out to something above is a Join.
 #[test]
