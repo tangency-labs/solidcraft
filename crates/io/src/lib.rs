@@ -1724,31 +1724,42 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// Names for flat STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
-/// Resolve face references on the exported bodies before writing anything.
+/// Resolve face references on the exported bodies before writing anything. With `persistent`,
+/// every face that `names` leaves out is named by its persistent name
+/// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
+/// names a face.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
     names: &StepFaceNames,
+    persistent: bool,
     name: &str,
     meta: &Metadata,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names), None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)), None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
 /// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
-/// `names` has any. What could not be written is listed in the report, never dropped silently.
+/// `names` has any or `persistent` asks for them (as [`export_named_step`]). What could not be
+/// written is listed in the report, never dropped silently.
+#[allow(clippy::too_many_arguments)]
 pub fn export_step_with_pmi(
     state: &ModelState,
     bodies: &[String],
     names: Option<&StepFaceNames>,
+    persistent: bool,
     name: &str,
     meta: &Metadata,
     annotations: &solidcraft_doc::annotations::Annotations,
     units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
-    let (bytes, notes, report) =
-        export_step_bodies(&selected(state, bodies)?, name, meta, names.filter(|n| !n.is_empty()), Some((annotations, units)))?;
+    let none = StepFaceNames::new();
+    let names = match names.filter(|n| !n.is_empty()) {
+        Some(names) => Some((names, persistent)),
+        None => persistent.then_some((&none, true)),
+    };
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, names, Some((annotations, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -1756,7 +1767,7 @@ fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
     name: &str,
     meta: &Metadata,
-    names: Option<&StepFaceNames>,
+    names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
@@ -1766,6 +1777,8 @@ fn export_step_bodies(
     if names.is_none() && pmi.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
+    let persistent = names.is_some_and(|(_, persistent)| persistent);
+    let names = names.map(|(names, _)| names);
     let mut resolved = std::collections::BTreeMap::new();
     if let Some(names) = names {
         let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
@@ -1794,10 +1807,14 @@ fn export_step_bodies(
         }
         None => (solidcraft_kernel::StepPmi::default(), None),
     };
+    let refs: Vec<_> = if persistent { bodies.iter().map(|b| solidcraft_doc::naming::face_names(b)).collect() } else { Vec::new() };
     let out = solidcraft_kernel::step_export_bodies_with_pmi(
         &exported,
         &header,
-        |body, face| resolved.get(&(body, face)).copied().unwrap_or_default().to_owned(),
+        |body, face| match resolved.get(&(body, face)) {
+            Some(label) => (*label).to_owned(),
+            None => refs.get(body).and_then(|names| names.get(face)).cloned().unwrap_or_default(),
+        },
         &pmi,
     )?;
     for ((body, face), label) in resolved {
@@ -3220,11 +3237,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, "t", &Metadata::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, "t", &Metadata::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the

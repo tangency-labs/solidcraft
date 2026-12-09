@@ -6296,6 +6296,180 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
     }
 }
 
+/// A body's physical material goes out as a STEP material property and comes back on the body it
+/// was written for (#25169), each of two bodies with its own; a body with no material writes the
+/// very bytes it wrote before materials were written, and comes back with none.
+#[test]
+fn a_bodys_material_goes_out_and_comes_back() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let plain = step_export(&[&block, &pin], "materials").unwrap();
+    assert!(!plain.contains("PROPERTY_DEFINITION") && !plain.contains("MASS_UNIT"), "{plain}");
+    assert_eq!(step_import(&plain).unwrap().bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>(), vec![None, None]);
+
+    let steel = crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 };
+    let brass = crate::PhysicalMaterial { name: "Brass".into(), density: 8.5 };
+    let block_steel = block.clone().with_material(Some(steel));
+    let pin_brass = pin.clone().with_material(Some(brass));
+    let text = step_export(&[&block_steel, &pin_brass], "materials").unwrap();
+    let imp = step_import(&text).unwrap();
+    // The material properties are the bodies' materials, not text properties of their parts.
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let got: Vec<(f64, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (measure(&b.body).unwrap().bbox.min.x.round(), b.material.clone())).collect();
+    let file = |name: &str, density: f64| Some(FileMaterial { name: Some(name.into()), density: Some(density) });
+    assert_eq!(got, vec![(0.0, file("Steel", 7.85)), (38.0, file("Brass", 8.5))]);
+    // Both with one material: it is the part's, and every body of the part has it.
+    let both =
+        step_export(&[&block_steel, &pin.with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }))], "materials").unwrap();
+    assert!(!both.contains("SHAPE_ASPECT"), "{both}");
+    assert!(step_import(&both).unwrap().bodies.iter().all(|b| b.material == file("Steel", 7.85)));
+}
+
+/// The material property of `of` as the CAx-IF practice writes it (`#base` to `#base + 7`): the
+/// name `name` and the density `kg_m3` in kilograms per cubic metre (the unit #34 that
+/// [`MATERIAL_UNITS`] writes), in the context #20.
+fn material_property(base: u64, of: &str, name: &str, kg_m3: &str) -> String {
+    let n = |k: u64| base + k;
+    format!(
+        "#{}=PROPERTY_DEFINITION('material property','material name',{of});\n#{}=DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}');\n\
+         #{}=REPRESENTATION('material name',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n\
+         #{}=PROPERTY_DEFINITION('material property','density',{of});\n\
+         #{}=MEASURE_REPRESENTATION_ITEM('density measure',POSITIVE_RATIO_MEASURE({kg_m3}),#34);\n\
+         #{}=REPRESENTATION('density',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n",
+        n(0),
+        n(1),
+        n(2),
+        n(1),
+        n(3),
+        n(0),
+        n(2),
+        n(4),
+        n(5),
+        n(6),
+        n(5),
+        n(7),
+        n(4),
+        n(6)
+    )
+}
+
+/// Kilograms per cubic metre (#34), and the contexts the products need (#8, #9).
+const MATERIAL_UNITS: &str = "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n\
+    #30=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT(.KILO.,.GRAM.));\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
+    #32=DERIVED_UNIT_ELEMENT(#30,1.);\n#33=DERIVED_UNIT_ELEMENT(#31,-3.);\n#34=DERIVED_UNIT((#32,#33));\n";
+
+/// The unit cube (#101) and its closed shell (#100) in millimetres (context #20), with
+/// [`MATERIAL_UNITS`] and `entities`.
+fn cube_with(entities: &str) -> Vec<(u64, Option<FileMaterial>)> {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += entities;
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    imp.bodies.iter().map(|b| (b.source_item, b.material.clone())).collect()
+}
+
+fn file_material(name: &str, density: f64) -> Option<FileMaterial> {
+    Some(FileMaterial { name: Some(name.into()), density: Some(density) })
+}
+
+/// A part's material reaches a solid its shape places by a mapped item (#25169 review): the
+/// part's shape #60 maps #63, which holds the cube.
+#[test]
+fn a_parts_material_reaches_a_solid_it_maps() {
+    let file = file_material;
+    let mapped = product(50, "Plate")
+        + "#60=SHAPE_REPRESENTATION('',(#61,#65),#20);\n#61=MAPPED_ITEM('',#62,#65);\n#62=REPRESENTATION_MAP(#65,#63);\n\
+           #63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#64=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+}
+
+/// Two parts whose shapes are the one representation of the cube, each with a material of its own
+/// (#25169 review): each part's body has its own part's material.
+#[test]
+fn parts_sharing_a_solid_each_give_it_their_own_material() {
+    let file = file_material;
+    let shared = product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);\n"
+        + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700.");
+    assert_eq!(cube_with(&shared), vec![(101, file("Steel", 7.85)), (101, file("Aluminium", 2.7))]);
+}
+
+/// A representation two parts both own keeps, where one of them maps it, that part's material,
+/// not the other part's for having the lower id (#25169 review, raised by CodeRabbit): the
+/// Aluminium part's shape #60 maps #63, which holds the cube and which a relationship links to
+/// #60, so that both parts own both. Every body of each part has its own part's material.
+#[test]
+fn a_mapped_representation_two_parts_own_keeps_the_mapping_parts_material() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += &(product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);
+#64=SHAPE_DEFINITION_REPRESENTATION(#54,#63);
+           #60=SHAPE_REPRESENTATION('',(#61,#65),#20);
+#61=MAPPED_ITEM('',#62,#65);
+#62=REPRESENTATION_MAP(#65,#63);
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);
+#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#63);
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);
+#66=CARTESIAN_POINT('',(0.,0.,0.));
+" + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700."));
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    let got: Vec<(String, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (b.path.last().cloned().unwrap_or_default(), b.material.clone())).collect();
+    assert!(got.iter().any(|(part, _)| part == "Aluminium part") && got.iter().any(|(part, _)| part == "Steel part"), "{got:?}");
+    for (part, material) in &got {
+        let want = if part == "Steel part" { file_material("Steel", 7.85) } else { file_material("Aluminium", 2.7) };
+        assert_eq!(material, &want, "{part}: {got:?}");
+    }
+}
+
+/// A surface model of the cube's closed shell beside a unit square sheet at z = 5: the shell comes
+/// in as a solid of its own (#100), the sheet as the model (#110), and both have the material of
+/// the part, or of a shape aspect of the model (#25169 review).
+#[test]
+fn a_surface_models_solid_piece_has_the_models_material() {
+    let file = file_material;
+    let mut model = String::new();
+    let corners = [(0, 0), (1, 0), (1, 1), (0, 1)];
+    for (i, (x, y)) in corners.iter().enumerate() {
+        model += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,5.));\n#{}=VERTEX_POINT('',#{});\n", 800 + i, 810 + i, 800 + i);
+    }
+    let mut oes = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        model += &format!("#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n", 820 + 2 * i, b.0 - a.0, b.1 - a.1, 821 + 2 * i, 820 + 2 * i);
+        model += &format!("#{}=LINE('',#{},#{});\n", 830 + i, 800 + i, 821 + 2 * i);
+        model += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 840 + i, 810 + i, 810 + (i + 1) % 4, 830 + i);
+        model += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 850 + i, 840 + i);
+        oes.push(format!("#{}", 850 + i));
+    }
+    model += &format!("#860=EDGE_LOOP('',({}));\n#861=FACE_OUTER_BOUND('',#860,.T.);\n", oes.join(","));
+    model += "#862=CARTESIAN_POINT('',(0.,0.,5.));\n#863=DIRECTION('',(0.,0.,1.));\n#864=AXIS2_PLACEMENT_3D('',#862,#863,$);\n#865=PLANE('',#864);\n";
+    model += "#866=ADVANCED_FACE('',(#861),#865,.T.);\n#130=OPEN_SHELL('',(#866));\n#110=SHELL_BASED_SURFACE_MODEL('Thigh',(#100,#130));\n";
+    model += &product(50, "Thigh");
+    model += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let of_part = model.clone() + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&of_part), vec![(100, file("Steel", 7.85)), (110, file("Steel", 7.85))]);
+    let aspect = "#40=SHAPE_ASPECT('Thigh','',#54,.F.);\n#41=PROPERTY_DEFINITION('','',#40);\n#42=SHAPE_REPRESENTATION('',(#110),#20);\n\
+                  #43=SHAPE_DEFINITION_REPRESENTATION(#41,#42);\n";
+    let of_aspect = model + aspect + &material_property(700, "#40", "Brass", "8500.");
+    assert_eq!(cube_with(&of_aspect), vec![(100, file("Brass", 8.5)), (110, file("Brass", 8.5))]);
+}
+
 /// A colour comes in with its name in the file: `COLOUR_RGB`'s own, or a pre-defined colour's,
 /// decoded and made safe as a design keeps names (no control characters, at most 128
 /// characters); an empty or blank name is none. A face's over-riding style names the face's
@@ -7420,6 +7594,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             refused: None,
             hidden: k > 1,
             layer: None,
+            material: None,
         })
         .collect();
     heals.apply(&mut bodies);
@@ -10213,6 +10388,21 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     assert!(super::store::decode(b"SCSTEPI0").is_err());
 }
 
+/// A kept import keeps the material the file states for each body (#25169), so a design opened
+/// from it gives its bodies their materials as after a fresh read; a body with none keeps none.
+#[test]
+fn a_kept_import_keeps_each_bodys_material() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))
+        .unwrap()
+        .with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }));
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let read = step_import(&step_export(&[&block, &pin], "kept materials").unwrap()).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let materials = |imp: &StepImport| imp.bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>();
+    assert_eq!(materials(&kept), vec![file_material("Steel", 7.85), None]);
+    assert_eq!(materials(&kept), materials(&read));
+}
+
 /// What an import's check found and healed is kept with it, and comes back as the check's run,
 /// ended: the same issues, and each healed part number for number with its file faces and the
 /// faces of the body as read they came from.
@@ -10487,7 +10677,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI3corrupt".to_vec();
+            *bytes = b"SCSTEPI4corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();

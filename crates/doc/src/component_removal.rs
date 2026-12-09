@@ -161,6 +161,7 @@ impl Document {
         self.body_offsets.retain(|name, _| !bodies.contains(name));
         let gone = |name: &str| bodies.contains(name) && !surviving.contains(name);
         self.materials.retain(|name, _| !gone(name));
+        self.file_materials.retain(|name, _| !gone(name));
         self.appearances.bodies.retain(|name, _| !gone(name));
         self.appearances.faces.retain(|face| !gone(&face.body));
         self.collision_shapes.retain(|name, _| !gone(name));

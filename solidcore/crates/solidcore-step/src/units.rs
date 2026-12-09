@@ -48,10 +48,25 @@ pub enum UnitKind {
 /// A unit's kind and size: millimetres for lengths, radians for plane angles (1 for anything
 /// else, or a unit that cannot be read).
 pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
-    factor(ex, id, 0)
+    factor(ex, id, 0, false)
 }
 
-fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
+/// The millimetres in length unit `#id`, when its size can be read: an `SI_UNIT` of the metre with
+/// its prefix, or a `CONVERSION_BASED_UNIT` of such a length. `None` for a unit that is not a
+/// length, or one whose size is not stated (a `CONTEXT_DEPENDENT_UNIT`, an `SI_UNIT` that is not
+/// the metre, such as a `LENGTH_UNIT` naming the radian, a conversion to either), which [`unit_factor`] takes as 1 mm so that geometry still
+/// reads. A quantity that is not geometry, such as a density, must not guess its size.
+pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
+    match factor(ex, id, 0, true)? {
+        (UnitKind::Length, mm) => Some(mm),
+        _ => None,
+    }
+}
+
+/// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
+/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
+/// for a conversion to a unit of another kind.
+fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
         return None;
     }
@@ -64,22 +79,53 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
         UnitKind::Other
     };
     if let Some(si) = e.record("SI_UNIT") {
-        let base = match si.get(1).and_then(Param::as_enum) {
-            Some("METRE") => 1000.0,
-            Some("RADIAN") => 1.0,
-            _ => return Some((kind, 1.0)),
+        let (of, base) = match si.get(1).and_then(Param::as_enum) {
+            Some("METRE") => (UnitKind::Length, 1000.0),
+            Some("RADIAN") => (UnitKind::Angle, 1.0),
+            _ => return (!strict).then_some((kind, 1.0)),
         };
+        // A length unit naming the radian (or an angle unit naming the metre) has no size a
+        // quantity can trust; geometry still reads the base's size, as it always has.
+        if strict && of != kind {
+            return None;
+        }
         return Some((kind, si_prefix(si.first()) * base));
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = m.params();
+        // The factor's value and unit are its measure record's, as for a mass ([`grams`]), whichever
+        // record a complex factor lists first.
+        let mp = m.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map_or(m.params(), |r| &r.params[..]);
         let v = mp.first()?.as_f64()?;
-        let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+        let (of, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, strict)?;
+        if strict && of != kind {
+            return None;
+        }
         let x = v * f;
         return (x.is_finite() && x > 0.0).then_some((kind, x));
     }
-    Some((kind, 1.0))
+    (!strict).then_some((kind, 1.0))
+}
+
+/// The grams in mass unit `#id` (ISO 10303-41 `mass_unit`): an `SI_UNIT` of the gram with its
+/// prefix (a kilogram is 1000), or a `CONVERSION_BASED_UNIT` of a mass unit (a pound given as
+/// 0.45359237 kg). The conversion factor's value and unit are read from its measure record (the
+/// record named `...MEASURE_WITH_UNIT` that holds them), whichever record a complex factor lists
+/// first. `None` for a unit that is not a mass, or one whose size cannot be read.
+pub fn grams(ex: &Exchange, id: u64) -> Option<f64> {
+    grams_at(ex, id, 0)
+}
+
+fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
+    let e = ex.get(id).filter(|e| e.has("MASS_UNIT") && depth <= 4)?;
+    if let Some(si) = e.record("SI_UNIT") {
+        return (si.get(1).and_then(Param::as_enum) == Some("GRAM")).then(|| si_prefix(si.first()));
+    }
+    let cb = e.record("CONVERSION_BASED_UNIT")?;
+    let factor = ex.get(cb.get(1)?.as_ref_id()?)?;
+    let mp = &factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
+    let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+    (g.is_finite() && g > 0.0).then_some(g)
 }
 
 /// The units and uncertainty of the representation context `id`.
@@ -132,6 +178,28 @@ mod tests {
              ENDSEC;END-ISO-10303-21;"
         );
         context(&crate::p21::parse(&data).unwrap(), 100)
+    }
+
+    /// A length unit whose `SI_UNIT` names the radian (or an angle unit naming the metre) has no
+    /// size [`length_mm`] can read; geometry ([`unit_factor`]) still takes it as 1 mm.
+    #[test]
+    fn a_unit_whose_si_base_is_not_its_kind_has_no_strict_size() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+             #1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.));
+             #2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT(.MILLI.,.METRE.));
+             #3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.),#1);
+             #4=(CONVERSION_BASED_UNIT('two',#3)LENGTH_UNIT()NAMED_UNIT(*));
+             #5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        assert_eq!(length_mm(&ex, 1), None);
+        assert_eq!(length_mm(&ex, 4), None);
+        assert_eq!(factor(&ex, 2, 0, true), None);
+        assert_eq!(length_mm(&ex, 5), Some(10.0));
+        assert_eq!(unit_factor(&ex, 1), Some((UnitKind::Length, 1.0)));
+        assert_eq!(unit_factor(&ex, 4), Some((UnitKind::Length, 2.0)));
     }
 
     #[test]

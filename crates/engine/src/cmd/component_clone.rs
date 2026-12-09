@@ -860,6 +860,10 @@ fn build_to(
         if let Some(mat) = source.materials.get(old) {
             scratch.doc_mut().materials.insert(new.clone(), mat.clone());
         }
+        // A material a file gave the body is the file's on its clone too (#25169).
+        if let Some(mat) = source.file_materials.get(old) {
+            scratch.doc_mut().file_materials.insert(new.clone(), mat.clone());
+        }
         if let Some(shape) = source.collision_shapes.get(old) {
             scratch.doc_mut().collision_shapes.insert(new.clone(), *shape);
         }
