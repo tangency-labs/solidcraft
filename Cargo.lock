@@ -6142,6 +6142,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-forms",
  "solidcore-kernel",
+ "solidcore-local",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
@@ -6204,6 +6205,13 @@ dependencies = [
  "solidcore-failure",
  "spade",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-local"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
