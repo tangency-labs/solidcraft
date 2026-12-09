@@ -2156,8 +2156,8 @@ crates/sketch/src/shape.rs:intersections cross=2,dot=1
 crates/sketch/src/shape.rs:intersections_within dot=1,normalized=1
 crates/sketch/src/shape.rs:point_on_segment_within dot=1,normalized=1
 crates/sketch/src/shape.rs:unit_direction normalized=1
+crates/sketch/src/solver.rs:State::built_segs normalized=1
 crates/sketch/src/solver.rs:State::freeform_dist cross=3,dot=1,hypot=1
-crates/sketch/src/solver.rs:State::segs normalized=1
 crates/sketch/src/solver.rs:State::tangent_at normalized=5
 crates/sketch/src/solver.rs:best_direction dot=1,normalized=1
 crates/sketch/src/solver.rs:block_residuals cross=2,dot=1
