@@ -745,7 +745,10 @@ fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
         // Some installers put the application one folder down (`Original Prusa Drivers/PrusaSlicer.app`):
         // a folder that is not itself an application, nor a link to one elsewhere, is looked into once.
         let folder = |p: &&PathBuf| !file_name(p).ends_with(".app") && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-        let nested: Vec<PathBuf> = top.iter().filter(folder).take(MAX_NESTED_FOLDERS).flat_map(|d| entries(d)).collect();
+        // By name, so which folders are looked into does not change from one run to the next.
+        let mut folders: Vec<&PathBuf> = top.iter().filter(folder).collect();
+        folders.sort();
+        let nested: Vec<PathBuf> = folders.into_iter().take(MAX_NESTED_FOLDERS).flat_map(|d| entries(d)).collect();
         for app in top.into_iter().chain(nested) {
             let name = file_name(&app);
             let Some(stem) = name.strip_suffix(".app") else { continue };
@@ -767,11 +770,19 @@ const MAX_PLIST_BYTES: u64 = 256 * 1024;
 /// never by running the program; `None` when there is no such file, it is not an XML property list,
 /// or neither value has a version in it.
 fn bundle_version(app: &Path) -> Option<String> {
-    let plist = app.join("Contents/Info.plist");
-    if std::fs::metadata(&plist).ok()?.len() > MAX_PLIST_BYTES {
+    use std::io::Read as _;
+    // A link to a pipe or a device says it is empty and never ends: only a file is read, and no
+    // more of it than a property list may take.
+    let file = std::fs::File::open(app.join("Contents/Info.plist")).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    plist_version(&std::fs::read_to_string(plist).ok()?)
+    let mut text = String::new();
+    file.take(MAX_PLIST_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
+    plist_version(&text)
 }
 
 /// [`bundle_version`] of the text of an `Info.plist`.
@@ -1886,6 +1897,43 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>PrusaSlicer</string>\n<key>CFBundleShortVersionString</key>\n\t<string>{short}</string>\n<key>CFBundleVersion</key>\n\t<string>{version}</string>\n</dict></plist>\n"
         );
         std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    }
+
+    /// An `Info.plist` larger than a property list may be is not read, and one that is not a file
+    /// (a folder, or on Unix a pipe that would never end) gives no version.
+    #[test]
+    fn an_info_plist_too_large_or_not_a_file_gives_no_version() {
+        let root = scratch("plist-limits");
+        let big = root.join("Big.app");
+        bundle(&big, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        assert_eq!(bundle_version(&big).as_deref(), Some("2.9.7"));
+        let mut text = std::fs::read_to_string(big.join("Contents/Info.plist")).unwrap();
+        text.push_str(&" ".repeat(MAX_PLIST_BYTES as usize));
+        std::fs::write(big.join("Contents/Info.plist"), text).unwrap();
+        assert_eq!(bundle_version(&big), None);
+        let folder = root.join("Folder.app");
+        std::fs::create_dir_all(folder.join("Contents/Info.plist")).unwrap();
+        assert_eq!(bundle_version(&folder), None);
+        #[cfg(unix)]
+        {
+            let pipe = root.join("Pipe.app/Contents/Info.plist");
+            std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+            assert!(made.success());
+            // Opening a pipe for reading waits for a writer: one that writes forever stands in for a device.
+            let writer = std::thread::spawn({
+                let pipe = pipe.clone();
+                move || {
+                    use std::io::Write as _;
+                    if let Ok(mut w) = std::fs::OpenOptions::new().write(true).open(&pipe) {
+                        while w.write_all(&[b' '; 4096]).is_ok() {}
+                    }
+                }
+            });
+            assert_eq!(bundle_version(&root.join("Pipe.app")), None);
+            writer.join().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// #29522: the Original Prusa Drivers installer puts PrusaSlicer one folder down in
