@@ -1422,7 +1422,25 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
     enter |= body_name_row(d, host);
+    if let Some(operation) = trailing_cut_options(&d.kind) {
+        cut_options(host, &mut d.extra, operation);
+    }
     enter
+}
+
+/// The operation of a window whose only option is Keep Removed Material (#29393), whose Options
+/// section ends its form, after the Name and Body Name rows: a Revolve, Loft, Pipe, Thicken or a
+/// solid primitive. Extrude and Coil show it in their own Options, Sweep in the Options above its
+/// Advanced section.
+fn trailing_cut_options(kind: &Kind) -> Option<usize> {
+    match kind {
+        Kind::Revolve { operation, .. }
+        | Kind::Loft { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
+        Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
+        _ => None,
+    }
 }
 
 /// Keep Removed Material (#29393), offered while the operation is Cut: the cut keeps the material
@@ -1756,9 +1774,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
-        if let Kind::Pipe { operation, .. } = d.kind {
+        if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
-            cut_options(host, &mut d.extra, operation);
         }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
@@ -1828,9 +1845,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
-            let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
-            cut_options(host, &mut d.extra, operation);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -2029,9 +2044,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
-            let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
-            cut_options(host, &mut d.extra, operation);
             if let Kind::Loft { rail_fit, rail_type, tip, continuity, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
                 if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
@@ -2160,20 +2173,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            // A coil's Options are its own, Keep Removed Material among them.
-            let keeps = crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil";
             if crate::dialogs_new_component::primitive_offers(cmd) {
                 crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
-                let operation = *operation;
                 enter |= crate::dialogs_new_component::name_row(d, host);
-                if keeps {
-                    cut_options(host, &mut d.extra, operation);
-                }
             } else {
                 crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
-                if keeps {
-                    cut_options(host, &mut d.extra, *operation);
-                }
             }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
@@ -2238,9 +2242,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
-            if let Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) = d.kind {
+            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
                 enter |= crate::dialogs_new_component::name_row(d, host);
-                cut_options(host, &mut d.extra, operation);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),

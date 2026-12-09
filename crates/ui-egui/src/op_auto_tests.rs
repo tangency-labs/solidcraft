@@ -161,8 +161,9 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
 }
 
 /// #29393: every window whose feature cuts with a tool of its own offers Keep Removed Material in
-/// its Options while the operation is Cut, reopens with it ticked, and drops it once switched to
-/// Join. A Box, Revolve, Pipe, Coil and Thicken, each a cut named Tool into the cube.
+/// its Options while the operation is Cut, below the Name and Body Name rows, reopens with it
+/// ticked, and drops it once switched to Join. A Box, Revolve, Pipe, Coil and Thicken, each a cut
+/// named Tool into the cube.
 #[test]
 fn cut_windows_offer_keep_removed_material_in_their_options() {
     use serde_json::Value;
@@ -216,6 +217,16 @@ fn cut_windows_offer_keep_removed_material_in_their_options() {
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
         h.frames(4);
         assert!(checkbox(&h), "{what}: Keep Removed Material in its Options");
+        // The new Options section ends the form: the Name and Body Name rows stay above it, not
+        // in it. (A coil's Options, Keep Removed Material among them, were above them before.)
+        if what != "coil" {
+            let y = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).map(|r| r.min.y);
+            let keep = y("ui.cut_keep_removed").unwrap();
+            for row in ["Name", "ui.body_name"] {
+                assert!(y(row).is_none_or(|above| above < keep), "{what}: {row} above the Options");
+            }
+            assert!(y("Name").is_some(), "{what}: the feature's Name row");
+        }
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)), "{what}");
         match h.app.dialog.as_mut().map(|d| &mut d.kind) {
             Some(
