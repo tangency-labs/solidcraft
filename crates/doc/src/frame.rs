@@ -17,8 +17,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::expr::Kind;
 use crate::{DocError, Expr, Result};
@@ -360,8 +360,8 @@ impl crate::walk::Walk for ProfileSpec {
 
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns, members_cross,
-    members_of_bodies, overlap_parent, section_view,
+    is_member_wire, is_straight_curve, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns,
+    members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};

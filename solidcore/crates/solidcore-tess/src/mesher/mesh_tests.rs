@@ -1172,3 +1172,85 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
 }
+
+/// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's
+/// strip in (u, v) is 50 mm wide, under the side asked (150 mm), so it takes no seeds, and its
+/// triangles joined the seam's two copies, one point in 3D, with the far side of the rod under
+/// them, 16 mm off: from a chord of 16 on, no sag split them and the wall was refused ("does
+/// not follow the boundary"), so the export left the rod out. A chord of 15 built, its sag
+/// splitting most of them, but left a triangle folded over. At every chord from 15 to the largest taken (1000 mm), the mesh is closed, every
+/// face drawn, nothing folded, and no larger than the rod.
+#[test]
+fn a_thin_rod_meshes_closed_at_a_chord_of_its_diameter_or_more() {
+    let (r, len) = (8.0, 3000.0);
+    let body = record(&make_cylinder([0.0; 3], r, len).expect("rod"));
+    let size = (4.0 * r * r * 2.0 + len * len).sqrt();
+    for chord in [15.0, 16.0, 50.0, 100.0, 1000.0] {
+        let (plan, _) = meshed(&body, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_nothing_folds(&m, &format!("rod at chord {chord}"));
+        let (w, refused) = plan.welded().expect("welded rod");
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_closed(&w, &format!("rod at chord {chord}"));
+        for f in 0..body.faces.len() as u32 {
+            assert!(w.tri_face.contains(&f), "chord {chord}: face {f} has no triangles");
+        }
+        let volume: f64 = w
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        let rod = std::f64::consts::PI * r * r * len;
+        assert!(volume > 0.0 && volume <= rod * (1.0 + 1e-9), "chord {chord}: volume {volume}, the rod's {rod}");
+    }
+}
+
+/// A display plan sent through its plain data ([`TessPlan::to_data`], the form an application
+/// holds) and back is the same plan, and evaluates to the same mesh bit for bit: plane, sphere,
+/// cylinder and torus faces (plane, NURBS and revolved surfaces).
+#[test]
+fn a_plan_through_its_plain_data_is_the_same_plan() {
+    let (ball, size) = sunk_ball();
+    let drilled = boolean(
+        make_box([0.0; 3], [40.0, 30.0, 20.0]).expect("box"),
+        make_cylinder([20.0, 15.0, -1.0], 6.0, 22.0).expect("cylinder"),
+        BooleanOp::Subtract,
+    )
+    .expect("drill")
+    .expect("a body");
+    let bodies = [
+        (ball, size),
+        (record(&drilled), 54.0),
+        (record(&make_torus([0.0; 3], 20.0, 5.0).expect("torus")), 51.0),
+    ];
+    let mut kinds = [0usize; 3];
+    for (b, size) in &bodies {
+        let (plan, _) = crate::plan(b, &crate::MeshTolerance::display_of(*size), *size).expect("plan");
+        for s in &plan.surfaces {
+            kinds[match s {
+                EvalSurface::Plane { .. } => 0,
+                EvalSurface::Nurbs { .. } => 1,
+                EvalSurface::Revolved { .. } => 2,
+            }] += 1;
+        }
+        let data = plan.to_data();
+        assert_eq!(cad_mesh::DisplayPlan::vertex_count(&data), cad_mesh::DisplayPlan::vertex_count(&plan));
+        let back = TessPlan::from_data(&data);
+        assert_eq!(back, plan);
+        let (a, b) = (plan.evaluate().0, back.evaluate().0);
+        let bits = |m: &Mesh| m.positions.iter().chain(&m.normals).flat_map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
+        assert_eq!(bits(&a), bits(&b));
+        assert_eq!(a.triangles, b.triangles);
+        // The data evaluated and moved where it is gives what the plan does, bit for bit.
+        let c = TessPlan::evaluate_data(&data).0;
+        assert_eq!((bits(&a), &a.triangles, &a.tri_face, &a.edges, &a.edge_faces), (bits(&c), &c.triangles, &c.tri_face, &c.edges, &c.edge_faces));
+        let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [3.0, -2.0, 7.5, 1.0]];
+        assert_eq!(TessPlan::transformed_data(&data, &m), plan.transformed(&m).to_data());
+        assert_eq!(plan.clone().into_data(), data);
+    }
+    assert!(kinds[0] > 0 && kinds[1] + kinds[2] > 0, "surface kinds covered: {kinds:?}");
+}

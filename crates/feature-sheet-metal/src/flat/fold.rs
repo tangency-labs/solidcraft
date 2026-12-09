@@ -154,6 +154,21 @@ impl Bent {
     }
 }
 
+/// The point `radius` from the axis `(on, way)` (`way` a unit vector) on the half plane from the
+/// axis through `p`: where a point of a bend's round surface lies on another of its round faces,
+/// such as the inside one. None when `p` lies on the axis.
+pub fn round_axis(p: Vec3, axis: (Vec3, Vec3), radius: f64) -> Option<Vec3> {
+    let (on, way) = axis;
+    let foot = on + way * (p - on).dot(way);
+    (p - foot).normalized().map(|out| foot + out * radius)
+}
+
+/// Whether two axes, each a point and a unit direction, are one line: parallel (either way) and
+/// within `tol` of each other.
+pub fn same_axis(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
+    a.1.cross(b.1).len() <= 1e-6 && (b.0 - a.0).cross(a.1).len() <= tol
+}
+
 impl Fold {
     /// Where a point of panel `i`'s flat material goes, `depth` into the material.
     pub fn panel_point(&self, i: usize, p: Vec2, depth: f64) -> Option<Vec3> {

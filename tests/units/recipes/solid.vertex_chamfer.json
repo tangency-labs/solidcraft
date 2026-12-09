@@ -1,0 +1,209 @@
+[
+  {
+    "call": {
+      "command": "solid.vertex_chamfer",
+      "params": {
+        "distance": "$V",
+        "distance2": "0.5 in",
+        "distance3": "0.5 in",
+        "vertices": [
+          [
+            50.8,
+            0,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "path": "faces.6.centroid.0",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 48.683333,
+        "text": 48.683333,
+        "unit": 48.683333
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.vertex_chamfer",
+      "params": {
+        "distance": "0.5 in",
+        "distance2": "$V",
+        "distance3": "0.5 in",
+        "vertices": [
+          [
+            50.8,
+            0,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".distance2",
+    "read": {
+      "path": "faces.6.centroid.1",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 2.116667,
+        "text": 2.116667,
+        "unit": 2.116667
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.vertex_chamfer",
+      "params": {
+        "distance": "0.5 in",
+        "distance2": "0.5 in",
+        "distance3": "$V",
+        "vertices": [
+          [
+            50.8,
+            0,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".distance3",
+    "read": {
+      "path": "faces.6.centroid.2",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 23.283333,
+        "text": 23.283333,
+        "unit": 23.283333
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.vertex_chamfer",
+      "params": {
+        "distance": "0.5 in",
+        "vertices": [
+          [
+            50.8,
+            "$V",
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".vertices<VertexPoints>[]",
+    "note": "refused whatever the units: the pick must land on the vertex ('no vertex at [..]'), so no coordinate can carry the value; not measurable this way",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.vertex_chamfer): invalid parameters for `solid.vertex_chamfer`: `vertices` must be a list of 1…1000 points [x, y, z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

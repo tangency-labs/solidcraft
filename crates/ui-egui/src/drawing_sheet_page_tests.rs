@@ -1,5 +1,5 @@
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 use solidcraft_engine::{Sel, geom::Loop2Geom};
 
@@ -1141,9 +1141,9 @@ fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
 }
 
 /// #22308's edge, picked with the tool: where a countersink meets its bore, the kernel holds the
-/// edge as a spline too, in two halves, drawn from above as short lines on the bore's circle. The
-/// tool picks the half under the click as round, about the hole's centre, and places the radius
-/// the engine measures for that arc. The edge is a circle in the model too, so its centre also
+/// edge as a spline too, one closed edge (#14424), drawn from above as short lines on the bore's
+/// circle. The tool picks it as round, about the hole's centre, and places the diameter the engine
+/// measures for a whole circle. The edge is a circle in the model too, so its centre also
 /// measures to another edge: 15 to the box's left edge. A 60×40×10 box with a Ø4.5 hole
 /// countersunk Ø9 at (15, 20), in a 1:1 top view centred at (140, 180): the hole's centre is on
 /// paper at (125, 180), the points 45° and 225° round its Ø4.5 circle at (126.591, 181.591) and
@@ -1170,7 +1170,7 @@ fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
     click_paper(&mut h, 135.0, 190.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "R2.25", "{read}");
+    assert_eq!(read["text"], "Ø4.50", "{read}");
 
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 123.409, 178.409);
@@ -1609,13 +1609,49 @@ fn the_overall_size_option_makes_the_dimension_the_parts_width() {
     assert!((read["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{read}");
 }
 
+/// On a view turned on its sheet, clicks dimension the part as they do on the unturned view (#27445):
+/// the plate's bottom and top edges read its 20 mm height, and its bottom edge with the overall size
+/// option its 100 mm width.
+#[test]
+fn dimension_tool_measures_a_view_turned_on_its_sheet() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_overall};
+    for turn in [30.0_f64, 90.0] {
+        let (mut h, front) = plate_sheet();
+        h.app.run("drawing.view.edit", json!({"view": front, "set": {"rotation": turn}})).unwrap();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        // A click at paper millimetres (x, y) from the view's centre on its own axes: the plate is 50 × 10 there.
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let click = |h: &mut Harness, x: f64, y: f64| click_paper(h, (140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
+        let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+
+        let before = known(&h);
+        click(&mut h, -15.0, -5.0);
+        click(&mut h, -15.0, 5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 2, "turned {turn}: both edges are picked");
+        click(&mut h, -40.0, 0.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "turned {turn}: {read}");
+
+        settle(&mut h);
+        let before = known(&h);
+        click(&mut h, 5.0, -5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 1, "turned {turn}: the bottom edge is picked");
+        assert!(set_overall(&mut h.app, true), "turned {turn}: the overall size is offered");
+        click_paper(&mut h, 300.0, 60.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 100.0).abs() < 1e-6, "turned {turn}: {read}");
+    }
+}
+
 /// The overall size is offered only for an edge that runs across or up the sheet (#20123): along it, as
 /// the view shows it, a slanted edge has no overall width or height, so the option isn't offered rather
 /// than placing the edge's own length with the option ticked.
 #[test]
 fn the_overall_option_is_offered_only_for_an_edge_across_or_up_the_sheet() {
     use crate::drawing_workspace::dimension::overall_direction;
-    let at = |x, y| solidcore_record::Vec2::new(x, y);
+    let at = |x, y| cad_values::Vec2::new(x, y);
     assert_eq!(overall_direction(at(0.0, 0.0), at(10.0, 0.0)), Some("horizontal"));
     assert_eq!(overall_direction(at(10.0, 5.0), at(0.0, 5.0)), Some("horizontal"), "either way along");
     assert_eq!(overall_direction(at(3.0, 0.0), at(3.0, -7.0)), Some("vertical"));
@@ -1900,6 +1936,21 @@ fn a_note_previews_exactly_as_it_is_placed() {
     let params = json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR ALL EDGES"});
     let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
     let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    let added = h.app.run("drawing.note.add", params).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
+}
+
+/// A note on an edge of a view previews as it will be placed (#4896): its leader, its arrowhead on the
+/// plate's bottom front edge's middle and its text, item for item the group the window's sheet draws
+/// once it is, its place from the view's centre.
+#[test]
+fn an_edge_note_previews_exactly_as_it_is_placed() {
+    let (mut h, front) = plate_sheet();
+    let params = json!({"anchor": {"edge": {"view": front, "edge": [50, 0, 0]}}, "at": [40, 30], "content": "DEBURR", "align": "centre"});
+    let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
+    let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    assert!(shown.items.iter().any(|item| matches!(item, Item::Fill { .. })), "it has its arrowhead: {}", drawn_items(shown));
     let added = h.app.run("drawing.note.add", params).unwrap();
     let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
     assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
@@ -2611,7 +2662,7 @@ fn marks_draw_each_item_of_the_scene() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let lines: Vec<&Vec<Vec2>> = marks.marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
+    let lines: Vec<&Vec<Vec2>> = marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
     assert_eq!(lines.len(), 1 + 3 + 1, "the line, three dashes, the arc");
     // Each 5 mm dash is drawn 0.35 mm shorter about its middle, so its round caps end it at 5 mm:
     // from 0.175 + 10k to 4.825 + 10k.
@@ -2621,14 +2672,14 @@ fn marks_draw_each_item_of_the_scene() {
         assert!((length - 4.65).abs() < 1e-9 && (start - (0.175 + 10.0 * k as f64)).abs() < 1e-9, "{dash:?}");
     }
     assert!(lines[4].iter().all(|p| (p.dist(Vec2::new(50.0, 50.0)) - 20.0).abs() <= 0.01 + 1e-9) && lines[4].len() > 20);
-    let Some(Mark::Fill { triangles, .. }) = marks.marks.last() else { panic!("{:?}", marks.marks) };
+    let Some(Mark::Fill { triangles, .. }) = marks.iter().next_back() else { panic!("{:?}", marks.iter().collect::<Vec<_>>()) };
     let area: f64 = triangles.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).abs() / 2.0).sum();
     assert!((area - 96.0).abs() < 1e-6, "{area}");
     // A scene that isn't valid draws nothing and says why, never panics.
     let mut bad = scene.clone();
     bad.size_mm = Vec2::new(f64::NAN, 1.0);
     let marks = Marks::of(&bad, 8, 0.01);
-    assert!(marks.marks.is_empty() && marks.error.is_some());
+    assert!(marks.iter().next().is_none() && marks.error.is_some());
 }
 
 /// A closed line that turns back on itself is drawn within its miter limit, as the paper draws it
@@ -2665,6 +2716,56 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     }
 }
 
+/// The sheet's lines are tessellated once for where the sheet is on screen: the next frame paints
+/// the same meshes again, a zoom tessellates them anew, and what is painted is what stroking every
+/// mark each frame paints.
+#[test]
+fn a_sheets_lines_are_tessellated_once_until_it_moves() {
+    let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![stroke, fill] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let meshes = |shapes: &[egui::epaint::ClippedShape]| -> Vec<std::sync::Arc<egui::Mesh>> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+    };
+    let first = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    assert!(!first.is_empty(), "the marks are painted as meshes");
+    let second = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    assert_eq!(first.len(), second.len());
+    assert!(first.iter().zip(&second).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)), "the next frame paints the kept meshes");
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    let after_zoom = meshes(&run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures)));
+    assert!(after_zoom.iter().all(|a| first.iter().all(|b| !std::sync::Arc::ptr_eq(a, b))), "a zoom tessellates again");
+    // The kept meshes sample only the font atlas's white texel, never a disc prepared in it: those
+    // texture coordinates are fractions of the atlas's size, which text can grow later.
+    let kept_shapes = run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures));
+    let uvs: Vec<Pos2> = meshes(&kept_shapes).iter().flat_map(|mesh| mesh.vertices.iter().map(|v| v.uv)).collect();
+    assert!(!uvs.is_empty() && uvs.iter().all(|uv| *uv == egui::epaint::WHITE_UV), "kept meshes use no atlas discs");
+    // Stroked every frame, then tessellated the same way: the same vertices.
+    let vertices = |shapes: Vec<egui::epaint::ClippedShape>| -> Vec<[f32; 2]> {
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
+    };
+    let kept = vertices(kept_shapes);
+    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, None, false)));
+    assert!(!kept.is_empty());
+    assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
+}
+
 /// A chain line whose dot is one line width long keeps its dots: under round caps the dot is a
 /// dash 0 long, drawn as a disc. 0.5 mm wide, 12, 1.5, 0.5, 1.5 is stroked 11.5, 2, 0, 2 from
 /// 15.25: along 31 mm, dashes from 0.25 and 15.75 and dots at 13.75 and 29.25.
@@ -2684,11 +2785,8 @@ fn a_chain_line_keeps_its_dots_under_round_caps() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
     let expected = [(0.25, 11.75), (13.75, 13.75), (15.75, 27.25), (29.25, 29.25)];
     assert!(ends.len() == expected.len() && ends.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{ends:?}");
 }
@@ -2711,11 +2809,8 @@ fn a_dotted_line_starts_on_its_dot() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
     assert_eq!(ends, [(0.0, 0.0), (2.0, 2.0)]);
 }
 
@@ -2731,10 +2826,10 @@ fn the_plate_sheet_draws_its_lines_and_text() {
     assert!(view.scene.groups.iter().any(|g| g.kind == ObjectKind::Dimension), "the dimension is drawn");
     let marks = Marks::of(&view.scene, view.generation, 0.01);
     assert!(marks.error.is_none());
-    let fills = marks.marks.iter().filter(|m| matches!(m, Mark::Fill { .. })).count();
+    let fills = marks.iter().filter(|m| matches!(m, Mark::Fill { .. })).count();
     assert!(fills >= glyphs / 2, "{fills} fills for {glyphs} glyphs (a space has none)");
     let paper = Aabb2 { min: Vec2::ZERO, max: Vec2::new(420.0, 297.0) }.inflated(1.0);
-    for m in &marks.marks {
+    for m in marks.iter() {
         let b = match m {
             Mark::Line { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
             Mark::Picture { rect, .. } => rect,
@@ -2791,6 +2886,36 @@ fn a_shaded_views_picture_is_painted_on_the_page() {
     assert!(
         meshes.iter().any(|(_, b)| (b.min - expected.min).length() < 1.5 && (b.max - expected.max).length() < 1.5),
         "a textured mesh covers the picture's place {expected:?}: {:?}",
+        meshes.iter().map(|(_, b)| *b).collect::<Vec<_>>()
+    );
+}
+
+/// A placed image is painted on the sheet page as its pixels, over its rectangle, once drawn: not only
+/// its dashed frame (#18413).
+#[test]
+fn a_placed_image_shows_its_pixels_not_its_frame() {
+    let (mut h, _) = plate_sheet();
+    // A whole PNG of two pixels, red then blue.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=";
+    let folder = std::env::temp_dir().join(format!("solidcraft-page-image-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("image.png");
+    std::fs::write(&file, solidcraft_engine::doc::canvas::base64_decode(png).unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(active_sheet(&h.app).unwrap());
+    let rect = [300.0, 40.0, 380.0, 80.0];
+    let placed = h.app.run("drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": rect})).unwrap();
+    let source = solidcraft_engine::doc::ids::decode(placed["image"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = page(&mut h)["pictures"].as_array().unwrap().iter().find(|p| p["source"] == source).cloned();
+    assert_eq!(shown.as_ref().map(|p| p["shown"].clone()), Some(json!("pixels")), "{}", page(&mut h)["pictures"]);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let screen = |x: f64, y: f64| pos2(paper.left() + (x / 420.0) as f32 * paper.width(), paper.bottom() - (y / 297.0) as f32 * paper.height());
+    let expected = Rect::from_two_pos(screen(rect[0], rect[1]), screen(rect[2], rect[3]));
+    let meshes = textured(&h.shapes);
+    assert!(
+        meshes.iter().any(|(_, b)| (b.min - expected.min).length() < 1.5 && (b.max - expected.max).length() < 1.5),
+        "a textured mesh covers the image's place {expected:?}: {:?}",
         meshes.iter().map(|(_, b)| *b).collect::<Vec<_>>()
     );
 }
@@ -3056,7 +3181,7 @@ fn a_single_sheet_sketch_is_painted_when_its_last_step_finishes() {
     );
     let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
     assert_eq!(marks.generation, current.generation, "the page painted the completed scene in this frame");
-    assert!(marks.marks.iter().any(|mark| matches!(mark, Mark::Line { points, .. }
+    assert!(marks.iter().any(|mark| matches!(mark, Mark::Line { points, .. }
         if points.as_slice() == [Vec2::new(15.0, 25.0), Vec2::new(65.0, 25.0)])));
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
 }
@@ -3373,4 +3498,95 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     apply(&mut h);
     assert_eq!(shows(&h), solidcraft_engine::doc::drawing_view::Shows::All);
     assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "and leaves nothing out");
+}
+
+/// The plate sheet with a grid of synthetic inspection notes.
+fn annotated_plate_sheet() -> (Harness, u64) {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    for i in 0..15 {
+        h.app
+            .run(
+                "drawing.note.add",
+                json!({
+                    "anchor": {"sheet": "Sheet 1"}, "at": [40 + 110 * (i % 3), 80 + 30 * (i / 3)],
+                    "content": format!("INSPECT SURFACE {i:02}")
+                }),
+            )
+            .unwrap();
+    }
+    settle(&mut h);
+    (h, id)
+}
+
+fn drag_dimension_in_frames(h: &mut Harness, from: Vec2, mut move_pointer: impl FnMut(&mut Harness, Pos2)) {
+    let [x, y] = on_screen(from.x, from.y);
+    let from_screen = pos2(x, y);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from_screen)]);
+    h.frame_with(vec![button(from_screen, true)]);
+    for i in 1..=30 {
+        move_pointer(h, from_screen + vec2(i as f32, -(i as f32)));
+    }
+    let pos = from_screen + vec2(30.0, -30.0);
+    h.frame_with(vec![button(pos, false)]);
+    h.frames(2);
+}
+
+#[test]
+fn dragging_a_dimension_does_not_retessellate_unchanged_sheet_fills() {
+    let (mut h, id) = annotated_plate_sheet();
+    let (from, _) = text_of(&mut h, id);
+    let group = drawn_group(&mut h, id);
+    let changed_fills = group
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Text(run) => run.glyphs.len(),
+            Item::Fill { .. } => 1,
+            _ => 0,
+        })
+        .sum::<usize>();
+    let mut work = Vec::new();
+    drag_dimension_in_frames(&mut h, from, |h, pos| {
+        FILL_TESSELLATIONS.set(0);
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        work.push(FILL_TESSELLATIONS.get());
+    });
+    let (to, _) = text_of(&mut h, id);
+    assert!((to - from).len() > 5.0, "{from:?} -> {to:?}");
+    assert!(work.iter().any(|&n| n > 0), "the moving dimension's fills are tessellated");
+    assert!(work.iter().all(|&n| n <= changed_fills), "fill tessellations per frame: {work:?}, at most {changed_fills} in the moving dimension");
+}
+
+/// Profile wall time for CPU frame construction and egui tessellation separately.
+#[test]
+#[ignore = "manual drawing drag measurement"]
+fn profile_sheet_dimension_drag() {
+    let (mut h, id) = annotated_plate_sheet();
+    let (from, _) = text_of(&mut h, id);
+    for run in 0..6 {
+        drag_dimension_in_frames(&mut h, from, |h, pos| {
+            FILL_TESSELLATIONS.set(0);
+            let start = std::time::Instant::now();
+            h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+            let frame = start.elapsed().as_secs_f64() * 1000.0;
+            let fills = FILL_TESSELLATIONS.get();
+            let start = std::time::Instant::now();
+            let _ = h.ctx.tessellate(std::mem::take(&mut h.shapes), h.ctx.pixels_per_point());
+            let tessellation = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("G7 frame {run} {frame:.4} {tessellation:.4} {fills}");
+        });
+        let (to, _) = text_of(&mut h, id);
+        assert!((to - from).len() > 5.0, "{from:?} -> {to:?}");
+        settle(&mut h);
+        let sheet = active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let cached = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let fresh = Marks::build(&view.scene, view.generation, cached.tolerance, cached.detail, None);
+        assert_eq!(cached.generation, view.generation);
+        assert!(cached.iter().eq(fresh.iter()), "the page paints the same marks as a fresh rebuild");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+    }
 }

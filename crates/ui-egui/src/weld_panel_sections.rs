@@ -153,7 +153,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             clearable: count > 0,
             expanded: Some(expanded),
             chain: None,
-            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0 }),
+            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0, turn: None }),
         };
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         render(
@@ -286,6 +286,10 @@ fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             dimension_row(sink, "e", &mut state.span_pitch, &mut state.focus_dimension);
         }
         render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
+        if state.weld_type == WeldType::Edge {
+            // the cap follows the material (a mitre at a square corner) unless wrapped round
+            render(sink, [Field::toggle("wrap_corners", tr!("ui.weld.wrap_corners"), &mut state.wrap_corners)]);
+        }
         render(
             sink,
             [Field::hint("extent_corners_hint", tr!("ui.weld.extent.corners_hint")), Field::hint("corner_hint", tr!("ui.weld.corner_hint"))],
