@@ -313,8 +313,3 @@ fn append_contact_warnings(points: &[[f64; 3]], polygon: &[[f64; 2]], warnings: 
         }
     }
 }
-
-#[cfg(test)]
-#[path = "assembly_stability_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

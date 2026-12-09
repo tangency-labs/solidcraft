@@ -51,14 +51,14 @@ pub fn enabled(app: &SolveApp) -> bool {
 /// The build and machine: what "System info" sends, as fields and as the exact text shown.
 /// Nothing about the design.
 pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<String, Value>, String) {
-    use crate::help::{BUILD_DATE, COMMIT, VERSION};
+    use crate::help::{VERSION, build_date, commit};
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let renderer = if app.viewport.gpu.is_some() { "GPU" } else { "CPU" };
     let gpu = app.help.gpu.clone().unwrap_or_default();
     let mut f = serde_json::Map::new();
     f.insert("app_version".into(), json!(VERSION));
-    f.insert("commit".into(), json!(COMMIT));
-    f.insert("built".into(), json!(BUILD_DATE));
+    f.insert("commit".into(), json!(commit()));
+    f.insert("built".into(), json!(build_date()));
     f.insert("target".into(), json!(format!("{arch}-{os}")));
     f.insert("os".into(), json!(os));
     f.insert("arch".into(), json!(arch));
@@ -66,7 +66,7 @@ pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<S
     if !gpu.is_empty() {
         f.insert("gpu".into(), json!(gpu));
     }
-    let mut s = format!("SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nTarget: {arch}-{os}\nRenderer: {renderer}");
+    let mut s = format!("SolidCraft {VERSION} ({}, built {})\nTarget: {arch}-{os}\nRenderer: {renderer}", commit(), build_date());
     if !gpu.is_empty() {
         s.push_str(&format!(", {gpu}"));
     }
@@ -429,7 +429,7 @@ pub fn evidence(
         session.insert("undo_steps".into(), json!(app.session.undo.len()));
         session.insert("redo_steps".into(), json!(app.session.redo.len()));
     }
-    session.insert("commit".into(), json!(crate::help::COMMIT));
+    session.insert("commit".into(), json!(crate::help::commit()));
     let steps = match &report {
         Some(r) => crash_steps(r),
         None => app.issue_report.steps.iter().cloned().collect(),
@@ -875,13 +875,21 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
                     ui.ctx().copy_text(format!(
                         "SolidCraft {} ({}): could not send a problem report to {}: {why}",
                         crate::help::VERSION,
-                        crate::help::COMMIT,
+                        crate::help::commit(),
                         api::server()
                     ));
                 }
             });
         }
     }
+}
+
+/// Retake brings the whole report up to date, not only its picture; what was typed and ticked
+/// stays.
+pub(super) fn refresh_evidence(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) {
+    let Some(mut ticket) = draft.ticket.take() else { return };
+    ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
+    draft.ticket = Some(ticket);
 }
 
 /// Returns whether to retake the screenshot and whether the user closed the form.
@@ -988,11 +996,6 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                 attach_image(app, &path);
             }
         });
-    }
-    if retake {
-        // Retake brings the whole report up to date, not only its picture; what was typed and
-        // ticked stays.
-        ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
     }
     if github {
         // The public GitHub draft, as before tickets: same answers.

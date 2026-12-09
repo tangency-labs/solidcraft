@@ -72,6 +72,10 @@
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
+//! A profile flange's frame and where its profile lands on its edge ([`profile_frame`],
+//! [`edge_fractions`] and the rest of `flange_profile`) are `crates/doc`'s
+//! `sheet_surface_profile`, moved here too.
+//!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
 //! stacks with fixed budgets. Work limits: [`MAX_PANELS`], [`MAX_JOINTS`].
@@ -83,6 +87,7 @@ mod bead;
 mod chart;
 mod contour;
 mod corner_tail;
+mod flange_profile;
 #[allow(clippy::module_inception, reason = "the kernel's `develop::flat`, moved with its parent, which is `flat` here")]
 mod flat;
 mod fold;
@@ -104,7 +109,8 @@ pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 
-pub use fold::{Bent, Fold, fold};
+pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
+pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};

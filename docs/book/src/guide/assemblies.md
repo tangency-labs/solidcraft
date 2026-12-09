@@ -70,23 +70,41 @@ components. Any number of parts may be grounded, or none; opening a design never
 anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
 `grounded: true` or `false` to choose for itself.
 
-**Drag a part to put it somewhere else.** With the design active, press the left button on a part
-and drag: the part follows the pointer, the point you grabbed moving in the plane through it that
+**Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
+assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
+with **Finish** or Esc twice. Starting a sketch or Annotate mode also leaves it. Outside the mode, a
+drag on a free part draws a selection box, and Move, Align and Joints still place parts from
+anywhere. In the mode, a right drag on a free part spins it about its centre like a trackball, as
+one undo step.
+
+**Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
+drag: the part follows the pointer, the point you grabbed moving in the plane through it that
 faces the view, and stays where you let go, with its position captured. The whole drag is one
-undo step, and Escape during the drag puts the part back. The drag moves the placement of the
-active component that holds the part, so with the design active a part inside a subassembly
-moves the whole subassembly; activate the subassembly to move the part inside it. Moving a
+undo step, and Escape during the drag puts the part back. The drag moves the outermost placement
+holding the part that is not grounded, whichever component is active: a part inside a free
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
 preserving its joint values. Shared nested definitions move in every instance; the selected
-instance follows the pointer even when its parent is rotated differently from the first one. A drag that starts on empty space, on a part that can't move, or
-with Shift, Ctrl (Cmd) or Alt held draws a selection box instead. A drag over a selected part
+instance follows the pointer even when its parent is rotated differently from the first one. A drag that starts on a part that can't move
+(grounded, or a body that is in no component) moves nothing, and the status line says why. A drag
+that starts on empty space, or with Shift, Ctrl (Cmd) or Alt held, draws a selection box instead. A drag over a selected part
 grabs that part, even where another part is in front of it: select a copy's row in the Browser
 to drag it off a grounded copy placed on top of it. Other uncaptured moves stay
 pending. Scripts and agents do the same with `occurrence.drag {occurrence or path, at, point}`,
 which moves the placement by `point - at` in world coordinates and answers the placements it
 `moved`.
+
+**Snap parts together in Assemble mode.** Choose **Assemble > Assemble Mode** to enter the mode
+(**Finish** or Esc twice leaves it). While you drag a free part (one no joint holds) in the mode,
+it snaps to the other parts: its corners, the middles of its straight edges, its faces' centers and the
+centers of its holes and round edges (a pin's end centers) land exactly on the same kinds of
+points of another part when you bring them within a few pixels. Center to center, center to middle
+and corner to corner all snap, and a hole's or pin's center also slides onto another part's
+parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
+in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
+Corners and Axes on or off.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
@@ -420,7 +438,9 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
 their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
 degrees of freedom out of joint answers, and
-`motion.play` with `quiet: true` gives the poses of only the parts that moved.
+`motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
+from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
+its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
 
 **Motion Trace** (`motion.trace`, on the **ASSEMBLE** panel) draws the path a point of a part
 takes while a joint is driven or a motion study plays, such as the coupler curve of a four-bar.
@@ -1102,7 +1122,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 

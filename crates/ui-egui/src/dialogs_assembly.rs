@@ -841,7 +841,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 _ => None,
             }?;
             if matches!(plane.as_ref(), solidcraft_engine::doc::PlaneRef::Datum { .. }) {
-                return Some(Sel::Plane { name });
+                return Some(Sel::Plane { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -849,20 +849,20 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Plane { name });
+            return Some(Sel::Plane { name, feature: None });
         }
         Snap::Axis { axis, .. } => {
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { name }) => {
-                    Some(name.clone())
+                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
+                    s.doc.feature(feature.0).map(|f| f.name.clone())
                 }
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
                 _ => None,
             }?;
             if matches!(axis.as_ref(), solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { .. })) {
-                return Some(Sel::Axis { name });
+                return Some(Sel::Axis { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -870,7 +870,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Axis { name });
+            return Some(Sel::Axis { name, feature: None });
         }
         Snap::SketchPoint { sketch, point, .. } => {
             let path = origin_placement(s, o)?;
@@ -906,13 +906,45 @@ fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&
     let (_, at) = s.doc.path_placement(&path)?;
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
-    let own: Vec<&solidcraft_engine::doc::ModelBody> = st.bodies.iter().filter(|b| placement_of_body(s, &b.name).as_ref() == Some(&path)).collect();
+    let own = bodies_placed_at(s, &st, &path);
     let named = match (face, edge) {
         (Some(name), _) => own.iter().filter_map(|b| named_face(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, Some(name)) => own.iter().filter_map(|b| named_edge(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, None) => None,
     };
     named.map(|(_, sel)| sel).or_else(|| nearest_pick(&own, p, matches!(o.snap, Snap::Edge { .. })))
+}
+
+/// The bodies of `st` whose [`placement_of_body`] is `path`, from one walk of the placements
+/// (asking it of each body walked the whole design every time).
+fn bodies_placed_at<'a>(s: &Session, st: &'a solidcraft_engine::doc::ModelState, path: &[u64]) -> Vec<&'a solidcraft_engine::doc::ModelBody> {
+    let mut first: HashMap<&str, &solidcraft_engine::doc::ModelBody> = HashMap::new();
+    for b in &st.bodies {
+        first.entry(b.name.as_str()).or_insert(b);
+    }
+    let mut table: Option<HashMap<String, Vec<u64>>> = None;
+    let mut own = Vec::new();
+    for b in &st.bodies {
+        // `st.body(name)` finds the first body of that name, whichever one is asked.
+        let at = if s.doc.model_body_component(first[b.name.as_str()]) == 0 {
+            path.is_empty()
+        } else {
+            let table = table.get_or_insert_with(|| {
+                #[cfg(test)]
+                FRAME_WALKS.with(|c| c.set(c.get() + 1));
+                let mut t = HashMap::new();
+                for (world, _, _, p, _) in s.doc.body_frames_with_source(&s.model.state()) {
+                    t.entry(world).or_insert(p);
+                }
+                t
+            });
+            table.get(&b.name).is_some_and(|p| !p.is_empty() && p == path)
+        };
+        if at {
+            own.push(b);
+        }
+    }
+    own
 }
 
 /// The distance from `p` to the face `f` of `m`, measured to its triangles.
@@ -1325,6 +1357,12 @@ pub(crate) fn occurrence_of_body(s: &Session, body: &str) -> Option<u64> {
     placement_of_body(s, body).map(|path| path.last().copied().unwrap_or(0))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of the design's placements, by [`placement_of_body`] and [`bodies_placed_at`].
+    static FRAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The placement of a world body: the occurrence ids from the root (empty: the root design).
 /// The world name tells the instance, a copy of a sub-assembly placed more than once included.
 pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
@@ -1333,6 +1371,8 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
     if s.doc.model_body_component(b) == 0 {
         return Some(Vec::new());
     }
+    #[cfg(test)]
+    FRAME_WALKS.with(|c| c.set(c.get() + 1));
     let model = s.model.state();
     let (_, _, _, path, _) = s.doc.body_frames_with_source(&model).into_iter().find(|(world, ..)| world == body)?;
     (!path.is_empty()).then_some(path)
@@ -1415,7 +1455,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
     let (body, mut snap) = match sel {
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             // A datum side round-trips through its key: the pick stands for that placement's datum.
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
@@ -1472,7 +1512,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_normal).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": plane_name}) })
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
                 let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
@@ -1527,7 +1567,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_dir).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": axis_name}) })
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             let c = model_st.construct.iter().find(|c| c.name == *name)?;
             let p = match &c.geom {
                 solidcraft_engine::doc::construct::ConstructGeom::Point(p) => *p,
@@ -3271,8 +3311,15 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
             Ok(value)
         }
         Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
-        Sel::Axis { name } | Sel::Plane { name } => {
+        Sel::Axis { name, feature } | Sel::Plane { name, feature } => {
             let axis = matches!(sel, Sel::Axis { .. });
+            let construction_ref = |id: u64| feature_ref(id, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":id}));
+            // A pick with an id is the construction it names (#28984), whatever its name: an older
+            // design may hold a construction plane called `XY`.
+            if let Some(id) = feature {
+                let construction = model.construct.iter().find(|c| c.feature == *id).ok_or("alignment construction no longer exists")?;
+                return construction_ref(construction.feature);
+            }
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let [occurrence] = datum.path.as_slice() else {
                     return Err("secondary alignment on nested occurrence paths is not supported yet".into());
@@ -3294,12 +3341,13 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                 let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
                 return Ok(json!({"reference":reference,"occurrence":0}));
             }
+            // A pick without an id: the construction of that name, when it is the only one.
             let mut found = model.construct.iter().filter(|c| c.name == *name);
             let construction = found.next().ok_or("alignment construction no longer exists")?;
             if found.next().is_some() {
                 return Err("alignment construction name is ambiguous".into());
             }
-            feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
+            construction_ref(construction.feature)
         }
         _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),
     }
@@ -5163,6 +5211,10 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
 #[cfg(test)]
 #[path = "dialogs_assembly_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dialogs_assembly_pick_tests.rs"]
+mod pick_tests;
 
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.

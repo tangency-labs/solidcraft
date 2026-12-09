@@ -128,7 +128,11 @@ fn a_round_through_the_wall_into_a_cavity_is_refused_and_a_smaller_one_builds() 
     let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 20.0)).unwrap();
     let hollow = cut(&b, [30.0, 2.0, 10.0], [38.0, 18.0, 18.0]);
     let why = too_large(crate::fillet(&hollow, &[EDGE], 7.0));
-    assert!(why.contains("into the hollow at (38.000, 10.000, 18.000)"), "{why}");
+    // solidcore's own refusal, at the edge, naming a radius it built below the 4 + 2√2 the wall
+    // opens at
+    assert!(why.contains("the blend would break through a wall into the hollow behind it"), "{why}");
+    let named = crate::named_fit(&why).unwrap_or_else(|| panic!("{why}"));
+    assert!(named < 4.0 + 2.0 * std::f64::consts::SQRT_2 && why.contains("it builds at a radius of "), "{why}");
     // Well under the radius it opens at it builds, the round removing
     // (1 − π/4) r² of section along the 20 mm edge.
     let r = 5.0;

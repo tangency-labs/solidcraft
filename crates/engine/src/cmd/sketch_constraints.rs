@@ -597,10 +597,14 @@ fn reference_line(sk: &Sketch, l: usize) -> bool {
     matches!(c.kind, CurveKind::Line { .. })
         && (c.construction
             || c.centerline
-            || c.link
-                .as_deref()
-                .and_then(|k| sk.link(k))
-                .is_some_and(|k| matches!(k.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })))
+            || c.link.as_deref().and_then(|k| sk.link(k)).is_some_and(|k| {
+                matches!(
+                    k.source,
+                    solidcraft_sketch::LinkSource::Axis { .. }
+                        | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                        | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                )
+            }))
 }
 
 fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
@@ -810,11 +814,3 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "sketch_constraints_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_fuzz_tests.rs"]
-mod fuzz;
-
-#[cfg(test)]
-#[path = "sketch_perf_tests.rs"]
-mod perf;

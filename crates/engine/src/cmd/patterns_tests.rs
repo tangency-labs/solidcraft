@@ -159,6 +159,47 @@ fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #28326: `mirror_meets` compares each placed body at its actual world placement against the
+/// mirror plane in world coordinates, even when the active component or a nested child component
+/// has been moved.
+#[test]
+fn mirror_meets_checks_placed_body_against_world_mirror_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Leg"}));
+    // Move Frame so Leg sits at world x in [95, 105] while its local bounds still straddle x = 0.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [100, 0, 0]}));
+    let world_yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "world YZ at x = 0 does not meet Leg at world x in [95, 105]"
+    );
+    let world_touch = json!({"origin": [95, 0, 0], "normal": [1, 0, 0]});
+    assert_eq!(s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_touch})).unwrap(), Some(true), "world x = 95 touches Leg's left face");
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": "YZ"})).unwrap(),
+        Some(true),
+        "Frame's own local YZ (world x = 100) cuts through Leg"
+    );
+
+    // Nested moved child inside Frame:1: local x in [-5, 5], moved +50 -> world x in [145, 155].
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [95, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Foot"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Sub:1", "translate": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Frame"}));
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "nested moved child at world x in [145, 155] is apart from world YZ"
+    );
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": {"origin": [145, 0, 0], "normal": [1, 0, 0]}})).unwrap(),
+        Some(true),
+        "nested moved child meets world x = 145"
+    );
+}
+
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
 fn plate_with_hole() -> Session {
     let mut s = Session::default();
@@ -632,20 +673,23 @@ fn pattern_on_path_spacing_extent_and_flip() {
     let n = s.doc.features.last().and_then(|f| f.param_names.first().cloned()).unwrap_or_default();
     run(&mut s, "parameters.change", json!({"name": n, "expression": "3"}));
     assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-4);
-    // Instances past the end of the path are an error.
+    // The hole sits at the path's start. Six copies 20 mm apart run 20 mm past the 80 mm
+    // path. Measured from the hole, that copy continues straight (#18476, #22097) to
+    // x = 110, off the plate, so five holes remain.
     run(&mut s, "parameters.change", json!({"name": n, "expression": "6"}));
     let err = s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
-    assert!(err.contains("past the end of the path"), "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert!(rel(volume(&mut s), PLATE - 5.0 * HOLE) < 1e-4);
 
     // Distance = first to last instance.
     let mut s = plate_with_hole();
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "distance": 80}));
     assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-4);
 
-    // Flipped, the path runs from (90,10) back toward (10,10).
+    // Flipped, the path runs from (90, 10) back toward (10, 10). The hole sits at that
+    // end, 80 mm along. The copy is 30 mm past it, at x = −20, off the plate: one hole.
     let mut s = plate_with_hole();
     run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 2, "spacing": 30, "flip": true}));
-    // The copy moves by path(30) − path(0) = (60,10) − (90,10) = −30: off the plate side → only 1 hole.
     assert!(rel(volume(&mut s), PLATE - HOLE) < 1e-4);
 }
 
@@ -1189,6 +1233,12 @@ fn component_pattern_follows_its_count_parameter() {
     run(&mut s, "parameters.change", json!({"name": "n", "expression": "4"}));
     assert_eq!(names(&s).len(), 4, "{:?}", names(&s));
     assert!(s.doc.occurrences.iter().any(|o| o.id == first_copy), "survivor keeps its id after grow again");
+
+    // #22942: the pattern is still a feature that follows its count after save and reload.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(names(&reopened), names(&s));
+    run(&mut reopened, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(names(&reopened), ["Unit:1", "Unit:2", "Unit:3"], "{:?}", names(&reopened));
 }
 
 #[test]
@@ -1792,6 +1842,106 @@ fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
         let Some(b) = found else { panic!("no bar at {at:?} in {boxes:?}") };
         assert!((long(b, axis) - 6.0).abs() < 1e-4 && (long(b, 1 - axis) - 2.0).abs() < 1e-4, "the bar at {at:?} does not lie along the path: {b:?}");
     }
+}
+
+/// #18476: a pattern of a feature follows a bend from where the feature sits, not from the
+/// path's start. A 6 × 2 × 2 bar centred at (40, 0, 1) is 40 mm along an L (100 mm along x,
+/// then 80 mm up y). One copy 80 mm on is 20 mm up the second side, centred at (100, 20, 1),
+/// and with Path orientation it lies along that side. Measuring from the path's start keeps
+/// the bar's 40 mm offset and leaves the copy at (120, 0, 1), still on the first side's line.
+/// The same bar 20 mm along a 60 mm line and then a quarter circle of radius 20 (centre (60, 20),
+/// from (60, 0) to (80, 20)) is copied 50 mm on: 10 mm along the arc, a turn of 0.5 rad, at
+/// (60 + 20 sin 0.5, 20 − 20 cos 0.5, 1).
+#[test]
+fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
+    let centre = |b: &[[f64; 3]; 2]| [0, 1, 2].map(|i| (b[0][i] + b[1][i]) / 2.0);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [37, -1], "p1": [43, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RibSketch", "distance": 2, "name": "Rib"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [100, 80]], "connect": false, "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "l2"], "count": 2, "spacing": 80, "orientation": "path"}),
+    );
+    let boxes = body_boxes(&mut s);
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
+    assert!(
+        copy.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4 && (p[2] - 1.0).abs() < 1e-4),
+        "the copy is at {copy:?}, want (100, 20, 1); all {boxes:?}"
+    );
+    let turned = boxes.iter().find(|b| (centre(b)[0] - 100.0).abs() < 1e-4).unwrap();
+    let span = |axis: usize| turned[1][axis] - turned[0][axis];
+    assert!((span(1) - 6.0).abs() < 1e-4 && (span(0) - 2.0).abs() < 1e-4, "the copy does not lie along the second side: {turned:?}");
+
+    // A pattern saved before the body rule still follows the bend: that rule never placed a feature.
+    for f in Arc::make_mut(&mut s.doc).features.iter_mut() {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed, .. }, .. } = &mut f.kind {
+            *from_seed = false;
+        }
+    }
+    s.refresh();
+    let kept = body_boxes(&mut s);
+    let again = kept.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
+    assert!(again.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4), "a pattern saved earlier leaves the bend: {again:?}");
+
+    let mut arc = Session::default();
+    run(&mut arc, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    run(&mut arc, "sketch.rectangle.two_point", json!({"p0": [17, -1], "p1": [23, 1]}));
+    run(&mut arc, "sketch.finish", json!({}));
+    run(&mut arc, "solid.extrude", json!({"sketch": "RibSketch", "distance": 2, "name": "Rib"}));
+    run(&mut arc, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut arc, "sketch.line", json!({"points": [[0, 0], [60, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut arc, "sketch.arc.center_point", json!({"center": [60, 20], "start": [60, 0], "sweep": 90, "id": "a1"}));
+    run(&mut arc, "sketch.finish", json!({}));
+    run(
+        &mut arc,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "a1"], "count": 2, "spacing": 50, "orientation": "identical"}),
+    );
+    let on_arc = [60.0 + 20.0 * 0.5f64.sin(), 20.0 - 20.0 * 0.5f64.cos(), 1.0];
+    let boxes = body_boxes(&mut arc);
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 20.0).abs() > 1.0).map(centre);
+    assert!(
+        copy.is_some_and(|p| (0..3).all(|i| (p[i] - on_arc[i]).abs() < 1e-4)),
+        "the copy is at {copy:?}, want {on_arc:?} on the arc; all {boxes:?}"
+    );
+
+    // A real rib: a wall 6 long, 2 thick, from a line at z 10 down to the top of plate A at
+    // z 5, centred at (40, 0, 7.5), 40 mm along the same L. Its copy 80 mm on, turned along
+    // the second side, stands on plate B at (100, 20): B's top rises to z 10 and the volume
+    // grows by two walls of 6 × 2 × 5 = 60. Measured from the path's start, the copy would
+    // stand at x = 120, past both plates.
+    let mut rib = Session::default();
+    run(&mut rib, "solid.box", json!({"length": 120, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "A"}));
+    run(&mut rib, "solid.box", json!({"length": 20, "width": 90, "height": 5, "corner": [90, 10, 0], "operation": "new_body", "body_name": "B"}));
+    run(&mut rib, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"}));
+    run(&mut rib, "sketch.line", json!({"points": [[37, 10], [43, 10]], "ids": ["r1"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    run(&mut rib, "solid.rib", json!({"sketch": "RibSketch", "curves": ["r1"], "thickness": 2, "name": "Rib"}));
+    run(&mut rib, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut rib, "sketch.line", json!({"points": [[0, 0], [100, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut rib, "sketch.line", json!({"points": [[100, 0], [100, 80]], "connect": false, "ids": ["l2"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    let plates = 120.0 * 20.0 * 5.0 + 20.0 * 90.0 * 5.0;
+    assert!(rel(volume(&mut rib), plates + 60.0) < 1e-6, "the rib itself");
+    run(
+        &mut rib,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "l2"], "count": 2, "spacing": 80, "orientation": "path"}),
+    );
+    let err = rib.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(err.is_empty(), "{err}");
+    assert!(rel(volume(&mut rib), plates + 120.0) < 1e-6, "two ribs");
+    let boxes = body_boxes(&mut rib);
+    let b = boxes.iter().find(|b| (b[0][1] - 10.0).abs() < 1e-6);
+    assert!(b.is_some_and(|b| (b[1][2] - 10.0).abs() < 1e-6), "the copy does not stand on plate B: {boxes:?}");
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.
@@ -4901,6 +5051,32 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
     assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
+}
+
+/// #27509: a Hole feature with several spots, one over a bore whose wall cannot take the thread,
+/// says how many of its holes are left unthreaded, not that the whole feature is.
+#[test]
+fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+    // The right half is a step only 3 mm thick.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, p) in [("a", [10, 15]), ("b", [30, 15])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    // A bore through the 12 mm part and one through the 3 mm step.
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's does not.
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Tapped"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
+    assert!(!r.to_string().contains("the hole is not threaded"), "{r}");
 }
 
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.

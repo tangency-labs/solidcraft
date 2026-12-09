@@ -758,6 +758,38 @@ impl BendInfo {
     pub fn included_angle_deg(&self) -> f64 {
         AngleDisplay::Included.of(self.angle_deg)
     }
+
+    /// The bend's note, `B1 UP 90° R2.5`: its number, direction, angle as `display` reads it and
+    /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
+    /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
+    pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
+        format!(
+            "B{} {} {}° R{}",
+            self.index,
+            if self.up { "UP" } else { "DOWN" },
+            compact_number(display.of(self.angle_deg), 3),
+            compact_number(self.radius * scale, digits)
+        )
+    }
+}
+
+/// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
+pub fn compact_number(v: f64, digits: usize) -> String {
+    let t = format!("{v:.digits$}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
+}
+
+/// A bend of the flat ([`BendInfo`]) where the folded sheet has it: the point in the middle of
+/// its line on the sheet's surface round the bend, and the bend's axis. Read from the sheet's
+/// own fold, so a note placed there stays on the bend as the sheet changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldedBend {
+    pub info: BendInfo,
+    /// The middle of the bend's line, on the sheet's surface round the bend (design coordinates).
+    pub at: Vec3,
+    /// A point of the bend's axis and its unit direction.
+    pub axis: (Vec3, Vec3),
 }
 
 /// Whether every segment of `lp` lies on one of `curves` (its ends and its middle, within

@@ -152,7 +152,7 @@ fn selected(app: &SolveApp, id: &str) -> bool {
         "zoom" => app.viewport.nav == Some(NavMode::Zoom),
         "spin" => app.viewport.spin,
         "projection" => app.perspective_view(),
-        "grid" => app.ui.show_grid,
+        "grid" => app.grid_shown(),
         "ground_shadow" => app.ui.ground_shadow,
         "ambient_occlusion" => app.preferences.ambient_occlusion,
         // On while an Isolate is in effect, in the strong fill (`Catalogue::strong`).
@@ -784,6 +784,41 @@ mod tests {
         assert_eq!(app.session.active_sketch, sketch);
         app.viewport.compass_view = Some(owner);
         assert!(projection_locked(&app), "the owning card retains sketch projection");
+    }
+
+    /// Display -> Show -> Grid reflects and toggles only the sketching view's open sketch grid,
+    /// leaving the viewport's Grid switch and other views untouched (#28838).
+    #[test]
+    fn display_menu_grid_toggles_only_the_sketching_views_sketch_grid() {
+        crate::navigation_slots::install();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.ui.show_grid = false;
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let owner = app.session.sketching_view.unwrap();
+        let other = app.docs.views.open(solidcraft_views::ViewKind::Model, None, false);
+        app.docs.views.activate(owner);
+        let grid_checked = |app: &SolveApp| display_menu(app).entries.into_iter().find(|item| item.id == "grid").and_then(|item| item.checked);
+
+        app.viewport.compass_view = Some(owner);
+        assert_eq!(grid_checked(&app), Some(true), "an open sketch shows its grid even when the 3D grid switch is off");
+        display_pick(&mut app, "grid");
+        assert!(crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(false));
+        assert!(!app.ui.show_grid, "the viewport's Grid switch stays untouched");
+
+        app.viewport.compass_view = Some(other);
+        assert_eq!(grid_checked(&app), Some(false), "another view reflects the viewport's Grid switch");
+        display_pick(&mut app, "grid");
+        assert!(app.ui.show_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+
+        app.viewport.compass_view = Some(owner);
+        assert!(crate::viewport::active_view(&app).hide_grid, "the other view's toggle leaves the sketch grid hidden");
+        assert_eq!(grid_checked(&app), Some(false));
+        display_pick(&mut app, "grid");
+        assert!(!crate::viewport::active_view(&app).hide_grid);
+        assert_eq!(grid_checked(&app), Some(true));
+        assert!(app.ui.show_grid);
     }
 
     #[test]

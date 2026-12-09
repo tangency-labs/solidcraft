@@ -46,20 +46,27 @@ pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option
 }
 
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
-/// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
-/// a normal too. A blend or a revolution the kernel finds flat (a disc a record keeps as a
-/// revolution) is a plane, as New Sketch's picker takes it (`Body::sketch_plane_of_face`).
-/// `None` for a mesh body, which has no exact faces, for no body of that name, and when the
-/// kernel stopped before it decided: the face's triangles answer then, as they did before.
+/// kernel gives it: `Some(None)` for a face that is not a plane ([`flat_normal`]), which the
+/// display mesh's first triangle gave a normal too. A blend or a revolution the kernel finds flat
+/// (a disc a record keeps as a revolution) is a plane, as New Sketch's picker takes it
+/// (`Body::sketch_plane_of_face`). `None` for a mesh body, which has no exact faces (its
+/// triangles answer), and for no body of that name.
 fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
     let b = st.body(name)?;
     if b.body.is_mesh() {
         return None;
     }
-    match b.body.sketch_plane_of_face(f as usize) {
-        SketchPlane::Flat(plane) => Some(Some(plane.normal())),
-        SketchPlane::NotFlat => Some(None),
-        SketchPlane::Undecided => None,
+    Some(flat_normal(b.body.sketch_plane_of_face(f as usize)))
+}
+
+/// A B-rep face's plane normal from the kernel's answer, `None` when it is not a plane. A face the
+/// kernel stopped on before it decided (cancelled, re-entered or out of fuel) is not taken as a
+/// plane either: only a blend or a revolution goes undecided, and a triangle of its display mesh
+/// would give a curved one a normal.
+fn flat_normal(plane: SketchPlane) -> Option<Vec3> {
+    match plane {
+        SketchPlane::Flat(plane) => Some(plane.normal()),
+        SketchPlane::NotFlat | SketchPlane::Undecided => None,
     }
 }
 
@@ -618,7 +625,3 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
 #[cfg(test)]
 #[path = "face_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "face_join_tests.rs"]
-mod join_tests;

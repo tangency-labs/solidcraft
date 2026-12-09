@@ -557,6 +557,7 @@ fn eval_component_chain(
         let mut warning = None;
         let mut import_report = None;
         let mut repair = None;
+        let _ = kernel::result_versions::take_used();
         let t0 = now();
         let run_step = || {
             let r = kernel::guard(&f.name, || {
@@ -638,8 +639,19 @@ fn eval_component_chain(
         let Some(rel_key) = key.relative else {
             break;
         };
-        let cached =
-            CachedEval { error: None, error_code: None, warning, import_report, repair, lost_projections: None, ms, state: change, unchecked: None };
+        let results = Some(kernel::result_versions::take_used());
+        let cached = CachedEval {
+            error: None,
+            error_code: None,
+            warning,
+            import_report,
+            repair,
+            lost_projections: None,
+            ms,
+            state: change,
+            unchecked: None,
+            results,
+        };
         emitted.push((
             (f.id, rel_key),
             PrefetchedChange {
