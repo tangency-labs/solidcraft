@@ -5720,3 +5720,62 @@ fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
     run(&mut s, "solid.scale", json!({"bodies": ["A"], "factor": 2, "origin": null}));
     run(&mut s, "sketch.insert_svg", json!({"text": svg, "at": null}));
 }
+
+/// A modelled thread's clearance (#4087) moves its whole profile away from the material, radially:
+/// an M6 shaft's crests and roots both move in by it, a tapped M6 hole's crests and roots both move
+/// out by it, so the thread keeps its depth, pitch and flanks and only its fit changes. A clearance
+/// of 0 is the thread itself, the same faces and volume as a thread without one. A cosmetic thread
+/// (nothing cut to move), a negative clearance and one as deep as the teeth are refused, the
+/// document unchanged. Before, the clearance did not exist: the shaft and hole came out at the
+/// thread's own size.
+#[test]
+fn a_clearance_moves_a_modelled_threads_whole_profile_away_from_the_material() {
+    let c = 0.2;
+    let part = |hole: bool| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Part"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "radius": 2.5, "height": 10, "operation": "cut", "targets": ["Part"]}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        }
+        s
+    };
+    let face = |hole: bool| if hole { json!([12.5, 10, 5]) } else { json!([3.1, 0, 6]) };
+    // (smallest cylinder radius, largest, exact volume) after an M6 thread with `clearance`
+    let threaded = |hole: bool, clearance: Option<f64>| {
+        let mut s = part(hole);
+        let mut ask = json!({"face": face(hole), "designation": "M6", "modeled": true});
+        if let Some(c) = clearance {
+            ask["clearance"] = json!(c);
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "hole {hole}, {clearance:?}: {made}");
+        let radii = cylinder_radii(&s, "Part");
+        let lo = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = radii.iter().copied().fold(0.0, f64::max);
+        (lo, hi, exact_volume(&s, "Part"))
+    };
+    for hole in [false, true] {
+        let own = threaded(hole, None);
+        assert_eq!(threaded(hole, Some(0.0)), own, "hole {hole}: a clearance of 0 changes nothing");
+        let (lo, hi, volume) = threaded(hole, Some(c));
+        // away from the material: in on a shaft, out in a hole; crests and roots alike
+        let away = if hole { c } else { -c };
+        assert!((lo - (own.0 + away)).abs() < 1e-6, "hole {hole}: smallest radius {lo}, not {} + {away}", own.0);
+        assert!((hi - (own.1 + away)).abs() < 1e-6, "hole {hole}: largest radius {hi}, not {} + {away}", own.1);
+        // either way the part loses material to the clearance
+        assert!(volume < own.2, "hole {hole}: {volume} against {}", own.2);
+    }
+    for (ask, says) in [
+        (json!({"face": face(false), "designation": "M6", "clearance": c}), "modeled: true"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": -0.1}), "0 or more"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": 1.0}), "as deep as"),
+    ] {
+        let mut s = part(false);
+        let saved = s.doc.to_json();
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        assert!(e.contains(says), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+}

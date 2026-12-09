@@ -1908,6 +1908,13 @@ pub enum FeatureKind {
         /// no room for a tap's lead. Missing in older designs, whose threads stop clear as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_bottom: bool,
+        /// A modelled thread's clearance (#4087), radial, millimetres: its whole profile moved that
+        /// far away from the material, so a printed bolt and nut fit; a hole's thread grows by it
+        /// and a shaft's shrinks by it, pitch and flanks unchanged. `None` (or 0): the thread's
+        /// own size, as every thread before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Clearance")]
+        clearance: Option<Expr>,
         /// The chamfered ends at the thread's free ends, cosmetic or modelled: a shaft's tip (ISO
         /// 4753), a hole's countersunk entry.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]

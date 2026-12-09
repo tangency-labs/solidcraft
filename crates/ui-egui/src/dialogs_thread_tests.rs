@@ -12,7 +12,7 @@ use solidcraft_theme::Tokens;
 /// every row without scrolling the fields.
 fn shaft() -> Harness {
     let mut h = Harness::new();
-    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":4,"height":10})).unwrap();
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];

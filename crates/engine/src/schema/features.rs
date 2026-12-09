@@ -2551,6 +2551,11 @@ pub struct ThreadParams {
     /// as it is. Default: false.
     #[serde(default)]
     pub modeled: Option<bool>,
+    /// A modelled thread's clearance, radial, in mm: its whole profile moved that far away from
+    /// the material, so a printed bolt and nut fit. 0 or more, less than the thread's depth; not on
+    /// a taper pipe thread. Default: 0, the thread's own size.
+    #[serde(default)]
+    pub clearance: Option<LengthExpr>,
     /// False keeps the older construction: half-turn faces, and the groove cut before the chamfer.
     /// Default: true.
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
