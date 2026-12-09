@@ -834,7 +834,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     }
                     // Otherwise the click places the text; the value keeps the keyboard.
                     _ => {
-                        if let Some((at, _)) = sketch_point_at(app, proj, pos) {
+                        if let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos)) {
                             crate::sketch_tools::clear_snap();
                             crate::dim_view::pin(app, at);
                         } else {
@@ -856,7 +856,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     }
                 }
             } else if !tool.picks.is_empty()
-                && let Some((at, _)) = sketch_point_at(app, proj, pos)
+                && let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos))
             {
                 crate::sketch_tools::clear_snap();
                 match crate::dim_view::begin_dimension(app, tool.picks.clone(), at, tool.dimension_orientation) {
