@@ -70,7 +70,6 @@ pub mod status_items;
 pub mod thumbnail;
 pub mod timing;
 pub mod title_block_text;
-pub mod upright_image;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
 pub mod view;
@@ -3401,6 +3400,15 @@ impl Session {
         self.sketch_by_person = self.active_sketch;
     }
 
+    /// Evaluates the model for the placements the design holds now, without solving its joints:
+    /// what a motion study needs after each drive to rebuild the features that read where a part
+    /// is placed (a cable's), where a solve would move floating chains the drive kept in place.
+    pub(crate) fn evaluate_in_place(&mut self) {
+        if self.model.evaluate_shared(&self.doc) {
+            self.evaluations = self.evaluations.saturating_add(1);
+        }
+    }
+
     pub fn refresh(&mut self) {
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
@@ -4388,10 +4396,10 @@ impl Session {
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
-        if self.doc.cable_routes == previous.cable_routes {
+        if self.doc.cable_routes == previous.cable_routes || self.doc.cable_body_reads_changed_route(previous) {
             return false;
         }
-        // Routes read placements but don't change them. A route edit no longer moves the
+        // Routes read placements but don't change them; only a cable's body reads a route. A route edit no longer moves the
         // shared ID counter (route ids come from the routes alone); designs saved before
         // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();

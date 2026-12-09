@@ -92,7 +92,7 @@ solidcore-sweep, -blend, -offset, -deform, -forms, -local -> the crates below th
 solidcore-record     -> cad-values (no geometry crate)
 solidcore            -> the kernel's own crates (re-exports only, no code)
 solidcore-convert    -> solidcore, solidcore-record
-solidcore-ops        -> solidcore, solidcore-record, solidcore-convert, the open maths crates
+solidcore-ops        -> solidcore, solidcore-record, solidcore-convert, solidcore-failure, the open maths crates
 solidcore-tess       -> solidcore, solidcore-record, solidcore-convert, cad-mesh
 app adapter          -> any crate of this tree (SolidCraft's crates/kernel-solidcore and crates/smlib)
 other app crates     -> cad-values, cad-mesh, the open maths crates; a kernel through the application's kernel interface

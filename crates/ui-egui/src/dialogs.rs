@@ -990,6 +990,9 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
+    /// only that gesture moves its value or applies it on release.
+    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1378,6 +1381,7 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
+            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
@@ -11450,11 +11454,16 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::Curves { loops, sides } => loops
             .iter()
             .enumerate()
-            .filter_map(|(k, l)| {
+            .flat_map(|(k, l)| {
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                solidcraft_engine::doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }).ok()?.first().copied()
+                // A loop no region has exactly any more shows what the feature builds from it (#29098).
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
+                    Ok((found, _)) => found,
+                    Err(_) => Vec::new(),
+                }
             })
             .collect(),
         ProfileSel::Points { points } => points.iter().filter_map(|q| solidcraft_engine::doc::sketch::profile_at_point(ps, *q)).collect(),

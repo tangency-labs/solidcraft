@@ -105,6 +105,7 @@ pub mod line_split;
 pub mod lines;
 pub mod measure;
 pub mod mesh_edit;
+pub mod mesh_fit;
 pub mod mid_joint;
 pub mod mid_sheet;
 pub mod morph;
