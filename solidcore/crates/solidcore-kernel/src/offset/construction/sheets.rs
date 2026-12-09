@@ -2059,9 +2059,18 @@ impl ErrorForms {
     }
 
     /// The certified bound on this patch (infinite where a denominator or the side is
-    /// not certified, and where the bound is not a finite number: weights whose products
-    /// underflow divide `0 / 0`, and a NaN is no bound).
+    /// not certified, where a form is not finite, and where the bound is not a finite number).
+    /// Weights whose products overflow leave `inf - inf` in a form, a NaN its coefficients'
+    /// extremes pass over ([`Bernstein2::is_finite`]); weights whose products underflow divide
+    /// `0 / 0`. Neither bounds anything.
     fn bound(&self, d: f64) -> f64 {
+        let forms_finite = [&self.e, &self.t, &self.x2, &self.side]
+            .into_iter()
+            .chain(self.w.as_ref())
+            .all(Bernstein2::is_finite);
+        if !forms_finite {
+            return f64::INFINITY;
+        }
         let wmin = self.w.as_ref().map_or(1.0, Bernstein2::min_coefficient);
         let x2 = self.x2.min_coefficient();
         if !positive(wmin) || !positive(x2) || !positive(self.side.min_coefficient()) {
@@ -5335,12 +5344,14 @@ mod tests {
     }
 
     /// #28775 (review): a rational net whose weights are so small that their squares underflow
-    /// (`2^-600`, `2^-599`) is refused, never measured: its error forms divide `0 / 0`, and a NaN
-    /// bound read as zero accepted a net a whole unit off the offset. The net on the offset
-    /// (`z = 1` over the plane `z = 0`) is refused as well: its bound cannot be proved in these
-    /// numbers, which says nothing wrong about it.
+    /// (`2^-600`, `2^-599`) or so large that they overflow (`2^512`, `2^513`) is refused, never
+    /// measured. Underflow leaves its error forms dividing `0 / 0`; overflow leaves `inf - inf`,
+    /// a NaN coefficient that the coefficients' extremes pass over. Either read as a zero bound
+    /// accepted a net a whole unit off the offset. The net on the offset (`z = 1` over the plane
+    /// `z = 0`) is refused as well: its bound cannot be proved in these numbers, which says
+    /// nothing wrong about it.
     #[test]
-    fn a_net_whose_weights_underflow_is_refused_not_measured() {
+    fn a_net_whose_weights_underflow_or_overflow_is_refused_not_measured() {
         let k = Kernel::default();
         let identity = [(0.0, 1.0), (0.0, 1.0)];
         // the unit square as a bicubic net, its points a third apart, at height `z`
@@ -5349,7 +5360,7 @@ mod tests {
                 .map(|i| {
                     (0..4)
                         .map(|j| {
-                            let (x, y, wi) = (i as f64 / 3.0, j as f64 / 3.0, w(i));
+                            let (x, y, wi) = (i as f64 / 3.0, f64::from(j) / 3.0, w(i));
                             if wi == NOW {
                                 CPoint::new(x, y, z, NOW)
                             } else {
@@ -5363,18 +5374,38 @@ mod tests {
             Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap()
         };
         let s = square(0.0, &|_| NOW);
-        let tiny = |i: usize| {
-            if i % 2 == 0 {
-                2f64.powi(-600)
-            } else {
-                2f64.powi(-599)
+        for e in [-600, 512] {
+            let weight = |i: usize| det::powi(2f64, e + i32::from(i % 2 == 1));
+            for z in [1.0, 2.0] {
+                match offset_net_bound(&k, &s, &square(z, &weight), identity, 1.0) {
+                    Ok(bound) => assert!(bound == f64::INFINITY, "2^{e}, z = {z}: bound {bound}"),
+                    Err(err) => panic!("2^{e}, z = {z}: {err}"),
+                }
             }
+        }
+    }
+
+    /// #28775 (review): a form with a NaN coefficient bounds nothing. `f64::max` drops the NaN,
+    /// so `e = (NaN, 0, 0, 0)` read as zero left the bound to `T` alone: `0.25 + 0.0625 / 1`
+    /// with these forms. An infinite coefficient is refused the same way.
+    #[test]
+    fn error_forms_with_a_coefficient_not_finite_bound_nothing() {
+        let bilinear = |c: [f64; 4]| Bernstein2::new(1, 1, c.to_vec()).unwrap();
+        let forms = |e: f64, w: f64| ErrorForms {
+            e: bilinear([e, 0.0, 0.0, 0.0]),
+            t: bilinear([0.0625; 4]),
+            x2: bilinear([1.0; 4]),
+            side: bilinear([1.0; 4]),
+            w: Some(bilinear([1.0, 1.0, 1.0, w])),
         };
-        for z in [1.0, 2.0] {
-            match offset_net_bound(&k, &s, &square(z, &tiny), identity, 1.0) {
-                Ok(bound) => assert!(bound == f64::INFINITY, "z = {z}: bound {bound}"),
-                Err(e) => panic!("z = {z}: {e}"),
-            }
+        assert_eq!(forms(0.0, 1.0).bound(1.0), 0.3125);
+        for (e, w) in [
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+        ] {
+            assert_eq!(forms(e, w).bound(1.0), f64::INFINITY, "e = {e}, w = {w}");
         }
     }
 

@@ -146,6 +146,14 @@ impl Bernstein2 {
         self.c.iter().copied().fold(f64::NEG_INFINITY, f64::max)
     }
 
+    /// Whether every coefficient is finite. An overflow leaves an infinite or NaN coefficient,
+    /// which the coefficients' extremes pass over (`f64::min` and `f64::max` drop a NaN), so a
+    /// form that is not finite bounds nothing.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.c.iter().all(|x| x.is_finite())
+    }
+
     /// The largest coefficient magnitude: a bound of `|f|` on the square.
     #[must_use]
     pub fn max_abs_coefficient(&self) -> f64 {
@@ -669,12 +677,10 @@ impl Bounded {
         Self { f, err: 0.0 }
     }
 
-    /// Whether every coefficient and the bound are finite. An overflow leaves an infinite
-    /// or NaN coefficient, which the coefficients' extremes pass over, so a form that is
-    /// not finite bounds nothing.
+    /// Whether every coefficient and the bound are finite ([`Bernstein2::is_finite`]).
     #[must_use]
     pub fn is_finite(&self) -> bool {
-        self.err.is_finite() && self.f.coefficients().iter().all(|x| x.is_finite())
+        self.err.is_finite() && self.f.is_finite()
     }
 
     /// The product: the operands' errors carried (`|a| e_b + e_a |b| + e_a e_b`) and the
