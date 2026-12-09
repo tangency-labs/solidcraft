@@ -1846,9 +1846,9 @@ fn renaming_a_feature_evaluates_nothing() {
     assert_eq!(failed(&s), failed(&fresh));
 }
 
-/// #4353: a construction plane is also named outside the features: by a sketch's projection of
-/// it, a canvas placed on it and the hidden list. Renaming it renames it there too, and undo
-/// takes the old name back.
+/// #4353: a construction plane is also used outside the features: by a sketch's projection of
+/// it, a canvas placed on it and the hidden list. Renamed, it stays the plane of each, and undo
+/// takes the old name back. The projection keeps the plane by its id (#28953).
 #[test]
 fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     let mut s = Session::default();
@@ -1863,7 +1863,7 @@ fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     run(&mut s, "sketch.finish", json!({}));
     let plane_link = |s: &Session| match &s.doc.find_feature("Profile").unwrap().kind {
         solidcraft_doc::FeatureKind::Sketch { sketch, .. } => match &sketch.links[0].source {
-            solidcraft_sketch::LinkSource::Plane { name } => name.clone(),
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature } => s.doc.feature_label(*feature),
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),
@@ -3543,6 +3543,40 @@ fn a_hole_position_edited_with_an_expression_follows_it() {
     assert_eq!(hole["position"][0], 20.0, "`position` keeps the point the hole was made at: {hole}");
     let id = s.doc.find_feature("H").unwrap().id;
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
+}
+
+/// #11258: a feature name belongs to the component that holds it. Two components may hold
+/// features with the same name, and a name already taken inside the same component is still
+/// refused.
+#[test]
+fn two_components_may_hold_features_with_the_same_name() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    let left = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    let right = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Mid"}))["feature"].as_u64().unwrap();
+    assert_ne!(s.doc.feature(left).unwrap().component, s.doc.feature(right).unwrap().component, "the two planes are in two components");
+    assert_eq!(s.doc.feature(left).unwrap().name, "Mid");
+    assert_eq!(s.doc.feature(right).unwrap().name, "Mid");
+    // A name another component holds is free in this one: a rename takes it.
+    let other = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(other).unwrap().component, s.doc.feature(right).unwrap().component);
+    run(&mut s, "timeline.rename", json!({"feature": other, "name": "Left's plane"}));
+    assert_eq!(s.doc.feature(other).unwrap().name, "Left's plane");
+    // A name the same component holds is still refused.
+    let error = s.execute("timeline.rename", &json!({"feature": other, "name": "Mid"})).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+    assert_eq!(s.doc.feature(other).unwrap().name, "Left's plane");
+    // From the design root, which holds neither, the shared name is refused with both ids.
+    let right_component = s.doc.feature(right).unwrap().component;
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let error = s.execute("timeline.rename", &json!({"feature": "Mid", "name": "Middle"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("the features {left}, {right} have that name")), "{error}");
+    run(&mut s, "component.activate", json!({"component": right_component}));
+    // The name finds the feature of the component that asks for it.
+    run(&mut s, "timeline.rename", json!({"feature": "Mid", "name": "Middle"}));
+    assert_eq!(s.doc.feature(right).unwrap().name, "Middle", "the plane of the active component is renamed");
+    assert_eq!(s.doc.feature(left).unwrap().name, "Mid", "the plane of the other component keeps its name");
 }
 
 /// `select.mode` (#4255) names every selection mode and gives it back; anything else is refused.

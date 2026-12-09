@@ -7,7 +7,7 @@ use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
     ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
-use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
+use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
@@ -73,7 +73,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::profiles)
         .params(concat!(
-            "distance: expr (or through_all: true); ",
+            "distance: expr (or through_all: true, or to_next: true); ",
+            "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, or a profile partly inside a body and partly outside, is refused, as is a Cut that starts outside every body; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
             "taper?: angle expr (positive: outward, so the far end is larger along the extrusion direction; negative: inward, so the far end is smaller; with direction: symmetric it drafts both halves from the start plane, with distance2 the first side); ",
             "taper2?: angle expr (with distance2: the second side's taper, drafted from the start plane the same way; default: taper; a second side through_all2 or to2 takes no taper yet, refused); ",
             "corner?: preserve_curvature|tangent|round (how a taper closes a sharp corner its offset opens: each wall continues as itself, a line's plane or an arc's cone, until it meets its neighbour; each continues straight along its end tangent; or an arc about the corner. Without it, each profile preserves curvature where every curve is a line or an arc and takes tangent where another curve has a corner, and the feature's warning says so; a corner rule given is kept, and refused where the kernel cannot build it); ",
@@ -749,6 +750,11 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // To Next ends at the first face in its way: only what lies right in front of the profile
+    // tells a cut from an addition.
+    if to_next_given(p) {
+        return Some(if inside(base + n * near(d)) { "cut" } else { "join" });
+    }
     if into(d) {
         Some("cut")
     } else {
@@ -789,7 +795,7 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 /// a part from an addition and made a separate body.
 fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> Option<f64> {
     let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
-    if !through_all {
+    if !through_all && !to_next_given(p) {
         return None;
     }
     let reach = st
@@ -802,6 +808,36 @@ fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> 
         .fold(1.0, f64::max);
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -reach } else { reach })
+}
+
+/// Whether a solid extrude's parameters ask for To Next: `to_next: true` or `extent: to_next`.
+fn to_next_given(p: &Value) -> bool {
+    bool_(p, "to_next").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("to_next"))
+}
+
+/// A solid extrude's To Next ([`solidcraft_doc::Extent::to_next`]), refused with an extent
+/// choice it does not go with.
+fn to_next_param(p: &Value, cmd: &str) -> Result<bool> {
+    if p.get("to_next").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(cmd, "`to_next` must be true or false"));
+    }
+    if !to_next_given(p) {
+        return Ok(false);
+    }
+    let symmetric = str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let thin = bool_(p, "thin").unwrap_or(false);
+    let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
+    let conflict = ["to", "to_offset", "distance2", "through_all2", "to2", "taper", "taper2", "extend_to_face", "symmetric_offset"]
+        .into_iter()
+        .find(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)))
+        .map(|key| format!("`{key}`"))
+        .or_else(|| through_all.then(|| "`through_all`".to_string()))
+        .or_else(|| symmetric.then(|| "`direction: symmetric`".to_string()))
+        .or_else(|| thin.then(|| "`thin`".to_string()));
+    match conflict {
+        Some(key) => Err(bad(cmd, format!("{key} does not go with `to_next`: each part of the profile runs on until it meets a body"))),
+        None => Ok(true),
+    }
 }
 
 pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
@@ -1388,7 +1424,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
-    let id = s.doc_mut().add_feature(kind, name)?;
+    let comp = s.active_component;
+    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
@@ -1401,12 +1438,6 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
-    let comp = s.active_component;
-    if comp != 0
-        && let Some(f) = s.doc_mut().feature_mut(id)
-    {
-        f.component = comp;
-    }
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
@@ -1677,6 +1708,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         }
     };
     let mut extent = extent_param(s, p, cmd)?;
+    extent.to_next = to_next_param(p, cmd)?;
     let thin = match bool_(p, "thin") {
         Some(true) => {
             if face_profile.is_some() || p.get("profiles").is_some() {
@@ -2323,7 +2355,8 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance = if through_all || to_object { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance =
+        if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let taper = expr(p, "taper");
     if let Some(t) = &taper {
@@ -2423,6 +2456,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         from_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        to_next: false,
     })
 }
 
@@ -2614,12 +2648,18 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
         };
         return Ok(AxisRef::Line { origin, dir: Dir(dir) });
     }
+    // A construction axis, kept by its id (#28953); the world and sketch axes and the sketch's
+    // own lines come first, as they always did.
+    let construction = match str_(p, "axis") {
+        Some(name) if !matches!(name, "X" | "Y" | "Z" | "x" | "y") && !is_sketch_line(s, sketch, name) => construction_axis(s, name, cmd)?,
+        _ => None,
+    };
+    if let Some(axis) = construction {
+        return Ok(AxisRef::Construction { feature: axis.id.into() });
+    }
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
         Some(a @ ("x" | "y")) => Ok(AxisRef::SketchAxis { axis: a.into() }),
-        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => {
-            Ok(AxisRef::Construction { name: construction_axis(s, name).map_or(name, |f| f.name.as_str()).into() })
-        }
         // A component origin axis: saved as its datum, so the revolve follows the placement.
         Some(name) if !is_sketch_line(s, sketch, name) => {
             match crate::origins::datum(name).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
@@ -2639,14 +2679,10 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
     matches!(s.doc.feature(sketch).map(|f| &f.kind), Some(FeatureKind::Sketch { sketch, .. }) if sketch.curve_index(curve).is_some())
 }
 
-/// Whether `name` is a construction axis feature of the design.
-fn is_construction_axis(s: &Session, name: &str) -> bool {
-    construction_axis(s, name).is_some()
-}
-
-/// The construction axis `key` finds: a name (any letter case) or an id written as text.
-fn construction_axis<'a>(s: &'a Session, key: &str) -> Option<&'a solidcraft_doc::Feature> {
-    s.doc.find_feature(key).filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+/// The construction axis `key` finds: its id, or its name in any letter case. A name that several
+/// construction features share is refused with their ids (#28953).
+fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
@@ -4336,7 +4372,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
             // the feature id the text reads as, so an axis named "12" is not feature 12.
             let f = match v {
                 Value::Number(n) => n.as_u64().and_then(|id| s.doc.feature(id)),
-                Value::String(name) => Some(s.doc.resolve_feature_name(name).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?),
+                Value::String(name) => Some(s.doc.resolve_feature_name_in(name, s.active_component).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?),
                 _ => None,
             };
             match f {
@@ -4454,12 +4490,18 @@ fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_d
     }
     // Names stay input only: the feature stores its seeds by id (#1134), resolved the way
     // evaluation used to resolve them (a shared sketch name does not win over the geometry).
-    names.iter().map(|n| s.doc.seed_feature(n).map(|f| f.id.into()).ok_or_else(|| bad(cmd, format!("no feature `{n}`")))).collect()
+    // The seed is found in the component that asks for it, since a name belongs to the
+    // component that holds the feature (#11258).
+    names.iter().map(|n| s.doc.seed_feature_in(n, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string()))).collect()
 }
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
 /// ({edge|face: [x,y,z]}) or a construction axis by name ([`named_axis_line`]).
-fn axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn axis_line(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some((geo, o, d)) = super::construct::model_axis_param(s, p.get("axis"), cmd)? {
         return Ok((o, d, Some(geo), None));
     }
@@ -4469,7 +4511,11 @@ fn axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<so
 /// An axis line from `axis`: X, Y, Z, a construction axis by name, a component origin axis (its
 /// datum, followed) or {origin, dir}. A construction axis comes back where it is now, with its
 /// name; a component origin axis with the datum that finds it again on each evaluation.
-fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn named_axis_line(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some(o @ Value::Object(_)) = p.get("axis") {
         let (origin, dir) = axis_line_object(o).map_err(|why| bad(cmd, why))?;
         return Ok((origin, dir, None, None));
@@ -4484,14 +4530,13 @@ fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Opt
         "Z" => return Ok((Vec3::ZERO, Vec3::Z, None, None)),
         _ => {}
     }
-    // Found by its id, and kept by its own name: an id or another letter case finds the axis
-    // here, and the rebuild reads its exact name (#28984).
-    if let Some(axis) = construction_axis(s, a) {
+    // Found once by its id or name, and kept by its id (#28953).
+    if let Some(axis) = construction_axis(s, a, cmd)? {
         let (_, _, origin, dir) = crate::view::construction_axes(s)
             .into_iter()
             .find(|(id, ..)| *id == axis.id)
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
-        return Ok((origin, dir, None, Some(axis.name.as_str().into())));
+        return Ok((origin, dir, None, Some(axis.id.into())));
     }
     if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
@@ -4968,7 +5013,7 @@ fn pattern_member_exclusions(s: &Session, p: &Value, cmd: &str) -> Result<Vec<so
                 solidcraft_doc::FeatureId(id)
             } else {
                 let name = item.source.as_str().ok_or_else(|| bad(cmd, "the skipped source must be a feature name or ID"))?;
-                solidcraft_doc::FeatureId(s.doc.seed_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id)
+                solidcraft_doc::FeatureId(s.doc.seed_feature_in(name, s.active_component).map_err(|e| bad(cmd, e.to_string()))?.id)
             };
             Ok(solidcraft_doc::PatternMember(item.address, source, item.member))
         })
@@ -5272,7 +5317,11 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
 /// The line a circular pattern or a plane at an angle turns about, as [`axis_line`] reads it,
 /// except that the origin of `{origin, dir}` may be length expressions, kept so the feature
 /// follows them (#10852).
-fn axis_line_exprs(s: &Session, p: &Value, cmd: &str) -> Result<(PointExpr, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<FeatureName>)> {
+fn axis_line_exprs(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+) -> Result<(PointExpr, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some(a @ Value::Object(o)) = p.get("axis")
         && o.contains_key("origin")
         && !super::is_model_axis(a)
@@ -5956,16 +6005,23 @@ pub(super) fn plane_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<s
 pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<solidcraft_doc::PlaneRef> {
     use solidcraft_doc::PlaneRef;
     const WANT: &str = PLANE_FORMS;
-    let construction = |r: &str| match s.doc.find_feature(r) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
-        Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
-        None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+    // A construction plane by the one rule every name lookup follows (#11258, #28953).
+    let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::ConstructionPlane { .. });
+    let plane_named = |r: &str| s.doc.find_one_feature_in(r, Some(s.active_component), is_plane);
+    let construction = |r: &str| match plane_named(r) {
+        Ok(Some(f)) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
+        Ok(None) => match s.doc.find_feature(r) {
+            Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
+            None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+        },
+        Err(ids) => {
+            let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("`{key}`: several construction planes are called `{r}` (ids {ids}): give the plane's id")))
+        }
     };
     match v {
         Some(Value::String(n)) if cad_values::Plane::named(n.trim()).is_some() => {
-            if let Some(f) = s.doc.find_feature(n.trim())
-                && matches!(f.kind, FeatureKind::ConstructionPlane { .. })
-            {
+            if let Ok(Some(f)) = plane_named(n.trim()) {
                 return Err(bad(
                     cmd,
                     format!(
@@ -5982,7 +6038,7 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
             // A construction plane feature by name first, so a name that looks like a datum key
             // still reaches it; a component origin plane is saved as its datum, so it follows
             // the placement instead of staying where it was picked.
-            if s.doc.find_feature(n.trim()).is_some() {
+            if !matches!(plane_named(n.trim()), Ok(None)) {
                 return construction(n.trim());
             }
             match crate::origins::datum(n).filter(|d| matches!(d.item, DatumItem::XY | DatumItem::XZ | DatumItem::YZ)) {
@@ -6088,7 +6144,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         axis_line_exprs(s, p, cmd)?
     };
-    let line = line.or_else(|| axis_feature.map(|name| solidcraft_doc::construct::GeoRef::Axis { name }));
+    let line = line.or_else(|| axis_feature.map(|feature| solidcraft_doc::construct::GeoRef::Axis { feature }));
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let line = line.map(Box::new);
@@ -7062,6 +7118,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // Never given: a hole made or redefined now sets its modelled thread's wall to the
             // thread's size. Only the format note keeps an older design's as drilled.
             face_as_drawn: false,
+            // Never given: a hole made now is cut with continuous flanks.
+            half_turn_flanks: false,
             to: to.map(FacePick),
             to_ref,
             references,

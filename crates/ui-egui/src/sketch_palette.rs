@@ -901,8 +901,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::Panel::pinned_footer(ui, "shared_sketch_palette_footer", 2, draw_footer).response.rect.height()
         };
         let top = ui.cursor().top();
-        let t = Tokens::get();
-        let body_inset = egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8);
+        let body_inset = body_inset();
         let options = egui::ScrollArea::vertical()
             .id_salt("sc_palette_options")
             .min_scrolled_height(0.0)
@@ -1013,6 +1012,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The inner margin of the options panel's body, between the panel's edge and its rows: the
+/// sketch palette's and Assemble mode's snap bar's.
+pub(crate) fn body_inset() -> egui::Margin {
+    let t = Tokens::get();
+    egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
