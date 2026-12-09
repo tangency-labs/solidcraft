@@ -5,9 +5,10 @@
 //!
 //! What winit 0.30 does not give (for a later native-pen change): it has no pen events. On
 //! Windows a pen's `WM_POINTER` messages arrive as touches (with its pressure as the force), on
-//! macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt,
-//! twist, barrel buttons, the eraser and hover are therefore missing on the desktop, and on
-//! Windows a pen is reported as a touch.
+//! macOS a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt, twist,
+//! barrel buttons, the eraser and hover are therefore missing there, and on Windows a pen is
+//! reported as a touch. On X11 the mouse and the pen come from `x11_pointers` instead, which
+//! reads each device through XInput2; winit's mouse events are its fallback.
 
 use std::time::Instant;
 
@@ -28,11 +29,28 @@ pub struct WinitPointers {
     buttons: u16,
     /// The touches down now, first first: the first is the primary one.
     touches: Vec<u64>,
+    /// X11: the mouse and pen devices, read through XInput2; `None` before the window is known,
+    /// on native Wayland, and once it failed (winit's mouse events then stand).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    x11: Option<crate::x11_pointers::Reader>,
+    /// The reader was tried (once).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    x11_tried: bool,
 }
 
 impl Default for WinitPointers {
     fn default() -> Self {
-        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new() }
+        Self {
+            frame: PointerFrame::default(),
+            start: Instant::now(),
+            cursor: None,
+            buttons: 0,
+            touches: Vec::new(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            x11: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            x11_tried: false,
+        }
     }
 }
 
@@ -56,15 +74,58 @@ fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
 }
 
 impl WinitPointers {
+    /// Read the main window's devices through XInput2 when it is an X11 window: tried once.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn attach_x11(&mut self, window: &dyn raw_window_handle::HasWindowHandle) {
+        if std::mem::replace(&mut self.x11_tried, true) {
+            return;
+        }
+        match crate::x11_pointers::Reader::open(window) {
+            Ok(reader) => self.x11 = reader,
+            Err(e) => log::warn!("pen input: devices not read through XInput2 ({e}); the pen stays the mouse"),
+        }
+    }
+
+    /// The X11 reader's events so far, into the frame, before the winit event that follows them.
+    fn poll_x11(&mut self, pixels_per_point: f32) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(reader) = &mut self.x11 {
+            let mut events = Vec::new();
+            let read = reader.poll(pixels_per_point, self.start.elapsed().as_secs_f64(), &mut events);
+            for e in events {
+                self.frame.push(e);
+            }
+            if let Err(e) = read {
+                log::warn!("pen input: XInput2 stopped ({e}); the pen is the mouse again");
+                self.x11 = None;
+                self.buttons = 0;
+                self.frame.lost = true;
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let _ = pixels_per_point;
+    }
+
+    /// winit's mouse events go in the stream: no device reader has them.
+    fn winit_mouse(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return self.x11.is_none();
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        true
+    }
+
     /// Note one window event of the main window.
     pub fn note(&mut self, event: &WindowEvent, pixels_per_point: f32) {
+        self.poll_x11(pixels_per_point);
         let time = self.start.elapsed().as_secs_f64();
         let mouse = |phase, pos, buttons, button| PointerEvent { buttons, button, ..PointerEvent::new(Source::Mouse, MOUSE, phase, pos, time) };
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
                 self.cursor = Some(pos);
-                self.frame.push(mouse(Phase::Move, pos, self.buttons, None));
+                if self.winit_mouse() {
+                    self.frame.push(mouse(Phase::Move, pos, self.buttons, None));
+                }
             }
             WindowEvent::CursorEntered { .. } => {
                 if let Some(pos) = self.cursor {
@@ -86,7 +147,7 @@ impl WinitPointers {
                         self.buttons &= !bit;
                     }
                 }
-                let Some(pos) = self.cursor else { return };
+                let Some(pos) = self.cursor.filter(|_| self.winit_mouse()) else { return };
                 let phase = if pressed { Phase::Down } else { Phase::Up };
                 self.frame.push(mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
             }
@@ -127,7 +188,8 @@ impl WinitPointers {
     }
 
     /// The events since the last frame, once.
-    pub fn take(&mut self) -> PointerFrame {
+    pub fn take(&mut self, pixels_per_point: f32) -> PointerFrame {
+        self.poll_x11(pixels_per_point);
         std::mem::take(&mut self.frame)
     }
 }
@@ -149,12 +211,12 @@ mod tests {
         p.note(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(200.0, 100.0) }, 2.0);
         p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Right }, 2.0);
         p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Right }, 2.0);
-        let f = p.take();
+        let f = p.take(1.0);
         assert_eq!(f.events.len(), 3);
         assert!(f.events.iter().all(|e| e.source == Source::Mouse && e.sample.pos == egui::pos2(100.0, 50.0)));
         assert_eq!((f.events[1].phase, f.events[1].buttons, f.events[1].button), (Phase::Down, 2, Some(2)));
         assert_eq!((f.events[2].phase, f.events[2].buttons), (Phase::Up, 0));
-        assert!(p.take().is_empty(), "taken once");
+        assert!(p.take(1.0).is_empty(), "taken once");
     }
 
     /// Touches keep their own ids, the first one down is primary, and the force is kept (with the
@@ -166,7 +228,7 @@ mod tests {
         let calibrated = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: Some(std::f64::consts::FRAC_PI_2) };
         p.note(&touch(6, TouchPhase::Started, 20.0, Some(calibrated)), 1.0);
         p.note(&touch(5, TouchPhase::Ended, 10.0, None), 1.0);
-        let f = p.take();
+        let f = p.take(1.0);
         assert_eq!(f.events.len(), 3);
         assert!(f.events.iter().all(|e| e.source == Source::Touch));
         assert_eq!((f.events[0].id, f.events[0].is_primary, f.events[0].sample.pressure), (5, true, Some(0.25)));
@@ -184,7 +246,7 @@ mod tests {
         p.note(&touch(1, TouchPhase::Started, f64::INFINITY, None), 1.0);
         p.note(&touch(u64::MAX, TouchPhase::Started, 1.0, Some(Force::Normalized(f64::NAN))), 1.0);
         p.note(&WindowEvent::Focused(false), 1.0);
-        let f = p.take();
+        let f = p.take(1.0);
         assert_eq!(f.events.len(), 1);
         assert_eq!(f.events[0].id, -1, "the id keeps its bits");
         assert_eq!(f.events[0].sample.pressure, None);
