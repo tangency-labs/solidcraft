@@ -7113,6 +7113,23 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// A cut that splits a body in two says so, with the pieces' volumes, so a script that targets the
+/// body by name notices which piece kept it (#29302); a cut that leaves one body says nothing.
+#[test]
+fn a_cut_that_splits_a_body_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}));
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(said.contains("the cut split `Bar` into 2 bodies"), "{said:?}");
+    assert!(said.contains("600 mm³") && said.contains("19000 mm³"), "{said:?}");
+    let mut t = Session::default();
+    run(&mut t, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(&mut t, "solid.box", json!({"corner": [45, -5, -5], "length": 2, "width": 10, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Hole"}));
+    let said = t.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(!said.contains("split"), "a cut that leaves one body says nothing: {said:?}");
+}
+
 /// Extrude From a cylinder's side (#24031): the start follows the surface, z(y) = 18 - sqrt(49 - y²),
 /// and so does the end, 5 higher. Each end has area 3 * 14 * asin(2/7); translation by 5 leaves
 /// volume 3 * 4 * 5 and mean z = mean(z(y)) + 2.5.

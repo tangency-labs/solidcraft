@@ -4893,7 +4893,12 @@ fn copies_of_a_hole_that_come_close_are_cut_one_by_one() {
     disc_with_hole_pattern(&mut doc, 8.5, 16);
     let mut model = Model::new();
     let work = counted(|| model.evaluate(&doc));
-    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    // Crowded holes leave a small island, which the cut says it split off (#29302): the only note.
+    assert!(
+        model.results.iter().all(|r| r.error.is_none() && r.warning.as_deref().is_none_or(|w| w.starts_with("the cut split"))),
+        "{:?}",
+        model.results
+    );
     assert_eq!((work.cut_tools, work.miss_intersects), (15, 0), "{work:?}");
     // At 9 mm they come within 0.012 mm of each other without touching: their exact shapes are
     // apart, so they are cut in one go, and all 16 holes are cut.
