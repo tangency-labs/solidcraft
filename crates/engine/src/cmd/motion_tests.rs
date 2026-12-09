@@ -4954,6 +4954,54 @@ fn an_accepted_installation_follows_through_save_and_reopen() {
     assert!(!collisions.iter().any(|c| c["a"] == "Side block:1"), "{found}");
 }
 
+/// The acceptance anchors the branch where the pose is near it, and yields to the geometry
+/// where it is not: at −30°, 45° past the acceptance, the seeded check and the cold solve of
+/// the same route agree exactly (the arm has swung the fold plainly onto the side block, and
+/// the geometry leaves one shape to find).
+#[test]
+fn an_acceptance_anchors_nearby_and_yields_to_the_geometry_far_away() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let at = |s: &mut Session, from: f64, against: &str| {
+        run(
+            s,
+            "route.check",
+            json!({"route": "Hairpin", "od": 4, "solved_against": [against], "joint": "Turn", "from": from, "to": from, "samples": 2}),
+        )
+    };
+    // Far past the acceptance the seeded chain and the cold solve agree: both find the fold
+    // the arm has swung onto the side block.
+    let cold = at(&mut s, -30.0, "Side block:1");
+    assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert_eq!(cold["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{cold}");
+    let cold_volume = cold["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    run(&mut s, "route.accept", json!({"route": "Hairpin"}));
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
+    let seeded = at(&mut s, -30.0, "Side block:1");
+    assert_eq!(seeded["shape"]["followed_accepted"], json!(true), "{seeded}");
+    assert_eq!(seeded["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{seeded}");
+    let seeded_volume = seeded["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((seeded_volume - cold_volume).abs() < 1e-9, "{seeded} against {cold}");
+}
+
 /// An acceptance answers the route's anchors and lengths as they were: replacing either clears
 /// it, and a diameter or name edit keeps it.
 #[test]
