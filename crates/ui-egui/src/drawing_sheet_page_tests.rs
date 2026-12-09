@@ -251,7 +251,7 @@ fn committed_sheet_focus_restores_exact_sheet_picks_and_keeps_model_selection_se
     let note = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
     assert!(h.app.session.doc.drawing(drawing).unwrap().on_sheet(sheet).notes.contains(&note));
     crate::documents::view_activate(&mut h.app, model);
-    let model_picks = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    let model_picks = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
     h.app.session.selection = model_picks.clone();
     crate::documents::view_activate(&mut h.app, records[2].3);
     assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing: records[2].0, object: records[2].2 }]);

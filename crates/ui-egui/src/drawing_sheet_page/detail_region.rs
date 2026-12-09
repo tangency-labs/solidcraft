@@ -1,6 +1,6 @@
 //! A selected detail view's region reshaped on its parent (#25423): a circle has one handle on its
-//! edge for the radius, a rectangle its corners and edge middles, and a drag inside the outline
-//! moves the region. Only the outline previews while dragging; letting go runs one
+//! edge for the radius, a rectangle its corners and edge middles, and a drag on the translucent
+//! handle at its centre, or anywhere inside the outline, moves the region. Only the outline previews while dragging; letting go runs one
 //! `drawing.view.edit` with the new region on the sheet, so a drag is one undo step and nothing is
 //! measured per frame. The outline on paper is the engine's: the detail's callout object
 //! ([`ObjectKind::ViewLabel`] with a boundary) on its parent.
@@ -79,12 +79,14 @@ fn corners(b: Aabb2) -> [f64; 4] {
     [b.min.x, b.min.y, b.max.x, b.max.y]
 }
 
-/// A shape's handles on paper.
+/// A shape's handles on paper: its size handles, then its centre, which moves it.
 fn handles(shape: Shape) -> Vec<(Grip, Vec2)> {
-    match shape {
-        Shape::Circle { centre, radius } => vec![(Grip::Radius, centre + Vec2::new(radius, 0.0))],
-        Shape::Rectangle(b) => HANDLES.iter().map(|side| (Grip::Side(*side), handle_at(corners(b), *side))).collect(),
-    }
+    let (mut handles, centre) = match shape {
+        Shape::Circle { centre, radius } => (vec![(Grip::Radius, centre + Vec2::new(radius, 0.0))], centre),
+        Shape::Rectangle(b) => (HANDLES.iter().map(|side| (Grip::Side(*side), handle_at(corners(b), *side))).collect(), b.center()),
+    };
+    handles.push((Grip::Move, centre));
+    handles
 }
 
 fn inside(shape: Shape, p: Vec2) -> bool {
@@ -94,7 +96,8 @@ fn inside(shape: Shape, p: Vec2) -> bool {
     }
 }
 
-/// What a press at `screen` takes on `shape`: a handle first, else the inside.
+/// What a press at `screen` takes on `shape`: the nearest handle, else the inside. On a small region
+/// the centre and a size handle can both be in reach: the nearer wins.
 fn grip_at(shape: Shape, at: OnScreen, screen: Pos2) -> Option<Grip> {
     let on_screen = handles(shape).into_iter().map(|(grip, p)| (grip, at.screen(p)));
     crate::selection::nearest_glyph(on_screen, screen, GRAB_PX)
@@ -231,12 +234,19 @@ pub(super) fn paint(
     let under = drag.map(|drag| drag.grip).or_else(|| hover.and_then(|p| grip_at(shape, at, p)));
     for (grip, p) in handles(shape) {
         let p = at.screen(p);
-        let r = Rect::from_center_size(p, vec2(8.0, 8.0));
-        painter.rect_filled(r, 1.0, if under == Some(grip) { tk.accent } else { tk.panel });
-        painter.rect_stroke(r, 1.0, Stroke::new(1.5, tk.accent), StrokeKind::Middle);
+        let lit = under == Some(grip);
+        if grip == Grip::Move {
+            // See-through, so the drawing under the region's centre still shows.
+            painter.circle_filled(p, 5.0, tk.accent.gamma_multiply(if lit { 0.7 } else { 0.35 }));
+        } else {
+            let r = Rect::from_center_size(p, vec2(8.0, 8.0));
+            painter.rect_filled(r, 1.0, if lit { tk.accent } else { tk.panel });
+            painter.rect_stroke(r, 1.0, Stroke::new(1.5, tk.accent), StrokeKind::Middle);
+        }
         let name = match grip {
             Grip::Side((x, y)) => format!("detail_region_{x}_{y}"),
-            _ => "detail_region_radius".to_owned(),
+            Grip::Move => "detail_region_centre".to_owned(),
+            Grip::Radius => "detail_region_radius".to_owned(),
         };
         crate::scenario::publish_handle(&name, p);
     }
@@ -269,6 +279,22 @@ mod tests {
         assert_eq!(grown, Shape::Circle { centre: Vec2::new(10.0, 10.0), radius: 9.0 });
         let tiny = reshape(circle, Grip::Radius, Vec2::new(15.0, 10.0), Vec2::new(-5.0, 0.0), false);
         assert_eq!(tiny, Shape::Circle { centre: Vec2::new(10.0, 10.0), radius: LEAST * 0.5 });
+    }
+
+    /// The centre handle moves the region. On a region small enough for the centre and the radius
+    /// handle to be in reach together, the nearer one wins.
+    #[test]
+    fn the_centre_handle_moves_and_the_nearer_handle_wins() {
+        let at = OnScreen::for_test();
+        let circle = Shape::Circle { centre: Vec2::ZERO, radius: 6.0 };
+        let near = |x: f64| grip_at(circle, at, at.screen(Vec2::new(x, 0.0)));
+        assert_eq!(near(1.0), Some(Grip::Move), "beside the centre");
+        assert_eq!(near(5.0), Some(Grip::Radius), "beside the edge");
+        assert_eq!(near(-7.0), Some(Grip::Move), "outside, but in reach of the centre");
+        let square = Shape::Rectangle(Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(40.0, 40.0) });
+        assert_eq!(handles(square).last(), Some(&(Grip::Move, Vec2::new(20.0, 20.0))), "a rectangle's centre");
+        let moved = reshape(square, Grip::Move, Vec2::new(20.0, 20.0), Vec2::new(5.0, -3.0), false);
+        assert_eq!(moved, Shape::Rectangle(Aabb2 { min: Vec2::new(5.0, -3.0), max: Vec2::new(45.0, 37.0) }));
     }
 
     #[test]

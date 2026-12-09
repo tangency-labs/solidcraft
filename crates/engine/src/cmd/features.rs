@@ -361,7 +361,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or construction point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
@@ -451,7 +451,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
-            "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
+            "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
+            "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
             "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
         )),
@@ -481,8 +482,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}; ",
+            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
+            "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "name?",
         )),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle)).begins_edit()
@@ -1493,6 +1495,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
@@ -1519,11 +1522,68 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note),
+        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What a cut or intersect that split bodies into pieces (`(piece, body)`, the pieces new to this
+/// feature) tells the user (#29302): each body's pieces with their volumes, the one that keeps the
+/// body's name first, so a person or a script notices that later features naming the body reach
+/// only that piece. None when nothing was split.
+fn split_note(st: &solidcraft_doc::ModelState, pieces: &[(String, String)]) -> Option<String> {
+    let mut split: Vec<&str> = pieces.iter().map(|(_, from)| from.as_str()).collect();
+    split.dedup();
+    split.sort_unstable();
+    split.dedup();
+    let sentences: Vec<String> = split
+        .into_iter()
+        .map(|from| {
+            let names: Vec<&str> = std::iter::once(from)
+                .filter(|from| st.body(from).is_some())
+                .chain(pieces.iter().filter(|(_, f)| f == from).map(|(piece, _)| piece.as_str()))
+                .collect();
+            let shown: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    let volume = st.body(name).filter(|b| b.is_closed()).and_then(|b| b.measure().ok()).map(|m| m.volume);
+                    match volume {
+                        Some(v) => format!("`{name}` ({} mm³)", show_volume(v)),
+                        None => format!("`{name}`"),
+                    }
+                })
+                .collect();
+            let listed = match shown.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            };
+            format!("`{from}` was split into {} bodies: {listed}.", names.len())
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// A volume in mm³ for a message: whole cubic millimetres with thousands grouped (19,000), or three
+/// decimals below one.
+fn show_volume(v: f64) -> String {
+    if !v.is_finite() {
+        return "?".into();
+    }
+    if v.abs() < 1.0 {
+        return format!("{v:.3}");
+    }
+    let digits = format!("{:.0}", v.abs());
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    if v < 0.0 { format!("-{grouped}") } else { grouped }
 }
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
@@ -2557,7 +2617,9 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
         Some(a @ ("x" | "y")) => Ok(AxisRef::SketchAxis { axis: a.into() }),
-        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => Ok(AxisRef::Construction { name: name.into() }),
+        Some(name) if !is_sketch_line(s, sketch, name) && is_construction_axis(s, name) => {
+            Ok(AxisRef::Construction { name: construction_axis(s, name).map_or(name, |f| f.name.as_str()).into() })
+        }
         // A component origin axis: saved as its datum, so the revolve follows the placement.
         Some(name) if !is_sketch_line(s, sketch, name) => {
             match crate::origins::datum(name).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
@@ -2579,7 +2641,12 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
 
 /// Whether `name` is a construction axis feature of the design.
 fn is_construction_axis(s: &Session, name: &str) -> bool {
-    s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
+    construction_axis(s, name).is_some()
+}
+
+/// The construction axis `key` finds: a name (any letter case) or an id written as text.
+fn construction_axis<'a>(s: &'a Session, key: &str) -> Option<&'a solidcraft_doc::Feature> {
+    s.doc.find_feature(key).filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. }))
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
@@ -3034,15 +3101,25 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
+    // Per body named by a `{body, index}` pick, its edges' midpoints, listed on its first such pick
+    // (where a failure to list them is still met) and kept for the rest.
+    let mut mids: std::collections::BTreeMap<&str, Vec<Vec3>> = std::collections::BTreeMap::new();
     for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
             EdgeRefForm::Index { body, index } => {
                 let idx = index as usize;
                 let b = st.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-                let tol = (b.body.size() * 2e-3).max(1e-3);
-                let edges = b.body.edges(tol)?;
-                let mid = edges.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?.mid;
+                let listed = match mids.entry(body) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let tol = (b.body.size() * 2e-3).max(1e-3);
+                        #[cfg(test)]
+                        fillet_connected_rounds_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
+                        v.insert(b.body.edges(tol)?.into_iter().map(|edge| edge.mid).collect())
+                    }
+                };
+                let mid = *listed.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?;
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
                     found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
                 }
@@ -4407,12 +4484,14 @@ fn named_axis_line(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Opt
         "Z" => return Ok((Vec3::ZERO, Vec3::Z, None, None)),
         _ => {}
     }
-    if is_construction_axis(s, a) {
+    // Found by its id, and kept by its own name: an id or another letter case finds the axis
+    // here, and the rebuild reads its exact name (#28984).
+    if let Some(axis) = construction_axis(s, a) {
         let (_, _, origin, dir) = crate::view::construction_axes(s)
             .into_iter()
-            .find(|(_, name, _, _)| name == a)
+            .find(|(id, ..)| *id == axis.id)
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
-        return Ok((origin, dir, None, Some(a.into())));
+        return Ok((origin, dir, None, Some(axis.name.as_str().into())));
     }
     if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
@@ -5955,9 +6034,25 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
     };
-    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
+    // A sketch: the plane it lies on, centred on its geometry, found again as the sketch changes.
+    if let Some(sketch) = p.get("base").and_then(|b| b.get("sketch")) {
+        if p.get("base").and_then(Value::as_object).is_some_and(|b| b.len() > 1) {
+            return Err(bad(cmd, "a sketch base is {\"sketch\": id or name} alone"));
+        }
+        let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
+        let base = PlaneRef::Sketch { sketch: solidcraft_doc::SketchId(sketch) };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });
+    }
+    // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it,
+    // with its origin at the face's middle. `centred: false` keeps it where the world origin
+    // falls on the face, as Offset Planes made before had it, so editing one leaves it there.
+    let centred = match p.get("centred") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(centred)) => *centred,
+        Some(_) => return Err(bad(cmd, "`centred` must be true or false")),
+    };
     if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
-        let base = super::sketch::face::capture(s, face, cmd)?;
+        let base = if centred { super::sketch::face::capture_centred(s, face, cmd)? } else { super::sketch::face::capture(s, face, cmd)? };
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
@@ -6404,13 +6499,24 @@ pub fn clearance_sizes() -> Vec<String> {
     clearance_table().iter().map(|r| format!("M{}", r.0)).collect()
 }
 
+/// The clearance table's row for a metric bolt size (`M4`, `m4`, `4` or `M4x0.7`). None outside it.
+fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
+    let t = size.trim().trim_start_matches(['M', 'm']);
+    let d: f64 = t.split(['x', 'X']).next()?.trim().parse().ok()?;
+    clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)
+}
+
+/// A bolt size as the clearance table lists it ([`clearance_sizes`]: `M4`), for any way
+/// `clearance` takes it. None outside the table.
+fn clearance_size_name(size: &str) -> Option<String> {
+    clearance_row(size).map(|r| format!("M{}", r.0))
+}
+
 /// ISO 273 clearance hole diameter (mm) for a metric bolt size (`M4`, or `M4x0.7` with the pitch)
 /// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). `None` for
 /// a size or fit outside the table.
 pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
-    let t = size.trim().trim_start_matches(['M', 'm']);
-    let d: f64 = t.split(['x', 'X']).next()?.trim().parse().ok()?;
-    let row = clearance_table().iter().find(|r| (r.0 - d).abs() < 1e-9)?;
+    let row = clearance_row(size)?;
     match fit {
         "close" | "fine" => Some(row.1),
         "normal" | "medium" => Some(row.2),
@@ -6866,18 +6972,33 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => {}
     }
     let far = hole_far_seat(s, cmd, p, &kind)?;
-    let to = match p.get("to") {
-        Some(v) => {
-            let point = vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?;
-            let point = if position_in_component && crate::frames::mapped() {
-                let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid hole component frame"))?;
-                solidcraft_doc::apply_point(&inverse, point)
-            } else {
-                point
-            };
-            Some(point)
+    // What a clearance hole was sized from, kept so that an edit can size it again for another bolt
+    // (#17948): a size and fit the table has (a diameter given with them is the hole's own), and
+    // the head its recess was sized to.
+    // A tapped hole is the thread's, whatever it was drilled to: it has none. The head is kept even
+    // when the recess's sizes were all given, so Edit Hole shows the head they were typed over.
+    let clearance = str_(p, "clearance").filter(|_| tapped.is_none()).and_then(|size| {
+        let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
+        clearance_diameter(size, &fit)?;
+        let size = clearance_size_name(size)?;
+        // The fit by the name the Hole window lists it under.
+        let fit = match fit.as_str() {
+            "fine" => "close".to_string(),
+            "medium" => "normal".to_string(),
+            "coarse" => "loose".to_string(),
+            _ => fit,
+        };
+        let head = head.as_ref().and_then(|_| str_(p, "head")).and_then(super::parts::head_standard).map(str::to_string);
+        Some(solidcraft_doc::HoleClearance { size, fit, head })
+    });
+    // A point, or a construction plane or point the hole follows (#8527), found by name.
+    let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face to drill to")?;
+    let to = match to.map(|t| t.0) {
+        Some(point) if to_ref.is_none() && position_in_component && crate::frames::mapped() => {
+            let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid hole component frame"))?;
+            Some(solidcraft_doc::apply_point(&inverse, point))
         }
-        None => None,
+        other => other,
     };
     let mut p = p.clone();
     let targets = string_list(cmd, &p, "targets")?;
@@ -6942,6 +7063,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // thread's size. Only the format note keeps an older design's as drilled.
             face_as_drawn: false,
             to: to.map(FacePick),
+            to_ref,
             references,
             old_surface_start,
             mirror_outward,
@@ -6953,6 +7075,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             saved_drill_for: None,
             hardware,
             far,
+            clearance,
         },
     )?;
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
@@ -7629,7 +7752,8 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
 
 /// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
 /// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`. The error is the message.
-pub(crate) fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
+#[doc(hidden)]
+pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
     match v {
         Value::String(o) if o.eq_ignore_ascii_case("perpendicular") => Ok(SweepOrientation::Perpendicular),
         Value::String(o) if o.eq_ignore_ascii_case("parallel") => Ok(SweepOrientation::Parallel),
@@ -8254,6 +8378,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`continuous_flanks` must be a boolean")),
     };
+    let cone_tip = match p.get("cone_tip") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(cmd, "`cone_tip` must be a boolean")),
+    };
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
@@ -8262,6 +8391,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         offset,
         modeled,
         continuous_flanks,
+        cone_tip,
         from,
         up_to,
         series,
@@ -8492,20 +8622,12 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
 mod patterns_tests;
 
 #[cfg(test)]
-#[path = "model_axis_tests.rs"]
-mod model_axis_tests;
-
-#[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
 mod solid_move_copy_tests;
 
 #[cfg(test)]
 #[path = "move_in_sketch_tests.rs"]
 mod move_in_sketch_tests;
-
-#[cfg(test)]
-#[path = "thin_extrude_tests.rs"]
-mod thin_extrude_tests;
 
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]

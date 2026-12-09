@@ -361,7 +361,7 @@ pub fn install(dir: PathBuf, build: Build) -> Vec<Summary> {
         unclean_exit(&dir, &build, &path);
         let _ = fs::remove_file(&path);
     }
-    remove_stray_native_files(&dir);
+    remove_stray_crash_files(&dir);
     prune(&dir, started);
     // Reports the user has been told about (by id).
     let seen_file = dir.join(".seen");
@@ -437,6 +437,16 @@ pub fn phase(step: &str) {
     }
 }
 
+/// The window has been in one frame for `ms` milliseconds, doing `what` (#29140): a line in the
+/// journal while the frame runs, so a window closed because it stopped responding is reported
+/// at the next start with what it was doing. `None`: that frame ended after `ms`.
+pub fn window_stuck(what: Option<&str>, ms: u64) {
+    let Some(s) = STATE.get() else { return };
+    if let Ok(mut j) = s.journal.lock() {
+        j.record(&json!({ "stuck": what.map(|w| limited(w, 300)), "ms": ms }));
+    }
+}
+
 /// A step of getting a window's graphics up (egui-wgpu's `window surface`, `surface configure`,
 /// …): the [`phase`] until the app is [`RUNNING`], ignored after. A window opened later (the
 /// agent chat on its own, say) goes through the same steps, and must not make a crash an hour
@@ -463,13 +473,14 @@ fn native_paths_for(journal: &Path) -> (PathBuf, PathBuf) {
     (journal.with_extension("native.json"), journal.with_extension("dmp"))
 }
 
-/// Crash evidence whose journal is gone (its report was written, or never will be).
-fn remove_stray_native_files(dir: &Path) {
+/// Crash details whose journal is gone (their report was written, or never will be).
+fn remove_stray_crash_files(dir: &Path) {
     for path in fs::read_dir(dir.join("sessions")).into_iter().flatten().flatten().map(|e| e.path()).take(200) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let stem = name
             .strip_suffix(".native.json")
             .or_else(|| name.strip_suffix(".dmp"))
+            .or_else(|| name.strip_suffix(".exit.json"))
             .or_else(|| name.rsplit_once(".compute-").filter(|(_, seq)| seq.parse::<u64>().is_ok()).map(|(stem, _)| stem));
         if let Some(stem) = stem
             && !path.with_file_name(format!("{stem}.jsonl")).exists()
@@ -848,7 +859,14 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
-    unwrapped || released
+    // wgpu-hal's Vulkan swap chain destroyed with a frame still taken, on the same thread as it
+    // drops the lost device's surfaces (#28986): that thread survives it too
+    // (`window-gpu`'s `survive_lost_release`).
+    let dropped = thread == Some(LOST_DEVICE_THREAD)
+        && location.contains("wgpu-hal")
+        && location.contains("swapchain")
+        && message.starts_with("Trying to destroy a SwapchainAcquireSemaphore that is still in use");
+    unwrapped || released || dropped
 }
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
@@ -1278,6 +1296,9 @@ struct JournalRead {
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// The frame the window was stuck in when the journal ended ([`window_stuck`]): what it was
+    /// doing and how many milliseconds it had run then.
+    stuck: Option<(String, u64)>,
     /// A line did not read (cut off as the app died while writing it, or damaged), or the file
     /// did not: what follows the last good line is not known.
     torn: bool,
@@ -1371,8 +1392,9 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.header = v;
             continue;
         }
-        // Startup steps and the renderer say nothing about whether the run was reported.
-        if v.get("phase").is_none() && v.get("environment").is_none() {
+        // Startup steps, the renderer and a stuck frame say nothing about whether the run was
+        // reported.
+        if v.get("phase").is_none() && v.get("environment").is_none() && v.get("stuck").is_none() {
             r.reported = v.get("reported").is_some();
         }
         if let Some(b) = v.get("base") {
@@ -1410,6 +1432,8 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.phase = Some((p.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         } else if let Some(e) = v.get("environment").and_then(Value::as_str) {
             r.environment = Some(e.to_string());
+        } else if let Some(stuck) = v.get("stuck") {
+            r.stuck = stuck.as_str().map(|what| (what.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         }
     }
     r.in_flight = running;
@@ -1443,18 +1467,7 @@ pub struct DeadSession {
 /// its process id, last written while the run lasted. `None` when there is none, or when it says
 /// the run ended cleanly or was reported already.
 pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
-    let written = |p: &Path| {
-        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
-    };
-    // This run's journal by its name and time first, then whether anybody holds it.
-    let path = fs::read_dir(dir.join("sessions"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
-        .take(100)
-        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))?;
+    let path = journal_for_run(dir, run)?;
     let j = read_journal(&path);
     if j.reported {
         return None;
@@ -1480,6 +1493,59 @@ pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSessio
         graphics,
         native: native.is_some(),
     })
+}
+
+/// Find the unlocked journal for this process and time range. A later process can reuse the pid.
+fn journal_for_run(dir: &Path, run: &crate::recovery::Run) -> Option<PathBuf> {
+    let written = |p: &Path| {
+        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+    };
+    // This run's journal by its name and time first, then whether anybody holds it.
+    fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
+        .take(100)
+        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))
+}
+
+/// How the operating system reports a process ending. A Unix signal is distinct from a
+/// process exiting with the shell's corresponding 128 + signal code.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessExit {
+    Code(i32),
+    Signal(i32),
+}
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            // Windows exception codes have their high bit set.
+            Self::Code(n) if n < 0 => write!(f, "exit code 0x{:08X}", n.cast_unsigned()),
+            Self::Code(n) => write!(f, "exit code {n}"),
+            Self::Signal(n) => write!(f, "signal {n}"),
+        }
+    }
+}
+
+/// Keep the watchdog's observation beside the child's journal, even when it won't restart the app.
+/// Clean sessions remove their journal. Without one there is no unclean exit to report.
+pub fn record_exit(dir: &Path, run: &crate::recovery::Run, status: std::process::ExitStatus) {
+    let exit = status.code().map(ProcessExit::Code);
+    #[cfg(unix)]
+    let exit = {
+        use std::os::unix::process::ExitStatusExt;
+        exit.or_else(|| status.signal().map(ProcessExit::Signal))
+    };
+    if let Some(exit) = exit
+        && let Some(path) = journal_for_run(dir, run)
+        && let Ok(bytes) = serde_json::to_vec(&exit)
+    {
+        let _ = solidcraft_io::write_atomic(&path.with_extension("exit.json"), &bytes, false);
+    }
 }
 
 /// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
@@ -1533,12 +1599,17 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         (None, Some(c)) => format!("while running `{c}`"),
         (None, None) => "between commands".to_string(),
     };
+    // The window had stopped responding: closed then, most likely (#29140).
+    let during = match &j.stuck {
+        Some((what, ms)) => format!("{during}, the window not responding ({:.1} s in one frame, {what})", *ms as f64 / 1000.0),
+        None => during,
+    };
     // Another version that was up and idle, with nothing a crash handler caught: an update or an
     // installer most likely closed it, which skips the clean exit (#17890). Not a crash to offer.
     // Only when the journal shows it: a run that never recorded getting up, or whose journal
     // stopped recording (it may have been in a command), is still reported.
     let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
-    if up && j.complete && native.is_none() && doing.is_none() && was != "?" && was != build.version {
+    if up && j.complete && native.is_none() && doing.is_none() && j.stuck.is_none() && was != "?" && was != build.version {
         solidcraft_geom::note!(
             "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
             build.version
@@ -1586,6 +1657,20 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             Vec::new(),
         ),
     };
+    let exit: Option<ProcessExit> =
+        File::open(journal.with_extension("exit.json")).ok().and_then(|f| serde_json::from_reader(f.take(128)).ok()).or_else(|| {
+            // The macOS helper cannot wait on its parent. The native signal handler records the number.
+            let n = native.as_ref()?;
+            n.get("signal")?.as_str()?;
+            Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
+        });
+    let class = if native.is_some() { "native exception" } else { "unclean exit" };
+    let (message, sig) = match exit {
+        // The signature ignores digits in its second argument. Keep the status in the first
+        // so two different exits in the same command do not get counted as the same report.
+        Some(status) => (format!("{message} ({status})"), signature(&format!("{class} {status}"), &signature_text)),
+        None => (message, signature(class, &signature_text)),
+    };
     // A temporary state just for this report (the app's own is not set up yet).
     let state = State {
         dir: dir.to_path_buf(),
@@ -1610,15 +1695,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         started: now(),
         started_ms: now_ms(),
     };
-    let p = Panic {
-        message,
-        location,
-        thread: "(unknown)".into(),
-        backtrace,
-        recovered: false,
-        on_pool: false,
-        signature: signature(if native.is_some() { "native exception" } else { "unclean exit" }, &signature_text),
-    };
+    let p = Panic { message, location, thread: "(unknown)".into(), backtrace, recovered: false, on_pool: false, signature: sig };
     if let Ok(mut k) = state.known.lock()
         && let Some(e) = k.get_mut(&p.signature)
     {
@@ -1629,6 +1706,9 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         return;
     }
     let mut extra = from_journal(j);
+    if let Some(status) = exit {
+        extra.fields.insert("exit_status".into(), json!(status));
+    }
     if let Some(n) = native {
         extra.fields.insert("native".into(), n);
         if dump_file.is_file() {
@@ -1699,6 +1779,9 @@ fn from_journal(j: JournalRead) -> Extra {
     }
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
+    }
+    if let Some((what, ms)) = j.stuck {
+        fields.insert("window_stuck".into(), json!({ "in": what, "ms": ms }));
     }
     // The kernel the run that crashed had, not this run's.
     if let Some(kernel) = j.header.get("kernel") {
