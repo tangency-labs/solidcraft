@@ -1781,6 +1781,47 @@ fn window_body_buttons_stay_visible_after_the_page_grows_from_nothing() {
 }
 
 #[test]
+fn a_tool_card_keeps_its_three_buttons_inside_the_card_when_the_labels_do_not_fit() {
+    // German Fillet at 1280 x 720 (#29323): "Abbrechen", "Anwenden" and "Fertig" do not fit in
+    // one row of the card's 264 pt footer, so the buttons stack instead of cutting one off.
+    let _language = solidcraft_ui_text::scope("de");
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    for _ in 0..3 {
+        registry::clear_handles();
+        crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), focused: true, ..Default::default() }, |_| {
+            let side = crate::frame::Side::Right;
+            let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+            let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+            let panel = Panel::new("Fillet", egui::Id::unique("wrap_feature"), anchor, vp, side, frame).actions("Fertig", "Abbrechen");
+            panel.window(&ctx).show(&ctx, |ui| {
+                let heading = FeatureOptions {
+                    icon: "fillet",
+                    title: "Vollrundung",
+                    drag_key: "wrap_feature",
+                    moved: egui::Vec2::ZERO,
+                    docked: anchor,
+                    apply_label: Some("Anwenden"),
+                };
+                panel.feature(ui, heading, false, true, |ui| {
+                    row(ui, "Radius", |ui| {
+                        let mut radius = "3 mm".to_owned();
+                        field(ui, &mut radius);
+                    });
+                    ComputeStatus { text: None, busy: false, applying: false }
+                });
+            });
+        });
+    }
+    let footer = registry::rect_of("dialog:footer").unwrap();
+    let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
+    assert!(vp.contains_rect(footer), "{footer:?}");
+    assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{targets:?} in {footer:?}");
+    assert!(footer.height() > Tokens::get().form_footer_height, "the labels do not fit in one row, so the footer stacks: {targets:?}");
+    assert!(targets.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()), "{targets:?}");
+}
+
+#[test]
 fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     for (width, stacked) in [(620.0, false), (180.0, true)] {
         let ctx = crate::test_support::context();
