@@ -1327,6 +1327,13 @@ pub struct Session {
     /// a file change, so a session seeded alike and run alike gives the same ids
     /// ([`Session::seed_ids`]). A failed command draws none.
     pub(crate) ids: solidcraft_doc::ids::IdSource,
+    /// The highest the design's id counter (`Document::next_id`) has been after a finished
+    /// command: every id below it was given out (#28014). Undo, redo, a rolled-back batch and a
+    /// cancelled sketch put back an older design with its older counter; the next command that
+    /// edits the design starts from here, so the design never gives an id twice. Kept outside
+    /// the undo steps, as the revision counter is. A failed command and a preview on a scratch
+    /// copy finish nothing in this session, so the ids they drew stay free.
+    pub(crate) issued_ids: u64,
     /// Tells this document from every other one opened or started in this process: new for each
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
@@ -2394,6 +2401,7 @@ impl Session {
             path: None,
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
+            issued_ids: doc.next_id,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
@@ -5068,6 +5076,17 @@ impl Session {
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
+        // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
+        // older id counter: an edit starts past every id the session gave out (#28014), as part of
+        // the edit's own step, so a replay of the journal takes it the same way.
+        if outermost
+            && live.is_none()
+            && spec.undoable
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+            && self.doc.next_id < self.issued_ids
+        {
+            self.doc_mut().next_id = self.issued_ids;
+        }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -5387,6 +5406,11 @@ impl Session {
                 Err(e)
             }
         };
+        // A finished command gave out the ids below the counter it left; a failed one gave out
+        // none, and its design went back with the counter it had.
+        if outermost && result.is_ok() {
+            self.issued_ids = self.issued_ids.max(self.doc.next_id);
+        }
         // What undo or redo offered from its step was for the evaluation just made.
         if matches!(spec.id, "edit.undo" | "edit.redo") {
             self.model.unprime_after(offered_before);
@@ -5687,6 +5711,7 @@ impl Session {
             path: None,
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
+            issued_ids: self.issued_ids,
             uid: self.uid,
             disk: self.disk,
             read_only: self.read_only,
@@ -5910,6 +5935,7 @@ impl Session {
             path: self.path.clone(),
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
+            issued_ids: self.issued_ids,
             uid: self.uid,
             disk: None,
             read_only: self.read_only,

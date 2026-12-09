@@ -1168,6 +1168,11 @@ rolls the numbering back with the design), so they can go straight into later co
 {"id":8,"method":"engine.execute","params":{"command":"sketch.dimension","params":{"entities":["l1"],"value":50}}}
 ```
 
+The ids of features, components, occurrences, joints and the design's other numbered items work
+the other way. A design never gives one of these ids twice, not even after an undo. After an
+undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next new item takes a
+new id. Redo brings an item back with the id it had.
+
 A bare numeric `value` given to `sketch.dimension` (from the control channel, scripts or MCP) is
 read in the design's units, exactly as if it were typed into the dimension box: in an inch design
 `"value": 2` makes the line 2 in (50.8 mm) long. Point coordinates stay in millimetres. To pin a
