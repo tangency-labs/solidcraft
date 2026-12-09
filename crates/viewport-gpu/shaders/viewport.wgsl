@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
