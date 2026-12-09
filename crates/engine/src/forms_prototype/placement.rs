@@ -1,7 +1,7 @@
 //! World-space edit targets are mapped into a stable local control frame.
 use super::*;
 use crate::doc::{Mat, forms::Placement};
-use crate::kernel::services::form_affine::{self as affine, Fit};
+use crate::kernel::form_maths::{self as affine, Fit};
 use std::collections::BTreeSet;
 
 pub(super) fn placed_surface(mut surface: SurfacePreview, placement: &Placement) -> SurfacePreview {
@@ -139,7 +139,7 @@ impl Form {
         }
         if let Some(symmetry) = &mut definition.symmetry {
             let axis = [Vec3::X, Vec3::Y, Vec3::Z].get(symmetry.axis).copied().ok_or_else(|| error("invalid symmetry axis"))?;
-            symmetry.origin *= solidcraft_kernel::services::form_curves::component_along(local(axis), axis);
+            symmetry.origin *= solidcraft_kernel::form_maths::component_along(local(axis), axis);
             for (i, &j) in symmetry.partners.iter().enumerate() {
                 if symmetry.reflect(definition.cage.point(i).map_err(error)?).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
                     return Err(error("this scale would skew the mirror plane; disable symmetry before applying it"));

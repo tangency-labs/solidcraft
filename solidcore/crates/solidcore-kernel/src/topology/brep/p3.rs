@@ -4918,6 +4918,174 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
     collapse_two_edge_faces_among_inner(k, b, env, faces, false)
 }
 
+/// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
+/// Edges") and whose two edges share the same two distinct vertices and are certified
+/// coincident within the larger of their tolerances ([`Curve::proved_together`]). The
+/// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
+/// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
+/// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
+/// the kept edge's tolerance only if that surviving face requires it. Each collapse runs
+/// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
+/// and full Level-2 validation (`check_brep`, including pointers) do not regress.
+///
+/// # Errors
+///
+/// Cancellation or unported dependencies, and those of the initial topology reads.
+pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    let faces = p1::faces(b, None)?;
+    let mut collapsed = false;
+    for f in faces {
+        k.check_cancelled(OP)?;
+        if b.face(f).is_err() {
+            continue;
+        }
+        let loops = face2::loops(b, f, false, None)?;
+        let [l] = loops[..] else {
+            continue;
+        };
+        let lu = b.loop_(l)?.loopuse.ok_or_else(|| broken_link(LOOP_NO_LU))?;
+        let uses = lu1::edgeuses(b, lu, None, None)?;
+        let [use1, use2] = uses[..] else {
+            continue;
+        };
+        let (Some(e1), Some(e2)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
+            continue;
+        };
+        if e1 == e2 {
+            continue;
+        }
+        let ends1 = edge::start_end_vertices(b, e1)?;
+        let ends2 = edge::start_end_vertices(b, e2)?;
+        if ends1.0 == ends1.1 || ends1.0.is_none() || ends1.1.is_none() {
+            continue;
+        }
+        let reversed = if ends1 == ends2 {
+            false
+        } else if ends1 == (ends2.1, ends2.0) {
+            true
+        } else {
+            continue;
+        };
+        let (t1, t2) = (b.edge(e1)?.tolerance, b.edge(e2)?.tolerance);
+        if !(t1.is_finite() && t2.is_finite()) {
+            continue;
+        }
+        let (keep, gone, tol) = if t1 <= t2 { (e1, e2, t2) } else { (e2, e1, t1) };
+        if tol <= 0.0 {
+            continue;
+        }
+        let (Some(rest_keep), Some(rest_gone)) = (
+            other_face_edge_uses(b, keep, f)?,
+            other_face_edge_uses(b, gone, f)?,
+        ) else {
+            continue;
+        };
+        let (Some(face_keep), Some(face_gone)) =
+            (eu1::face(b, rest_keep[0])?, eu1::face(b, rest_gone[0])?)
+        else {
+            continue;
+        };
+        if face_keep == face_gone {
+            continue;
+        }
+        // Only act on faces that actually fail SmFace test 33 (coincident edges).
+        if crate::topology::face::assert_tests::assert_test_face33(k, b, f)? {
+            continue;
+        }
+        let (Some(c_keep), Some(c_gone)) =
+            (b.edge(keep)?.curve.as_ref(), b.edge(gone)?.curve.as_ref())
+        else {
+            continue;
+        };
+        let (i_keep, i_gone) = (b.edge(keep)?.interval, b.edge(gone)?.interval);
+        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, tol, &[]) {
+            Ok(v) => v,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !proved {
+            continue;
+        }
+        let was_closed = p2::is_manifold_solid(b)?;
+        let before = sliver_check_state(k, b)?;
+        let Ok(saved) = b.snapshot() else {
+            continue;
+        };
+        let attempt = (|| -> Result<bool> {
+            let edited = edit_brep(k, b, |k, b, scope| {
+                if reversed {
+                    edge::reverse_orientation(k, b, gone)?;
+                }
+                let Some(drop_pair) =
+                    collapse_two_edge_face_edges(k, b, scope.env, f, keep, gone, false)?
+                else {
+                    return Ok(false);
+                };
+                for eu in drop_pair {
+                    eu1::delete_uv_trim_curve(b, eu)?;
+                }
+                for eu in drop_pair {
+                    if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                            k, b, eu, false, false, true,
+                        )?
+                        .status?;
+                    }
+                }
+                Ok(true)
+            })?;
+            if !edited {
+                return Ok(false);
+            }
+            if was_closed && !p2::is_manifold_solid(b)? {
+                return Ok(false);
+            }
+            crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
+            if let Some((before_ptrs, ref before_counts)) = before {
+                if let Some((after_ptrs, after_counts)) = sliver_check_state(k, b)? {
+                    if (before_ptrs && !after_ptrs)
+                        || after_counts
+                            .iter()
+                            .any(|(key, &n)| n > before_counts.get(key).copied().unwrap_or(0))
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        match attempt {
+            Ok(true) => collapsed = true,
+            Err(e) if e.is_unported_or_cancelled() => {
+                b.restore(saved);
+                return Err(e);
+            }
+            Ok(false) | Err(_) => b.restore(saved),
+        }
+    }
+    Ok(collapsed)
+}
+
+type SliverFailureCounts = std::collections::BTreeMap<(i64, u64, u64), usize>;
+
+fn sliver_check_state(k: &mut Kernel, b: &mut Brep) -> Result<Option<(bool, SliverFailureCounts)>> {
+    if b.naming() == crate::topology::NamingScheme::Unknown {
+        return Ok(None);
+    }
+    let check = crate::topology::brep::validation::check_brep(
+        k,
+        b,
+        crate::topology::brep::validation::CheckLevel::Level2,
+    )?;
+    let mut counts = std::collections::BTreeMap::new();
+    for r in check.failures() {
+        *counts
+            .entry((r.reporting_type, r.list_index, r.test_index))
+            .or_insert(0) += 1;
+    }
+    Ok(Some((check.pointers.is_passed(), counts)))
+}
+
 fn collapse_two_edge_faces_among_inner(
     k: &mut Kernel,
     b: &mut Brep,
@@ -4960,75 +5128,96 @@ fn collapse_two_edge_faces_among_inner(
         if require_zero_area && !matches!(area, Ok(OrientType::Unknown)) {
             continue;
         }
-        // each edge is used by this face and by one other, as a solid edge is
-        let (Some(rest_keep), Some(rest_drop)) = (
-            other_face_edge_uses(b, keep, f)?,
-            other_face_edge_uses(b, gone, f)?,
-        ) else {
-            continue;
-        };
-        // the uses of the other edge, in the order the list keeps its pairs: the use that
-        // runs with the list's primary use first, on the opposite side of the face
-        let primary = eu1::orientation(b, rest_keep[0])?;
-        let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
-            rest_drop
-        } else {
-            [rest_drop[1], rest_drop[0]]
-        };
-        let (Some(r_keep), Some(r_drop)) =
-            (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
-        else {
-            continue;
-        };
-        if eu1::orientation(b, drop_pair[0])? != primary
-            || eu1::orientation(b, rest_keep[1])? == primary
-            || eu1::orientation(b, drop_pair[1])? == primary
-            || eu1::face(b, r_keep)? != Some(f)
-            || eu1::face(b, r_drop)? != Some(f)
-            || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
-        {
-            continue;
+        if collapse_two_edge_face_edges(k, b, env, f, keep, gone, true)?.is_some() {
+            collapsed = true;
         }
-        let Some(other_face) = eu1::face(b, drop_pair[0])? else {
-            continue;
-        };
-
-        delete_face_in(
-            k,
-            b,
-            env,
-            &mut DeletionMarks::Retained,
-            f,
-            DeleteFaceOptions {
-                delete_edges_vertices: false,
-                do_region_nesting: false,
-                region_to_keep: None,
-            },
-            None,
-        )?;
-
-        // the other face's uses move to the edge that stays
-        for eu in drop_pair {
-            b.edgeuse_mut(eu)?.edge = Some(keep);
-        }
-        let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
-        {
-            let kept = b.edge_mut(keep)?;
-            kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
-            kept.tolerance = tolerance;
-        }
-        b.edge_mut(gone)?.edgeuses.clear();
-        for l in face2::loops(b, other_face, false, None)? {
-            for used in &mut b.loop_mut(l)?.edges {
-                if used.edge == gone {
-                    used.edge = keep;
-                }
-            }
-        }
-        edge::destroy(k, b, gone, env)?;
-        collapsed = true;
     }
     Ok(collapsed)
+}
+
+/// Deletes two-edge face `f`, moves the adjacent face's edge uses from `gone` onto `keep`,
+/// and destroys `gone`. Returns the moved edge-use pair on success, or `None` when the
+/// manifold/radial checks decline the collapse.
+fn collapse_two_edge_face_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    keep: EdgeId,
+    gone: EdgeId,
+    grow_tolerance: bool,
+) -> Result<Option<[EdgeuseId; 2]>> {
+    // each edge is used by this face and by one other, as a solid edge is
+    let (Some(rest_keep), Some(rest_drop)) = (
+        other_face_edge_uses(b, keep, f)?,
+        other_face_edge_uses(b, gone, f)?,
+    ) else {
+        return Ok(None);
+    };
+    // the uses of the other edge, in the order the list keeps its pairs: the use that
+    // runs with the list's primary use first, on the opposite side of the face
+    let primary = eu1::orientation(b, rest_keep[0])?;
+    let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
+        rest_drop
+    } else {
+        [rest_drop[1], rest_drop[0]]
+    };
+    let (Some(r_keep), Some(r_drop)) =
+        (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+    else {
+        return Ok(None);
+    };
+    if eu1::orientation(b, drop_pair[0])? != primary
+        || eu1::orientation(b, rest_keep[1])? == primary
+        || eu1::orientation(b, drop_pair[1])? == primary
+        || eu1::face(b, r_keep)? != Some(f)
+        || eu1::face(b, r_drop)? != Some(f)
+        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
+    {
+        return Ok(None);
+    }
+    let Some(other_face) = eu1::face(b, drop_pair[0])? else {
+        return Ok(None);
+    };
+
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )?;
+
+    // the other face's uses move to the edge that stays
+    for eu in drop_pair {
+        b.edgeuse_mut(eu)?.edge = Some(keep);
+    }
+    let tolerance = if grow_tolerance {
+        b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance)
+    } else {
+        b.edge(keep)?.tolerance
+    };
+    {
+        let kept = b.edge_mut(keep)?;
+        kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
+        kept.tolerance = tolerance;
+    }
+    b.edge_mut(gone)?.edgeuses.clear();
+    for l in face2::loops(b, other_face, false, None)? {
+        for used in &mut b.loop_mut(l)?.edges {
+            if used.edge == gone {
+                used.edge = keep;
+            }
+        }
+    }
+    edge::destroy(k, b, gone, env)?;
+    Ok(Some(drop_pair))
 }
 
 /// The two uses of `e` that are not on face `f`, in the order of the edge's use list, when

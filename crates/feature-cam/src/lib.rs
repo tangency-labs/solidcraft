@@ -124,6 +124,15 @@ pub enum CamRefusal {
         /// Rejected sweep angle in degrees.
         sweep_deg: f64,
     },
+    /// A stage's sweep is so small against its lift that the lift's rate over the angle, its
+    /// acceleration, or the pitch curve's radius of curvature they give is not a finite number.
+    #[error("stage {stage}: sweep_deg ({sweep_deg:e}) is too small for the lift across it: the lift's rate over the angle is not a finite number")]
+    SweepTooSmall {
+        /// Zero-based stage index.
+        stage: usize,
+        /// The sweep angle in degrees.
+        sweep_deg: f64,
+    },
     /// A stage has non-finite or out-of-range lifts.
     #[error("stage {stage}: start_lift ({start_lift}) and end_lift ({end_lift}) must be finite and within +/-{MAX_RADIUS} mm")]
     InvalidStageLift {
@@ -256,6 +265,11 @@ pub struct CamPlan {
 pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
     let beta = stage.sweep_deg.to_radians();
     let h = stage.end_lift - stage.start_lift;
+    // No lift is a dwell whatever the law: its rate is 0 over any sweep, not 0 / 0 over one
+    // whose square underflows.
+    if h == 0.0 {
+        return (stage.start_lift, 0.0, 0.0);
+    }
     match stage.law {
         LiftLaw::Dwell => (stage.start_lift, 0.0, 0.0),
         LiftLaw::Linear => (stage.start_lift + h * u, h / beta, 0.0),
@@ -274,6 +288,14 @@ pub fn evaluate_stage(stage: &CamStage, u: f64) -> (f64, f64, f64) {
             (s, s_p, s_pp)
         }
     }
+}
+
+/// [`evaluate_stage`] for stage `idx` of a plan, refused where the stage's sweep is too small for
+/// its lift: the rate is the lift over the sweep and the acceleration that over the sweep again,
+/// so both are numbers at every `u` or at none.
+fn finite_stage(stage: &CamStage, idx: usize, u: f64) -> Result<(f64, f64, f64), CamRefusal> {
+    let (s, s_p, s_pp) = evaluate_stage(stage, u);
+    if s_p.is_finite() && s_pp.is_finite() { Ok((s, s_p, s_pp)) } else { Err(CamRefusal::SweepTooSmall { stage: idx, sweep_deg: stage.sweep_deg }) }
 }
 
 /// Pitch-curve point and roller-follower offset cam surface point at angle `theta` (radians).
@@ -356,8 +378,8 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
         let Some(prev) = spec.stages.get(prev_idx) else {
             return Err(CamRefusal::EmptyStages);
         };
-        let (_, v_prev, _) = evaluate_stage(prev, 1.0);
-        let (_, v_curr, _) = evaluate_stage(st, 0.0);
+        let (_, v_prev, _) = finite_stage(prev, prev_idx, 1.0)?;
+        let (_, v_curr, _) = finite_stage(st, idx, 0.0)?;
         let entry_c1 = (v_curr - v_prev).abs() <= SLOPE_TOL_MM_PER_RAD;
         if !entry_c1 {
             all_c1 = false;
@@ -390,7 +412,7 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
         for k in 0..=check_steps {
             let u = k as f64 / check_steps as f64;
             let angle_deg = start_deg + u * st.sweep_deg;
-            let (s, s_p, s_pp) = evaluate_stage(st, u);
+            let (s, s_p, s_pp) = finite_stage(st, idx, u)?;
             let cam_r = spec.base_radius + s;
             if !cam_r.is_finite() || cam_r <= MIN_CAM_RADIUS {
                 return Err(CamRefusal::NonPositiveRadius { stage: idx, angle_deg, cam_radius: cam_r });
@@ -412,6 +434,10 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
             if denom > 1e-12 {
                 let speed = (r_sq + sp_sq).sqrt();
                 let rho = (speed * speed * speed) / denom;
+                // A finite rate can still be too large to cube.
+                if !rho.is_finite() {
+                    return Err(CamRefusal::SweepTooSmall { stage: idx, sweep_deg: st.sweep_deg });
+                }
                 stage_min_curv = Some(stage_min_curv.map_or(rho, |cur| cur.min(rho)));
                 global_min_curvature = global_min_curvature.min(rho);
                 if spec.roller_radius > 0.0 && rho <= spec.roller_radius + UNDERCUT_MARGIN_MM {
@@ -659,5 +685,64 @@ mod tests {
         ] {
             assert!(plan(&spec).is_err(), "expected error for {spec:?}");
         }
+    }
+
+    #[test]
+    fn a_sweep_too_small_for_its_lift_is_refused_not_planned_with_nans() {
+        // A stage's rate is its lift over its sweep in radians, its acceleration that over the
+        // sweep again, and the curvature radius takes the rate cubed. At these sweeps one of
+        // them is more than a double holds: 5 / 0 where the sweep in radians rounds to nothing,
+        // h / β² at 1e-160 degrees, the cube at 1e-120.
+        for (law, sweep_deg) in [
+            (LiftLaw::Linear, 1e-320),
+            (LiftLaw::Linear, 5e-324),
+            (LiftLaw::Linear, 1e-120),
+            (LiftLaw::Harmonic, f64::MIN_POSITIVE),
+            (LiftLaw::Harmonic, 1e-160),
+            (LiftLaw::Cycloidal, 1e-160),
+        ] {
+            let spec = CamSpec {
+                base_radius: 20.0,
+                roller_radius: 0.0,
+                stages: vec![
+                    CamStage { law, sweep_deg, start_lift: 0.0, end_lift: 5.0 },
+                    CamStage { law: LiftLaw::Linear, sweep_deg: 360.0, start_lift: 5.0, end_lift: 0.0 },
+                ],
+                samples_per_stage: 36,
+            };
+            match plan(&spec) {
+                Err(CamRefusal::SweepTooSmall { stage: 0, .. }) => {}
+                other => panic!("{law:?} over {sweep_deg:e} deg must be refused for its sweep, got {other:?}"),
+            }
+        }
+        // A stage of no lift has no rate to overflow: it is a dwell over any sweep, here one
+        // whose square underflows to 0.
+        for law in [LiftLaw::Linear, LiftLaw::Harmonic, LiftLaw::Cycloidal] {
+            let flat = CamSpec {
+                base_radius: 20.0,
+                roller_radius: 0.0,
+                stages: vec![
+                    CamStage { law, sweep_deg: 1e-170, start_lift: 0.0, end_lift: 0.0 },
+                    CamStage { law: LiftLaw::Dwell, sweep_deg: 360.0, start_lift: 0.0, end_lift: 0.0 },
+                ],
+                samples_per_stage: 36,
+            };
+            let p = plan(&flat).unwrap_or_else(|e| panic!("{law:?} with no lift is a dwell, refused: {e}"));
+            assert!(p.max_lever_radius == 0.0 && p.profile_points.iter().all(|q| (q[0].hypot(q[1]) - 20.0).abs() < 1e-12), "{p:?}");
+        }
+        // A narrow stage whose numbers are finite is planned as before.
+        let narrow = CamSpec {
+            base_radius: 20.0,
+            roller_radius: 0.0,
+            stages: vec![
+                CamStage { law: LiftLaw::Linear, sweep_deg: 1e-3, start_lift: 0.0, end_lift: 5.0 },
+                CamStage { law: LiftLaw::Linear, sweep_deg: 359.999, start_lift: 5.0, end_lift: 0.0 },
+            ],
+            samples_per_stage: 36,
+        };
+        let p = plan(&narrow).expect("a thousandth of a degree is a sweep");
+        assert!(p.max_lever_radius.is_finite() && p.min_curvature_radius.is_finite(), "{p:?}");
+        assert!(p.profile_points.iter().all(|q| q[0].is_finite() && q[1].is_finite()));
+        assert!(p.stages.iter().all(|s| s.min_curvature_radius.is_none_or(f64::is_finite)));
     }
 }

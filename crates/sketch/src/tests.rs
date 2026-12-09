@@ -27,7 +27,7 @@ impl Lcg {
 }
 
 thread_local! {
-    static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A linear search of a sketch's points, curves or pattern relations on this thread (a call of
@@ -52,6 +52,15 @@ thread_local! {
 /// A curve `Sketch::chain` looks at as a neighbour of the curve it reached, on this thread.
 pub(crate) fn count_chain_candidate() {
     CHAIN_CANDIDATES.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
+    static CONSTRAINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A search of every constraint in a sketch (`same_constraint`) on this thread.
+pub(crate) fn count_constraint_scan() {
+    CONSTRAINT_SCANS.with(|c| c.set(c.get() + 1));
 }
 
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
@@ -1122,6 +1131,95 @@ fn open_line_preserves_whole_boundary_only_when_it_does_not_divide_the_region() 
 fn reference_line(sk: &mut Sketch, a: Vec2, b: Vec2) -> usize {
     let link = sk.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: "edge".into() }, &[LinkGeom::Line(a, b)]).unwrap();
     sk.link_curves(&link)[0]
+}
+
+/// #28810: Sketch 6's right side, dragged onto projected edges that are straight conics.
+/// The outline around (80, 80) is one of the eight closed areas. It has to stay one after the
+/// side lies on those conics, including a hair off them (the overlap tolerance). A conic that
+/// actually bows off its chord still bounds the thin region under it.
+#[test]
+fn a_side_on_projected_straight_conics_keeps_the_outline() {
+    let probe = v(80.0, 80.0);
+    let open = issue_28810_sketch(None);
+    assert!(find_profiles(&open).iter().any(|p| p.area > 1.0 && p.contains(probe)), "the outline is missing before the drag");
+    for x in [96.0, 96.0 + 5e-6, 96.0 - 1e-6] {
+        let on_guide = issue_28810_sketch(Some(x));
+        let ps = find_profiles(&on_guide);
+        assert!(
+            ps.iter().any(|p| p.area > 1.0 && p.contains(probe)),
+            "side at x = {x}: the outline around (80, 80) disappeared ({})",
+            ps.iter().filter(|p| p.area > 1.0).count()
+        );
+    }
+
+    // Height 8e-6, the flat cubic's bow: the strip between the conic and its chord is a region.
+    let s = 8e-6;
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(10.0, 0.0), None).unwrap());
+    let apex = sk.add_point(v(5.0, s), None).unwrap();
+    sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap();
+    sk.add_line_pts(b, a, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "bowed conic: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+    // A rational quadratic at rho 0.5 reaches 1/2 of the apex height. Area is (2/3)*chord*that height.
+    assert!((ps[0].area - 2.0 / 3.0 * 10.0 * (s / 2.0)).abs() < 1e-9, "{}", ps[0].area);
+}
+
+/// Sketch 6 of #28810. `side_x` moves the right side onto the projected conics.
+fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
+    let mut xy = [
+        (94.261_817_958_559_1, 99.75620047360972),
+        (65.71120439569525, 135.2276132519692),
+        (69.18120075741885, 130.9164739128762),
+        (127.3923052212402, 177.7700559515196),
+        (73.07623493730576, 134.0515510630456),
+        (84.362_512_678_102_1, 120.0294280156036),
+        (57.09727341915589, 98.08388796412504),
+        (45.81099567824082, 112.1060110116835),
+        (78.09235837765966, 127.8194963752936),
+        (50.8271191187056, 105.8739563238076),
+        (65.71120439569526, 66.39144013348675),
+        (94.26181795855891, 66.39144013348675),
+        (96.00000000020866, 42.63932022526002),
+        (96.00000000004019, 66.66858199919234),
+        (96.00000000002659, 45.04821619181202),
+        (96.00000000023685, 87.4845057515612),
+        (96.00000000005379, 88.28894780657266),
+        (96.00000000041992, 65.00000000000003),
+        (96.00000000041992, 86.68006369654974),
+        (96.00000000041992, 65.00000000000001),
+        (96.00000000025092, 42.63932022520549),
+        (96.00000000041992, 44.87538820251668),
+    ];
+    if let Some(x) = side_x {
+        xy[0].0 = x;
+        xy[11].0 = x;
+    }
+    let mut sk = Sketch::new();
+    let mut id = vec![0usize];
+    for (x, y) in xy {
+        id.push(sk.add_point(v(x, y), None).unwrap());
+    }
+    let line = |sk: &mut Sketch, a: usize, b: usize, center: bool| {
+        let c = sk.add_line_pts(id[a], id[b], None).unwrap();
+        sk.curves[c].centerline = center;
+    };
+    line(&mut sk, 1, 2, false);
+    line(&mut sk, 3, 4, true);
+    line(&mut sk, 5, 6, false);
+    line(&mut sk, 6, 7, false);
+    line(&mut sk, 7, 8, false);
+    line(&mut sk, 8, 5, false);
+    line(&mut sk, 9, 10, false);
+    line(&mut sk, 11, 12, false);
+    line(&mut sk, 1, 12, false);
+    line(&mut sk, 11, 2, false);
+    for (a, apex, b, rho) in
+        [(13, 15, 14, 0.4186404614567351), (14, 17, 16, 0.4186404614567351), (16, 19, 18, 0.4186404614567351), (20, 22, 21, 0.4270509831238194)]
+    {
+        sk.add_curve(CurveKind::Conic { a: id[a], b: id[b], apex: id[apex], rho }, None).unwrap();
+    }
+    sk
 }
 
 /// #635: a side constrained onto a longer projected line lies on it only up to the solver's
@@ -4338,6 +4436,36 @@ fn a_batch_adds_points_and_curves_without_searching_for_ids() {
     assert_eq!(batched.fresh("p").unwrap(), one_by_one.fresh("p").unwrap(), "the counters carry on alike");
 }
 
+/// #28869: a link refused partway (its link and id already made when the sketch has no room for
+/// its curves) is dropped whole by going back to the mark taken before it, id counters
+/// included; a link that fits is made after it exactly as on the sketch it was never tried on.
+#[test]
+fn dropping_what_a_failed_link_added_gives_the_sketch_back() {
+    use crate::{LinkGeom, LinkKind, LinkSource};
+    let mut sk = Sketch::new();
+    let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+    {
+        let mut batch = sk.batch();
+        for _ in 1..crate::limits::max_curves() {
+            batch.add_curve(CurveKind::Circle { c, r: 1.0 }, None).unwrap();
+        }
+    }
+    let before = sk.clone();
+    let mark = sk.added_mark();
+    let two = [LinkGeom::Line(v(0.0, 5.0), v(9.0, 5.0)), LinkGeom::Line(v(0.0, 7.0), v(9.0, 7.0))];
+    assert!(matches!(sk.add_link(LinkKind::Project, LinkSource::Origin, &two), Err(SketchError::TooLarge)));
+    assert_eq!(sk.links.len(), 1, "the link was made before its curves were refused");
+    sk.drop_added(mark);
+    assert_eq!(sk, before, "points, curves, links and counters as before");
+    let one = &two[..1];
+    let mut untried = before.clone();
+    assert_eq!(
+        sk.add_link(LinkKind::Project, LinkSource::Origin, one).unwrap(),
+        untried.add_link(LinkKind::Project, LinkSource::Origin, one).unwrap()
+    );
+    assert_eq!(sk, untried);
+}
+
 /// A fillet whose corner the solve leaves where it is stays that corner's arc, even when the
 /// reference it is judged against (the positions before a move, here the corner mirrored) shows
 /// it the other way round: ending its sweep where it started is no turn of the corner, and
@@ -5529,6 +5657,7 @@ mod chain_adjacency {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         sk.curves.len() - 1
     }
@@ -5631,4 +5760,249 @@ mod chain_adjacency {
         assert!(old.contains(&e));
         assert!(candidates * 200 < pairs, "{candidates} neighbours looked at, the old scan compared {pairs} pairs");
     }
+}
+
+/// #28843: an infinite construction line has no ends, so where its two defining points sit along
+/// it is no freedom of the drawing. A vertical infinite line through the origin is fully defined:
+/// none shown (`dof` still counts the two slides, so a constraint that ties a point removes a
+/// freedom), and the line counts as determined though its points may slide. On its own it shows
+/// the two freedoms of a line in the plane, its angle and offset, and vertical leaves its offset,
+/// which leaves the line undetermined. A segment keeps its four. A point whose slide a row reads
+/// (a distance to a free point) keeps that freedom; the line's other point's slide is none.
+#[test]
+fn an_infinite_lines_points_sliding_along_it_are_no_freedom() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, q, l)
+    };
+    // The report's sketch: vertical, through the origin.
+    let mut sk = Sketch::new();
+    let (p, q, l) = infinite(&mut sk, v(0.0, 20.65), v(0.0, -20.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.shown_dof(), rep.dof, rep.sliding) == (0, 2, 2), "{rep:?}");
+    assert!(rep.curve_determined[l] && !rep.point_determined[p] && !rep.point_determined[q], "{rep:?}");
+    // Free, then vertical only.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(3.0, -10.0), v(4.0, 10.0));
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 2);
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.dof), (1, 3), "{rep:?}");
+    assert!(!rep.curve_determined[l], "the offset is free: {rep:?}");
+    // A segment.
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(3.0, -10.0), None).unwrap();
+    let b = sk.add_point(v(4.0, 10.0), None).unwrap();
+    sk.add_line_pts(a, b, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // A slanted line through the origin at a fixed angle: determined, its points sliding.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(-3.0, -5.196), v(3.0, 5.196));
+    sk.add_constraint(ConstraintKind::LineAngle { l, value: 60f64.to_radians() }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{rep:?}");
+    // A point a row reads: the distance from it to a free point keeps its slide (with the free
+    // point's two freedoms less the one distance); the line's other point's slide is none.
+    let mut sk = Sketch::new();
+    let (p, _, l) = infinite(&mut sk, v(0.0, 5.0), v(0.0, -5.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let free = sk.add_point(v(7.0, 9.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: free, value: 10.0 }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.sliding), (2, 1), "p's slide and the free point on its circle: {rep:?}");
+}
+
+/// #28843: a slanted infinite line fixed by its angle and its distance from the origin shows no
+/// freedom and counts as determined, whatever the angle, the distance and where its two points
+/// sit along it: the rows' central differences are not exactly zero along a slanted slide, so
+/// the slide is judged to the rank analysis' own tolerance.
+#[test]
+fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_its_points_sit() {
+    for degrees in [7.0_f64, 23.0, 45.0, 60.0, 89.5, 133.0] {
+        for offset in [0.5, 20.0, 200.0] {
+            for spread in [0.7, 3.0, 40.0] {
+                let d = v(degrees.to_radians().cos(), degrees.to_radians().sin());
+                let foot = v(-d.y, d.x) * offset;
+                let mut sk = Sketch::new();
+                let a = sk.add_point(foot + d * spread, None).unwrap();
+                let b = sk.add_point(foot - d * (2.3 * spread), None).unwrap();
+                let l = sk.add_line_pts(a, b, None).unwrap();
+                sk.curves[l].infinite = true;
+                sk.curves[l].construction = true;
+                sk.add_constraint(ConstraintKind::LineAngle { l, value: degrees.to_radians() }, None).unwrap();
+                sk.add_constraint(ConstraintKind::PointLineDistance { p: 0, l, value: offset }, None).unwrap();
+                let rep = crate::solve(&mut sk);
+                let at = format!("{degrees} deg, offset {offset}, spread {spread}");
+                assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{at}: {rep:?}");
+            }
+        }
+    }
+}
+
+/// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
+/// angle and two offsets (3), and a free point at a distance from an infinite line's point ties
+/// that point, which then keeps its slide: the line's two freedoms, the point's slide and the
+/// free point's one (4).
+#[test]
+fn freedoms_that_are_not_a_slide_along_an_infinite_line_stay() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, l)
+    };
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let (_, m) = infinite(&mut sk, v(-3.0, 8.0), v(5.0, 13.0));
+    sk.add_constraint(ConstraintKind::Parallel { a: l, b: m }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 3);
+    let mut sk = Sketch::new();
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let x = sk.add_point(v(4.0, 12.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the free point square across the line from the tied point: the distance
+    // reads the point's slide only to second order there, and it still keeps it.
+    let mut sk = Sketch::new();
+    let d = v(0.8, 0.6);
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(1.0, 2.0) + d * 10.0);
+    let x = sk.add_point(v(1.0, 2.0) + v(-d.y, d.x) * 10.0, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the tied point fixed and far off, square across: the distance reads the
+    // slide to second order so weakly that a pose a short way off barely sees it. Only the
+    // other point's slide is no freedom.
+    for far in [100.0, 1000.0] {
+        let mut sk = Sketch::new();
+        let (p, _) = infinite(&mut sk, v(0.0, 0.0), v(10.0, 0.0));
+        let r = sk.add_point(v(0.0, far), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: r }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: r, value: far }, None).unwrap();
+        let rep = crate::solve(&mut sk);
+        assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (3, 1, 2), "{far}: {rep:?}");
+    }
+    // A line through the origin still free to turn about it, with a point on it held at a height:
+    // its turn is its one freedom (the point slides along the line as it turns).
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(-4.0, -3.0), v(8.0, 6.0));
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let x = sk.add_point(v(20.0 / 3.0, 5.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: x, c: l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceY { p: 0, q: x, value: 5.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 1);
+}
+
+/// Adding many constraints searched every constraint (is it already said?) and every id for each
+/// one (#28858). A batch gives the same results one at a time does: the same checks and errors,
+/// the same ids in the same order, the first same constraint returned, the same refusal at the
+/// limit, with no search of the sketch for a constraint a table answers.
+#[test]
+fn a_batch_adds_constraints_as_one_at_a_time_does() {
+    use ConstraintKind::*;
+    let mut base = Sketch::new();
+    let lines = rect(&mut base, [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)]);
+    base.add_arc(v(10.0, 0.0), v(12.0, 0.0), v(10.0, 2.0), [None; 3], None).unwrap();
+    // An id the `k` counter comes to next is taken, so the next constraint skips it.
+    base.add_point(v(7.0, 7.0), Some("k3")).unwrap();
+    base.add_constraint(Fix { p: 1 }, None).unwrap();
+    base.add_constraint(Horizontal { l: lines[0] }, None).unwrap();
+    let (np, nc) = (base.points.len(), base.curves.len());
+    // Indices up to one past the last, which is refused.
+    let mut rng = Lcg(28858);
+    let mut pick = |n: usize| (rng.next() * (n + 1) as f64) as usize;
+    let world = vec![Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0)];
+    let kinds: Vec<ConstraintKind> = (0..3000)
+        .map(|_| {
+            let (p, q, a, b, l) = (pick(np), pick(np), pick(nc), pick(nc), pick(nc));
+            match pick(8) {
+                0 => Fix { p },
+                1 => Coincident { p, q },
+                2 => Horizontal { l },
+                3 => Vertical { l },
+                4 => Parallel { a, b },
+                5 => Symmetric { p, q, l },
+                6 => Distance { p, q, value: 1.0 },
+                7 => Pierce { p, sketch: 7, curve: format!("l{a}"), plane: Plane::XY, world: world.clone() },
+                _ => Equal { a, b },
+            }
+        })
+        .collect();
+    let mut one_by_one = base.clone();
+    let mut batched = base.clone();
+    let want: Vec<_> = kinds.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = kinds.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert!(want.iter().any(Result::is_err) && want.iter().filter(|r| r.as_deref() == Ok("k1")).count() > 1, "refusals and repeats");
+    assert_eq!(batched, one_by_one, "the same constraints, ids and order");
+    assert_eq!(batched.fresh("k").unwrap(), one_by_one.fresh("k").unwrap(), "the counters carry on alike");
+
+    // At the limit, what the sketch already says is still returned and anything new refused.
+    for sk in [&mut one_by_one, &mut batched] {
+        let mut extra = sk.constraints[0].clone();
+        extra.kind = Distance { p: 0, q: 1, value: 2.0 };
+        sk.constraints.resize(limits::max_constraints(), extra);
+    }
+    let at_limit = [Fix { p: 1 }, Length { l: lines[1], value: 3.0 }];
+    let want: Vec<_> = at_limit.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = at_limit.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert_eq!(want, [Ok("k1".to_string()), Err(SketchError::TooLarge)]);
+
+    // A Fix on each of many points: no search of every constraint or id for any of them.
+    let mut one_by_one = Sketch::new();
+    for i in 0..2000 {
+        one_by_one.add_point(v(f64::from(i), 0.0), None).unwrap();
+    }
+    let mut batched = one_by_one.clone();
+    let counts = |f: &mut dyn FnMut()| {
+        CONSTRAINT_SCANS.with(|c| c.set(0));
+        ID_SCANS.with(|c| c.set(0));
+        f();
+        (CONSTRAINT_SCANS.with(std::cell::Cell::get), ID_SCANS.with(std::cell::Cell::get))
+    };
+    let before = counts(&mut || {
+        for p in 0..2000 {
+            one_by_one.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    let mut batch = batched.batch();
+    let after = counts(&mut || {
+        for p in 0..2000 {
+            batch.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    assert_eq!((before, after), ((2000, 2000), (0, 0)), "searches of every constraint and of every id");
+    assert_eq!(batched, one_by_one);
+}
+
+/// A component too large for a pose a short way off (over 400 unknowns): a slide some row reads
+/// stays a freedom there. The line's point `p` has a distance to each of 201 free points straight
+/// above it, which read its slide only to second order; only `q`'s slide, which nothing reads, is
+/// left out.
+#[test]
+fn a_read_slide_stays_a_freedom_in_a_component_too_large_to_step() {
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let q = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let l = sk.add_line_pts(p, q, None).unwrap();
+    sk.curves[l].infinite = true;
+    sk.curves[l].construction = true;
+    for i in 1..=201 {
+        let x = sk.add_point(v(0.0, i as f64), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: x, value: i as f64 }, None).unwrap();
+    }
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (205, 1, 204), "{rep:?}");
 }

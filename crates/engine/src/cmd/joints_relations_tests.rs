@@ -261,6 +261,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             };

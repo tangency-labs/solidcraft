@@ -74,6 +74,8 @@ solidcraft-design-preview = { path = "crates/design-preview" }
 solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
 solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
+solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
+solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
@@ -115,7 +117,7 @@ cad-mesh = { path = "solidcore/crates/cad-mesh" }
 # The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { path = "solidcore/crates/cad-geom" }
 # The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
-cad-nurbs = { path = "solidcore/crates/cad-nurbs" }
+solidcore-nurbs = { path = "solidcore/crates/solidcore-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
@@ -369,6 +371,10 @@ opt-level = 3
 [profile.web-release.package.solidcore-deform]
 opt-level = 3
 [profile.web-release.package.solidcore-forms]
+opt-level = 3
+[profile.web-release.package.solidcore-develop]
+opt-level = 3
+[profile.web-release.package.solidcore-threads]
 opt-level = 3
 [profile.web-release.package.solidcore-local]
 opt-level = 3

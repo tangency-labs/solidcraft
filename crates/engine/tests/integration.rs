@@ -26,6 +26,9 @@ mod sketch_drag_target;
 #[path = "step_merge_regressions.rs"]
 mod step_merge_regressions;
 
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
+
 // The engine's tests moved out of src/ (tests/unit/mod.rs). The library's public items and
 // these modules are in scope at the root, so `crate::Session` and `crate::cmd::...` still resolve.
 mod unit;

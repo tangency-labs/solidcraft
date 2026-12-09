@@ -1846,9 +1846,9 @@ fn renaming_a_feature_evaluates_nothing() {
     assert_eq!(failed(&s), failed(&fresh));
 }
 
-/// #4353: a construction plane is also named outside the features: by a sketch's projection of
-/// it, a canvas placed on it and the hidden list. Renaming it renames it there too, and undo
-/// takes the old name back.
+/// #4353: a construction plane is also used outside the features: by a sketch's projection of
+/// it, a canvas placed on it and the hidden list. Renamed, it stays the plane of each, and undo
+/// takes the old name back. The projection keeps the plane by its id (#28953).
 #[test]
 fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     let mut s = Session::default();
@@ -1863,7 +1863,7 @@ fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     run(&mut s, "sketch.finish", json!({}));
     let plane_link = |s: &Session| match &s.doc.find_feature("Profile").unwrap().kind {
         solidcraft_doc::FeatureKind::Sketch { sketch, .. } => match &sketch.links[0].source {
-            solidcraft_sketch::LinkSource::Plane { name } => name.clone(),
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature } => s.doc.feature_label(*feature),
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),
@@ -1882,7 +1882,7 @@ fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     assert_eq!(plane_link(&s), "Ledge");
     assert_eq!(canvas_plane(&s), solidcraft_doc::PlaneRef::Construction { feature: shelf.into(), placement: None });
     assert_eq!(s.visibility.hidden_origin, ["Rail"]);
-    assert_eq!(s.selection, [Sel::Plane { name: "Ledge".into() }]);
+    assert_eq!(s.selection, [Sel::Plane { name: "Ledge".into(), feature: None }]);
     assert!(warnings(&s).is_empty(), "{:?}", warnings(&s));
     // The projection follows the renamed plane.
     run(&mut s, "timeline.edit", json!({"feature": "Ledge", "set": {"plane.distance": "35"}}));
@@ -3172,7 +3172,10 @@ fn adding_to_a_whole_body_selection_keeps_it_and_a_refused_pick_changes_nothing(
     // Adding something else adds it to the bodies the scope covers.
     run(&mut s, "select.set", json!({"items": [{"type": "plane", "name": "XY"}], "add": true}));
     assert!(!s.selection_all_bodies);
-    assert_eq!(s.selection, [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into() }]);
+    assert_eq!(
+        s.selection,
+        [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into(), feature: None }]
+    );
     // A select that is refused leaves the selection as it was.
     select_every_shown_body(&mut s);
     assert!(s.execute("select.set", &json!({"items": [{"type": "body", "name": "Missing"}]})).is_err());
@@ -3542,6 +3545,40 @@ fn a_hole_position_edited_with_an_expression_follows_it() {
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
 }
 
+/// #11258: a feature name belongs to the component that holds it. Two components may hold
+/// features with the same name, and a name already taken inside the same component is still
+/// refused.
+#[test]
+fn two_components_may_hold_features_with_the_same_name() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    let left = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    let right = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Mid"}))["feature"].as_u64().unwrap();
+    assert_ne!(s.doc.feature(left).unwrap().component, s.doc.feature(right).unwrap().component, "the two planes are in two components");
+    assert_eq!(s.doc.feature(left).unwrap().name, "Mid");
+    assert_eq!(s.doc.feature(right).unwrap().name, "Mid");
+    // A name another component holds is free in this one: a rename takes it.
+    let other = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(other).unwrap().component, s.doc.feature(right).unwrap().component);
+    run(&mut s, "timeline.rename", json!({"feature": other, "name": "Left's plane"}));
+    assert_eq!(s.doc.feature(other).unwrap().name, "Left's plane");
+    // A name the same component holds is still refused.
+    let error = s.execute("timeline.rename", &json!({"feature": other, "name": "Mid"})).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+    assert_eq!(s.doc.feature(other).unwrap().name, "Left's plane");
+    // From the design root, which holds neither, the shared name is refused with both ids.
+    let right_component = s.doc.feature(right).unwrap().component;
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let error = s.execute("timeline.rename", &json!({"feature": "Mid", "name": "Middle"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("the features {left}, {right} have that name")), "{error}");
+    run(&mut s, "component.activate", json!({"component": right_component}));
+    // The name finds the feature of the component that asks for it.
+    run(&mut s, "timeline.rename", json!({"feature": "Mid", "name": "Middle"}));
+    assert_eq!(s.doc.feature(right).unwrap().name, "Middle", "the plane of the active component is renamed");
+    assert_eq!(s.doc.feature(left).unwrap().name, "Mid", "the plane of the other component keeps its name");
+}
+
 /// `select.mode` (#4255) names every selection mode and gives it back; anything else is refused.
 /// A window setting: the design, its history and the selection are untouched.
 #[test]
@@ -3834,6 +3871,31 @@ fn remove_history_keeps_references_to_the_body_faces() {
     let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
     let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").and_then(|f| f.name.clone()).expect("the face keeps its appearance");
     assert!(names.contains(&painted), "{painted} is a face of the base: {names:?}");
+}
+
+/// A painted face on the body leaves a design that still saves. Moving the face's appearance to
+/// the base feature's face gave it that face's certificate too, and a design file keeps a
+/// certificate only on a strict appearance (a configuration's): the reader refused the design,
+/// so Save answered "this design would not open again, so it was not written: invalid certified
+/// face appearance", and the recovery copy, which is written without being read back, could not
+/// be opened either.
+#[test]
+fn remove_history_leaves_a_painted_face_in_a_design_that_saves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 0]], "radius": 1, "name": "Round"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let file = s.design_container(solidcraft_io::DesignCompression::Fast, false, false).unwrap_or_else(|e| panic!("the design saves: {e}"));
+    let reopened = solidcraft_io::read_design(&file).unwrap();
+    let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").cloned().expect("the face keeps its appearance");
+    assert_eq!(reopened.appearances.faces, std::slice::from_ref(&painted), "the file holds the appearance as the design has it");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Block").unwrap());
+    assert!(painted.name.as_ref().is_some_and(|name| names.contains(name)), "{painted:?} is on a face of the base: {names:?}");
+    let copy = crate::recovery::capture_bytes(&s).unwrap();
+    assert!(crate::recovery::restore_bytes(&copy, None).is_ok(), "the recovery copy opens");
 }
 
 /// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
@@ -4591,6 +4653,43 @@ fn a_null_direction_on_a_hole_at_sketch_points_is_refused() {
     run(&mut s, "solid.hole", json!({"sketch": "HolePts", "diameter": 3, "name": "Pts"}));
     let e = s.execute("timeline.edit", &json!({"feature": "Pts", "set": {"direction": null}})).unwrap_err().to_string();
     assert!(e.contains("sketch points"), "{e}");
+}
+
+#[test]
+fn undo_and_redo_report_how_many_commands_a_grouped_step_holds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    for name in ["Box1", "Box2", "Box3"] {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": name}));
+    }
+    assert_eq!(s.doc.features.len(), 4);
+
+    let first = s.undo.len() - 3;
+    s.undo.truncate(first + 1);
+    s.undo[first].label = "Group".into();
+    s.undo[first].steps = 3;
+
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Group");
+    assert_eq!(undone["undone_steps"], 3);
+    assert_eq!(s.doc.features.len(), 1);
+
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone"], "Group");
+    assert_eq!(redone["redone_steps"], 3);
+    assert_eq!(s.doc.features.len(), 4);
+
+    let undone_again = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone_again["undone"], "Group");
+    assert_eq!(undone_again["undone_steps"], 3);
+    assert_eq!(s.doc.features.len(), 1);
+
+    let single_undo = run(&mut s, "edit.undo", json!({}));
+    assert!(single_undo.get("undone_steps").is_none(), "single step omits undone_steps: {single_undo}");
+    assert!(s.doc.features.is_empty());
+
+    let single_redo = run(&mut s, "edit.redo", json!({}));
+    assert!(single_redo.get("redone_steps").is_none(), "single step omits redone_steps: {single_redo}");
 }
 
 /// How many features an action computed: what its reply says it rebuilt (an edit is computed on

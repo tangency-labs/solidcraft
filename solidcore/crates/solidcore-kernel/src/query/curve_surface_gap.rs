@@ -383,6 +383,78 @@ pub(crate) struct NetSurface {
     memo: Box<MiddleMemo>,
 }
 
+/// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, without its memo (which
+/// is the caller's thread's alone). Taken on the caller's thread before the workers start
+/// ([`NetCopies::prime`]); each worker builds its own net from it once, its memo empty: an
+/// enclosure through a memo is the one worked out afresh, bit for bit ([`NetSurface`]).
+struct NetCopies {
+    seed: std::sync::OnceLock<NetSeed>,
+}
+
+/// [`NetCopies`]'s data, with a number no other seed has (a worker's net is kept by it).
+struct NetSeed {
+    id: u64,
+    net: Nurbs,
+    ends: EndContinuation,
+    offset: Option<Ivl>,
+    far_from_origin: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    /// The net a worker built last ([`NetCopies::with`]), by its seed's number.
+    static WORKER_NET: Cell<Option<(u64, NetSurface)>> =
+        const { Cell::new(None) };
+}
+
+impl NetCopies {
+    fn new() -> Self {
+        Self {
+            seed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Takes `net`'s data for the workers.
+    fn prime(&self, net: &NetSurface) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _ = self.seed.get_or_init(|| NetSeed {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            net: net.net.clone(),
+            ends: net.ends,
+            offset: net.offset,
+            far_from_origin: net.far_from_origin,
+        });
+    }
+
+    /// `f` on this worker's net; `None` before [`NetCopies::prime`] (and in the browser
+    /// build, which has no workers).
+    fn with<T>(&self, f: impl FnOnce(&NetSurface) -> T) -> Option<T> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = f;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let seed = self.seed.get()?;
+            let net = match WORKER_NET.with(Cell::take) {
+                Some((id, net)) if id == seed.id => net,
+                _ => NetSurface {
+                    net: seed.net.clone(),
+                    ends: seed.ends,
+                    offset: seed.offset,
+                    far_from_origin: seed.far_from_origin,
+                    memo: Box::default(),
+                },
+            };
+            let answer = f(&net);
+            WORKER_NET.with(|w| w.set(Some((seed.id, net))));
+            Some(answer)
+        }
+    }
+}
+
 impl NetSurface {
     /// The net of `surface`, or `None` when it has none (an offset, a step surface, a surface
     /// in a volume, a curve-bounded one) or its net's parameters are not the surface's: the
@@ -2274,7 +2346,41 @@ fn bisect_with_ends(
 /// the ones the bisection would reach, so their end values are the same numbers; the bound,
 /// the largest over other pieces, is a bound all the same but not the same number: only for a
 /// caller that takes every bound at most `enough` alike.
+#[allow(clippy::too_many_arguments)]
 fn bisect_core(
+    range: [f64; 2],
+    first_pieces: usize,
+    corners: &[f64],
+    relative: f64,
+    floor: f64,
+    limits: [f64; 2],
+    budget: Option<usize>,
+    collapse_unproved: bool,
+    leap: bool,
+    piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+) -> Result<(BisectOutcome, u64)> {
+    bisect_core_with(
+        range,
+        first_pieces,
+        corners,
+        relative,
+        floor,
+        limits,
+        budget,
+        collapse_unproved,
+        leap,
+        piece,
+        ends,
+        None,
+    )
+}
+
+/// [`bisect_core`], with `ahead` (where given) working pieces out on worker threads before
+/// the bisection reaches them ([`Ahead`]): the bisection takes each piece's bound from there
+/// where it was worked out, and is otherwise [`bisect_core`]'s, step for step.
+#[allow(clippy::too_many_arguments)]
+fn bisect_core_with(
     [lo, hi]: [f64; 2],
     first_pieces: usize,
     corners: &[f64],
@@ -2286,6 +2392,7 @@ fn bisect_core(
     leap: bool,
     mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+    mut ahead: Option<&mut Ahead<'_>>,
 ) -> Result<(BisectOutcome, u64)> {
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
         return Ok((BisectOutcome::Unproved, 0));
@@ -2336,7 +2443,11 @@ fn bisect_core(
             };
             let mut slack = f64::INFINITY;
             let mut levels = 1_u32;
-            match piece(a, b) {
+            let got = match ahead.as_deref_mut() {
+                Some(ahead) => ahead.take(a, b, depth, &stack, &mut piece),
+                None => piece(a, b),
+            };
+            match got {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
                     if p.ends > over {
@@ -2459,6 +2570,162 @@ fn bisect_core(
         BisectOutcome::Unproved
     };
     Ok((outcome, evaluated))
+}
+
+/// Not upstream: the pieces [`bisect_core_with`] reaches next, worked out ahead on worker
+/// threads beside each other ([`crate::beside::work_beside`]). A piece's bound is a function
+/// of its two ends alone (its end values and its second term, from the pair's data), so the
+/// bound a worker works out is the one the bisection would work out itself, bit for bit: the
+/// bisection takes it in its own order, decides every cut, close, park and stop as before,
+/// and counts the piece as before. Pieces worked out ahead that the bisection never reaches
+/// (it stops early, or a piece closes whose halves were worked out) are dropped.
+///
+/// The pieces worked out together are the one the bisection needs now, those next on its
+/// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
+/// those (the pieces it reaches next where they do not close). Halves are only a guess: they
+/// are added while at least a third of those worked out so far were taken, as a bisection
+/// that closes most of its pieces would only wait for halves it throws away. The first
+/// [`AHEAD_AFTER`] pieces are worked out one after another: most bisections end within them,
+/// and there handing pieces to the workers costs more than it saves.
+pub(crate) struct Ahead<'a> {
+    k: &'a Kernel,
+    /// A piece's bound on a worker's kernel (the cancel poll included); `None` where the
+    /// worker could not work it out (the bisection then works it out itself).
+    piece: &'a AheadPiece<'a>,
+    /// Made ready before the workers start (their copies of the net).
+    prime: &'a dyn Fn(),
+    /// Bounds worked out ahead, by the piece's ends' bits, with the work each counted.
+    #[allow(clippy::type_complexity)]
+    ready: std::collections::HashMap<
+        (u64, u64),
+        (Option<Result<Option<PieceBound>>>, crate::kernel::Counted),
+    >,
+    /// Whether pieces are worked out ahead: `None` while the first pieces are worked out
+    /// one after another ([`Ahead::serial`] of them so far).
+    on: Option<bool>,
+    /// The pieces worked out one after another before `on` is decided.
+    serial: usize,
+    /// The halves worked out ahead (by their ends' bits) that the bisection has not taken
+    /// yet, and how many halves were worked out ahead and taken so far.
+    guessed: std::collections::HashSet<(u64, u64)>,
+    guesses: usize,
+    guessed_taken: usize,
+}
+
+/// [`Ahead`]'s bound of a piece on a worker's kernel.
+type AheadPiece<'p> = dyn Fn(&Kernel, f64, f64) -> Option<Result<Option<PieceBound>>> + Sync + 'p;
+
+/// The fewest pieces [`Ahead`] works out together where the stack holds fewer (halves added):
+/// one piece for each of the side-by-side workers, so a batch is one round of them.
+const AHEAD_LEAST: usize = 8;
+
+/// The most pieces [`Ahead`] works out together.
+const AHEAD_MOST: usize = 64;
+
+/// The pieces a bisection works out one after another before [`Ahead`] works pieces out
+/// beside it.
+const AHEAD_AFTER: usize = 32;
+
+impl<'a> Ahead<'a> {
+    fn new(k: &'a Kernel, piece: &'a AheadPiece<'a>, prime: &'a dyn Fn()) -> Self {
+        Self {
+            k,
+            piece,
+            prime,
+            ready: std::collections::HashMap::new(),
+            // (nothing is worked out beside each other here: no net copies, no lists)
+            on: crate::beside::declines(k).then_some(false),
+            serial: 0,
+            guessed: std::collections::HashSet::new(),
+            guesses: 0,
+            guessed_taken: 0,
+        }
+    }
+
+    /// The bound of the piece `[a, b]` at `depth`: worked out ahead, or by `piece` itself
+    /// (which polls the cancel token, as the kernel's poll here does for a piece worked out
+    /// ahead).
+    fn take(
+        &mut self,
+        a: f64,
+        b: f64,
+        depth: u32,
+        stack: &[(f64, f64, u32, f64)],
+        piece: &mut impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ) -> Result<Option<PieceBound>> {
+        if let Some(found) = self.taken(a, b) {
+            return found;
+        }
+        match self.on {
+            Some(true) => {}
+            Some(false) => return piece(a, b),
+            None if self.serial < AHEAD_AFTER => {
+                self.serial += 1;
+                return piece(a, b);
+            }
+            None => self.on = Some(true),
+        }
+        let key = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        let mut batch = vec![(a, b, depth)];
+        for &(x, y, d, _) in stack.iter().rev() {
+            if batch.len() >= AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&key(x, y)) {
+                batch.push((x, y, d));
+            }
+        }
+        let needed = batch.len();
+        let mut next = 0;
+        // (halves only while at least a third of the halves worked out ahead were taken:
+        // where the bisection closes most pieces, their halves are work thrown away that it
+        // waits for)
+        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
+        while guess && batch.len() < AHEAD_LEAST {
+            let Some(&(x, y, d)) = batch.get(next) else {
+                break;
+            };
+            next += 1;
+            let m = 0.5 * (x + y);
+            if d < MAX_DEPTH && x < m && m < y {
+                batch.push((x, m, d + 1));
+                batch.push((m, y, d + 1));
+            }
+        }
+        (self.prime)();
+        let piece_on = self.piece;
+        let made = crate::beside::work_beside(self.k, batch.len(), |wk, j| {
+            let &(x, y, _) = batch.get(j)?;
+            piece_on(wk, x, y)
+        });
+        let Some(made) = made else {
+            self.on = Some(false);
+            return piece(a, b);
+        };
+        for (j, (&(x, y, _), answer)) in batch.iter().zip(made).enumerate() {
+            if j >= needed {
+                self.guesses += 1;
+                self.guessed.insert(key(x, y));
+            }
+            self.ready.insert(key(x, y), answer);
+        }
+        self.taken(a, b).unwrap_or_else(|| piece(a, b))
+    }
+
+    /// The bound of `[a, b]` worked out ahead, its work added to the kernel's counts, after
+    /// the kernel's cancel poll.
+    fn taken(&mut self, a: f64, b: f64) -> Option<Result<Option<PieceBound>>> {
+        let (bound, counted) = self.ready.remove(&(a.to_bits(), b.to_bits()))?;
+        if self.guessed.remove(&(a.to_bits(), b.to_bits())) {
+            self.guessed_taken += 1;
+        }
+        let bound = bound?;
+        if let Err(e) = self.k.check_cancelled(OP) {
+            return Some(Err(e));
+        }
+        self.k.work_counters.add_counted(&counted);
+        Some(bound)
+    }
 }
 
 /// The most levels of halves [`bisect_core`] cuts a piece into at once with `leap` (16
@@ -7011,6 +7278,10 @@ struct TrimPair {
     /// The digest of `net`'s net ([`net_digest`]), kept on the surface the net is read from
     /// ([`Surface::exact_net_digest`]); `None` for a kernel that keeps no memo.
     net_digest: Option<crate::geom::content::ContentId>,
+    /// For a pair moved onto the grid ([`TrimPair::on_grid`]): the net's distance to the
+    /// surface of the pair it was moved from ([`bisection_residual`]), which the moved net no
+    /// longer lies on. `None` for a pair read from its surface and curves.
+    grid_residual: Option<f64>,
 }
 
 impl TrimPair {
@@ -7083,9 +7354,141 @@ impl TrimPair {
             wn,
             net,
             net_digest,
+            grid_residual: None,
         }))
     }
+
+    /// Not upstream (#29348): this pair moved by minus its curve's first control point and
+    /// rounded onto a grid of step `g`, a power of two set by `enough`
+    /// ([`trim_grid_step`]), as [`bound_trim_pair`] bounds a same-parameter pair before it
+    /// bisects it. The moved pair's slack is `2 g`, and its residual is `residual`, the
+    /// net's distance to the surface before the move.
+    ///
+    /// Why a bound of the moved pair bounds this one: the moved data has this data's degrees,
+    /// knots and weights, and the trim is this trim, so at each parameter both share one
+    /// rational basis, non-negative with sum `1` for positive weights. A point of the moved
+    /// data is then within the largest control point distance (`δc` for the curve, `δs` for
+    /// the net, enclosed by [`moved_points_room`] against the translation) of this data's point
+    /// moved, and the trim lies within the net's knots ([`trim_within_knots`]), so the net is
+    /// evaluated by that basis and not continued past its ends. A translation keeps distances,
+    /// so at every parameter `|c(t) - n(w(t))| <= |c'(t) - n'(w(t))| + δc + δs`. The curve lies
+    /// within its slack of its data and the surface within `residual` of the net, so the moved
+    /// pair's bisection, which adds its slack `2 g >= δc + δs + slack` and `residual`, bounds
+    /// this pair's gap. This is [`moved_pair_data`]'s argument, with the move a translation.
+    ///
+    /// The grid makes the moved pair's data the same, bit for bit, for each translated copy of
+    /// one pair: a translation rounds each control point by an ulp, far below `g`, so the
+    /// copies' points land on the same grid points (unless one lies within that rounding of a
+    /// grid line), and the moved pair's key ([`trim_bound_key`]) finds the bound an earlier
+    /// copy proved. The moved pair depends only on this pair's data, so the bound is the same
+    /// whether it was kept or not, and the move is made whether or not the kernel keeps a memo:
+    /// the memo changes the work, never the bound.
+    ///
+    /// `None` for a moved pair, an offset's net or a cone apex's, a trim not within the net's
+    /// knots, an `enough` that sets no step, and data whose move is not finite or rounds by
+    /// more than `2 g` with the slack.
+    fn on_grid(&self, enough: f64, residual: f64) -> Option<Self> {
+        if self.grid_residual.is_some()
+            || self.net.offset.is_some()
+            || self.net.ends.apex.is_some()
+            || !trim_within_knots(&self.wn, &self.net.net)
+        {
+            return None;
+        }
+        let g = trim_grid_step(enough)?;
+        let &[x, y, z, w] = self.cn.pw.get(..4)? else {
+            return None;
+        };
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let origin = [x / w, y / w, z / w];
+        let onto = |pw: &[f64]| -> Option<Vec<f64>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(pw.len()).ok()?;
+            for q in pw.chunks_exact(4) {
+                let &[x, y, z, w] = q else {
+                    return None;
+                };
+                if !(w.is_finite() && w > 0.0) {
+                    return None;
+                }
+                for (c, o) in [x, y, z].into_iter().zip(origin) {
+                    // (`g` is a power of two, so dividing and multiplying by it is exact; the
+                    // product by a weight other than `1` rounds, and `moved_points_room`
+                    // below counts it with the rest)
+                    let moved = ((c / w - o) / g).round() * g * w;
+                    if !moved.is_finite() {
+                        return None;
+                    }
+                    out.push(moved);
+                }
+                out.push(w);
+            }
+            (out.len() == pw.len()).then_some(out)
+        };
+        let cn = NurbsCurve {
+            pw: onto(&self.cn.pw)?,
+            ..self.cn.clone()
+        };
+        let net = Nurbs {
+            pw: onto(&self.net.net.pw)?,
+            ..self.net.net.clone()
+        };
+        let [ox, oy, oz] = origin;
+        let m = [
+            [1.0, 0.0, 0.0, -ox],
+            [0.0, 1.0, 0.0, -oy],
+            [0.0, 0.0, 1.0, -oz],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let points = net.nu.checked_mul(net.nv)?;
+        let dc = moved_points_room(&self.cn.pw, &cn.pw, self.cn.n, m)?;
+        let ds = moved_points_room(&self.net.net.pw, &net.pw, points, m)?;
+        let slack = 2.0 * g;
+        let room = Ivl::from(dc) + Ivl::from(ds) + Ivl::from(self.c_slack);
+        // (a NaN room is not within the slack either)
+        if room
+            .hi
+            .partial_cmp(&slack)
+            .is_none_or(std::cmp::Ordering::is_gt)
+        {
+            return None;
+        }
+        let far_from_origin = is_far_from_origin(&net);
+        let net_digest = Some(net_digest(&net));
+        Some(Self {
+            cn,
+            c_slack: slack,
+            wn: self.wn.clone(),
+            net: NetSurface {
+                net,
+                ends: self.net.ends,
+                offset: None,
+                far_from_origin,
+                memo: Box::default(),
+            },
+            net_digest,
+            grid_residual: Some(residual),
+        })
+    }
 }
+
+/// Not upstream (#29348): the grid step [`TrimPair::on_grid`] rounds a pair onto for a bound
+/// asked within `enough`: the largest power of two at most `enough / 2^14`, so the moved
+/// pair's slack `2 g` is at most `enough / 8192`; `None` for an `enough` that is not a positive
+/// normal float or a step that is not one.
+fn trim_grid_step(enough: f64) -> Option<f64> {
+    let scaled = enough * TRIM_GRID_FRACTION;
+    if !(enough.is_normal() && enough > 0.0 && scaled.is_normal()) {
+        return None;
+    }
+    // (the sign and the exponent alone: the largest power of two at most `scaled`)
+    Some(f64::from_bits(scaled.to_bits() & 0xFFF0_0000_0000_0000))
+}
+
+/// [`trim_grid_step`]'s fraction of `enough`.
+const TRIM_GRID_FRACTION: f64 = 1.0 / 16384.0;
 
 /// Not upstream (#20373): [`structured_trim_gap_bound`] of a pair, the curve's slack added;
 /// `None` where it does not apply or is not finite, and for an offset surface's pair (its
@@ -7730,8 +8133,15 @@ fn bound_trim_pair(
     // surface ([`bisection_residual`]) is added to the curve's slack, so a bound past the
     // net's is not taken for the surface's; a net it does not enclose is not bounded. Taken
     // once, before the structured bound, which adds the same distance: #20643)
-    let Some(to_surface) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
-        return Ok(TrimBoundOutcome::Unproved);
+    // (a pair moved onto the grid carries the residual of the pair it was moved from: its net
+    // is not on `surface`)
+    let to_surface = if let Some(residual) = pair.grid_residual {
+        residual
+    } else {
+        let Some(r) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
+            return Ok(TrimBoundOutcome::Unproved);
+        };
+        r
     };
     // (#22467: pure exact-input memoisation of `bound_trim_pair` for move pairs. Every input
     // that affects the outcome is encoded in `memo_key`, the pair's data bit for bit and, for
@@ -7827,6 +8237,37 @@ fn bound_trim_pair(
             let bound = structured.map_or(piece, |s| s.min(piece));
             if meets(bound) {
                 return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+    }
+    // (#29348: a same-parameter pair is bisected moved onto the grid first
+    // ([`TrimPair::on_grid`]), so a translated copy of a pair proved before reads the earlier
+    // proof back from the moved pair's key. A Join of a moved copy proves each trim the copy
+    // carries, and each copy's exact bits are new. The moved pair's bound is taken where it
+    // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
+    // only on this pair's data.)
+    if !fitted && enough.is_finite() {
+        if let Some(moved) = pair.on_grid(enough, to_surface) {
+            let outcome = bound_trim_pair(
+                k,
+                surface,
+                curve,
+                uv,
+                range,
+                floor,
+                [enough, over],
+                budget,
+                correspondence,
+                collapse_unproved,
+                any_within_enough,
+                leap,
+                count_move_pieces,
+                &moved,
+            )?;
+            if let TrimBoundOutcome::Proved(bound) = outcome {
+                if bound <= enough && bound <= over {
+                    return finish(memo_key, outcome);
+                }
             }
         }
     }
@@ -8029,9 +8470,24 @@ fn bound_trim_pair(
             let mut cache = cache.borrow_mut();
             cached_trim_endpoint(&mut cache, t, || reparametrised_endpoint(&sides, net, t))
         };
+        // (the workers' pieces read copies of the net, its memo a cache of their own: an
+        // enclosure through the memo is the one worked out afresh, [`NetSurface`])
+        let copies = NetCopies::new();
+        let prime = || copies.prime(net);
+        let beside_piece = |wk: &Kernel, a: f64, b: f64| {
+            if let Err(e) = wk.check_cancelled(OP) {
+                return Some(Err(e));
+            }
+            copies.with(|net| {
+                piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            })
+        };
+        let mut ahead = Ahead::new(k, &beside_piece, &prime);
         let bisect_result = {
             let mut look = polled_end(k, end);
-            bisect_core(
+            bisect_core_with(
                 range,
                 FIRST_PIECES,
                 cuts,
@@ -8046,6 +8502,7 @@ fn bound_trim_pair(
                     piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, end)
                 },
                 Some(&mut look),
+                Some(&mut ahead),
             )
         };
         *endpoints = cache.into_inner();
@@ -12647,6 +13104,107 @@ mod tests {
         let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
         let (cn, wn, net) = trim_data(&k, &s, &rail, &drifting, [0.0, 1.0]);
         assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
+    }
+
+    /// #29348: a translated copy of a trim pair reads back the bound proved for the pair, with
+    /// no bisection of its own. The pair is a rail along the top row of a net quadratic across
+    /// it, under a trim whose `v` drifts off the row: no structure proves it, so the first
+    /// bound bisects. Its copies moved by `(0.1, 46.3, -7.7)` and by `(0, 46, 0)` (each control
+    /// point rounded, as a move rounds it) are bounded without bisecting, at the first bound
+    /// bit for bit, which is at least the gap sampled at equal parameters on each copy. The
+    /// copy's bound is the same on a fresh kernel, with nothing kept, and on one that keeps no
+    /// memo. A rail a hundredth off
+    /// the row, moved the same way, is still turned away.
+    #[test]
+    fn a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (_, _, row, u) = loft_wall([0.25, 0.625]);
+        let pair = |t: [f64; 3], lift: f64| {
+            let net: Vec<Vec<CPoint>> = row
+                .iter()
+                .map(|p| {
+                    (0..3)
+                        .map(|j| {
+                            let (dy, dz) = (f64::from(j), f64::from(j * j));
+                            CPoint::new(p.x + t[0], p.y + dy + t[1], p.z + dz + t[2], 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let s =
+                NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(s, false));
+            let top: Vec<CPoint> = row
+                .iter()
+                .map(|p| CPoint::new(p.x + t[0], p.y + 2.0 + t[1], p.z + 4.0 + lift + t[2], 1.0))
+                .collect();
+            (s, cubic(top, u.clone()))
+        };
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let gate = |k: &Kernel, s: &Surface, rail: &Curve| {
+            trim_same_parameter_gap_bound_within(
+                k,
+                s,
+                rail,
+                &drifting,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let k = Kernel::default();
+        let (s, rail) = pair([0.0; 3], 0.0);
+        let before = k.work_counters.same_parameter_bisections();
+        let first = gate(&k, &s, &rail);
+        assert!(
+            k.work_counters.same_parameter_bisections() > before,
+            "the pair was proved without a bisection ({first:e}): the test proves nothing"
+        );
+        assert!(first <= 1e-5, "{first:e}");
+        assert!(first >= sampled_same_parameter_gap(&k, &s, &rail, &drifting, [0.0, 1.0]));
+        for t in [[0.1, 46.3, -7.7], [0.0, 46.0, 0.0]] {
+            let (s, rail) = pair(t, 0.0);
+            let before = k.work_counters.same_parameter_bisections();
+            let copy = gate(&k, &s, &rail);
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "the copy moved by {t:?} was bisected ({copy:e})"
+            );
+            assert_eq!(
+                copy.to_bits(),
+                first.to_bits(),
+                "{t:?}: {copy:e} against {first:e}"
+            );
+            let sampled = sampled_same_parameter_gap(&k, &s, &rail, &drifting, [0.0, 1.0]);
+            assert!(
+                copy >= sampled,
+                "{t:?}: {copy:e} under the sampled {sampled:e}"
+            );
+            assert_eq!(
+                gate(&Kernel::default(), &s, &rail).to_bits(),
+                copy.to_bits()
+            );
+            // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
+            let unkept = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            assert_eq!(
+                gate(&unkept, &s, &rail).to_bits(),
+                copy.to_bits(),
+                "{t:?} with no memo"
+            );
+        }
+        // (a rail a hundredth above the row: as far at equal parameters on every copy)
+        for t in [[0.0; 3], [0.1, 46.3, -7.7]] {
+            let (s, rail) = pair(t, 1e-2);
+            assert!(gate(&k, &s, &rail) > 1e-5, "{t:?}");
+        }
     }
 
     /// #22273: a circle split into pieces, as a boolean splits a cylinder's end circle where it

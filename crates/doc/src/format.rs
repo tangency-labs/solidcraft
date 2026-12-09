@@ -711,6 +711,17 @@ pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
     stream::validate_raw_streaming(&text)
 }
 
+/// Clear a `cut_from` (#8979) that names no curve, or a curve that is not linked: the piece
+/// stays where it is as an ordinary curve.
+pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
+    let linked: std::collections::BTreeSet<String> = sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+    for curve in &mut sketch.curves {
+        if curve.cut_from.as_ref().is_some_and(|id| !linked.contains(id)) {
+            curve.cut_from = None;
+        }
+    }
+}
+
 /// Restore display guides without changing tangent points. A failed candidate loses only
 /// its tangent data; the normal validators still check the remaining sketch strictly.
 pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
@@ -1071,6 +1082,7 @@ fn finish_decode(
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            repair_cut_pieces(sketch);
             for note in repair_spline_handles(sketch)? {
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
@@ -1423,6 +1435,30 @@ mod tests {
         assert!(sketch.constraints.iter().any(|c| c.id == constraint));
         let ids: std::collections::BTreeSet<_> = sketch.curves.iter().map(|c| &c.id).collect();
         assert_eq!(ids.len(), sketch.curves.len());
+    }
+
+    #[test]
+    fn cut_from_round_trips_and_an_orphan_is_cleared() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let mut piece = sketch.curves[1].clone();
+        piece.id = "piece".into();
+        piece.cut_from = Some("missing".into());
+        sketch.curves.push(piece);
+        let mut source = sketch.curves[1].clone();
+        source.id = "src".into();
+        source.link = Some("k1".into());
+        sketch.curves.push(source);
+        let mut live = sketch.curves[1].clone();
+        live.id = "live".into();
+        live.cut_from = Some("src".into());
+        sketch.curves.push(live);
+        let text = serde_json::to_string(&sketch).unwrap();
+        let back: solidcraft_sketch::Sketch = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.curves.iter().find(|c| c.id == "live").unwrap().cut_from.as_deref(), Some("src"));
+        repair_cut_pieces(&mut sketch);
+        let by = |id: &str| sketch.curves.iter().find(|c| c.id == id).unwrap().cut_from.clone();
+        assert_eq!(by("piece"), None);
+        assert_eq!(by("live").as_deref(), Some("src"));
     }
 
     #[test]
@@ -2546,6 +2582,7 @@ mod tests {
                         from_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2936,6 +2973,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });

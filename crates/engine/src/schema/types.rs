@@ -1201,15 +1201,21 @@ impl JsonSchema for DirectionParam {
     }
 }
 
-/// The `extent` keyword: only `through_all` (ignoring case) is meaningful.
+/// The `extent` keyword: `through_all` or `to_next` (ignoring case).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ExtentKeyword;
+pub enum ExtentKeyword {
+    /// The same as `through_all: true`.
+    ThroughAll,
+    /// The same as `to_next: true`.
+    ToNext,
+}
 
 impl<'de> Deserialize<'de> for ExtentKeyword {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword),
-            _ => Err(D::Error::custom("must be through_all")),
+            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
+            Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
+            _ => Err(D::Error::custom("must be through_all or to_next")),
         }
     }
 }
@@ -1219,7 +1225,7 @@ impl JsonSchema for ExtentKeyword {
         "ExtentKeyword".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        enum_schema(&["through_all"], "\"through_all\" (any case) is the same as through_all: true.")
+        enum_schema(&["through_all", "to_next"], "\"through_all\" (any case) is the same as through_all: true, \"to_next\" as to_next: true.")
     }
 }
 
@@ -1962,6 +1968,49 @@ impl JsonSchema for PlaneOrFace {
                     "anyOf": [{"required": ["body", "index"]}, {"not": {"anyOf": [{"required": ["body"]}, {"required": ["index"]}]}}]
                 },
                 {"anyOf": [plane], "not": {"type": "object", "required": ["face"]}}
+            ]
+        })
+    }
+}
+
+/// Offset Plane's `base`, as `features::plane_offset` reads it: a sketch `{sketch: id or name}`,
+/// whose plane it is parallel to, else a [`PlaneOrFace`]. Kept as given, for the handler, which
+/// checks that the sketch exists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetBase(pub Value);
+
+impl<'de> Deserialize<'de> for OffsetBase {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v.get("sketch") {
+            Some(Value::Number(n)) if n.as_u64().is_some() => {}
+            Some(Value::String(name)) if !name.trim().is_empty() => {}
+            Some(_) => return Err(D::Error::custom(whole("`base.sketch` must be a sketch id or name"))),
+            None => return PlaneOrFace::deserialize(v).map(|base| OffsetBase(base.0)).map_err(D::Error::custom),
+        }
+        match v.as_object().map(|o| o.len()) {
+            Some(1) => Ok(OffsetBase(v)),
+            _ => Err(D::Error::custom(whole("a sketch base is {\"sketch\": id or name} alone"))),
+        }
+    }
+}
+
+impl JsonSchema for OffsetBase {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetBase".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let plane_or_face = generator.subschema_for::<PlaneOrFace>();
+        json_schema!({
+            "description": "A plane or planar face, as PlaneOrFace (a face gives the plane its origin at the face's middle), or a sketch {\"sketch\": id or name}: the plane the sketch lies on, with its origin at the middle of the sketch's geometry, which it follows as the sketch changes.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"sketch": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": u64::MAX}, {"type": "string", "minLength": 1}]}},
+                    "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {"anyOf": [plane_or_face], "not": {"type": "object", "required": ["sketch"]}}
             ]
         })
     }

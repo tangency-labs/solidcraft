@@ -91,6 +91,11 @@ pub(crate) fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body
     imp::blend(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()])
 }
 
+/// A thread's end chamfered by its cone ([`crate::chamfer_end`]).
+pub(crate) fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+    imp::end(body, end)
+}
+
 /// A chamfer `d1` back along the face facing up most (down most with `flip`), the other side by
 /// `side` ([`crate::chamfer_sides`]).
 pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flip: bool) -> Result<Body> {
@@ -100,7 +105,16 @@ pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::C
 /// [`chamfer_sides`] with `d1` back along the face whose outward normal at the middle of its edge
 /// leans most along `first` (the first of the edge's two faces where they lean alike).
 pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
-    imp::sides_along(body, edges, d1, side, first)
+    imp::sides_along(body, edges, d1, side, &[first])
+}
+
+/// [`chamfer_sides_along`] with each edge's own direction, `firsts[i]` for `edges[i]`, kept for
+/// each edge through every turn the edges are built in.
+pub(crate) fn chamfer_sides_each_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, firsts: &[Vec3]) -> Result<Body> {
+    if firsts.len() != edges.len() {
+        return Err(KernelError::Invalid("a two-sided chamfer needs one first direction per edge".into()));
+    }
+    imp::sides_along(body, edges, d1, side, firsts)
 }
 
 pub(crate) fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -549,14 +563,28 @@ mod imp {
     }
 
     pub(super) fn sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flip: bool) -> Result<Body> {
-        sides_along(body, edges, d1, side, Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 }))
+        sides_along(body, edges, d1, side, &[Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 })])
     }
 
-    pub(super) fn sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
+    /// The chamfer with `d1` along the face of each edge leaning most along its `firsts`
+    /// direction: one for every edge, or one per edge in `edges`' order. Built in turns, each
+    /// turn keeps its own edges' directions.
+    pub(super) fn sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, firsts: &[Vec3]) -> Result<Body> {
         body.require_brep("chamfer")?;
         sizes_ok("chamfer", &vec![d1; edges.len()])?;
         let picked = resolve(body, edges)?;
-        if let Some((done, _)) = in_turns(body, &picked, |b, _, at| sides_along(b, at, d1, side, first).map(|b| (b, Vec::new())))? {
+        let turn = |b: &Body, group: &[usize], at: &[Vec3]| {
+            let each: Vec<Vec3>;
+            let firsts = match firsts {
+                [_] => firsts,
+                _ => {
+                    each = group.iter().filter_map(|&i| firsts.get(i).copied()).collect();
+                    each.as_slice()
+                }
+            };
+            sides_along(b, at, d1, side, firsts).map(|b| (b, Vec::new()))
+        };
+        if let Some((done, _)) = in_turns(body, &picked, turn)? {
             return Ok(done);
         }
         let second = match side {
@@ -564,11 +592,19 @@ mod imp {
             crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
         };
         let tol = pick_tolerance(body);
-        run(body, "chamfer", &picked.edges, |b, edge_ids| match edge_ids {
-            Some(edge_ids) => b.chamfer_sides_edges(edge_ids, d1, second, [first.x, first.y, first.z]),
-            None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
+        let dirs: Vec<[f64; 3]> = firsts.iter().map(|f| [f.x, f.y, f.z]).collect();
+        run(body, "chamfer", &picked.edges, |b, edge_ids| match (edge_ids, dirs.as_slice()) {
+            (Some(edge_ids), [first]) => b.chamfer_sides_edges(edge_ids, d1, second, *first),
+            (None, [first]) => b.chamfer_sides(&picked.points, tol, d1, second, *first),
+            (Some(edge_ids), each) => b.chamfer_sides_firsts_edges(edge_ids, d1, second, each),
+            (None, each) => b.chamfer_sides_firsts(&picked.points, tol, d1, second, each),
         })
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    pub(super) fn end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+        let (c, a) = (end.centre, end.axis);
+        run(body, "chamfer", &[], |b, _| b.chamfer_end([c.x, c.y, c.z], [a.x, a.y, a.z], end.radius, end.distance, end.depth, end.bore, end.wall))
     }
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -673,6 +709,14 @@ mod imp {
                      tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
                     edge_at(body, order.as_ref(), edge),
                     edge_at(body, order.as_ref(), continues_into)
+                )),
+                // #24765: a round that failed on a closed edge whose law has a corner where the edge
+                // closes, named by a point on the edge, the round's own failure after it
+                SmError::Refused(solidcore_ops::Error::LawCornerWhereItCloses { edge, cause }) => KernelError::Invalid(format!(
+                    "the {what} on the closed edge at {} did not build; its radius law changes slope where the closed edge \
+                     meets itself, which this blend cannot build except when the two ends nearly coincide; give the law the same \
+                     slope at both ends (the {what}'s failure: {cause})",
+                    edge_at(body, order.as_ref(), edge)
                 )),
                 SmError::Refused(solidcore_ops::Error::RoundTooSmall { edge, turn, tolerance, smallest }) => KernelError::Invalid(format!(
                     "the round on the edge at {} is too small: its faces turn only {:.2}° across the edge, so the round stays within the \

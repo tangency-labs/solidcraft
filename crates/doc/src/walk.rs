@@ -250,6 +250,20 @@ macro_rules! point {
                 f(&mut self.0)
             }
         }
+
+        // An optional one, as a field that is a pick only sometimes (`pick_if`) holds it.
+        impl Each<Vec3> for Option<$t> {
+            fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Vec3)) {
+                if let Some(t) = self {
+                    f(&t.0)
+                }
+            }
+            fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
+                if let Some(t) = self {
+                    f(&mut t.0)
+                }
+            }
+        }
     };
 }
 
@@ -584,6 +598,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -628,6 +643,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -640,7 +656,7 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
             Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
@@ -662,7 +678,7 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
             Self::PlacedEdge { body, .. } => f(Ref::Body(body)),

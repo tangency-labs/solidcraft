@@ -63,10 +63,10 @@ pub enum GeoRef {
     Plane { plane: PlaneRef },
     /// World X, Y or Z axis.
     World { axis: String },
-    /// A construction axis feature, by name.
-    Axis { name: crate::FeatureName },
-    /// A construction point feature, by name.
-    ConstructPoint { name: crate::FeatureName },
+    /// A construction axis feature, by id (#28953).
+    Axis { feature: crate::FeatureId },
+    /// A construction point feature, by id (#28953).
+    ConstructPoint { feature: crate::FeatureId },
     /// A sketch point (by sketch feature id and point id), or a drawn wire node as `wire:index`.
     SketchPoint { sketch: u64, point: String },
     /// A sketch curve (by sketch feature id and curve id).
@@ -395,8 +395,21 @@ fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> {
     st.bodies.iter().filter(|b| !b.body.is_mesh())
 }
 
-fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
-    st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
+/// The construction feature `id` as built, if it comes earlier in the timeline; else an error
+/// naming it ([`Document::feature_label`]).
+fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId) -> Result<&'a ConstructGeom> {
+    ctx.st
+        .construct
+        .iter()
+        .find(|c| c.feature == id.0)
+        .map(|c| &c.geom)
+        .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
+}
+
+/// The component of the construction feature `feature`, whose frame its geometry is in. A deleted
+/// feature reads as the reading feature's component.
+fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
+    ctx.doc.feature(feature).map_or(ctx.component, |f| f.component)
 }
 
 /// The body and face a face reference picks, as the model is now.
@@ -715,9 +728,9 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             }
             best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
-        GeoRef::ConstructPoint { name } => match construct(ctx.st, name)? {
+        GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),
-            _ => Err(bad(format!("`{name}` is not a point"))),
+            _ => Err(bad(format!("`{}` is not a point", ctx.doc.feature_label(feature.0)))),
         },
         GeoRef::SketchPoint { sketch, point } => {
             sketch_point_position(ctx.st, *sketch, point).ok_or_else(|| DocError::Unknown(format!("sketch point `{point}`")))
@@ -1108,8 +1121,8 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
                 .map_err(|_| bad("the axis has no direction"))?;
             Ok((origin.into(), direction.into()))
         }
-        // A construction axis by name: where it is on each evaluation, so what turns about it follows it.
-        GeoRef::Axis { name } => crate::eval::construction_axis_in(doc, st, name, component),
+        // A construction axis: where it is on each evaluation, so what turns about it follows it.
+        GeoRef::Axis { feature } => crate::eval::construction_axis_in(doc, st, *feature, component),
         // A sketch line as it is drawn now, oriented as a model edge is (#17274).
         GeoRef::SketchCurve { sketch, curve } => sketch_line(st, *sketch, curve).map(|(o, d)| (o, canonical_dir(d))),
         _ => model_axis(st, g),
@@ -1167,9 +1180,9 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             };
             Ok((Vec3::ZERO, d))
         }
-        GeoRef::Axis { name } => match construct(ctx.st, name)? {
+        GeoRef::Axis { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Axis { origin, dir } => Ok((*origin, *dir)),
-            _ => Err(bad(format!("`{name}` is not an axis"))),
+            _ => Err(bad(format!("`{}` is not an axis", ctx.doc.feature_label(feature.0)))),
         },
         _ => Err(bad("pick an edge, line or axis")),
     }
@@ -1231,7 +1244,7 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     });
     if let Some(id) = later {
         let name = ctx.doc.feature(id).map_or_else(|| id.to_string(), |f| f.name.clone());
-        return Err(bad(format!("the plane `{name}` must come before the extrude in the timeline")));
+        return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
     }
     match &r.0 {
         // A construction plane of another component, where that component puts it (#11734).
@@ -1239,7 +1252,21 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
-        g @ (GeoRef::ConstructPoint { .. } | GeoRef::Origin) => Ok(ObjectAt::Point(point(ctx, g)?)),
+        // A construction point of another component, where that component puts it, as for a plane.
+        g @ GeoRef::ConstructPoint { feature } => {
+            let p = point(ctx, g)?;
+            let owner = construct_owner(ctx, feature.0);
+            if owner == ctx.component || ctx.doc.occurrences.is_empty() {
+                return Ok(ObjectAt::Point(p));
+            }
+            use solidcraft_kernel::affine;
+            let inverse =
+                affine::inverse(&ctx.doc.component_transform(ctx.component)).map_err(|_| bad("the feature's component frame is invalid"))?;
+            let relative =
+                affine::then(&ctx.doc.component_transform(owner), &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
+            Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
+        }
+        GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
     }
 }
@@ -1742,8 +1769,8 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
             GeoRef::Snap { of, .. } => source_bodies(ctx, &[of]),
-            GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-                ctx.st.construct.iter().find(|c| c.name.as_str() == AsRef::<str>::as_ref(name)).map(|c| c.bodies.clone()).unwrap_or_default()
+            GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+                ctx.st.construct.iter().find(|c| c.feature == feature.0).map(|c| c.bodies.clone()).unwrap_or_default()
             }
             _ => Vec::new(),
         };
@@ -1970,7 +1997,20 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
             Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
         }
+        PlaneRef::Sketch { sketch } => sketch_centre_plane(ctx.st, sketch.0),
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
+    }
+}
+
+/// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its
+/// geometry: the centre of the box round its curves in the sketch's own axes, which keep their
+/// directions. A sketch with no curves keeps its own origin. What [`PlaneRef::Sketch`] resolves to.
+pub fn sketch_centre_plane(st: &ModelState, id: u64) -> Result<Plane> {
+    let ss = st.sketch(id).ok_or_else(|| DocError::Unknown(format!("sketch {id}")))?;
+    let middle = ss.sketch.bounds().map(|(lo, hi)| (lo + hi) * 0.5).filter(|c| c.x.is_finite() && c.y.is_finite());
+    match middle {
+        Some(c) => Plane::new(ss.plane.to_world(c), ss.plane.x, ss.plane.y).ok_or_else(|| bad("degenerate plane")),
+        None => Ok(ss.plane),
     }
 }
 

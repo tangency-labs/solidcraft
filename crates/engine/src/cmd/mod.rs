@@ -31,7 +31,6 @@ mod board_layers;
 mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
-mod cam;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -73,6 +72,7 @@ mod drawing_sheet;
 mod drawing_sketch;
 mod drawing_symbol;
 mod drawing_table;
+mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
@@ -283,6 +283,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 mod metadata;
+pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -411,6 +412,13 @@ pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
+/// What the command family crates (crates/engine-*) use from this module's private ones. Not
+/// API: it grows and shrinks as families move.
+#[doc(hidden)]
+pub mod family_support {
+    pub use super::sketch::edit as sketch_edit;
+    pub use super::sketch_store::{active as active_sketch, read as read_sketch};
+}
 mod socket_reach;
 mod split_files;
 pub mod state;
@@ -431,6 +439,8 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 mod weld;
+mod weld_export;
+mod weld_import;
 mod where_used;
 
 use serde::Serialize;
@@ -665,7 +675,8 @@ impl CommandSpec {
                 Err("not available on a sheet sketch".into())
             }
             (Part::Drawing, false) => Err("open a drawing first (drawing.open, or drawing.create)".into()),
-            _ => (self.enabled)(s),
+            // A mode open (Assemble) refuses the commands its row blocks (`mode.rs`).
+            _ => mode::gate(s, self).and_then(|()| (self.enabled)(s)),
         }
     }
     /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
@@ -778,6 +789,54 @@ fn all_command_specs() -> &'static [&'static CommandSpec] {
     ALL.get_or_init(gather_command_specs)
 }
 
+/// The command families that live in crates of their own (crates/engine-*), as `solidcraft_engine_app::install`
+/// hands them over: each family's key and its commands. Set once, before the first lookup.
+static FAMILIES: std::sync::OnceLock<Vec<(&'static str, &'static [CommandSpec])>> = std::sync::OnceLock::new();
+
+/// The keys of the families [`gather_command_specs`] reads, in toolbar order. `install` must
+/// hand over exactly these.
+const FAMILY_KEYS: &[&str] = &["cam"];
+
+/// Hands the engine the commands of the families that live in crates of their own. Call it
+/// through `solidcraft_engine_app::install()`, first thing in every program: the engine can't
+/// name those crates. Test binaries get the call when they load, from engine-app's `test-support`
+/// feature (dev-dependencies only). A second call with the same families does nothing.
+///
+/// # Panics
+///
+/// When `families` doesn't name exactly the keys the registry reads, or a second call hands
+/// over different commands.
+#[doc(hidden)]
+pub fn install(families: &[(&'static str, &'static [CommandSpec])]) {
+    let mut keys: Vec<&str> = families.iter().map(|(k, _)| *k).collect();
+    keys.sort_unstable();
+    let mut want = FAMILY_KEYS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want, "install(): the command families handed over are not the ones the registry reads");
+    let installed = FAMILIES.get_or_init(|| families.to_vec());
+    let same = installed.len() == families.len() && installed.iter().zip(families).all(|((a, ac), (b, bc))| a == b && std::ptr::eq(*ac, *bc));
+    assert!(same, "install(): called again with different commands");
+}
+
+/// The commands of family `key`, installed by [`install`].
+///
+/// # Panics
+///
+/// When nothing was installed, in every build but this crate's own unit tests (which can't see
+/// the family crates, and run without their commands). The panic is deliberate: a program that
+/// skipped the install would otherwise run without those commands and nothing would say so.
+#[allow(clippy::panic)]
+fn family(key: &str) -> &'static [CommandSpec] {
+    match FAMILIES.get() {
+        Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
+        None if cfg!(test) => &[],
+        None => panic!(
+            "solidcraft_engine_app::install() was not called before the first command lookup \
+             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
+        ),
+    }
+}
+
 fn gather_command_specs() -> Vec<&'static CommandSpec> {
     let mut v: Vec<&'static CommandSpec> = Vec::new();
     v.extend(sketch::COMMANDS.iter());
@@ -812,7 +871,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
-    v.extend(cam::COMMANDS.iter());
+    v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
@@ -830,6 +889,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_export::COMMANDS.iter());
+    v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
@@ -919,6 +980,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
+    v.extend(drawing_template_import::COMMANDS.iter());
     v.extend(drawing_scene::COMMANDS.iter());
     v.extend(drawing_sheet::COMMANDS.iter());
     v.extend(drawing_sketch::COMMANDS.iter());
