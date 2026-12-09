@@ -268,7 +268,7 @@ pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
             | Hit::SketchCurve { sketch, .. }
             | Hit::Profile { sketch, .. },
         ) => sketch_feature(app, *sketch),
-        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name, .. } | Hit::ConstructionPoint { name, .. }) => construction_feature(app, name),
         _ => None,
     }
 }
@@ -292,7 +292,9 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
             .as_ref()
             .filter(|(sketch, _)| app.session.active_sketch == Some(*sketch))
             .and_then(|(sketch, _)| sketch_feature(app, *sketch)),
-        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
+        // The picked feature itself when the pick carries its id: another can share its name (#28984).
+        Sel::Plane { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::ConstructionPoint { feature: Some(id), .. } => Some(*id),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -614,14 +616,23 @@ pub(crate) fn delete_params(features: &[u64], groups: &[u64]) -> Value {
 
 /// The feature a selection item stands for in the Features list and the History: a picked
 /// feature itself, or the construction plane, axis or point the 3D view or the Construction
-/// folder picked by name. One mapping for both directions with [`viewport_sel_of_feature`], so
+/// folder picked. One mapping for both directions with [`viewport_sel_of_feature`], so
 /// the lists, the History and the 3D view agree on a construction feature (#17000).
 pub(crate) fn feature_of_sel(doc: &Document, sel: &solidcraft_engine::Sel) -> Option<u64> {
     use solidcraft_engine::Sel;
     match sel {
         Sel::Feature { id } => Some(*id),
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } => {
-            doc.features.iter().find(|f| f.kind.is_construction() && solidcraft_engine::browser_find::construction_sel(f) == *sel).map(|f| f.id)
+        Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+            let same_kind = |f: &solidcraft_engine::doc::Feature| {
+                f.kind.is_construction()
+                    && std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
+            };
+            match feature {
+                // The picked feature by its id (#28984).
+                Some(id) => doc.feature(*id).filter(|f| same_kind(f)).map(|f| f.id),
+                // A pick that names it (`select.set`): the first of its kind with that name.
+                None => doc.features.iter().find(|f| f.name == *name && same_kind(f)).map(|f| f.id),
+            }
         }
         _ => None,
     }
@@ -1194,9 +1205,13 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
         && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
     {
         let hit = match &construction {
-            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
-            solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
-            solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
+            solidcraft_engine::Sel::Plane { name, feature } => {
+                Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default(), feature: *feature })
+            }
+            solidcraft_engine::Sel::Axis { name, feature } => Some(crate::viewport::Hit::Axis { name: name.clone(), feature: *feature }),
+            solidcraft_engine::Sel::ConstructionPoint { name, feature } => {
+                Some(crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
             _ => None,
         };
         if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
@@ -3434,9 +3449,9 @@ mod tests {
         assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
         h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
-        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default() });
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default(), feature: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
-        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default() });
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default(), feature: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
         h.app.viewport.hover = None;
 

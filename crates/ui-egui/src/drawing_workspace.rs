@@ -2797,6 +2797,44 @@ mod tests {
     }
 
     #[test]
+    fn gost_paper_stays_standard_when_adding_a_sheet_and_can_be_changed_to_a5() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:A0x2"}})).unwrap();
+        h.step(&json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let extended = SheetSize::Standard(PaperSize::A0x2);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.add"));
+        h.frames(3);
+        assert!(h.widget("A0 × 2 · 1682 × 1189 mm").is_some());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[1].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper:A5"}})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.sheets[0].sheet.size, extended);
+        assert_eq!(drawing.sheets[1].sheet.size, SheetSize::Standard(PaperSize::A5));
+    }
+
+    #[test]
     fn standard_view_layout_starts_a_drawing_with_four_views() {
         let mut h = Harness::new();
         h.app.home.open = false;

@@ -4233,6 +4233,15 @@ fn evaluation_values_for_state(
     defs: &[expr::ParamDef],
     driven_meta: &[crate::DrivenParam],
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    values_with_driven(doc, defs, &driven_tables(doc, feature_index, st, driven_meta))
+}
+
+/// The driven sketch dimensions feature `feature_index` may read, and the errors of those it may
+/// not: all [`evaluation_values_for_state`] reads of the state and of the feature's place.
+type DrivenTables = (BTreeMap<String, Value>, BTreeMap<String, String>);
+
+/// [`evaluation_values_for_state`]'s driven tables.
+fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_meta: &[crate::DrivenParam]) -> DrivenTables {
     let solved = st.driven_params();
     let mut available = BTreeMap::new();
     let mut unavailable = BTreeMap::new();
@@ -4265,14 +4274,75 @@ fn evaluation_values_for_state(
             );
         }
     }
+    (available, unavailable)
+}
+
+/// [`evaluation_values_for_state`] from its driven tables.
+fn values_with_driven(
+    doc: &Document,
+    defs: &[expr::ParamDef],
+    (available, unavailable): &DrivenTables,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
     let doc_len = expr::unit_info(doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
-    let (mut vals, perr) = expr::eval_params_with_driven(defs, &available, &unavailable, doc_len);
+    let (mut vals, perr) = expr::eval_params_with_driven(defs, available, unavailable, doc_len);
     if let Some((Kind::Length, scale)) = expr::unit_info(doc.units.trim())
         && scale != 1.0
     {
         vals.insert(DESIGN_LEN.into(), Value::num(scale));
     }
     (vals, perr)
+}
+
+/// The values, parameter errors and contexts a step of [`Model::evaluate`] reads in a design
+/// with driven dimensions, with the driven tables and the pass digest they were worked out from.
+/// Within one pass they depend on nothing else: the parameters, the units and the sheet metal
+/// and plastic rules are the pass's, and a timeline stepped through captured positions only
+/// moves occurrences and joints. So a step whose tables and pass digest are the last step's, to
+/// the bit, takes the last step's values instead of evaluating every parameter again. They
+/// change only around a sketch that owns a driven dimension, or when a value it measures
+/// changes (#28617).
+struct DrivenStep {
+    tables: DrivenTables,
+    pass: u64,
+    vals: BTreeMap<String, Value>,
+    perr: BTreeMap<String, String>,
+    ctx: u64,
+    shared_ctx: u64,
+}
+
+impl DrivenStep {
+    /// The step of feature `i` on the state `st` before it, from `last` when its tables and
+    /// `pass` are the same. `pass` is what the pass's validation, healing and rigor add to the
+    /// contexts.
+    fn at<'a>(
+        last: &'a mut Option<Self>,
+        doc: &Document,
+        i: usize,
+        st: &ModelState,
+        defs: &[expr::ParamDef],
+        driven_meta: &[crate::DrivenParam],
+        pass: u64,
+    ) -> &'a Self {
+        let tables = driven_tables(doc, i, st, driven_meta);
+        if !last.as_ref().is_some_and(|s| s.pass == pass && same_driven_tables(&s.tables, &tables)) {
+            *last = None;
+        }
+        last.get_or_insert_with(|| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.driven_step_evals += 1);
+            let (vals, perr) = values_with_driven(doc, defs, &tables);
+            let ctx = context_digest(doc, &vals) ^ pass;
+            let shared_ctx = shared_context_digest(doc, &vals) ^ pass;
+            DrivenStep { tables, pass, vals, perr, ctx, shared_ctx }
+        })
+    }
+}
+
+/// Whether two driven tables are the same to the bit: `-0.0` is not `0.0` here, as the
+/// contexts hash the values' bits.
+fn same_driven_tables(a: &DrivenTables, b: &DrivenTables) -> bool {
+    let same_value = |x: &Value, y: &Value| x.v.to_bits() == y.v.to_bits() && (x.len, x.ang, x.mass) == (y.len, y.ang, y.mass);
+    a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value(x, y))
 }
 
 /// Indices of construction features in `doc.features`, computed once per pass so
@@ -9238,7 +9308,9 @@ impl Model {
             previous_context,
             base_shared_ctx,
             self.no_cache,
-            if has_driven { 0 } else { prefetch_limit },
+            // With driven dimensions, only the features before the first sketch that owns one:
+            // each of them reads the values `base_vals` holds, as no driven dimension is yet.
+            driven_meta.iter().map(|d| d.feature_index).fold(prefetch_limit, usize::min),
             watched.cancelled(),
         );
         let mut poses = std::collections::HashMap::new();
@@ -9268,6 +9340,8 @@ impl Model {
         // ([`kernel::detach_kept`]): when that is after the feature after it let the form go, the
         // body keeps the form the check made (#25696). They are let go once more after the checks.
         let mut let_go: Vec<(usize, kernel::KernelForms)> = Vec::new();
+        // The last step's values with driven dimensions, taken again while its tables hold.
+        let mut driven_step: Option<DrivenStep> = None;
         'pass: loop {
             if let Some(refused) = back.take() {
                 let s = refused.saved;
@@ -9317,19 +9391,14 @@ impl Model {
                     s.flush_for_feature(f, &state);
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
-                let step_eval = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta));
-                let (vals, perr) = match &step_eval {
-                    Some((v, e)) => (v, e),
-                    None => (&*base_vals, &base_perr),
-                };
-                let (ctx, shared_ctx) = if has_driven {
-                    (
-                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
-                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
-                    )
+                let step_eval = if has_driven {
+                    let pass = validation_digest(validation) ^ heal_digest(heal) ^ certify;
+                    Some(DrivenStep::at(&mut driven_step, eval_doc, i, &state, &param_defs, &driven_meta, pass))
                 } else {
-                    (base_ctx, base_shared_ctx)
+                    None
                 };
+                let (vals, perr) = step_eval.map_or((&*base_vals, &base_perr), |s| (&s.vals, &s.perr));
+                let (ctx, shared_ctx) = step_eval.map_or((base_ctx, base_shared_ctx), |s| (s.ctx, s.shared_ctx));
                 let (reuse_in, prev_fp_in) = (reuse, prev_fp);
                 if let Some(r) = out.last()
                     && let Some(e) = &r.error
@@ -9800,6 +9869,8 @@ impl Model {
                         recomputed += 1;
                         #[cfg(test)]
                         cost_tests::add(p.counts);
+                        #[cfg(test)]
+                        cost_tests::count(|c| c.prefetched_taken += 1);
                         (next, Some(p.cached.clone()), Some(p.cached.state.clone()))
                     }
                     (None, None) => {
@@ -27265,6 +27336,11 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
     })?;
     let report = &repaired.report;
     if !report.closed() {
+        if report.shells_sharing_edges {
+            return Err(DocError::Invalid(
+                "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into(),
+            ));
+        }
         // A lone sheet is said to be one: it is no damage the repair failed at.
         let sheets = match report.sheets_left_open {
             0 => String::new(),
