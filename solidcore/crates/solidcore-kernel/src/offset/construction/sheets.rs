@@ -1623,8 +1623,22 @@ fn greville(k: &[f64]) -> Vec<f64> {
 /// banded, `|j - i| <= DEGREE`, and totally positive, so elimination needs no pivoting;
 /// de Boor, A Practical Guide to Splines, XIII).
 fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3>> {
+    interpolate_1d_held(k, params, values, &[])
+}
+
+/// [`interpolate_1d`] with the control points `held[i]` (where `Some`) given: their rows
+/// are the unit rows, in place of their abscissae's collocation. The other rows are a
+/// collocation matrix of the other control points at their own Greville abscissae, still
+/// totally positive, and a unit row has its one entry on the diagonal, so elimination
+/// still needs no pivoting.
+fn interpolate_1d_held(
+    k: &[f64],
+    params: &[f64],
+    values: &[Vec3],
+    held: &[Option<Vec3>],
+) -> Result<Vec<Vec3>> {
     let n = params.len();
-    if values.len() != n || k.len() != n + DEGREE + 1 {
+    if values.len() != n || k.len() != n + DEGREE + 1 || held.len() > n {
         return Err(invalid("interpolation sizes"));
     }
     let knots = KnotVector::from_slice(k)?;
@@ -1632,6 +1646,12 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
     // row i holds columns i - DEGREE ..= i + DEGREE at offsets 0 ..= 2 DEGREE
     let mut band = vec![0.0; n * width];
     for (i, &t) in params.iter().enumerate() {
+        if held.get(i).is_some_and(Option::is_some) {
+            *band
+                .get_mut(i * width + DEGREE)
+                .ok_or_else(|| invalid("band"))? = 1.0;
+            continue;
+        }
         let basis = knots.basis_eval(DEGREE, t, Side::Left)?;
         for (jj, &b) in basis.values.iter().take(DEGREE + 1).enumerate() {
             let col = (basis.span + jj)
@@ -1654,7 +1674,11 @@ fn interpolate_1d(k: &[f64], params: &[f64], values: &[Vec3]) -> Result<Vec<Vec3
             .copied()
             .unwrap_or(0.0)
     };
-    let mut rhs = values.to_vec();
+    let mut rhs: Vec<Vec3> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| held.get(i).copied().flatten().unwrap_or(v))
+        .collect();
     for c in 0..n {
         let pivot = at(&band, c, c);
         if !positive(pivot.abs()) {
@@ -1976,7 +2000,8 @@ impl ErrorForms {
     }
 
     /// The certified bound on this patch (infinite where a denominator or the side is
-    /// not certified).
+    /// not certified, and where the bound is not a finite number: weights whose products
+    /// underflow divide `0 / 0`, and a NaN is no bound).
     fn bound(&self, d: f64) -> f64 {
         let wmin = self.w.as_ref().map_or(1.0, Bernstein2::min_coefficient);
         let x2 = self.x2.min_coefficient();
@@ -1986,7 +2011,12 @@ impl ErrorForms {
         let e = self.e.max_abs_coefficient() / (wmin * wmin);
         let tau2 = self.t.max_coefficient().max(0.0) / (x2 * wmin * wmin);
         let tau = tau2.sqrt();
-        tau + (e + tau2) / d.abs()
+        let bound = tau + (e + tau2) / d.abs();
+        if bound.is_finite() {
+            bound
+        } else {
+            f64::INFINITY
+        }
     }
 
     /// The forms on the halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`)
@@ -2857,7 +2887,8 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
         // the patches to judge, row by row, each row's cancel check where a loop judging them
-        // makes it; what stops the walk is met after the judgements of the patches before it
+        // makes it; a malformed net that stops the walk is met after the judgements of the
+        // patches before it, as a loop would meet it, a cancel at once
         let mut jobs: Vec<ProofJob<'_>> = Vec::new();
         let mut walk = Ok(());
         'rows: for (iu, row) in gp.iter().enumerate() {
@@ -2865,10 +2896,8 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 walk = Err(invalid("offset u breakpoint"));
                 break;
             };
-            if let Err(e) = k.check_cancelled(OP) {
-                walk = Err(e);
-                break;
-            }
+            // a cancel stops here: no queued proof is run for an operation no one waits for
+            k.check_cancelled(OP)?;
             for (iv, gpatch) in row.iter().enumerate() {
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     walk = Err(invalid("offset v breakpoint"));
@@ -2898,6 +2927,9 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             }
         };
         walk?;
+        // the judgements take no kernel (their bits are the same on any number of threads), so a
+        // cancel that came while they ran is met here, before their net is accepted
+        k.check_cancelled(OP)?;
         let mut worst: f64 = 0.0;
         let mut split_u: Vec<f64> = Vec::new();
         let mut split_v: Vec<f64> = Vec::new();
@@ -5177,6 +5209,44 @@ mod tests {
         assert_eq!(lock(&k).counts(), (hits + 1, proofs + 1));
     }
 
+    /// #28775 (review): a rational net whose weights are so small that their squares underflow
+    /// (`2^-600`, `2^-599`) is refused, never measured: its error forms divide `0 / 0`, and a NaN
+    /// bound read as zero accepted a net a whole unit off the offset. The net on the offset
+    /// (`z = 1` over the plane `z = 0`) is refused as well: its bound cannot be proved in these
+    /// numbers, which says nothing wrong about it.
+    #[test]
+    fn a_net_whose_weights_underflow_is_refused_not_measured() {
+        let k = Kernel::default();
+        let identity = [(0.0, 1.0), (0.0, 1.0)];
+        // the unit square as a bicubic net, its points a third apart, at height `z`
+        let square = |z: f64, w: &dyn Fn(usize) -> f64| {
+            let rows = (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let (x, y, wi) = (i as f64 / 3.0, j as f64 / 3.0, w(i));
+                            if wi == NOW {
+                                CPoint::new(x, y, z, NOW)
+                            } else {
+                                CPoint::new(x * wi, y * wi, z * wi, wi)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+            Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap()
+        };
+        let s = square(0.0, &|_| NOW);
+        let tiny = |i: usize| if i % 2 == 0 { 2f64.powi(-600) } else { 2f64.powi(-599) };
+        for z in [1.0, 2.0] {
+            match offset_net_bound(&k, &s, &square(z, &tiny), identity, 1.0) {
+                Ok(bound) => assert!(bound == f64::INFINITY, "z = {z}: bound {bound}"),
+                Err(e) => panic!("z = {z}: {e}"),
+            }
+        }
+    }
+
     /// A certificate is a maximum of per-patch minima. Once a patch establishes
     /// 4, the following whole-patch bounds of 3 cannot affect it, whatever their
     /// quarter bounds. Count subdivisions rather than measuring wall-clock time.
@@ -5770,6 +5840,15 @@ mod tests {
     /// quadratic arcs, from the xy plane towards +z: the circles along u, the profile along v
     /// (`S_u x S_v` points away from the axis where the profile runs towards +x).
     fn turned(profile: &[(f64, f64)], angle: f64, arcs: usize) -> Nurb {
+        let q = profile.len() - 1;
+        let mut vk = vec![0.0; q + 1];
+        vk.extend(vec![1.0; q + 1]);
+        turned_on(profile, &vk, angle, arcs)
+    }
+
+    /// [`turned`] with the profile a B-spline of degree `vk.len() - profile.len() - 1` on the
+    /// knots `vk`.
+    fn turned_on(profile: &[(f64, f64)], vk: &[f64], angle: f64, arcs: usize) -> Nurb {
         #[allow(clippy::cast_precision_loss)] // a handful of arcs
         let half = angle / (2.0 * arcs as f64);
         let c = det::cos(half);
@@ -5794,10 +5873,8 @@ mod tests {
             uk.extend([t, t]);
         }
         uk.extend([1.0; 3]);
-        let q = profile.len() - 1;
-        let mut vk = vec![0.0; q + 1];
-        vk.extend(vec![1.0; q + 1]);
-        Nurb::new(net, 2, q, uk, vk).unwrap()
+        let q = vk.len() - profile.len() - 1;
+        Nurb::new(net, 2, q, uk, vk.to_vec()).unwrap()
     }
 
     /// #28775: the offset of a Bezier turned about an axis it does not reach is built as the
@@ -5895,6 +5972,73 @@ mod tests {
             let apex = Vec3::new(-10.0, 0.0, 0.0);
             assert!((Vec3::new(at[0], at[1], at[2]) - apex).length() < 0.5 * 5.0_f64.sqrt() / 2.0 + 1e-9, "turned {angle}: {at:?}");
         }
+    }
+
+    /// #28775 (review): at a joint of the profile where it is tangent continuous but no more (a
+    /// cubic's knot three times, its control points beside it on one line at unequal spans), the
+    /// exact offset is tangent continuous too. The turned net holds its three control points
+    /// there from the exact offset's one-sided derivatives along one tangent, so its two
+    /// one-sided derivatives are the exact offset's and parallel to the rounding, at the
+    /// generator and on every turn of it; interpolated at its Greville abscissae alone, the
+    /// net turned there within its bound.
+    #[test]
+    fn a_turned_net_is_tangent_continuous_where_its_profile_is() {
+        use crate::nurbs::knots::Side;
+        use crate::nurbs::srf_adv::p2::eval_pt_normal_deriv;
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let profile = [(-10.0, 2.0), (-8.0, 3.0), (-2.0, 5.0), (0.0, 6.0), (4.0, 8.0), (8.0, 6.0), (10.0, 2.0)];
+        let vk = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+        for (angle, arcs) in [(PI / 2.0, 1), (PI, 2)] {
+            let s = turned_on(&profile, &vk, angle, arcs);
+            for d in [0.5, -0.5] {
+                let name = format!("turned {angle}, offset {d}");
+                let made = revolution::revolution_offset(&k, &s, d, 1e-6)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{name}: not built as a turn"));
+                assert!(made.bound <= 1e-6, "{name}: {}", made.bound);
+                for u in [0.0, 0.3, 1.0] {
+                    // (the circles' side: the span starting at u, their last one at their end;
+                    // `Side::Left` reads a knot in the span starting at it, `Side::Right` in the
+                    // one ending at it)
+                    let ufl = if u < 1.0 { Side::Left } else { Side::Right };
+                    let side = |vfl: Side| {
+                        let g = made.surface.derivs(u, 0.5, ufl, vfl, false, 1, 1).unwrap()[0][1];
+                        let sv = s.derivs(u, 0.5, ufl, vfl, false, 1, 1).unwrap()[0][1];
+                        let nd = eval_pt_normal_deriv(&s, u, 0.5, ufl, vfl).unwrap();
+                        (g, sv + nd.nv * d)
+                    };
+                    let (before, exact_before) = side(Side::Right);
+                    let (after, exact_after) = side(Side::Left);
+                    let turn = before.cross(after).length() / (before.length() * after.length());
+                    assert!(turn <= 1e-12 && before.dot(after) > 0.0, "{name}, u {u}: the net turns by {turn}");
+                    for (g, exact) in [(before, exact_before), (after, exact_after)] {
+                        assert!((g - exact).length() <= 1e-9 * exact.length(), "{name}, u {u}: {g:?} against {exact:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #28775 (review): a surface of revolution whose turned net cannot be certified within the
+    /// tolerance in the budget is refused with that reason, never handed to the general net (a
+    /// refusal is an error, so [`certified_offset`] returns it before it tries one): a tolerance
+    /// of 1e-30 mm is below what any net of these numbers can be proved within, and one round of
+    /// sampling and one of proofs spend the budget on the path the full one takes (the full
+    /// budget, 14 rounds of each, takes half an hour in a debug build).
+    #[test]
+    fn a_turn_not_certified_in_the_budget_is_refused_not_fitted_otherwise() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let profile = [(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+        let s = turned(&profile, PI, 2);
+        let budget = revolution::Budget { rounds: 1, spans: MAX_SPANS };
+        let refused = revolution::revolution_offset_within(&k, &s, 0.5, 1e-30, budget);
+        assert!(
+            matches!(refused, Err(SolidError::NotConverged { iterations: 1, .. })),
+            "{:?}",
+            refused.map(|m| m.map(|m| m.bound))
+        );
     }
 
     /// The offset of a Bezier turned from a sharp pole (its first leg `(2, 4)` meets the axis at

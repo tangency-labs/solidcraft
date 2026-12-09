@@ -24,16 +24,18 @@
 //! ([`super::ErrorForms`], divided once by the vanishing parameter), regular at a sharp pole.
 
 use super::{
-    breakpoints, greville, interpolate_1d, invalid, joint_meets, offset_knots, offset_patches,
+    breakpoints, greville, interpolate_1d_held, invalid, joint_meets, offset_knots, offset_patches,
     judge_patches, patch_evals, patches, point_and_normal_in, positive, prove_patches, record_bound,
     sampled_patch_bound,
     smooth_pole_boundary, span_of, Binomials, CertifiedOffset, PatchProof, PoleSide, ProofJob, DEGREE,
     MAX_ROUNDS, MAX_SPANS, OP,
 };
-use crate::error::Result;
+use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO};
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_adv::p2::eval_pt_normal_deriv;
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::nurbs::srf_tool::p2::elevate_degree;
@@ -193,18 +195,50 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
 }
 
 /// The certified offset of `s` by `d` built as a surface of revolution ([`recognise`]), within
-/// `tol` at every parameter, in `s`'s parametrisation; `None` where `s` is not one, where a pole
-/// of it has no offset (neither a common tangent plane nor a regular meridian), or where the
-/// profile's net is not certified within `tol` in the budget (the general net is built then).
+/// `tol` at every parameter, in `s`'s parametrisation; `None` where `s` is not one or where a
+/// pole of it has no offset (neither a common tangent plane nor a regular meridian): the general
+/// net is built then.
 ///
 /// # Errors
 ///
-/// A cancel; those of the decompositions and of the net's construction.
+/// [`SolidError::NotConverged`] where the profile's net is not certified within `tol` in
+/// [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (the general net is not tried in its place); a
+/// cancel; those of the decompositions and of the net's construction.
 pub(super) fn revolution_offset(
     k: &Kernel,
     s: &Nurb,
     d: f64,
     tol: f64,
+) -> Result<Option<CertifiedOffset>> {
+    revolution_offset_within(k, s, d, tol, Budget::FULL)
+}
+
+/// The rounds and spans [`revolution_offset_within`] may spend before it refuses.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Budget {
+    /// The most rounds of sampling, and then of proofs.
+    pub rounds: usize,
+    /// The most spans along the profile and along the circles.
+    pub spans: usize,
+}
+
+impl Budget {
+    /// [`MAX_ROUNDS`] rounds, [`MAX_SPANS`] spans: the budget of every construction.
+    pub const FULL: Self = Self { rounds: MAX_ROUNDS, spans: MAX_SPANS };
+}
+
+/// [`revolution_offset`] within `budget`, refused with [`SolidError::NotConverged`] where it is
+/// spent (a test spends a smaller one on the same path).
+///
+/// # Errors
+///
+/// Those of [`revolution_offset`], with `budget` for its.
+pub(super) fn revolution_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    budget: Budget,
 ) -> Result<Option<CertifiedOffset>> {
     if !positive(d.abs()) || !positive(tol) {
         return Ok(None);
@@ -263,6 +297,15 @@ pub(super) fn revolution_offset(
         }
     }
     let e0 = *rev.dirs.first().ok_or_else(|| invalid("circle directions"))?;
+    // the joints where the net is only C0 in the profile's parameter (a knot three times:
+    // the base's tangent continuous there, its normal C0), each held G1 exactly
+    let joints: Vec<ProfileJoint> = offset_knots(&pb, &pb_mults, &smooth, profile_deg, &[])?
+        .chunk_by(|a, b| a == b)
+        .skip(1)
+        .filter(|run| run.len() == DEGREE)
+        .filter_map(|run| run.first().copied())
+        .map(|t| profile_joint(s, &rev, e0, circle_start, t, d))
+        .collect::<Result<_>>()?;
     let mut extra_profile: Vec<f64> = Vec::new();
     let mut extra_circle: Vec<f64> = Vec::new();
     // The knots are first refined by sampling the exact offset on each patch
@@ -274,12 +317,12 @@ pub(super) fn revolution_offset(
     let mut sampling = true;
     let (mut sampled_rounds, mut proved_rounds) = (0, 0);
     loop {
-        if sampling && sampled_rounds == MAX_ROUNDS {
+        if sampling && sampled_rounds == budget.rounds {
             sampling = false;
             extra_profile.clear();
             extra_circle.clear();
         }
-        if !sampling && proved_rounds == MAX_ROUNDS {
+        if !sampling && proved_rounds == budget.rounds {
             break;
         }
         k.check_cancelled(OP)?;
@@ -309,7 +352,8 @@ pub(super) fn revolution_offset(
             let r = if clamp.is_some() { 0.0 } else { rel.dot(e0) };
             values.push(Vec3::new(rel.dot(rev.axis), r, 0.0));
         }
-        let mut profile = interpolate_1d(&kp, &gp, &values)?;
+        let held = joint_rows(&kp, &joints)?;
+        let mut profile = interpolate_1d_held(&kp, &gp, &values, &held)?;
         // a pole's control point on the axis exactly, the circle rows on it one point
         for (on, end) in pole_points.iter().zip([0, profile.len().saturating_sub(1)]) {
             if let (Some(_), Some(c), Some(v)) = (on, profile.get_mut(end), values.get(end)) {
@@ -322,7 +366,8 @@ pub(super) fn revolution_offset(
         let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
         let gpatches = offset_patches(&g)?;
         // the patches to prove, row by row, each row's cancel check where a loop proving them
-        // makes it; what stops the walk is met after the proofs of the patches before it
+        // makes it; a malformed net that stops the walk is met after the proofs of the patches
+        // before it, as a loop would meet it, a cancel at once
         let mut jobs: Vec<ProofJob<'_>> = Vec::new();
         let mut walk = Ok(());
         'rows: for (iu, row) in gpatches.iter().enumerate() {
@@ -330,10 +375,8 @@ pub(super) fn revolution_offset(
                 walk = Err(invalid("offset u breakpoint"));
                 break;
             };
-            if let Err(e) = k.check_cancelled(OP) {
-                walk = Err(e);
-                break;
-            }
+            // a cancel stops here: no queued proof is run for an operation no one waits for
+            k.check_cancelled(OP)?;
             for (iv, gpatch) in row.iter().enumerate() {
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     walk = Err(invalid("offset v breakpoint"));
@@ -359,6 +402,7 @@ pub(super) fn revolution_offset(
                 Err(_) => None,
             };
             walk?;
+            k.check_cancelled(OP)?;
             let Some(judged) = judged else {
                 // a sample failed: the proofs decide from the base's own knots
                 sampling = false;
@@ -384,7 +428,7 @@ pub(super) fn revolution_offset(
             add.retain(|x| !extra_profile.contains(x));
             extra_profile.extend(add);
             extra_profile.sort_by(f64::total_cmp);
-            if extra_profile.len() > MAX_SPANS {
+            if extra_profile.len() > budget.spans {
                 sampling = false;
                 extra_profile.clear();
                 extra_circle.clear();
@@ -394,6 +438,9 @@ pub(super) fn revolution_offset(
         proved_rounds += 1;
         let proofs: Vec<PatchProof> = prove_patches(&jobs, d, tol, &b)?;
         walk?;
+        // a cancel that came while the proofs ran (they take no kernel) is met before the net
+        // is accepted
+        k.check_cancelled(OP)?;
         let mut worst: f64 = 0.0;
         let mut splits: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         for proof in &proofs {
@@ -421,11 +468,134 @@ pub(super) fn revolution_offset(
             extra.extend(add);
             extra.sort_by(f64::total_cmp);
         }
-        if extra_profile.len() > MAX_SPANS || extra_circle.len() > MAX_SPANS {
+        if extra_profile.len() > budget.spans || extra_circle.len() > budget.spans {
             break;
         }
     }
-    Ok(None)
+    // a recognised surface of revolution is offset as one: where its construction is not
+    // certified, that is the answer, with its reason, not another construction's attempt
+    Err(SolidError::NotConverged {
+        operation: OP,
+        iterations: u32::try_from(proved_rounds).unwrap_or(u32::MAX),
+    })
+}
+
+/// The exact offset of the profile at one of its joints where the net is only `C0` in the
+/// profile's parameter ([`offset_knots`]: a knot three times), in the profile's coordinates
+/// `(along the axis, from it, 0)`: its point, its unit tangent and its two one-sided speeds.
+#[derive(Debug, Clone, Copy)]
+struct ProfileJoint {
+    at: f64,
+    point: Vec3,
+    tangent: Vec3,
+    speeds: [f64; 2],
+}
+
+/// The [`ProfileJoint`] of the base `s` turned as `rev` at the profile's parameter `t`, on the
+/// generator (the circles' parameter `circle_start`, where the profile runs in the plane of the
+/// axis and `e0`). The exact offset `O = S + d N` has, on each side, `O' = S_t + d N_t` (`N_t`
+/// by [`eval_pt_normal_deriv`], the base's one-sided derivatives): the base is tangent
+/// continuous there, so the offset is too, `O'_-` and `O'_+` along one line. The tangent is the
+/// mean of their two directions, one vector, so the net built on it is `G1` exactly, not within
+/// a rounding of two directions.
+///
+/// # Errors
+///
+/// Those of the evaluations; invalid where a one-sided speed vanishes or the two sides turn
+/// back on each other (no tangent: not a joint of this construction).
+fn profile_joint(
+    s: &Nurb,
+    rev: &Revolution,
+    e0: Vec3,
+    circle_start: f64,
+    t: f64,
+    d: f64,
+) -> Result<ProfileJoint> {
+    let to_profile = |v: Vec3| Vec3::new(v.dot(rev.axis), v.dot(e0), 0.0);
+    let mut point = Vec3::ZERO;
+    let mut sides = [Vec3::ZERO; 2];
+    // (a side names the span a knot is read in: `Side::Right` the one ending at it, before the
+    // joint, `Side::Left` the one starting at it, after)
+    for (side, slot) in [Side::Right, Side::Left].into_iter().zip(&mut sides) {
+        // the circles start the domain: their side is its first span's, the one starting there
+        let (u, v, ufl, vfl) = if rev.swapped {
+            (t, circle_start, side, Side::Left)
+        } else {
+            (circle_start, t, Side::Left, side)
+        };
+        let sd = s.derivs(u, v, ufl, vfl, false, 1, 1)?;
+        let at = |i: usize, j: usize| {
+            sd.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| invalid("surface derivatives"))
+        };
+        let (su, sv) = (at(1, 0)?, at(0, 1)?);
+        let normal = su.cross(sv);
+        let len = normal.length();
+        if !positive(len) || !len.is_finite() {
+            return Err(invalid("a profile joint has no normal"));
+        }
+        let n = normal * (1.0 / len);
+        let nd = eval_pt_normal_deriv(s, u, v, ufl, vfl)?;
+        let (st, nt) = if rev.swapped { (su, nd.nu) } else { (sv, nd.nv) };
+        point = at(0, 0)? + n * d - rev.origin;
+        *slot = to_profile(st + nt * d);
+    }
+    let [before, after] = sides;
+    let speeds = [before.length(), after.length()];
+    if !speeds.iter().all(|&l| positive(l) && l.is_finite()) {
+        return Err(invalid("a profile joint's offset speed vanishes"));
+    }
+    let mean = before * (1.0 / speeds[0]) + after * (1.0 / speeds[1]);
+    let mean_len = mean.length();
+    if !positive(mean_len) {
+        return Err(invalid("a profile joint's offset turns back"));
+    }
+    Ok(ProfileJoint {
+        at: t,
+        point: to_profile(point),
+        tangent: mean * (1.0 / mean_len),
+        speeds,
+    })
+}
+
+/// The profile's held control points on the knots `kp` ([`interpolate_1d_held`]): at each of
+/// `joints` (its knot three times at `kp[i + 1 ..= i + 3]`) the cubic's control points
+/// `P_i = O`, `P_(i -+ 1) = O -+ h_(-+) / 3 |O'_(-+)| T`, its one-sided derivatives there
+/// `3 (P_i - P_(i - 1)) / h_-` and `3 (P_(i + 1) - P_i) / h_+` (`h` the spans beside the knot)
+/// the exact offset's, along the one tangent `T`: the three on one line, the net `G1` there.
+///
+/// # Errors
+///
+/// Invalid where a joint is not a knot three times of `kp`.
+fn joint_rows(kp: &[f64], joints: &[ProfileJoint]) -> Result<Vec<Option<Vec3>>> {
+    let n = kp.len().saturating_sub(DEGREE + 1);
+    let mut held = vec![None; n];
+    for joint in joints {
+        let first = kp
+            .iter()
+            .position(|&x| x == joint.at)
+            .ok_or_else(|| invalid("a profile joint is not a knot"))?;
+        let i = first.checked_sub(1).ok_or_else(|| invalid("a profile joint at the start"))?;
+        let (Some(&lo), Some(&hi)) = (kp.get(i), kp.get(first + DEGREE)) else {
+            return Err(invalid("a profile joint's spans"));
+        };
+        if kp.get(first..first + DEGREE).is_none_or(|run| run.iter().any(|&x| x != joint.at))
+            || hi == joint.at
+        {
+            return Err(invalid("a profile joint is not a knot three times"));
+        }
+        let (h0, h1) = (joint.at - lo, hi - joint.at);
+        let third = 1.0 / DEGREE as f64;
+        let rows = [
+            joint.point - joint.tangent * (h0 * third * joint.speeds[0]),
+            joint.point,
+            joint.point + joint.tangent * (h1 * third * joint.speeds[1]),
+        ];
+        let before = i.checked_sub(1).ok_or_else(|| invalid("a profile joint at the start"))?;
+        for (j, row) in (before..).zip(rows) {
+            *held.get_mut(j).ok_or_else(|| invalid("a profile joint's control points"))? = Some(row);
+        }
+    }
+    Ok(held)
 }
 
 /// The net turning the cubic `profile` (control points `(x, r, 0)`: along the axis, from it;

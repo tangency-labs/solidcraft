@@ -4827,16 +4827,18 @@ fn offset_a_spline_revolved_past_a_quarter_turn() {
     for angle in [2.0 * PI / 3.0, PI, 2.0 * PI] {
         let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
         let widest = measure(&sheet).unwrap().bbox.max.z;
-        let mut moved = Vec::new();
+        // the profile's middle (t = 1/2, at x = 0, 5.125 from the axis) turned a quarter, on +Z:
+        // the face's normal there is +Z or -Z, the side every offset of it moves to
+        let side = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.125)).unwrap().unwrap().z;
+        assert!((side.abs() - 1.0).abs() < 1e-9, "turned {angle}: normal {side} at the widest point");
         for d in [0.5, -0.5] {
             let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
             let m = measure(&off).unwrap();
             assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
-            moved.push(m.bbox.max.z - widest);
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
         }
-        // one way out, the other in, each by the distance
-        moved.sort_by(f64::total_cmp);
-        assert!((moved[0] + 0.5).abs() < 1e-4 && (moved[1] - 0.5).abs() < 1e-4, "turned {angle}: widest point moved {moved:?}");
     }
 }
 
@@ -4856,25 +4858,28 @@ fn offset_a_spline_revolved_from_a_smooth_pole() {
     for angle in [PI / 2.0, PI, 2.0 * PI] {
         let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
         let widest = measure(&sheet).unwrap().bbox.max.z;
-        let mut moved = Vec::new();
+        // the profile's middle (t = 1/2, at x = 0, 5.0625 from the axis) turned a quarter, on
+        // +Z: its tangent there is (6.25, 0.125), so the face's normal is within 0.02 of +Z or
+        // -Z, its sign the side every offset of it moves to (at the widest point too, where the
+        // normal is radial)
+        let normal = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.0625)).unwrap().unwrap().z;
+        assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
+        let side = normal.signum();
         for d in [0.5, -0.5] {
             let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01)
                 .unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
             let m = measure(&off).unwrap();
             assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
-            // the pole stays on the axis, moved the distance along it (the normal there is the
-            // axis): the offset starts at x = -10.5 outward, -9.5 inward
+            // the pole stays on the axis, moved the distance along it: the normal there is the
+            // axis, out of the nose (-X) on the side the face's normal leaves it
             assert!(
-                ((m.bbox.min.x + 10.0).abs() - 0.5).abs() < 1e-4,
+                (m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4,
                 "turned {angle}, offset {d}: starts at {}",
                 m.bbox.min.x
             );
-            moved.push(m.bbox.max.z - widest);
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
         }
-        moved.sort_by(f64::total_cmp);
-        assert!(
-            (moved[0] + 0.5).abs() < 1e-4 && (moved[1] - 0.5).abs() < 1e-4,
-            "turned {angle}: widest point moved {moved:?}"
-        );
     }
 }
