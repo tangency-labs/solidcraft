@@ -568,8 +568,10 @@ impl<O> Tree<O> {
             return None;
         }
         // sized up front: a memo hit copies every node, and growing the vector by
-        // doubling cost more than the copy itself (T-5008)
-        let mut nodes = Vec::with_capacity(self.nodes.len());
+        // doubling cost more than the copy itself (T-5008); a size past the
+        // allocation limit just grows as it goes
+        let mut nodes = Vec::new();
+        let _ = crate::limits::try_reserve_total(&mut nodes, self.nodes.len());
         for n in &self.nodes {
             let data = match &n.data {
                 NodeData::None => NodeData::None,
