@@ -703,7 +703,9 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
             }
         }
         let gaps = env.gap * column.members.len().saturating_sub(1) as f32;
-        let minimum = limits.iter().map(|limit| limit.min).sum::<f32>() + gaps;
+        // A height the user gave a panel counts as needed: a column sized taller than the
+        // room below the navigator covers it instead of stopping short of the size.
+        let minimum = limits.iter().map(|limit| limit.preferred.map_or(limit.min, |wanted| wanted.clamp(limit.min, limit.max))).sum::<f32>() + gaps;
         let inset = env
             .keep_clear
             .filter(|keep| *x < keep.origin.x + keep.size.width && *x + column.width > keep.origin.x)
