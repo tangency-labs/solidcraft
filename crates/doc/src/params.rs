@@ -440,8 +440,13 @@ impl Document {
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let driven: Vec<&str> = self
-            .features
+        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
+    }
+
+    /// The names of the sketches' named driven dimensions (read-only parameters).
+    fn driven_names(&self) -> impl Iterator<Item = &str> {
+        self.features
             .iter()
             .filter_map(|f| match &f.kind {
                 FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
@@ -449,9 +454,6 @@ impl Document {
             })
             .flatten()
             .map(String::as_str)
-            .collect();
-        let taken = numbers_after("d", self.taken_names().chain(driven));
-        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -460,8 +462,9 @@ impl Document {
         let n = self.features.get(idx).map(|f| f.kind.inputs().len()).unwrap_or(0);
         let missing = self.features.get(idx).is_some_and(|f| (0..n).any(|k| f.param_names.get(k).is_none_or(|x| x.is_empty())));
         if missing {
-            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name.
-            let taken = numbers_after("d", self.taken_names());
+            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name,
+            // nor a named driven dimension's, as `free_d_names` and the file reader leave those out too.
+            let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
             let mut next = 1u64;
             if let Some(f) = self.features.get_mut(idx) {
                 if f.param_names.len() < n {
