@@ -4800,17 +4800,21 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
 ///
-/// Each check owns what it checks, so with `threads` above one ([`overlap::Checks::spare`]) the
-/// checks run side by side ([`kernel::map_on_threads`]) and their verdicts are read in order: the
-/// error is still the first failing body's, a panic is the first panicking check's (resumed here,
-/// for the caller's guard), and no check after the first that failed or panicked is started, as
-/// the loop in order never reached it.
-fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>, threads: usize) -> kernel::Result<()> {
+/// Each check owns what it checks, so when the batch's check threads have some free (`pool`,
+/// [`overlap::Threads`]) the checks run side by side on them and this one
+/// ([`kernel::map_on_threads`]), and their verdicts are read in order: the error is still the
+/// first failing body's, a panic is the first panicking check's (resumed here, for the caller's
+/// guard), and no check after the first that failed or panicked is started, as the loop in order
+/// never reached it. With none free they run in order here.
+fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>, pool: &overlap::Threads) -> kernel::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     type Slot = std::sync::Mutex<Option<kernel::KeptCheck>>;
-    if threads <= 1 || checks.len() <= 1 {
-        #[cfg(test)]
-        KEPT_CHAIN.with(|c| c.set(checks.len()));
+    // The threads beside this one, held until the checks end (given back on a panic too).
+    let more = pool.take(checks.len().saturating_sub(1));
+    let threads = 1 + more.count();
+    #[cfg(test)]
+    KEPT_THREADS.with(|c| c.set(threads));
+    if threads <= 1 {
         for (name, check) in checks {
             check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
         }
@@ -4822,25 +4826,19 @@ fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bo
         checks.into_iter().enumerate().map(|(i, (name, check))| (name, (i, Slot::new(Some(check))))).unzip();
     // The first check that failed or panicked so far: none after it is started.
     let first_bad = AtomicUsize::new(usize::MAX);
-    #[cfg(test)]
-    let ran_on = std::sync::Mutex::new(std::collections::HashMap::<std::thread::ThreadId, usize>::new());
     let verdicts = kernel::map_on_threads(&slots, threads, |(i, slot)| {
         if *i > first_bad.load(Ordering::Relaxed) {
             return None;
         }
         let check = take(slot)?;
-        #[cfg(test)]
-        if let Ok(mut ran) = ran_on.lock() {
-            *ran.entry(std::thread::current().id()).or_default() += 1;
-        }
         let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check.run()));
         if !matches!(verdict, Ok(Ok(()))) {
             first_bad.fetch_min(*i, Ordering::Relaxed);
         }
         Some(verdict)
     });
-    #[cfg(test)]
-    KEPT_CHAIN.with(|c| c.set(ran_on.into_inner().map_or(0, |ran| ran.into_values().max().unwrap_or(0))));
+    // The threads are done with: the batch's other checks may take them.
+    drop(more);
     for ((name, (_, slot)), verdict) in names.iter().zip(&slots).zip(verdicts) {
         let verdict = match verdict.flatten() {
             Some(verdict) => verdict,
@@ -4861,9 +4859,8 @@ fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bo
 
 #[cfg(test)]
 thread_local! {
-    /// The most checks one thread ran in this thread's last [`run_kept`]: every check when they
-    /// run in order, fewer when they run side by side.
-    static KEPT_CHAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The threads this thread's last [`run_kept`] ran its checks on: one when in order.
+    static KEPT_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bodies of `before` a feature that made `after` replaced or used up: its inputs, whose own
@@ -9711,10 +9708,10 @@ impl Model {
                                 ms: r.ms,
                             };
                             let name = f.name.clone();
-                            let spare = checks.spare();
+                            let pool = checks.threads();
                             // (a check that could not start beside the evaluation ran here: the
                             // feature is built and checked as usual instead)
-                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, spare))).is_ok()
+                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool))).is_ok()
                         }
                         None => !build.deferred,
                     };
@@ -10049,9 +10046,9 @@ impl Model {
                         ms: t0.elapsed().as_secs_f64() * 1000.0,
                     };
                     let name = f.name.clone();
-                    let spare = checks.spare();
+                    let pool = checks.threads();
                     let (after, inputs) = after;
-                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, spare)));
+                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
                 }
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found

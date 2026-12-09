@@ -176,6 +176,63 @@ pub(super) struct Checks {
     refused: HashMap<usize, Failure>,
     /// The batch's stop and progress, shared with the window once the evaluation returns.
     cancel: Arc<CheckCancel>,
+    /// The check threads running beside the evaluation, against [`Checks::most`].
+    threads: Threads,
+}
+
+/// The threads a batch's checks run on, counted against the batch's most ([`Checks::most`]):
+/// each feature check holds one while it runs ([`Checks::start`]), and the check of a feature's
+/// several bodies takes more only while some are free ([`super::run_kept`]), so the checks never
+/// run on more threads than that between them (or than the feature checks themselves).
+#[derive(Clone)]
+pub(super) struct Threads(Arc<(usize, AtomicUsize)>);
+
+/// Threads taken from [`Threads`], given back when dropped (also when a check panics, or its
+/// thread could not start).
+pub(super) struct Held {
+    threads: Threads,
+    count: usize,
+}
+
+impl Threads {
+    pub fn new(most: usize) -> Threads {
+        Threads(Arc::new((most, AtomicUsize::new(0))))
+    }
+
+    /// Up to `want` threads, as many as are free (none once `most` are held).
+    pub fn take(&self, want: usize) -> Held {
+        let (most, held) = &*self.0;
+        let mut now = held.load(Ordering::Relaxed);
+        loop {
+            let count = want.min(most.saturating_sub(now));
+            if count == 0 {
+                return Held { threads: self.clone(), count };
+            }
+            match held.compare_exchange_weak(now, now + count, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Held { threads: self.clone(), count },
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    /// One thread for a feature check, held whatever is free: the feature checks running at once
+    /// are bounded by [`Checks::settle`], and what they hold leaves less for [`Threads::take`].
+    fn hold(&self) -> Held {
+        self.0.1.fetch_add(1, Ordering::AcqRel);
+        Held { threads: self.clone(), count: 1 }
+    }
+}
+
+impl Held {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.threads.0.1.fetch_sub(self.count, Ordering::AcqRel);
+    }
 }
 
 /// Most feature checks running beside the evaluation at once. Leaving one slot of SMLib's
@@ -186,22 +243,22 @@ const MAX_OVERLAP_CHECKS: usize = 7;
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let most = cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
-            most: cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS),
+            most,
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
             cancel: Arc::new(CheckCancel::new()),
+            threads: Threads::new(most),
         }
     }
 
-    /// The threads the check of a feature's bodies starting now may run them on, side by side
-    /// ([`super::run_kept`]): the slots of [`Checks::most`] no check still running holds, and at
-    /// least one.
-    pub fn spare(&self) -> usize {
-        let busy = self.running.iter().filter(|r| !r.done.is_finished()).count();
-        self.most.saturating_sub(busy).max(1)
+    /// The batch's check threads, for the check of a feature's several bodies to take more from
+    /// ([`super::run_kept`]).
+    pub fn threads(&self) -> Threads {
+        self.threads.clone()
     }
 
     /// The checks run beside the evaluation ([`Checks::detach`] detaches them), not in line.
@@ -267,10 +324,13 @@ impl Checks {
         let taken = shared.clone();
         let stop = self.cancel.stop.clone();
         let finished = self.cancel.clone();
+        // The thread the check runs on, held until it ends (or given back if it cannot start).
+        let hold = self.threads.hold();
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
+            let _hold = hold;
             kernel::with_rigor(rigor, || {
                 stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
                     Some(check) => {
@@ -573,7 +633,15 @@ mod tests {
     }
 
     fn checks() -> Checks {
-        Checks { on: true, most: 4, running: VecDeque::new(), held: Vec::new(), refused: HashMap::new(), cancel: Arc::new(CheckCancel::new()) }
+        Checks {
+            on: true,
+            most: 4,
+            running: VecDeque::new(),
+            held: Vec::new(),
+            refused: HashMap::new(),
+            cancel: Arc::new(CheckCancel::new()),
+            threads: Threads::new(4),
+        }
     }
 
     /// Only an exact checked shape is excluded before detaching can copy its native form.
@@ -596,7 +664,7 @@ mod tests {
         assert_eq!(work.reused_checks, 1);
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].0, "Other");
-        assert!(super::super::run_kept(detached, Vec::new(), 1).is_ok(), "the other result still runs its full check");
+        assert!(super::super::run_kept(detached, Vec::new(), &Threads::new(0)).is_ok(), "the other result still runs its full check");
     }
 
     /// Keeping a body's name cannot validate a later output that has another shape record.
@@ -613,7 +681,7 @@ mod tests {
         let work = cost_tests::counted(|| detached = checks().detach(&ModelState::default(), &after));
         assert_eq!(work.detached_checks, 1);
         assert_eq!(work.reused_checks, 0);
-        assert!(super::super::run_kept(detached.unwrap(), Vec::new(), 1).is_ok());
+        assert!(super::super::run_kept(detached.unwrap(), Vec::new(), &Threads::new(0)).is_ok());
     }
 
     /// A check that ends after the evaluation went on, with `r`.
@@ -855,7 +923,7 @@ mod tests {
     /// same message.
     mod kept_side_by_side {
         use super::*;
-        use crate::eval::{KEPT_CHAIN, kept_refused_with_faces, run_kept};
+        use crate::eval::{KEPT_THREADS, kept_refused_with_faces, run_kept};
         use cad_values::Vec3;
         use kernel::Body;
 
@@ -889,9 +957,11 @@ mod tests {
             bodies.iter().map(|(name, body)| (name.clone(), kernel::detach_kept(body))).collect()
         }
 
-        /// Both ways on the same bodies, with `threads` side by side.
+        /// Both ways on the same bodies, with up to `threads` side by side (this one and the
+        /// others free).
         fn both(bodies: &[(String, Body)], inputs: &[(ModelBody, bool)], threads: usize) -> (kernel::Result<()>, kernel::Result<()>) {
-            (in_order(detached(bodies), inputs), run_kept(detached(bodies), inputs.to_vec(), threads))
+            let pool = Threads::new(threads.saturating_sub(1));
+            (in_order(detached(bodies), inputs), run_kept(detached(bodies), inputs.to_vec(), &pool))
         }
 
         #[test]
@@ -947,25 +1017,44 @@ mod tests {
             assert!(first.contains("body `Bad1`") && !first.contains("Bad2"), "the first failing body is named: {first}");
         }
 
-        /// The count behind the gain: the checks one thread runs one after another.
+        /// The threads the checks run on are this one and those the batch has free, never more:
+        /// all of them in order when none is free, or when there is one body.
         #[test]
-        fn side_by_side_shares_the_checks_between_threads() {
+        fn side_by_side_takes_only_the_free_threads() {
             let bodies: Vec<(String, Body)> = (0..16).map(|i| (format!("Body{i}"), good(i))).collect();
-            assert!(run_kept(detached(&bodies), Vec::new(), 1).is_ok());
-            let alone = KEPT_CHAIN.with(std::cell::Cell::get);
-            assert!(run_kept(detached(&bodies), Vec::new(), 4).is_ok());
-            let side_by_side = KEPT_CHAIN.with(std::cell::Cell::get);
-            println!("checks of 16 bodies on one thread: {alone} in order, at most {side_by_side} on 4 threads");
-            assert_eq!(alone, 16);
-            assert!((1..16).contains(&side_by_side), "{side_by_side}");
+            let threads = |pool: &Threads, bodies: &[(String, Body)]| {
+                assert!(run_kept(detached(bodies), Vec::new(), pool).is_ok());
+                KEPT_THREADS.with(std::cell::Cell::get)
+            };
+            let pool = Threads::new(3);
+            let all_free = threads(&pool, &bodies);
+            let other = pool.take(2);
+            let one_free = threads(&pool, &bodies);
+            let rest = pool.take(5);
+            let none_free = threads(&pool, &bodies);
+            println!("threads for 16 bodies: {all_free} with 3 free, {one_free} with 1 free, {none_free} with none");
+            assert_eq!((all_free, one_free, none_free, rest.count()), (4, 2, 1, 1));
+            assert_eq!(threads(&Threads::new(3), &bodies[..1]), 1, "one body runs in order");
+            drop(other);
+            drop(rest);
+            assert_eq!(pool.take(10).count(), 3, "every thread taken is given back");
         }
 
-        /// The threads a check may take are the slots of the batch's most no running check holds.
+        /// The batch's check threads never pass its most: each feature check holds one while it
+        /// runs (given back when it ends, also by a panic), and the checks of several bodies take
+        /// only what is left.
         #[test]
-        fn spare_threads_are_the_slots_no_running_check_holds() {
+        fn check_threads_never_pass_the_batchs_most() {
             let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
             let mut c = checks();
-            assert_eq!(c.spare(), 4);
+            let pool = c.threads();
+            assert_eq!(pool.take(10).count(), 4);
+            // Two takes at once share the four.
+            let (a, b, z) = (pool.take(3), pool.take(3), pool.take(1));
+            assert_eq!((a.count(), b.count(), z.count()), (3, 1, 0));
+            drop(a);
+            drop(b);
+            drop(z);
             let mut release = Vec::new();
             for k in 0..5 {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -975,11 +1064,15 @@ mod tests {
                     Ok(())
                 };
                 assert!(c.start(k, 100 + k as u64, k as u64, saved(), failure(), held).is_ok());
-                assert_eq!(c.spare(), 3usize.saturating_sub(k).max(1), "{} running", k + 1);
+                assert_eq!(pool.take(10).count(), 3usize.saturating_sub(k), "{} checks running", k + 1);
             }
             drop(release);
             assert!(c.settle(true, &cache, &kept).is_none());
-            assert_eq!(c.spare(), 4);
+            assert_eq!(pool.take(10).count(), 4, "the ended checks gave theirs back");
+            let panics = || -> kernel::Result<()> { panic!("a check that panics") };
+            assert!(c.start(5, 105, 5, saved(), failure(), panics).is_ok());
+            assert!(c.settle(true, &cache, &kept).is_some(), "the panic refuses the feature");
+            assert_eq!(pool.take(10).count(), 4, "a check that panicked gave its thread back");
         }
     }
 }
