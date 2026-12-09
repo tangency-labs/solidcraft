@@ -9,7 +9,7 @@ use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
 use super::{WeldBuildRefusal, WeldNotice, build_weld};
-use crate::weld::{WeldPick, WeldRecord, WeldSettings, WeldSpans};
+use crate::weld::{WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
@@ -509,7 +509,11 @@ fn an_intermittent_fillet_between_two_parts_builds_from_its_record() {
         let [web, base] = web_on_base(there);
         let s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, there);
         let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
-        assert!(matches!(built.notices.as_slice(), [WeldNotice::PathLength { length }] if (length - 40.0).abs() < 1e-6), "{:?}", built.notices);
+        assert!(
+            matches!(built.notices.as_slice(), [WeldNotice::PathLength { length }, WeldNotice::Sections { .. }] if (length - 40.0).abs() < 1e-6),
+            "{:?}",
+            built.notices
+        );
         built.bodies
     };
     let here = build(false);
@@ -532,7 +536,11 @@ fn an_intermittent_fillet_s_lengths_stop_at_the_joint_s_end() {
     assert!(
         matches!(
             built.notices.as_slice(),
-            [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 2, saved: 3, length, .. }), WeldNotice::PathLength { .. }] if (length - 40.0).abs() < 1e-6
+            [
+                WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 2, saved: 3, length, .. }),
+                WeldNotice::PathLength { .. },
+                WeldNotice::Sections { .. }
+            ] if (length - 40.0).abs() < 1e-6
         ),
         "{:?}",
         built.notices
@@ -833,6 +841,80 @@ fn an_edge_weld_s_ends_are_shaped_each_its_own() {
     let pieces = built(&s, &parts);
     let each: Vec<f64> = pieces.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
     assert!(matches!(each[..], [v, w] if (v - w).abs() < 1e-6 && v < square / 3.0 - 0.1), "{each:?} against {square}");
+}
+
+/// 6d: a fillet's lengths set on their own. 3 lengths of 8 at a pitch of 15 from the web's 40
+/// foot's end at y = -20 (y -20..-12, -5..3, 10..18; legs 5, a triangle of 12.5): the second moved
+/// to 18 from the start and made 10 long sits at y -2..8, the rest kept; left out, it builds
+/// nothing but is told where it would be (from either end, numbered from the start); the first
+/// tapered at its start loses bead there alone; the first made 20 long runs into the second and
+/// they build as one; an edit of a fifth length is told and kept; every length left out is
+/// refused.
+#[test]
+fn an_intermittent_fillet_s_sections_move_skip_and_shape_on_their_own() {
+    let [web, base] = web_on_base(false);
+    let parts = [("web", &web), ("base", &base)];
+    let row = |end: f64, sections: Vec<WeldSection>| {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 3, length_mm: 8.0, pitch_mm: 15.0 }, false);
+        s.sections = sections;
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        s
+    };
+    let section = |number: u32, edit: fn(&mut WeldSection)| {
+        let mut e = WeldSection { number, ..WeldSection::default() };
+        edit(&mut e);
+        e
+    };
+    let volume = |bodies: &[Body]| -> f64 { bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum() };
+    let build = |s: &WeldSettings| build_weld(s, &parts).unwrap_or_else(|e| panic!("{e}"));
+
+    let moved = built(&row(-20.0, vec![section(2, |e| (e.start, e.length) = (Some(18.0), Some(10.0)))]), &parts);
+    assert!((volume(&moved) - 12.5 * 26.0).abs() < 1e-6, "moved: {}", volume(&moved));
+    let past = volume_beside(&moved, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0], true);
+    assert!((past - 12.5 * 18.0).abs() < 1e-6, "moved, from y = -2 on: {past}");
+
+    for end in [-20.0, 20.0] {
+        let skipped = build(&row(end, vec![section(2, |e| e.skip = true)]));
+        assert!((volume(&skipped.bodies) - 12.5 * 16.0).abs() < 1e-6, "skipped from y = {end}: {}", volume(&skipped.bodies));
+        let told = skipped.notices.iter().find_map(|n| match n {
+            WeldNotice::Sections { run, sections } => Some((*run, sections.clone())),
+            _ => None,
+        });
+        let Some((run, sections)) = told else { panic!("from y = {end}: {:?}", skipped.notices) };
+        assert!((run[0][1] - end).abs() < 1e-6, "from y = {end}: {run:?}");
+        let along = |number: u32| {
+            let s = sections.iter().find(|s| s.number == number).unwrap_or_else(|| panic!("{number}: {sections:?}"));
+            let ys = [s.ends[0][1], s.ends[1][1]];
+            ([ys[0].min(ys[1]), ys[0].max(ys[1])], s.skip)
+        };
+        let k = end.signum();
+        let first = if k < 0.0 { [-20.0, -12.0] } else { [12.0, 20.0] };
+        assert!(near2(along(1).0, first) && !along(1).1, "from y = {end}: {sections:?}");
+        let second = if k < 0.0 { [-5.0, 3.0] } else { [-3.0, 5.0] };
+        assert!(near2(along(2).0, second) && along(2).1 && !along(3).1, "from y = {end}: {sections:?}");
+    }
+
+    let tapered = built(&row(-20.0, vec![section(1, |e| e.ends = Some("tapered".into()))]), &parts);
+    let rest = volume_beside(&tapered, [0.0, -6.0, 0.0], [0.0, 1.0, 0.0], true);
+    let first = volume_beside(&tapered, [0.0, -6.0, 0.0], [0.0, 1.0, 0.0], false);
+    assert!((rest - 12.5 * 16.0).abs() < 1e-6 && first < 12.5 * 8.0 - 0.5, "tapered: {first} then {rest}");
+
+    let joined = build(&row(-20.0, vec![section(1, |e| e.length = Some(20.0))]));
+    assert!((volume(&joined.bodies) - 12.5 * 31.0).abs() < 1e-6, "joined: {}", volume(&joined.bodies));
+    let says = |b: &super::BuiltWeld, n: &crate::weld_fillet::FilletNotice| b.notices.iter().any(|m| *m == WeldNotice::Fillet(n.clone()));
+    assert!(says(&joined, &crate::weld_fillet::FilletNotice::SectionsJoined { numbers: [1, 2] }), "{:?}", joined.notices);
+
+    let unused = build(&row(-20.0, vec![section(5, |e| e.skip = true)]));
+    assert!((volume(&unused.bodies) - 12.5 * 24.0).abs() < 1e-6, "unused: {}", volume(&unused.bodies));
+    assert!(says(&unused, &crate::weld_fillet::FilletNotice::SectionNotInRow { number: 5 }), "{:?}", unused.notices);
+
+    let none = row(-20.0, (1..=3).map(|n| section(n, |e| e.skip = true)).collect());
+    assert!(
+        matches!(build_weld(&none, &parts), Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::AllSectionsSkipped))),
+        "{:?}",
+        build_weld(&none, &parts).map(|b| b.notices)
+    );
 }
 
 /// The reach along `k` (0 x, 1 y, 2 z) of `bodies` together.

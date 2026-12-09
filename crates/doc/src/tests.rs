@@ -148,6 +148,28 @@ mod weld_tests {
         assert!(WeldSettings { last_end: Some("rounded".into()), ..Default::default() }.validate().is_ok());
         assert!(WeldSettings { last_end: Some("round".into()), ..Default::default() }.validate().is_err());
         assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("last_end").is_none());
+        // a row's lengths set on their own (6d): of a row, numbered once a side, saved and read back
+        // as they are; none is left out of the file
+        use crate::weld::WeldSection;
+        let row = Some(WeldSpans { count: 4, length_mm: 30., pitch_mm: 50. });
+        let moved = WeldSection { number: 2, start: Some(65.), length: Some(35.), ends: Some("tapered".into()), ..Default::default() };
+        let skipped = WeldSection { number: 3, skip: true, ..Default::default() };
+        let other = WeldSection { number: 3, other_side: true, skip: true, ..Default::default() };
+        let full = WeldSettings { spans: row.clone(), sections: vec![moved.clone(), skipped.clone(), other], ..Default::default() };
+        full.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        for sections in [
+            vec![skipped.clone(), skipped.clone()],
+            vec![WeldSection { number: 0, ..skipped.clone() }],
+            vec![WeldSection { start: Some(-1.), ..moved.clone() }],
+            vec![WeldSection { length: Some(0.), ..moved.clone() }],
+            vec![WeldSection { last_end: Some("round".into()), ..moved.clone() }],
+        ] {
+            assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
+        }
+        assert!(WeldSettings { sections: vec![skipped], ..Default::default() }.validate().is_err(), "no row");
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("sections").is_none());
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {

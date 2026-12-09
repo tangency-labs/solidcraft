@@ -34,7 +34,7 @@ use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelE
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, RowSection, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
@@ -116,6 +116,13 @@ pub enum WeldNotice {
     PathRun {
         ends: [[f64; 3]; 2],
     },
+    /// The lengths of an intermittent row in space, with the run they are laid along from the end
+    /// they are measured from (6d): the Weld panel shows, picks and drags them, so it has no
+    /// text of its own.
+    Sections {
+        run: [[f64; 3]; 2],
+        sections: Vec<crate::weld_fillet::PlacedSection>,
+    },
     /// The size asked for does not fit the joint: the weld is built at `share` of it (0 to 1).
     SizeReduced {
         share: f64,
@@ -173,6 +180,12 @@ impl WeldNotice {
             ),
             Self::ExtentPastEnd { length } => {
                 Some(format!("From/To runs past the end of the weld's path ({length:.1} mm long): the weld ends there."))
+            }
+            Self::Fillet(crate::weld_fillet::FilletNotice::SectionsJoined { numbers: [a, b] }) => {
+                Some(format!("Sections {a} and {b} overlap: they are welded as one."))
+            }
+            Self::Fillet(crate::weld_fillet::FilletNotice::SectionNotInRow { number }) => {
+                Some(format!("Section {number} is set on its own, but the row has fewer lengths now: it is kept, not welded."))
             }
             _ => None,
         }
@@ -301,9 +314,11 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
 }
 
 /// The lengths a weld lays along its path: its intermittent lengths (T345, 6b) within its
-/// From/To, or its From/To alone as one length; none for a weld built whole. `shift` moves them
-/// along the path (mm): a staggered fillet's other side, half a pitch on.
-fn row_of(s: &WeldSettings, shift: f64) -> Option<Row> {
+/// From/To, with the ones set on their own or left out (6d), or its From/To alone as one length;
+/// none for a weld built whole. `shift` moves them along the path (mm): a staggered fillet's other
+/// side, half a pitch on; `second`: the row of a fillet's other side, which has its own sections.
+fn row_of(s: &WeldSettings, shift: f64, second: bool) -> Option<Row> {
+    let own = |name: Option<&str>| name.map(end_shape);
     match (s.spans.as_ref(), s.extent) {
         (Some(r), extent) => Some(Row {
             count: r.count,
@@ -311,8 +326,20 @@ fn row_of(s: &WeldSettings, shift: f64) -> Option<Row> {
             pitch: r.pitch_mm,
             offset: extent.map_or(0.0, |e| e[0]) + shift,
             reach: extent.map(|[o, l]| o + l),
+            sections: s
+                .sections
+                .iter()
+                .filter(|e| e.other_side == second)
+                .map(|e| RowSection {
+                    number: e.number,
+                    start: e.start,
+                    length: e.length,
+                    ends: [own(e.ends.as_deref()), own(e.last_end.as_deref())],
+                    skip: e.skip,
+                })
+                .collect(),
         }),
-        (None, Some([offset, length])) => Some(Row { count: 1, length, pitch: length, offset, reach: None }),
+        (None, Some([offset, length])) => Some(Row { count: 1, length, pitch: length, offset, reach: None, sections: Vec::new() }),
         (None, None) => None,
     }
 }
@@ -417,7 +444,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
     // a run closed round its joint (a ring round a stud, a rod or a tube) has one side only
     let closed = fillet_runs_closed(s, parts);
     if s.both_sides && !closed {
-        let (mut built, start) = fillet_side(s, parts, level, false, 0.0)?;
+        let (mut built, start) = fillet_side(s, parts, level, false, 0.0, false)?;
         // the far side's lengths laid from the same end as this side's (a start chosen afresh is
         // not saved yet), half a pitch on when staggered (each in the middle of a gap opposite)
         let far_s;
@@ -434,19 +461,19 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
             Some(r) if s.staggered => r.pitch_mm / 2.0,
             _ => 0.0,
         };
-        let (far, _) = fillet_side(s_far, parts, level, true, shift)?;
+        let (far, _) = fillet_side(s_far, parts, level, true, shift, true)?;
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
         return Ok((built, start));
     }
     let other = s.side == "other" && !closed;
-    let (mut built, start) = fillet_side(s, parts, level, other, 0.0)?;
+    let (mut built, start) = fillet_side(s, parts, level, other, 0.0, false)?;
     // all around a joint that is not closed: the bead on the standing part's other side as
     // well, where it has one to take (its ends are not welded round yet)
     if s.all_around
         && !closed
         && far_side_is_free(s, parts)
-        && let Ok((far, _)) = fillet_side(s, parts, level, !other, 0.0)
+        && let Ok((far, _)) = fillet_side(s, parts, level, !other, 0.0, true)
     {
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
@@ -666,12 +693,19 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
 }
 
 /// One side of a fillet, and the `start` pick its intermittent lengths chose afresh; its lengths
-/// `shift` mm on ([`row_of`]).
-fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool, shift: f64) -> Result<(BuiltWeld, Option<WeldPick>)> {
+/// `shift` mm on, the other side's row when `second` ([`row_of`]).
+fn fillet_side(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    level: Level,
+    far: bool,
+    shift: f64,
+    second: bool,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "fillet_side");
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
     // a From/To alone: one length at its start (the row's machinery lays it from the saved start)
-    let row = row_of(s, shift);
+    let row = row_of(s, shift, second);
     let start = match row {
         Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
         None => None,
@@ -803,7 +837,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             face,
             other_side,
             spans: Vec::new(),
-            row,
+            row: row.clone(),
             start,
             ends,
             family: Family::of(&s.symbol_standard),
@@ -885,6 +919,9 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             if s.extent.is_some() {
                 notices.extend(f.run.map(|ends| WeldNotice::PathRun { ends }));
             }
+            if let Some(run) = f.run.filter(|_| s.spans.is_some()) {
+                notices.push(sections_told(run, f.sections, second));
+            }
             if let Some(share) = shrunk {
                 notices.push(WeldNotice::SizeReduced { share });
             }
@@ -892,6 +929,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                 notices.push(WeldNotice::PicksSkipped { count: skipped });
             }
             let mut bodies = vec![f.body];
+            bodies.extend(f.more);
             // deep penetration (s, larger than the throat): the metal fused past the corner
             if let Some(&deep) = s.size.get("s") {
                 let k = shrunk.unwrap_or(1.0);
@@ -940,7 +978,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             };
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
             let path = WeldNotice::PathLength { length: run_length(joint.path) };
-            let Some(row) = row else {
+            let Some(row) = &row else {
                 let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
                 let notices = f.notices.into_iter().map(WeldNotice::FilletApart).chain([path]).collect();
                 return Ok((BuiltWeld { bodies: vec![f.body], notices }, None));
@@ -949,14 +987,20 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             // its base: the stretch over the base), each length the joint cut to it
             let [a, b] = joint.path;
             let mut told = Vec::new();
-            let spans = crate::weld_fillet::row_spans(row, run_length(joint.path), 1, &mut told)?;
-            let (spans, chosen, run, _) = crate::weld_fillet::from_start(start, &pair, spans, [Vec3::from(a), Vec3::from(b)])?;
+            let laid = crate::weld_fillet::row_spans(row, run_length(joint.path), 1, &mut told)?;
+            let ends = [Vec3::from(a), Vec3::from(b)];
+            let (laid, chosen, run, _) = crate::weld_fillet::from_start(start, &pair, laid, ends)?;
             let mut notices: Vec<WeldNotice> = told.into_iter().map(WeldNotice::Fillet).chain([path]).collect();
+            let run = run.map(|p| [p.x, p.y, p.z]);
             if s.extent.is_some() {
-                notices.push(WeldNotice::PathRun { ends: run.map(|p| [p.x, p.y, p.z]) });
+                notices.push(WeldNotice::PathRun { ends: run });
+            }
+            if s.spans.is_some() {
+                notices.push(sections_told(run, crate::weld_fillet::placed_sections(&laid, ends), second));
             }
             let mut bodies = Vec::new();
-            for span in spans {
+            // (the gap builder shapes no ends: a length's own shapes are not drawn here either)
+            for span in laid.iter().filter(|l| !l.skip).map(|l| l.span) {
                 let f = fillet_weld_between(pair, &cut(joint, span), legs, &options, s, level)?;
                 bodies.push(f.body);
                 for n in f.notices.into_iter().map(WeldNotice::FilletApart) {
@@ -980,8 +1024,11 @@ fn start_pick(parts: &[(&str, &Body)], order: &[usize], st: crate::weld_fillet::
 
 /// What a weld's From/To and intermittent lengths keep of a straight run ([`extent_on`]).
 struct Extent {
-    /// Each length's start and end, as fractions of the run from its first end.
+    /// Each length's start and end, as fractions of the run from its first end; the ones left
+    /// out are not here (6d).
     spans: Vec<[f64; 2]>,
+    /// Each of `spans`' own end shapes where set (6d), swapped with them when turned.
+    ends: Vec<[Option<End>; 2]>,
     /// The start chosen afresh, for the weld to save.
     start: Option<WeldPick>,
     /// The weld starts at the run's last end: the spans are laid from there.
@@ -1003,23 +1050,41 @@ impl Extent {
 /// an intermittent fillet's lengths are (T345); a start chosen afresh is a face of the parts
 /// `order` names. None: the weld is built whole.
 fn extent_on(s: &WeldSettings, parts: &[(&str, &Body)], order: &[usize], ends: [[f64; 3]; 2]) -> Result<Option<Extent>> {
-    let Some(row) = row_of(s, 0.0) else { return Ok(None) };
+    let Some(row) = row_of(s, 0.0, false) else { return Ok(None) };
     let run = run_length(ends);
     let mut told = Vec::new();
-    let spans = crate::weld_fillet::row_spans(row, run, 1, &mut told)?;
+    let laid = crate::weld_fillet::row_spans(&row, run, 1, &mut told)?;
     let start = picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index));
     let bodies: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
-    let (spans, chosen, from, turned) = crate::weld_fillet::from_start(start, &bodies, spans, [Vec3::from(ends[0]), Vec3::from(ends[1])])?;
+    let ends = [Vec3::from(ends[0]), Vec3::from(ends[1])];
+    let (laid, chosen, from, turned) = crate::weld_fillet::from_start(start, &bodies, laid, ends)?;
+    let from = from.map(|p| [p.x, p.y, p.z]);
     let mut notices = Vec::new();
     if s.extent.is_some() {
-        notices.push(WeldNotice::PathRun { ends: from.map(|p| [p.x, p.y, p.z]) });
+        notices.push(WeldNotice::PathRun { ends: from });
+    }
+    if s.spans.is_some() {
+        notices.push(sections_told(from, crate::weld_fillet::placed_sections(&laid, ends), false));
     }
     if s.spans.is_some() {
         notices.extend(told.into_iter().map(WeldNotice::Fillet));
     } else if !told.is_empty() {
         notices.push(WeldNotice::ExtentPastEnd { length: run });
     }
-    Ok(Some(Extent { spans, start: chosen.and_then(|st| start_pick(parts, order, st)), turned, notices }))
+    let built: Vec<&crate::weld_fillet::Laid> = laid.iter().filter(|l| !l.skip).collect();
+    Ok(Some(Extent {
+        spans: built.iter().map(|l| l.span).collect(),
+        ends: built.iter().map(|l| l.ends).collect(),
+        start: chosen.and_then(|st| start_pick(parts, order, st)),
+        turned,
+        notices,
+    }))
+}
+
+/// The lengths of a row in space as told to the Weld panel (6d), along `run` from the end they
+/// are measured from; `second`: the other side's row.
+fn sections_told(run: [[f64; 3]; 2], sections: Vec<crate::weld_fillet::PlacedSection>, second: bool) -> WeldNotice {
+    WeldNotice::Sections { run, sections: sections.into_iter().map(|p| crate::weld_fillet::PlacedSection { other_side: second, ..p }).collect() }
 }
 
 /// The length of the straight run `[a, b]`.
@@ -1107,7 +1172,7 @@ fn butt_extent(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld)
         return Ok(None);
     };
     built.notices.push(WeldNotice::PathLength { length: run_length(ends) });
-    if row_of(s, 0.0).is_none() {
+    if row_of(s, 0.0, false).is_none() {
         return Ok(None);
     }
     let order = named(&[&picked(s, "groove", parts)?]);
@@ -2850,12 +2915,16 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
 /// The shapes of a weld's start end and last end (`ends`, `last_end`; 6c): each intermittent
 /// length's too.
 fn end_shapes(s: &WeldSettings) -> [End; 2] {
-    let shape = |name: &str| match name {
+    [end_shape(&s.ends), end_shape(s.last_end.as_deref().unwrap_or(&s.ends))]
+}
+
+/// An end shape by its saved name.
+fn end_shape(name: &str) -> End {
+    match name {
         "tapered" => End::Taper,
         "rounded" => End::Round,
         _ => End::Square,
-    };
-    [shape(&s.ends), shape(s.last_end.as_deref().unwrap_or(&s.ends))]
+    }
 }
 
 /// An edge weld, and the start its From/To chose afresh.
@@ -2869,11 +2938,14 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     let mut told = vec![WeldNotice::PathLength { length: joints.iter().map(|j| run_length(j.path)).sum() }];
     let mut start = None;
     let mut shapes = end_shapes(s);
-    if row_of(s, 0.0).is_some() {
+    // each length's own end shapes where set (6d), by the joints it is cut to
+    let mut own: Vec<[Option<End>; 2]> = Vec::new();
+    if row_of(s, 0.0, false).is_some() {
         match &joints[..] {
             [joint] => {
                 if let Some(extent) = extent_on(s, parts, &order, joint.path)? {
                     joints = extent.spans.iter().map(|&span| cut(joint, span)).collect();
+                    own = extent.ends;
                     told.extend(extent.notices);
                     start = extent.start;
                     // laid from the joint's last end: the start's shape is at each length's end
@@ -2895,8 +2967,9 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     // From/To runs over corners)
     let free = crate::weld_edge::free_ends(&joints.iter().map(|j| j.path).collect::<Vec<_>>());
     let mut runs = Vec::new();
-    for (joint, free) in joints.iter().zip(free) {
-        let ends = [0, 1].map(|k| if free[k] { shapes[k] } else { End::Square });
+    for (i, (joint, free)) in joints.iter().zip(free).enumerate() {
+        let mine = own.get(i).copied().unwrap_or_default();
+        let ends = [0, 1].map(|k| if free[k] { mine[k].unwrap_or(shapes[k]) } else { End::Square });
         let weld = edge_weld_found(pair, joint, face, ends, s, level)?;
         runs.push(crate::weld_edge::EdgeRun { edge: weld, path: joint.path, normal: joint.air });
     }

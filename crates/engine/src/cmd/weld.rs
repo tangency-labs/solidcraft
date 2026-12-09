@@ -118,6 +118,16 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
         }
         *extent = serde_json::json!(mm);
     }
+    if let Some(sections) = raw.get_mut("sections").and_then(Value::as_array_mut) {
+        for section in sections {
+            for key in ["start", "length"] {
+                if section.get(key).is_some() {
+                    let value = s.doc.eval(&req_expr(CMD, section, key)?, Kind::Length).map_err(|e| bad(CMD, e.to_string()))?;
+                    section[key] = serde_json::json!(value);
+                }
+            }
+        }
+    }
     if raw.contains_key("density") {
         let expr = req_expr(CMD, p, "density")?;
         let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(CMD, e.to_string()))?;

@@ -56,6 +56,30 @@ impl WeldSpans {
         Ok(())
     }
 }
+/// One length of a weld's intermittent row set on its own (6d), named by its number in the row
+/// (1: the first from the weld's start). What it leaves unset follows the row; an edit whose
+/// length the row no longer has is kept and told, not built.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldSection {
+    pub number: u32,
+    /// A length of the other side's row (a fillet on both sides).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other_side: bool,
+    /// Where it starts, in millimetres from the path's start, as From/To's start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    /// Its start end's and last end's shapes, as the weld's `ends` and `last_end`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<String>,
+    /// Left out (the Weld panel's Instances to skip).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip: bool,
+}
 /// Fixed points or exact topology references in the body/index form used by other commands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +203,10 @@ pub struct WeldSettings {
     /// file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extent: Option<[f64; 2]>,
+    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d). Left out of
+    /// the file when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<WeldSection>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -227,6 +255,7 @@ impl Default for WeldSettings {
             plain_texture: false,
             stretch: None,
             extent: None,
+            sections: Vec::new(),
         }
     }
 }
@@ -477,6 +506,20 @@ impl WeldSettings {
         }
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
+        }
+        if !self.sections.is_empty() && self.spans.is_none() {
+            return Err("sections are lengths of an intermittent weld: give it spans".into());
+        }
+        for (k, section) in self.sections.iter().enumerate() {
+            let shapes = [section.ends.as_deref(), section.last_end.as_deref()];
+            if !(1..=10000).contains(&section.number)
+                || section.start.is_some_and(|v| !(v.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&v)))
+                || section.length.is_some_and(|v| !dimension(v))
+                || shapes.into_iter().flatten().any(|v| !["square", "tapered", "rounded"].contains(&v))
+                || self.sections[..k].iter().any(|o| o.number == section.number && o.other_side == section.other_side)
+            {
+                return Err("a section needs a number 1..=10000 named once per side, a start of 0 or more and a positive length, finite, and ends square, tapered or rounded".into());
+            }
         }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
