@@ -741,7 +741,8 @@ fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
 
 impl Session {
     /// What `doc.info` says of this session's own design (a scratch copy names its source's file).
-    pub(crate) fn doc_info(&self) -> DocInfoResult {
+    #[doc(hidden)]
+    pub fn doc_info(&self) -> DocInfoResult {
         DocInfoResult {
             path: self.path.clone().or_else(|| self.source_path.clone()),
             read_only: self.read_only,

@@ -242,7 +242,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::FileExportResult>)
-        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
+        .params("path; format?: stl|stla|obj|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
@@ -343,11 +343,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: the model folder (made if missing; a `.sdf` ending is dropped); ",
             "name? (default: the folder's name); ",
             "static?: bool (default true; false gives the link the bodies' mass and inertia); ",
+            "gravity?: bool (default true; false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down; File > Export SDF Model asks, unticked by default); ",
             "model_uris?: bool (default false: files named relative to model.sdf; true: model://<name>/<file>); ",
             "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest; ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
-            "kinematics?: bool (default false: one link; true: every link and joint of the assembly with its limits and dynamics, an STL per link, no decals; static then defaults to false; not with bodies); ",
+            "kinematics?: bool (default false: one link; true, as File > Export SDF Model writes it: a link per placement and every joint of the assembly with its limits and dynamics, each copy of a sub-assembly with joints of its own, one STL per component and each mesh or image written once, each decal on every link of its component; static then defaults to false; not with bodies); ",
             "expand_linked?: bool (default false; true: the links, joints, joint dynamics and mass overrides of the designs linked components name are read, through the folders you may use, and put in the model, each element named behind its placement path; implies kinematics; motion links are not written, SDFormat 1.9 has none); ",
             "pose?: current|reference (with kinematics or expand_linked; default current: the links as the design has them now; reference: every joint at its zero moved into its limits; limits are written relative to the pose) → {path, format, name, files, bodies, decals, warnings, links?, joints?, report?}: a Gazebo model folder with model.config, model.sdf, meshes/ with an STL per body and an OBJ quad per shown decal, and textures/ with each decal's image, the visual's PBR albedo map;",
             "docs/sdf.md",
@@ -599,6 +600,9 @@ pub(super) struct StepOptions {
     /// Seed each imported component with the product metadata the file gives it (split only;
     /// ordinary import leaves the design's and components' metadata alone).
     seed_metadata: bool,
+    /// `pmi: true`: the STEP file's semantic PMI comes in as model annotations
+    /// (`annotation::add_step_pmi`). SolidCraft's own reader only.
+    pmi: bool,
 }
 
 fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
@@ -642,6 +646,14 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
     };
+    let pmi = match p.get("pmi") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(pmi)) => *pmi,
+        Some(_) => return Err(bad(cmd, crate::schema::insert_step::PMI_MESSAGE)),
+    };
+    if pmi && reader != solidcraft_io::StepReader::SolidCraft {
+        return Err(bad(cmd, "`pmi` is read by SolidCraft's own STEP reader: leave `reader` out or set it to solidcraft"));
+    }
     Ok(StepOptions {
         y_up,
         names,
@@ -655,6 +667,7 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         split_name: None,
         structure: false,
         seed_metadata: false,
+        pmi,
     })
 }
 
@@ -879,6 +892,11 @@ fn add_read_step(
     // The file's layers, by body, become folders.
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
     let surface_bodies = surfaced_bodies(&sf.import, &body_names);
+    // With `pmi`, the STEP text its records are read from and the names the bodies are given.
+    let pmi_source = match &sf.kind {
+        solidcraft_doc::FeatureKind::Import { step, .. } if options.pmi => Some((step.clone(), body_names.clone())),
+        _ => None,
+    };
     let (id, placed) = import::add_in_component(s, sf.kind, &fname, body_names, &sf.invisible, &layers, &cname, tree, options.seed_metadata)?;
     let content_sha256 = unchanged
         .then(|| {
@@ -900,6 +918,10 @@ fn add_read_step(
     // assembly's parts and instances turn together.
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created = created_bodies(s, id);
+    let pmi = pmi_source.map(|(text, names)| {
+        let names = if created.len() == sf.import.bodies.len() { created.clone() } else { names };
+        super::annotation::add_step_pmi(s, &text, &sf.import, id, &names)
+    });
     let folder = if options.folder { import_folder(s, id, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let known = exporter_up(&sf.import);
@@ -941,6 +963,7 @@ fn add_read_step(
             preprocessor_version: sf.import.preprocessor.clone(),
             description: sf.import.description.clone(),
         }),
+        pmi,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1115,6 +1138,7 @@ fn add_rebuilt(
         split_files: None,
         surface_bodies: Vec::new(),
         step_import: None,
+        pmi: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1190,6 +1214,7 @@ fn add_sketches_alone(
         split_files: None,
         surface_bodies: Vec::new(),
         step_import: None,
+        pmi: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1348,6 +1373,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         split_name: None,
         structure: false,
         seed_metadata: false,
+        pmi: false,
     };
     let mut out = add_read_step(s, path, name, &options, sf, &bytes, profiled)?;
     if origin {
@@ -3326,6 +3352,32 @@ fn host_saving(s: &Session) -> bool {
     HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid))
 }
 
+/// The files a save of the design to `path` writes, so that the digests cached for the other
+/// linked files can stay ([`super::component_link::forget_file_digests`]): the drawings kept in
+/// files of their own and the design, each also where a symbolic link at its path leads, and the
+/// version the design replaces (its `.bak`). Worked out before anything is written, since the
+/// `.bak` can replace a link one of them is. `None` when a link can't be followed.
+pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
+    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let mut files = Vec::new();
+    for given in drawings.chain([path]) {
+        let given = std::path::Path::new(given);
+        files.push(given.to_path_buf());
+        files.push(solidcraft_io::safe_write::atomic_write_path(given).ok()?);
+    }
+    // The design's own file came last.
+    let backup = solidcraft_io::safe_write::backup_path(files.last()?);
+    files.push(backup);
+    Some(files)
+}
+
+/// `files` ([`files_to_write`]) with their lengths now that the save wrote them. `None` when one
+/// can't be measured, as for the first save of a new file, which has no `.bak` yet: then every
+/// digest is forgotten.
+pub(super) fn measure_written(files: Option<Vec<std::path::PathBuf>>) -> Option<Vec<(std::path::PathBuf, u64)>> {
+    files?.into_iter().map(|file| solidcraft_io::vfs::len(&file.to_string_lossy()).ok().map(|len| (file, len))).collect()
+}
+
 fn write_bytes(
     s: &mut Session,
     path: &str,
@@ -3405,6 +3457,8 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
+    // What a host writes later is not known here: every cached digest is forgotten.
+    let to_write = if host_save { None } else { files_to_write(s, path) };
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3422,7 +3476,7 @@ fn write_bytes(
             }
         })?
     };
-    super::component_link::forget_file_digests();
+    super::component_link::forget_file_digests(measure_written(to_write).as_deref());
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -4892,8 +4946,19 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        let (bytes, warnings, report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
+        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
+        let mut now = s.doc.annotations.clone();
+        let mut gone = Vec::new();
+        for plane in &mut now.planes {
+            let fresh = super::annotation::plane_now(s, plane);
+            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+            plane.sketch = fresh.sketch;
+            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+        }
+        let (bytes, warnings, mut report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &now, &s.doc.units)?;
+        report.not_written.extend(gone);
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
@@ -5110,8 +5175,7 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
     let (vals, _) = doc.param_values();
     let mut decals = Vec::new();
     for c in doc.canvases.iter().filter(|c| c.visible) {
-        let image = c.bytes().to_vec();
-        if image.is_empty() {
+        if c.bytes().is_empty() {
             warnings.push(format!("decal `{}`: its image is damaged: left out", c.name));
             continue;
         }
@@ -5130,11 +5194,33 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
         if c.opacity < 1.0 {
             warnings.push(format!("decal `{}` is partly transparent in SolidCraft: exported opaque", c.name));
         }
+        let image = exported_image(c, warnings);
         let m = doc.component_transform(owner);
         let corners = if solidcraft_doc::is_identity(&m) { local } else { local.map(|p| solidcraft_doc::apply_point(&m, p)) };
         decals.push(ShownDecal { name: c.name.clone(), component: owner, local, corners, image });
     }
     decals
+}
+
+/// `c`'s picture as an export writes it: its own bytes, or, when its orientation turns or mirrors
+/// it, the pixels as it shows them, as a PNG. A reader that ignores the EXIF tag would show the
+/// bytes on their side on a quad of the shape SolidCraft shows (#19112). The picture is read under
+/// the limits the view reads it with (`image::load_from_memory`'s defaults), so a picture the view
+/// shows is exported upright. One that can't be turned is written as stored, with a warning.
+fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
+    let bytes = c.bytes();
+    if !(2..=8).contains(&c.orientation) {
+        return bytes.to_vec();
+    }
+    let turned = super::canvas_sketch::shown_picture(bytes, c.orientation, image::Limits::default()).and_then(|shown| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        shown.write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(png.into_inner())
+    });
+    turned.unwrap_or_else(|e| {
+        warnings.push(format!("decal `{}`: its picture can't be turned upright ({e}): written as stored, on its side", c.name));
+        bytes.to_vec()
+    })
 }
 
 /// What an export through cadmpeg writes beyond the bodies: OpenUSD's physics, a render setup's
@@ -5205,6 +5291,8 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`pose` needs `kinematics: true` (or `expand_linked: true`): a model of one link has no joints to pose"));
     }
     let (is_static, model_uris) = (flag("static", !kinematic)?, flag("model_uris", false)?);
+    // Every link under gravity unless told otherwise, as before; File > Export SDF Model asks.
+    let gravity = flag("gravity", true)?;
     let folder = sdf_folder(path);
     let name = match p.get("name") {
         None | Some(Value::Null) => folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -5223,25 +5311,35 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !kinematic && !s.uncaptured_moves().is_empty() {
         warnings.push("components moved but not captured are exported where the design places them".to_string());
     }
-    let placements = s.doc.placements();
+    // The one link takes each decal where the design shows it, on every placement of its
+    // component; the links of a kinematic model take it in its component's frame, each link of
+    // the component drawing it.
     let mut decals = Vec::new();
-    for d in shown_decals(&s.doc, &st, &mut warnings) {
-        for (comp, _, m) in &placements {
-            if *comp != d.component {
-                continue;
+    let mut component_decals = Vec::new();
+    if kinematic {
+        component_decals = urdf_decals(&jointed, &st, &mut warnings);
+    } else {
+        let placements = s.doc.placements();
+        for d in shown_decals(&s.doc, &st, &mut warnings) {
+            for (comp, _, m) in &placements {
+                if *comp != d.component {
+                    continue;
+                }
+                let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
+                decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
             }
-            let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
-            decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
         }
     }
     let options = solidcraft_io::SdfOptions {
         name: name.clone(),
+        gravity,
         is_static,
         model_uris,
         folder: folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()),
         quality,
         bodies,
         decals,
+        component_decals,
         description: format!("Exported by SolidCraft from the design {}", s.doc.name),
     };
     let pkg = if kinematic {
@@ -5545,6 +5643,8 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         decals: Vec::new(),
         quality: mesh_quality(p, cmd)?,
         robot: robot_options(s, cmd, p)?,
+        jointed_copies: false,
+        decal_obj: false,
     };
     // The pictures shown on the model are written only when asked for, so an export made the
     // usual way writes what it always has.
@@ -7788,6 +7888,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.settle_recheck(true).is_empty());
         assert!(!opened.rechecking() && !opened.is_dirty());
         assert_eq!(volumes(&opened), volumes(&s));
+
+        // That build read the file otherwise (its exchange number differs), after a feature this
+        // build makes the same: the import is not evaluated again without the realign, the design
+        // is rebuilt whole.
+        let mut after = Session::default();
+        after.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Base"})).unwrap();
+        after.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut read_otherwise = after.model.saved(&after.doc).unwrap();
+        let exchange = &mut read_otherwise.records["features"][1]["results"]["exchange"];
+        *exchange = json!(exchange.as_u64().unwrap() + 1);
+        let path = with_stale_model(dir.path(), "read-otherwise.sc", &after.doc, &read_otherwise);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        let _ = opened.settle_recheck(true);
+        assert_eq!(opened.model.recomputed, after.doc.features.len(), "rebuilt whole");
+        assert_eq!(volumes(&opened), volumes(&after));
     }
 
     /// An edit made before the rebuild beside the window lands keeps the model another build saved

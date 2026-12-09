@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use solidcraft_derive::json;
+use solidcraft_kernel::api::DisplayPlan as _;
 
 use super::{run, volume};
 use crate::Session;

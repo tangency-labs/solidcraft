@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_geom::tess::TessPlan;
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
@@ -122,7 +122,7 @@ impl PlacedMesh {
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
-        Some(Arc::new(source.transformed(&self.transform)))
+        Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -421,7 +421,7 @@ mod tests {
     use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_geom::tess::EvaluateMesh as _;
+    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     #[test]
     fn fan_diagonals_stay_out_of_the_drawn_edges() {

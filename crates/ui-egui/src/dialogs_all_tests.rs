@@ -308,6 +308,58 @@ fn point_at_edge_and_plane_picks_a_construction_axis() {
 }
 
 #[test]
+fn point_through_two_edges_accepts_preselected_axes() {
+    for (first, second, expected) in [("DiagA", "DiagB", Vec3::new(30.0, 20.0, 20.0)), ("X", "Y", Vec3::ZERO)] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        let a = Sel::Axis { name: first.into() };
+        let b = Sel::Axis { name: second.into() };
+        h.app.session.selection = vec![a.clone(), b.clone()];
+        let d = Dialog::for_command(&h.app, "construct.point.two_edges").unwrap();
+        assert_eq!(d.inputs[0].items, vec![a], "{first}, {second}: First edge takes axis");
+        assert_eq!(d.inputs[1].items, vec![b], "{first}, {second}: Second edge takes axis");
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["a"], json!({"axis": first}));
+        assert_eq!(commands[0].1["b"], json!({"axis": second}));
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(expected) < 1e-9, "{first}, {second}: {:?}", points[0].2);
+    }
+}
+
+#[test]
+fn point_through_two_edges_picks_construction_axes() {
+    for browser in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.tree.collapsed.insert("c0/features".into());
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
+        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into() }];
+        h.app.start("construct.point.two_edges");
+        h.frames(4);
+        let axis_b = Sel::Axis { name: "DiagB".into() };
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into() }), Some(axis_b.clone()));
+        assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
+        assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
+        let target = if browser { json!({"handle":"row:DiagB"}) } else { json!({"world":[60,0,20]}) };
+        h.step(&json!({"click":target})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![axis_b], "browser: {browser}");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        let points = solidcraft_engine::view::construction_points(&h.app.session);
+        assert_eq!(points.len(), 1);
+        assert!(points[0].2.dist(Vec3::new(30.0, 20.0, 20.0)) < 1e-9, "{:?}", points[0].2);
+    }
+}
+
+#[test]
 fn command_dialog_remembers_values_for_the_same_command_only_in_this_session() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
@@ -2862,7 +2914,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0 }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -4872,7 +4924,7 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
 
 /// #27872: a pattern started with a component selected in the Browser opens with Object Type
 /// Components and that component, not with its bodies. Bodies still holds the bodies, a selection
-/// that also holds a body opens as Bodies, and Mirror (which takes no components) is unchanged.
+/// that also holds a body opens as Bodies, and Mirror takes the component too (#8400).
 #[test]
 fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     let mut h = Harness::new();
@@ -4916,12 +4968,29 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].items, bodies);
     h.app.dialog = None;
 
-    h.app.session.selection = component;
+    h.app.session.selection = component.clone();
     h.app.start("solid.mirror");
     h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
+    assert_eq!(d.inputs[0].items, component);
+    assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    // What Join was set to for bodies is not sent with components.
+    d.extra.insert("combine".into(), json!(true));
+    d.extra.insert("name".into(), json!("Twin"));
+    d.extra.insert("feature_edit_name".into(), json!("Twin"));
+    d.extra.insert("as".into(), json!("opposite_hand"));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1, json!({"plane": "YZ", "components": [first.to_string()], "as": "opposite_hand"}));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+
+    mirror_object_type(&mut h, "Bodies");
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
     assert_eq!(d.inputs[0].items, bodies);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens

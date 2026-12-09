@@ -188,6 +188,27 @@ fn an_abandoned_live_drag_is_evaluated_before_the_next_command() {
 }
 
 #[test]
+fn saving_a_view_break_uses_the_extrude_from_an_abandoned_live_drag() {
+    let (mut s, extrude) = extruded();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1"}))["view"].clone();
+    run(&mut s, "sketch.edit", json!({"sketch":"Sketch1","restore_marker":false}));
+
+    frames(&mut s, 2, true);
+    assert!(s.model.result(extrude).is_some_and(|result| result.stale));
+    // The drag moves the rectangle's left edge from x = 5 to x = 3. Both cuts cross only the new body.
+    let saved = run(
+        &mut s,
+        "drawing.view.break",
+        json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":3.5,"end":4.5,"gap_mm":0.25}]}),
+    );
+    assert_eq!(saved["count"], json!(1));
+    assert!(s.model.result(extrude).is_some_and(|result| !result.stale && result.error.is_none()));
+    assert!(body_contains(&s, Vec3::new(3.5, 6.0, 2.5)));
+}
+
+#[test]
 fn a_scripted_drag_still_evaluates_the_whole_model() {
     let (mut s, extrude) = extruded();
     reset(&mut s);
