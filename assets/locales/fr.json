@@ -10596,7 +10596,7 @@
   "ui.tab_manage": "Gérer",
   "ui.tab_sheet_metal": "Tôlerie",
   "ui.tab_slot.bit_diameter": "Diamètre de la fraise",
-  "ui.tab_slot.bit_diameter_tip": "Diamètre de la fraiseuse ; chaque coin intérieur reçoit un dégagement arrondi de cette dimension.",
+  "ui.tab_slot.bit_diameter_tip": "Diamètre de la fraise ; chaque coin intérieur reçoit un dégagement arrondi de cette dimension.",
   "ui.tab_slot.by_count": "Par nombre",
   "ui.tab_slot.by_spacing": "Par espacement",
   "ui.tab_slot.clearance": "Jeu",
