@@ -341,3 +341,69 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
         assert!(stderr.contains("1 body(s) could not be measured") && stderr.contains("Part"), "{stderr}");
     }
 }
+
+/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer.
+#[test]
+fn grazing_cut_names_the_original_selectable_face() {
+    let cases = [
+        (15.10, false, Some("F2:side:l2"), 0.0),
+        (15.10, true, Some("F2:side:l1"), 0.0),
+        (15.09, false, None, 846.3059867290938),
+        (15.11, false, None, 845.8286778246106),
+    ];
+    let hint_prefix = "Near-tangent cut at face `";
+    let mut missing_hints = Vec::new();
+    for mode in ["each_step", "each_feature"] {
+        for (diameter, reordered, face, volume) in cases {
+            let dir = Scratch::new();
+            // Rotate the DXF entity order without changing the section geometry.
+            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -7.5499), (2.3928, -7.5501));
+            let mut edges = [(a, b), (b, c), (c, a)];
+            if reordered {
+                edges.rotate_left(1);
+            }
+            let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+            for ((x0, y0), (x1, y1)) in edges {
+                use std::fmt::Write as _;
+                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0").unwrap();
+            }
+            dxf.push_str("0\nENDSEC\n0\nEOF\n");
+            std::fs::write(dir.0.join("section.dxf"), dxf).unwrap();
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY"}},
+                {"command": "sketch.insert_dxf", "params": {"path": "section.dxf"}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.extrude", "params": {"sketch": 1, "profiles": [0], "distance": 100, "direction": "symmetric"}},
+                {"command": "solid.cylinder", "params": {"diameter": diameter, "height": 22.5, "base": [-16, 0, 25], "axis": [1, 0, 0], "operation": "cut"}},
+            ]});
+            std::fs::write(dir.0.join("case.json"), script.to_string()).unwrap();
+            let output = cli()
+                .current_dir(&dir.0)
+                .args(["run", "case.json", "--validation", mode, "--param-check", "strict", "--json-out", "out.json"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let label = format!("{mode}, diameter {diameter}, reordered={reordered}");
+            if let Some(face) = face {
+                assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+                assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");
+                let hint = format!("{hint_prefix}{face}` of body `Body1`:");
+                if stderr.matches(hint_prefix).count() != 1 || !stderr.contains(&hint) {
+                    missing_hints.push(format!("{label}: expected exactly one hint naming {face} on Body1; got {stderr}"));
+                }
+            } else {
+                assert!(output.status.success(), "{label}: {stderr}");
+                assert!(!stderr.contains(hint_prefix), "{label}: {stderr}");
+                let report: Value = serde_json::from_slice(&std::fs::read(dir.0.join("out.json")).unwrap()).unwrap();
+                let bodies = report["bodies"].as_array().unwrap();
+                let [body] = bodies.as_slice() else {
+                    panic!("{label}: expected one body, got {report}");
+                };
+                assert_eq!(body["closed"], true, "{label}: {body}");
+                let actual = body["volume_mm3"].as_f64().unwrap();
+                assert!((actual - volume).abs() < 1e-6, "{label}: expected {volume} mm³, got {actual}");
+            }
+        }
+    }
+    assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
+}
