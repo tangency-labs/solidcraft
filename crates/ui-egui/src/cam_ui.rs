@@ -1259,7 +1259,8 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                 field(ui, "Tip diameter (mm)", &mut f.tip_diameter, "0");
             }
             field(ui, "Description", &mut f.description, "");
-            field(ui, "Flute length", &mut f.flute_length, "3 × diameter");
+            let flute_hint = if f.kind == 3 { "(diameter − tip) / (2 · tan(angle / 2))" } else { "3 × diameter" };
+            field(ui, "Flute length", &mut f.flute_length, flute_hint);
             // Speed, flutes, chip load and feed belong together: feed = speed × flutes × chip load.
             let flutes_changed = field(ui, "Flutes", &mut f.flutes, "2");
             let speed_changed = field(ui, "Spindle (rev/min)", &mut f.spindle_rpm, "none");
