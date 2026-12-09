@@ -12246,6 +12246,24 @@ mod tests {
             let h = composed(&cn, &polyline(&past)).unwrap();
             assert!(h <= 1e-9, "{h:e}");
         }
+        // (#24801: its end points 8 roundings past the net's ends, as a boolean's trim on a
+        // bore's cylinder passes its net's first knot by an ulp: moved into the end spans, at
+        // least the gap, and a curve 1e-3 off the side still shows its gap)
+        let last = us.len() - 1;
+        let mut out = us.clone();
+        out[0] -= 8.0 * f64::EPSILON * (us[1] - us[0]).max(us[0].abs());
+        out[last] += 8.0 * f64::EPSILON * (us[last] - us[last - 1]).max(us[last].abs());
+        assert!(out[0] < us[0] && out[last] > us[last]);
+        let ends = polyline(&out);
+        let h = composed(&cn, &ends).unwrap();
+        assert!(h <= 1e-9, "{h:e}");
+        assert!(h >= sampled_data_gap(&cn, &ends, &net, range, 1000));
+        assert_eq!(structured_trim_gap_bound(&cn, &ends, &net, range), Some(h));
+        let off = moved(&cn, 1e-3);
+        let (mn, _) = exact_curve_data(&Curve::from(off), false).unwrap().unwrap();
+        let h = composed(&mn, &ends).unwrap();
+        let seen = sampled_data_gap(&mn, &ends, &net, range, 1000);
+        assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
         // (no pass-over: the curve 1e-3 off the side, a trim point 1e-3 of a span along it)
         let off = moved(&cn, 1e-3);
         let (mn, _) = exact_curve_data(&Curve::from(off), false).unwrap().unwrap();
