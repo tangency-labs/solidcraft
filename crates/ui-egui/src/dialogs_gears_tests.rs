@@ -848,10 +848,10 @@ fn a_gear_double_clicked_or_its_component_active_opens_its_set() {
     };
     // A double-click on a gear body.
     let body = set.bodies.first().cloned().expect("a body");
-    assert!(double_click_body(&mut app, &body));
+    assert!(double_click_body(&mut app, &body, None));
     check(&app, "double-click on a gear");
     crate::dialogs::cancel(&mut app);
-    assert!(!double_click_body(&mut app, "not a gear"), "another body is left to the view");
+    assert!(!double_click_body(&mut app, "not a gear", None), "another body is left to the view");
     // Every feature in the set's folder belongs to it.
     let folder: Vec<u64> =
         app.session.doc.timeline_groups.iter().filter(|g| g.id == set.group || Some(g.id) == set.feature).flat_map(|g| g.features.clone()).collect();
@@ -1628,6 +1628,30 @@ fn helical_and_herringbone_are_a_spurs_teeth_not_types() {
     assert_eq!((back[0].gears[0].helix.as_str(), back[0].gears[0].v), ("15 deg", false));
     assert_eq!((back[1].gears[0].helix.as_str(), back[1].gears[0].v), ("20 deg", true));
     assert_eq!((back[2].gears[0].helix.as_str(), back[2].gears[0].v), ("", false));
+}
+
+/// A scripted set reads back as the engine reads it: each gear at its `gear` index (a gap takes
+/// the first gear's settings without its teeth), a block's members named by item id renamed
+/// with the items, an origin axis saved as its line read back as that axis, and a saved value
+/// finer than four decimals kept whole.
+#[test]
+fn a_scripted_set_reads_back_as_the_engine_reads_it() {
+    use crate::dialogs_gears_items::{items_of, positional_ids};
+    let r = json!({"items": [
+        {"id": "W", "type": "spur", "components": [], "gears": [{"gear": 1, "size_by": "teeth", "teeth": 24, "module": 1.5}]},
+        {"id": "S", "type": "shaft", "components": [{"axis": {"origin": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, 1.0]}}], "diameter": 0.00004}
+    ], "module_blocks": [{"id": "M", "module": 2, "members": ["W"]}]});
+    let mut r = r.as_object().unwrap().clone();
+    positional_ids(&mut r);
+    assert_eq!(r["module_blocks"][0]["members"], json!(["A"]));
+    let mut graph = crate::dialogs_gears_links::Links::default();
+    let back = items_of(&r, None, &mut graph);
+    assert_eq!(back[0].gears.len(), 2);
+    assert_eq!((back[0].gears[0].teeth.as_str(), back[0].gears[1].teeth.as_str()), ("", "24"));
+    assert_eq!(back[0].gears[0].module, back[0].gears[1].module);
+    assert_eq!(graph.block_of(0), Some(0), "the item named in the block's members is in it");
+    assert_eq!(back[1].picks, vec![Sel::Axis { name: "Z".into() }]);
+    assert_eq!(back[1].shaft_d, "0.00004 mm");
 }
 
 /// A block's Teeth toggle (under More), as a gear's: Herringbone gives the helix angle 20° where

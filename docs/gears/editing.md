@@ -42,8 +42,10 @@ entity is found by its sketch and its own id, so:
   moves. That's why each gear on an under-defined sketch carries the warning "sketch '…' isn't
   fully defined (n degrees of freedom): dimension it so the gears can't drift".
 
-If a change makes the set impossible (circles no longer touching, a bore past the tooth roots,
-stages that collide), the feature fails with the message, like any failed feature. (An OK in the
+If a change makes the set impossible (circles no longer touching, stages that collide), the
+feature fails with the message, like any failed feature. A bore circle that grows to the tooth
+roots is different: the gear still builds, without the bore, and warns "the bore (Ø…) reaches the
+tooth roots (Ø…), so no bore is cut". (An OK in the
 dialog that would fail is rolled back instead: the design stays as it was.) Fix the sketch, or reopen the dialog to see the message on the card
 it belongs to.
 

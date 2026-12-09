@@ -361,6 +361,8 @@ impl Links {
     }
 
     /// Item `i` taken out: its links go, it leaves its block, and later items are renumbered.
+    /// What `gear.calculate` said goes too (its notes, suggestions and gears name items by their
+    /// old places) until the next reply.
     pub fn remove_item(&mut self, i: usize) {
         let down = |j: usize| if j > i { j - 1 } else { j };
         self.links.retain(|l| l.0 != i && l.2 != i);
@@ -373,8 +375,9 @@ impl Links {
                 *m = down(*m);
             }
         }
-        self.suggested.retain(|s| s.a != i && s.b != i);
-        self.notes.retain(|n| n.a != i && n.b != i);
+        self.suggested.clear();
+        self.notes.clear();
+        self.replies.clear();
     }
 
     /// What `gear.calculate` says (its reply): each link's ratio or error, the links the drawing
@@ -391,8 +394,10 @@ impl Links {
         self.suggested = list
             .into_iter()
             .filter(|s| {
-                !made.iter().any(|(a, ag, b, bg, _)| {
-                    (*a, *ag, *b, *bg) == (s.a, s.a_gear, s.b, s.b_gear) || (*b, *bg, *a, *ag) == (s.a, s.a_gear, s.b, s.b_gear)
+                // A link of the other kind between the same gears doesn't hide it ([`Links::accept`]).
+                let want = if s.kind == "shaft" { "shaft" } else { "mesh" };
+                !made.iter().any(|(a, ag, b, bg, k)| {
+                    *k == want && ((*a, *ag, *b, *bg) == (s.a, s.a_gear, s.b, s.b_gear) || (*b, *bg, *a, *ag) == (s.a, s.a_gear, s.b, s.b_gear))
                 })
             })
             .collect();
@@ -578,6 +583,20 @@ mod tests {
         g.remove_block(1);
         assert_eq!(members(&g), vec![("2 mm".to_string(), vec![])]);
         assert_eq!(Block::default().title(1), "Block 2");
+    }
+
+    #[test]
+    fn a_removal_drops_the_replies_and_a_suggestion_is_hidden_only_by_its_own_kind() {
+        let mut g = Links::default();
+        g.accept(&Suggested { a: 0, a_gear: 0, b: 1, b_gear: 0, kind: "shaft".into() });
+        let mesh = Suggested { a: 1, a_gear: 0, b: 0, b_gear: 0, kind: "mesh".into() };
+        g.suggest(vec![mesh.clone(), Suggested { kind: "shaft".into(), ..mesh.clone() }]);
+        assert_eq!(g.suggested(), std::slice::from_ref(&mesh));
+        g.note(&json!({"links": [{"a": {"item": "B", "gear": 0}, "b": {"item": "C", "gear": 0}, "kind": "mesh", "ratio": 0.5}]}));
+        assert_eq!(g.notes().len(), 1);
+        // Item A taken out: B is now A, so what was said of B and C no longer names them.
+        g.remove_item(0);
+        assert!(g.notes().is_empty() && g.suggested().is_empty() && g.replies().is_empty());
     }
 
     #[test]

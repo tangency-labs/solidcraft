@@ -1112,7 +1112,8 @@ fn teeth_tab(ui: &mut egui::Ui, k: &mut Gear, inputs: &mut [SelInput], input: &m
                 if let Some(note) = &from_block {
                     ui_kit::text(ui, &note.text, ui_kit::Text::Note("gear_bevel_block"));
                 }
-                if it.bevel_style > 0 || kind == ItemKind::Hypoid || from_block.is_some() {
+                // (A spiral angle typed over the block's stays shown, to finish, change or clear.)
+                if it.bevel_style > 0 || kind == ItemKind::Hypoid || from_block.is_some() || !it.spiral.trim().is_empty() {
                     let hint = from_block.as_ref().map_or("35 deg", |n| n.helix.as_str());
                     enter |= field(ui, "Spiral angle", &mut it.spiral, hint, TIP_SPIRAL);
                 }
@@ -1217,13 +1218,7 @@ fn shafts_tab(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear, inputs: &mut [Sel
     let t = Tokens::get();
     shafts_made(app, ui, k);
     // The bearing points every shaft line carries: a seat each in the housing cutout.
-    let points: Vec<(usize, usize)> = k
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| (i, it.things(app).iter().filter(|x| matches!(x, solidcraft_gear::items::Thing::Point { .. })).count()))
-        .filter(|(_, n)| *n > 0)
-        .collect();
+    let points: Vec<(usize, usize)> = k.items.iter().enumerate().map(|(i, it)| (i, it.bearing_points(app))).filter(|(_, n)| *n > 0).collect();
     let total: usize = points.iter().map(|p| p.1).sum();
     ui_kit::section(ui, "gear_bearing_points", &format!("Bearing points · {total}"), true, |ui| {
         for (i, n) in &points {
@@ -1503,8 +1498,7 @@ fn motion_tab(_app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear) -> bool {
 fn housing_tab(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear, inputs: &mut [SelInput], input: &mut usize) -> bool {
     let mut enter = false;
     let t = Tokens::get();
-    let points: usize =
-        k.items.iter().map(|it| it.things(app).iter().filter(|x| matches!(x, solidcraft_gear::items::Thing::Point { .. })).count()).sum();
+    let points: usize = k.items.iter().map(|it| it.bearing_points(app)).sum();
     let mut on = k.cutout.on;
     check_group(ui, "housing_cutout", "Housing cutout", &mut on, TIP_CUTOUT, |ui| {
         let mut labels: Vec<String> =
@@ -1563,7 +1557,13 @@ fn housing_tab(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gear, inputs: &mut [Se
             enter |= field(ui, "Keep-out gap", &mut k.keep_out_gap, "auto", TIP_GAP);
         });
         k.cut_keep_out = keep_out;
-        if k.operation != 0 || k.cut_keep_out {
+        if k.operation == 0 && !k.cut_keep_out {
+            // No Targets needed (the row is gone): picks go to the geometry again. The bodies
+            // picked stay, for a switch back.
+            if *input == 1 {
+                *input = 0;
+            }
+        } else {
             let n = inputs.get(1).map_or(0, |i| i.items.len());
             let text = if n == 0 { "↖ Select bodies".to_string() } else { format!("{n} selected") };
             let chip = ui_kit::row(ui, "Targets", |ui| ui_kit::selection_field(ui, &text, ui_kit::Selection { active: *input == 1, filled: n > 0 }));

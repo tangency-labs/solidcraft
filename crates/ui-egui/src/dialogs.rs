@@ -1844,14 +1844,15 @@ impl Dialog {
         }
         // Pre-selection: what is selected now becomes the input (first input that takes it); a
         // face or edge stands for its body where bodies are wanted. (Edit Text's selection is the
-        // text it edits, not its path.)
+        // text it edits, not its path; a gear set opened for editing keeps the inputs it was
+        // saved with: the selected gear body only named the set.)
         // A new Hole opened on selected sketch points (and no face) places at them: it starts in
         // Multiple placement with the points, as a click on a point with no face under it does (#3634).
         let hole_points = hole_preselected_points(s, &d, &s.selection);
         if !hole_points.is_empty() {
             set_hole_placement(&mut d, true);
         }
-        let preselection: Vec<Sel> = if matches!(d.kind, Kind::Text(_)) {
+        let preselection: Vec<Sel> = if matches!(d.kind, Kind::Text(_)) || matches!(&d.kind, Kind::Gears(g) if g.group.is_some()) {
             Vec::new()
         } else if hole_points.is_empty() {
             // A whole-body selection is a scope (`Session::selection_all_bodies`): resolve it into

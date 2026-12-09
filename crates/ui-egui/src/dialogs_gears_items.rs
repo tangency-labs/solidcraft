@@ -56,6 +56,16 @@ pub fn positional_ids(r: &mut serde_json::Map<String, Value>) {
                                 *s = n.clone();
                             }
                         }
+                        // A module block's members named by item id ("W").
+                        Value::Array(a) if k == "members" => {
+                            for m in a.iter_mut() {
+                                if let Value::String(s) = m
+                                    && let Some(n) = rename.get(s.as_str())
+                                {
+                                    *s = n.clone();
+                                }
+                            }
+                        }
                         _ => walk(x, rename),
                     }
                 }
@@ -205,7 +215,7 @@ pub(crate) fn eval(app: &SolveApp, text: &str, kind: ValueKind, what: &str) -> R
 /// A value as a field shows it again (Edit): "2 mm", "20 deg", "0.3".
 pub(crate) fn shown(v: Option<f64>, kind: ValueKind) -> String {
     let Some(v) = v else { return String::new() };
-    let n = crate::dialogs_gears::fmt(v);
+    let n = crate::dialogs_gears::fmt_edit(v);
     match kind {
         ValueKind::Length => format!("{n} mm"),
         ValueKind::Angle => format!("{n} deg"),
@@ -218,12 +228,16 @@ impl GearSettings {
     pub fn read(&self, app: &SolveApp, what: &dyn Fn(&str) -> String) -> Result<items::GearSettings, String> {
         let len = |t: &str, f: &str| eval(app, t, ValueKind::Length, &what(f));
         let preset = FACE_PRESETS.get(self.face_preset).map_or(FacePreset::Symmetric, |p| p.0);
-        let (a, b) = (len(&self.face_a, "face side A")?, len(&self.face_b, "face side B")?);
+        // Only the sides the preset shows are read: a side it hides can't hold up OK.
+        let (a, b) = (|| len(&self.face_a, "face side A"), || len(&self.face_b, "face side B"));
         let face = match preset {
-            FacePreset::Symmetric => FaceSides { preset, a, b: a },
-            FacePreset::AOnly => FaceSides { preset, a, b: Some(0.0) },
-            FacePreset::BOnly => FaceSides { preset, a: Some(0.0), b },
-            FacePreset::Custom => FaceSides { preset, a, b },
+            FacePreset::Symmetric => {
+                let a = a()?;
+                FaceSides { preset, a, b: a }
+            }
+            FacePreset::AOnly => FaceSides { preset, a: a()?, b: Some(0.0) },
+            FacePreset::BOnly => FaceSides { preset, a: Some(0.0), b: b()? },
+            FacePreset::Custom => FaceSides { preset, a: a()?, b: b()? },
         };
         let bore = match self.bore {
             1 => Bore::Solid,
@@ -488,6 +502,15 @@ impl GearItem {
     /// The picks as the gear crate takes them (one that can't be read is left out).
     pub fn things(&self, app: &SolveApp) -> Vec<Thing> {
         self.picks.iter().filter_map(|s| crate::dialogs_gears::thing_of(app, s)).collect()
+    }
+
+    /// Its bearing points: the points of a gear on a shaft line, a compound or a shaft, as the
+    /// drivetrain takes them (a bevel side view's apex is a point too, but no bearing).
+    pub fn bearing_points(&self, app: &SolveApp) -> usize {
+        if !matches!(self.kind, ItemKind::Spur | ItemKind::Helical | ItemKind::Herringbone | ItemKind::Compound | ItemKind::Shaft) {
+            return 0;
+        }
+        self.things(app).iter().filter(|x| matches!(x, Thing::Point { .. })).count()
     }
 
     /// The picks that no longer read as geometry (a curve deleted from its sketch, a sketch
@@ -790,7 +813,21 @@ pub fn items_of(r: &Map<String, Value>, ui: Option<&Value>, graph: &mut Links) -
                 .filter_map(|c| Some((sel_of(c)?, c.get("slot").and_then(Value::as_str) == Some("hub"))))
                 .collect()
         });
-        it.gears = v.get("gears").and_then(Value::as_array).into_iter().flatten().map(GearSettings::from_json).collect();
+        // Each gear at its `gear` index where one is given, as the engine reads them; a gear left
+        // out takes the first given gear's settings without its teeth.
+        let mut gears: Vec<Option<GearSettings>> = Vec::new();
+        for (k, g) in v.get("gears").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let at = g.get("gear").and_then(Value::as_u64).map_or(k, |n| n as usize);
+            if at >= MAX_GEARS {
+                continue;
+            }
+            if gears.len() <= at {
+                gears.resize(at + 1, None);
+            }
+            gears[at] = Some(GearSettings::from_json(g));
+        }
+        let first = gears.iter().flatten().next().cloned().unwrap_or_default();
+        it.gears = gears.into_iter().map(|g| g.unwrap_or_else(|| GearSettings { teeth: String::new(), both: false, ..first.clone() })).collect();
         // An older set's Helical or Herringbone gear: a Spur with its teeth so (20° where none given).
         if matches!(kind, ItemKind::Helical | ItemKind::Herringbone) {
             if it.gears.is_empty() {
@@ -852,6 +889,9 @@ pub fn items_of(r: &Map<String, Value>, ui: Option<&Value>, graph: &mut Links) -
     out
 }
 
+/// The most gears an item's `gears` is read with by index: more than any item has.
+const MAX_GEARS: usize = 64;
+
 /// A `selection` locator back as a pick (without `ui.gear_items`): a sketch's curve or point, an
 /// axis; a model edge or face named by a point can't be found again this way.
 fn sel_of(c: &Value) -> Option<Sel> {
@@ -862,5 +902,17 @@ fn sel_of(c: &Value) -> Option<Sel> {
     if let (Some(sketch), Some(id)) = (sketch, c.get("point").and_then(Value::as_str)) {
         return Some(Sel::ExternalSketchPoint { sketch, id: id.to_string() });
     }
-    c.get("axis").and_then(Value::as_str).map(|name| Sel::Axis { name: name.to_string() })
+    match c.get("axis")? {
+        Value::String(name) => Some(Sel::Axis { name: name.to_string() }),
+        // An origin axis a script named ("Z") is saved as its line: that line read back as the axis.
+        line => {
+            let v = |k: &str| -> Option<Vec<f64>> { line.get(k)?.as_array()?.iter().map(Value::as_f64).collect() };
+            let (origin, dir) = (v("origin")?, v("dir")?);
+            if origin != [0.0; 3] {
+                return None;
+            }
+            let name = [([1.0, 0.0, 0.0], "X"), ([0.0, 1.0, 0.0], "Y"), ([0.0, 0.0, 1.0], "Z")].into_iter().find(|(d, _)| dir == *d)?.1;
+            Some(Sel::Axis { name: name.to_string() })
+        }
+    }
 }

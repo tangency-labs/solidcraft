@@ -116,6 +116,13 @@ pub struct AfterSketch {
     pub sketch: u64,
     /// The sketch has been seen open (its editing has started).
     pub opened: bool,
+    /// The sketch's face was gone, so its redefinition was offered instead of the sketch: the
+    /// dialog comes back once that closes.
+    pub prompted: bool,
+    /// The design the dialog was open in (`Session::document_id`): it comes back only there.
+    pub document: String,
+    /// The dialog's selection rows as they were (Geometry, Targets).
+    pub inputs: Vec<Vec<Sel>>,
     pub dialog: Gear,
 }
 
@@ -172,6 +179,9 @@ pub struct Gear {
     pub operation: usize,
     pub cut_keep_out: bool,
     pub keep_out_gap: String,
+    /// The saved set's Targets and the bodies its keep-out is cut from (`keep_out_cuts`, which
+    /// may name others): kept as saved while the Targets stay as they were.
+    pub saved_cuts: Option<(Vec<String>, Vec<String>)>,
     /// Why the last pick was refused, and the item it was for.
     pub refused: Option<(Option<usize>, String)>,
     /// The last request worked out and its summary or the reason it can't be built.
@@ -213,6 +223,10 @@ pub struct Gear {
     /// The set's request as the dialog first made it when opened on the set (Edit), its numbers as
     /// f64 and without `ui`: an OK with nothing changed since closes without running.
     pub original: Option<Value>,
+    /// [`Gear::original`] was tried, on the first request made after opening: a saved set whose
+    /// request couldn't be made then (a pick gone) has no baseline, rather than learning one from
+    /// a request the user repaired.
+    pub original_tried: bool,
     /// The tab the form shows (the row of icon tabs at its top).
     pub tab: Tab,
     /// The Tooth chamfer group is switched on (its size may still be empty: no chamfer).
@@ -762,6 +776,7 @@ fn new(sketch: Option<u64>) -> Gear {
         values: BTreeMap::new(),
         operation: 0,
         cut_keep_out: false,
+        saved_cuts: None,
         keep_out_gap: String::new(),
         refused: None,
         calc: None,
@@ -783,6 +798,7 @@ fn new(sketch: Option<u64>) -> Gear {
         cutout_rings: Vec::new(),
         scroll: Scroll::Top,
         original: None,
+        original_tried: false,
         tab: Tab::Gears,
         chamfer_open: false,
         facts: Vec::new(),
@@ -817,13 +833,8 @@ pub(crate) fn takes_point_hit(s: &solidcraft_engine::Session, sketch: u64, id: &
                 return true;
             }
             let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { return false };
-            let (ab, ap) = (pb - pa, p - pa);
-            let l2 = ab.dot(ab);
-            if l2 <= 1e-18 {
-                return false;
-            }
-            let t = (ap.dot(ab) / l2).clamp(0.0, 1.0);
-            (pa + ab * t).dist(p) <= 1e-6 * (1.0 + l2.sqrt())
+            let len = pa.dist(pb);
+            len > 1e-9 && cad_values::Seg2::Line { a: pa, b: pb }.distance_to(p) <= 1e-6 * (1.0 + len)
         }
         _ => false,
     })
@@ -847,7 +858,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         inputs[1].items = targets_of(&set);
         return Some((Kind::Gears(Box::new(for_set(&set))), inputs));
     }
-    let g = match &app.gear_after_sketch {
+    let g = match app.gear_after_sketch.as_ref().filter(|after| after.document == app.session.document_id) {
         Some(after) => Gear { calc: None, action: None, ..after.dialog.clone() },
         None => {
             let mut g = new(app.session.active_sketch);
@@ -896,11 +907,18 @@ pub fn set_of_feature(app: &SolveApp, id: u64) -> Option<u64> {
     sets.into_iter().find(|set| owns(set, id) || set.features.contains(&id) || folder(set)).map(|set| set.group)
 }
 
-/// A double-click on a body in the view: a gear of a set opens the Gears dialog on that set (in
-/// an assembly set the gear is a component, which a double-click would otherwise activate).
-/// True when it did.
-pub fn double_click_body(app: &mut SolveApp, body: &str) -> bool {
+/// A double-click on a body in the view (on its face `face`: its index and the point clicked): a
+/// gear of a set opens the Gears dialog on that set (in an assembly set the gear is a component,
+/// which a double-click would otherwise activate). A face a feature outside the set made (a fillet
+/// on a gear) is left to that feature's editor. True when it opened the set.
+pub fn double_click_body(app: &mut SolveApp, body: &str, face: Option<(usize, solidcore_record::Vec3)>) -> bool {
     let Some(set) = solidcraft_engine::gear_sets(&app.session).into_iter().find(|set| set.bodies.iter().any(|b| b == body)) else { return false };
+    if let Some((index, point)) = face
+        && let Some(made_by) = crate::dialogs::feature_of_face(&app.session, body, index, point)
+        && set_of_feature(app, made_by) != Some(set.group)
+    {
+        return false;
+    }
     if let Err(why) = open_set(app, set.group) {
         app.set_status(why, true);
     }
@@ -930,6 +948,9 @@ pub fn open_set(app: &mut SolveApp, group: u64) -> Result<(), String> {
     let mut g = for_set(set);
     // A gear whose pick is gone opens active, so the status line asks for its replacement.
     g.active = g.items.iter().position(|it| !it.missing(app).is_empty());
+    // The Geometry input holds the active gear's picks (as [`make_active`] does), so the first
+    // sync keeps the picks that still read; with no gear active it is empty.
+    let geometry = g.active.and_then(|a| g.items.get(a)).map(GearItem::all_picks).unwrap_or_default();
     let targets = targets_of(set);
     crate::dialogs::cancel(app);
     app.dialog = None;
@@ -941,7 +962,7 @@ pub fn open_set(app: &mut SolveApp, group: u64) -> Result<(), String> {
                 input.items = targets;
             }
             if let Some(input) = d.inputs.first_mut() {
-                input.items.clear();
+                input.items = geometry;
             }
             d.active = 0;
             Ok(())
@@ -957,11 +978,22 @@ pub(crate) fn fmt(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// A saved value as a field shows it again for editing: [`fmt`]'s four decimals where they read
+/// back as the value, else every digit it needs ("0.00004"), so an edit of another field doesn't
+/// send it rounded.
+pub(crate) fn fmt_edit(v: f64) -> String {
+    let s = fmt(v);
+    match s.parse::<f64>() {
+        Ok(r) if (r - v).abs() <= 1e-12 * v.abs().max(1.0) => s,
+        _ => v.to_string(),
+    }
+}
+
 fn shown(v: f64, kind: ValueKind) -> String {
     match kind {
-        ValueKind::Length => format!("{} mm", fmt(v)),
-        ValueKind::Angle => format!("{} deg", fmt(v)),
-        _ => fmt(v),
+        ValueKind::Length => format!("{} mm", fmt_edit(v)),
+        ValueKind::Angle => format!("{} deg", fmt_edit(v)),
+        _ => fmt_edit(v),
     }
 }
 
@@ -988,6 +1020,10 @@ pub fn for_set(set: &solidcraft_engine::schema::gear::GearSet) -> Gear {
     }
     g.operation = r.get("operation").and_then(Value::as_str).and_then(|o| OPS.iter().position(|x| *x == o)).unwrap_or(0);
     g.cut_keep_out = r.get("keep_out_cuts").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let names = |key: &str| -> Vec<String> {
+        r.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    g.saved_cuts = g.cut_keep_out.then(|| (names("targets"), names("keep_out_cuts")));
     g.cutout = Cutout::of(r.get("clearance_body"));
     if let Some(c) = r.get("tooth_chamfer") {
         g.chamfer = c.get("size").and_then(Value::as_f64).filter(|v| *v > 0.0).map(|v| shown(v, ValueKind::Length)).unwrap_or_default();
@@ -1442,8 +1478,7 @@ fn output(app: &SolveApp, k: &Gear, inputs: &[SelInput], p: &mut Map<String, Val
     }
     p.insert("assembly".into(), json!(k.assembly));
     if k.cutout.on {
-        let points: usize =
-            k.items.iter().map(|it| it.things(app).iter().filter(|x| matches!(x, solidcraft_gear::items::Thing::Point { .. })).count()).sum();
+        let points: usize = k.items.iter().map(|it| it.bearing_points(app)).sum();
         p.insert("clearance_body".into(), k.cutout.params(app, points)?);
     }
     if let Some(size) = number(app, &k.chamfer, ValueKind::Length, "Tooth chamfer")?.filter(|v| *v != 0.0) {
@@ -1477,7 +1512,12 @@ fn output(app: &SolveApp, k: &Gear, inputs: &[SelInput], p: &mut Map<String, Val
     } else {
         p.insert("targets".into(), json!(targets));
         if k.cut_keep_out {
-            p.insert("keep_out_cuts".into(), json!(targets));
+            // The saved recipients while the Targets are as saved; else the Targets.
+            let cuts = match &k.saved_cuts {
+                Some((saved, cuts)) if *saved == targets => cuts.clone(),
+                _ => targets.clone(),
+            };
+            p.insert("keep_out_cuts".into(), json!(cuts));
             if let Some(gap) = number(app, &k.keep_out_gap, ValueKind::Length, "Keep-out gap")? {
                 p.insert("keep_out_gap".into(), json!(gap));
             }
@@ -1506,9 +1546,11 @@ pub(crate) fn request(app: &SolveApp, k: &Gear, inputs: &[SelInput]) -> Result<V
     }
     let mut p = Map::new();
     if k.legacy.is_some() {
-        // An old set: kept as it was, with its output settings as the dialog has them.
+        // An old set: kept as it was (its sketch and type), with the settings the dialog shows as
+        // the dialog has them: one it leaves out (a chamfer cleared, the cutout off) is taken away.
         let mut whole = k.base.clone();
-        for key in ["operation", "targets", "keep_out_cuts", "keep_out_gap", "assembly", "tooth_curves"] {
+        let shown = ["operation", "targets", "keep_out_cuts", "keep_out_gap", "assembly", "tooth_curves", "clearance_body", "tooth_chamfer"];
+        for key in shown.into_iter().chain(ADVANCED.iter().map(|a| a.0)) {
             whole.remove(key);
         }
         output(app, k, inputs, &mut p)?;
@@ -1927,6 +1969,11 @@ fn take_reply(k: &mut Gear, key: String, r: Result<Value, String>, len: &dyn Fn(
     k.calc = Some((key, status_of(r)));
 }
 
+/// What a `gear.calculate` run is for: the request, at the design's revision.
+fn key_of(app: &SolveApp, p: &Value) -> String {
+    format!("{}@{}", p, app.session.revision)
+}
+
 /// The dialog worked out again where what it is worked out from changed ([`Seen`]) or a
 /// `gear.calculate` came back: the request, its reply, the messages and the preview.
 #[cfg(test)]
@@ -1943,17 +1990,24 @@ pub(crate) fn refresh_in(app: &mut SolveApp, k: &mut Gear, inputs: &[SelInput], 
     if arrived.is_none() && k.seen.as_deref() == Some(&seen) {
         return;
     }
-    if let Some((key, r)) = arrived {
+    // A reply for a request the draft no longer makes (a gear removed since) is dropped: its
+    // results are by the old gears' places. The current request is worked out next.
+    if let Some((key, r)) = arrived
+        && request(app, k, inputs).is_ok_and(|p| key_of(app, &p) == key)
+    {
         take_reply(k, key, r, &len);
     }
     k.gear_counts = k.items.iter().map(|it| it.gear_count(app)).collect();
     let asked = request(app, k, inputs);
-    if let (Some(_), None, Ok(p)) = (k.group, &k.original, &asked) {
-        k.original = Some(comparable(p));
+    if k.group.is_some() && !k.original_tried {
+        k.original_tried = true;
+        if let (None, Ok(p)) = (&k.original, &asked) {
+            k.original = Some(comparable(p));
+        }
     }
     match &asked {
         Ok(p) => {
-            let key = format!("{}@{}", p, app.session.revision);
+            let key = key_of(app, p);
             if k.calc.as_ref().is_none_or(|(c, _)| *c != key) && !k.pending.running() {
                 #[cfg(not(target_arch = "wasm32"))]
                 let off = app.apply_off_thread.is_some();
@@ -2663,7 +2717,7 @@ pub fn overlay(painter: &egui::Painter, proj: &crate::viewport::Proj, k: &Gear) 
     let contact = egui::Color32::from_rgb(255, 210, 40);
     for [a, b] in &k.contacts {
         if let (Some(pa), Some(pb)) = (to(a), to(b)) {
-            if pa.distance(pb) < 1.0 {
+            if solidcraft_kernel::services::forms_view_queries::pixel_distance(pa.into(), pb.into()) < 1.0 {
                 painter.circle_filled(pa, 4.0, contact);
             } else {
                 painter.line_segment([pa, pb], egui::Stroke::new(3.0, contact));
@@ -2751,11 +2805,12 @@ pub fn overlay(painter: &egui::Painter, proj: &crate::viewport::Proj, k: &Gear) 
         if k.active != Some(*item) && !lit_item(*item) {
             continue;
         }
-        if let (Some(pa), Some(pb)) = (to(a), to(b))
-            && pa.distance(pb) > 2.0
-        {
+        let Some((pa, pb)) = to(a).zip(to(b)) else { continue };
+        let len = solidcraft_kernel::services::forms_view_queries::pixel_distance(pa.into(), pb.into());
+        if len > 2.0 {
             painter.arrow(pa, pb - pa, egui::Stroke::new(2.0, side_a));
-            painter.text(pb + (pb - pa).normalized() * 8.0, egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(12.0), side_a);
+            // The "A" 8 points beyond the arrow's tip.
+            painter.text(pb + (pb - pa) * (8.0 / len), egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(12.0), side_a);
         }
     }
 }
@@ -2771,14 +2826,20 @@ pub fn tick(app: &mut SolveApp) {
         None => None,
     };
     if let Some((Action::EditSketch(sketch), g)) = asked {
+        let inputs = app.dialog.as_ref().map(|d| d.inputs.iter().map(|i| i.items.clone()).collect()).unwrap_or_default();
         crate::dialogs::cancel(app);
         app.dialog = None;
-        app.gear_after_sketch = Some(AfterSketch { sketch, opened: false, dialog: *g });
+        let document = app.session.document_id.clone();
+        app.gear_after_sketch = Some(AfterSketch { sketch, opened: false, prompted: false, document, inputs, dialog: *g });
         app.edit_sketch(sketch);
         return;
     }
-    // The dialog back once the sketch opened from it is finished.
+    // The dialog back once the sketch opened from it is finished, in the design it was open in
+    // (another design's frames leave it waiting).
     let Some(after) = app.gear_after_sketch.as_mut() else { return };
+    if after.document != app.session.document_id {
+        return;
+    }
     if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Gears(_))) {
         app.gear_after_sketch = None;
         return;
@@ -2787,8 +2848,19 @@ pub fn tick(app: &mut SolveApp) {
         after.opened = true;
         return;
     }
-    if after.opened && app.session.active_sketch.is_none() && app.dialog.is_none() && app.tool.is_none() {
+    if app.tree.redefine == Some(after.sketch) {
+        after.prompted = true;
+        return;
+    }
+    if (after.opened || after.prompted) && app.session.active_sketch.is_none() && app.dialog.is_none() && app.tool.is_none() {
+        let inputs = std::mem::take(&mut after.inputs);
         app.start("gear.create");
+        // Both selection rows as they were, before the form syncs its picks.
+        if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Gears(_))) {
+            for (input, items) in d.inputs.iter_mut().zip(inputs) {
+                input.items = items;
+            }
+        }
         app.gear_after_sketch = None;
     }
 }

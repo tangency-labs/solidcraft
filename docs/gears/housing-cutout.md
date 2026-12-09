@@ -44,7 +44,9 @@ point and lying along the shaft line.
 ## Notes
 
 - A ring gear (Ring Gear item, planetary ring) is taken as part of the housing and left out of the
-  cutout.
+  cutout. The exception is a set that is only a ring gear: then the ring's rim is cleared, and the
+  set warns "clearance: the set is only a ring gear, so its rim is cleared although the ring is
+  taken as part of the housing".
 - A custom bearing's bore is used only to check it against the shaft diameter; leave it empty to
   skip the check.
 - Warnings about the cutout start with "clearance:" (a seat beyond its shaft, a seat on the teeth,

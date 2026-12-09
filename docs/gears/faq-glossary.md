@@ -25,8 +25,10 @@ Yes. Connect the stages through shared shafts: a worm wheel and a spur gear on o
 gears linked Same shaft (or a Compound). One gear can't have two kinds of teeth.
 
 **Where did the sprockets, pulleys and differentials go?**
-They were part of the earlier Gear Generator window. In this build they are made with the
-`gear.create` command only (CLI, scripts, MCP). See [Scripting](scripting.md).
+They were part of the earlier Gear Generator window. In this build, choose **Sprocket** in the
+dimensions form of the Gears window for a roller chain sprocket. Pulleys and differentials, and
+sprockets too, are made with the `gear.create` command (CLI, scripts, MCP). See
+[Scripting](scripting.md).
 
 **My gears moved when I edited something else in the sketch.**
 The sketch isn't fully defined. Use the card's **Edit sketch** button and add dimensions until the
@@ -55,7 +57,7 @@ No. If nothing changed, OK just closes.
 | Term | Meaning |
 |---|---|
 | **Pitch circle** | The circle on which two meshing gears roll on each other without slipping. Pitch diameter d = module × teeth (÷ cos helix for a helical gear). In this tool, the circle you draw. |
-| **Module (m)** | Tooth size in mm: pitch diameter ÷ teeth. Meshing gears have the same module. Standard values follow ISO 54 (1, 1.25, 1.5, 2, 2.5, 3, …). |
+| **Module (m)** | Tooth size in mm: pitch diameter ÷ teeth for a straight-toothed gear. For a helical gear the Module field takes the normal module, measured square to the teeth: pitch diameter × cos helix ÷ teeth. Meshing gears have the same module. Standard values follow ISO 54 (1, 1.25, 1.5, 2, 2.5, 3, …). |
 | **Teeth (z)** | The number of teeth. |
 | **Addendum** | How far a tooth reaches outside the pitch circle: 1 × module for a standard tooth. Tip diameter = d + 2m. |
 | **Dedendum** | How far the tooth space reaches inside the pitch circle: 1.25 × module. Root diameter = d − 2.5m. |
