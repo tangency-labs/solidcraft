@@ -535,6 +535,36 @@ fn a_modelled_tapped_hole_is_cut_with_continuous_flanks() {
     assert!((a - b).abs() < 1e-3 * b, "{a} vs {b} mm3");
 }
 
+/// A modelled tapped hole saved before they were cut with continuous flanks keeps its flank faces
+/// split at every half turn (`half_turn_flanks`, set by the format note) when it rebuilds and when
+/// it is edited, with the same volume as the new cut.
+#[test]
+fn a_tapped_hole_saved_with_half_turn_flanks_keeps_them_through_an_edit() {
+    let faces = |s: &Session| s.model.state().body("Plate").unwrap().body.face_count();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    let params = json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true});
+    let hole = run(&mut s, "solid.hole", params.clone())["feature"].as_u64().unwrap();
+    let (continuous, volume) = (faces(&s), exact_volume(&s, "Plate"));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in saved["features"].as_array_mut().unwrap() {
+        if f["type"] == "hole" {
+            f["half_turn_flanks"] = json!(true);
+        }
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let half_turn = faces(&old);
+    assert!(half_turn > 2 * continuous, "{half_turn} faces with half-turn flanks, {continuous} with continuous ones");
+    assert!((exact_volume(&old, "Plate") - volume).abs() < 1e-3 * volume);
+    let mut edited = params;
+    edited["thread_depth"] = json!(15);
+    run(&mut old, "timeline.redefine", json!({"feature": hole, "command": "solid.hole", "params": edited.clone()}));
+    let mut new = Session::default();
+    run(&mut new, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut new, "solid.hole", edited);
+    assert!(faces(&old) > 2 * faces(&new), "the edited hole keeps its half-turn faces: {} against {}", faces(&old), faces(&new));
+}
+
 /// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
 /// plate, all build, to the volume the same threads have with continuous flanks. Through 11 mm
 /// the first groove leaves a face SMLib finds no point inside, and setting a later hole's wall to
