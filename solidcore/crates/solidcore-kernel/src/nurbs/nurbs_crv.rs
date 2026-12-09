@@ -418,6 +418,22 @@ fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
     })
 }
 
+/// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
+/// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
+/// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
+/// knot storage with its source ([`copy_nurb_curve`]) keeps sharing it instead of copying
+/// the knots only to write nothing new.
+pub(crate) fn fixup_curve_knots(c: &mut Curve, tol2d: f64, collect_source: bool) -> bool {
+    let knots = c.knots();
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return true;
+    };
+    if knots_already_fixed(knots, tol2d.abs(), scaled_zero2(&u0, &u1)) {
+        return true;
+    }
+    fixup_knot_vector_full(c.knots_mut(), tol2d, collect_source)
+}
+
 fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
     let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
         return true;
@@ -2957,6 +2973,55 @@ mod tests {
             }
         }
         assert!(skipped > 500, "{skipped}");
+    }
+
+    #[test]
+    fn a_curve_fixed_up_in_place_matches_the_slice_fix_up_and_keeps_shared_knots() {
+        // degree 2 curves over knot vectors with interior pairs under the scaled zero,
+        // under the spread tolerance and over it: the curve fix-up gives the slice
+        // fix-up's knots and answer bit for bit, and a copy whose knots it leaves alone
+        // keeps the source's knot storage (the slice fix-up copies it first)
+        let p = 2;
+        let interiors: [&[f64]; 5] = [
+            &[],
+            &[0.5],
+            &[0.25, 0.5, 0.75],
+            &[0.5, 0.5 + 1e-13],
+            &[0.3, 0.5, 0.5 + 1e-9, 0.7],
+        ];
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let (mut kept_count, mut copied_count) = (0, 0);
+        for interior in interiors {
+            let mut u = vec![0.0; p + 1];
+            u.extend_from_slice(interior);
+            u.extend(vec![1.0; p + 1]);
+            let pw = (0..u.len() - p - 1)
+                .map(|i| CPoint::new(i as f64, (i % 2) as f64, 0.0, NOW))
+                .collect();
+            let src = Curve::new(pw, p, u).unwrap();
+            for tol in [EFF_ZERO, 1e-6] {
+                for collect_source in [false, true] {
+                    let mut old = copy_nurb_curve(&src);
+                    let old_same = fixup_knot_vector_impl(old.knots_mut(), tol, collect_source);
+                    let mut new = copy_nurb_curve(&src);
+                    let new_same = fixup_curve_knots(&mut new, tol, collect_source);
+                    assert_eq!(bits(old.knots()), bits(new.knots()), "{interior:?} {tol}");
+                    assert_eq!(old_same, new_same, "{interior:?} {tol}");
+                    assert_eq!(old.cpts(), new.cpts(), "{interior:?} {tol}");
+                    let kept = core::ptr::eq(src.knots().as_ptr(), new.knots().as_ptr());
+                    if kept {
+                        kept_count += 1;
+                    } else {
+                        assert_ne!(bits(src.knots()), bits(new.knots()), "{interior:?} {tol}");
+                        copied_count += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            kept_count >= 10 && copied_count >= 4,
+            "{kept_count} {copied_count}"
+        );
     }
 
     #[test]
