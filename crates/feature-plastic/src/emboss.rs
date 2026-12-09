@@ -305,8 +305,23 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             }
             slab
         } else {
-            let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
-            let slab = solidcraft_kernel::thicken(&sheet, hi - lo, false)?;
+            let tol = (body.size() * 1e-7).max(1e-7);
+            let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, tol)?;
+            let slab = if sheet.is_surface() {
+                solidcraft_kernel::thicken(&sheet, hi - lo, false)?
+            } else {
+                // A face that closes on itself (a whole sphere or torus) offsets to a closed
+                // solid, which thicken refuses (#23220): the slab is then the shell between the
+                // face's two offsets, the larger less the smaller.
+                let other = solidcraft_kernel::surfaces::offset_faces(body, &[face], hi, tol)?;
+                if other.is_surface() {
+                    return Err(refuse("the face's offsets do not both close"));
+                }
+                let reach = |b: &Body| b.exact_bounds().map(|x| (x.max - x.min).len());
+                let (outer, inner) = if reach(&other)? >= reach(&sheet)? { (other, sheet) } else { (sheet, other) };
+                solidcraft_kernel::boolean(&outer, &inner, solidcraft_kernel::BoolOp::Cut)?
+                    .ok_or_else(|| refuse("the depth leaves no room inside the face"))?
+            };
             let (h0, h1) = span(slab.exact_bounds()?, plane.origin, plane.normal());
             let (start, end) = (h0 - d - 1.0, h1 + d + 1.0);
             prisms = solidcraft_kernel::extrude(plane, regions, start, end)?;
