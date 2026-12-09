@@ -424,6 +424,37 @@ fn editing_programmatic_sections_keeps_actual_plane_flip_hatch_and_cancel_then_m
     }
 }
 
+/// With the navigation bar on the top edge the Section status sits under it, not over it (#28996).
+#[test]
+fn the_section_status_keeps_clear_of_a_navigation_bar_at_the_top() {
+    use crate::ui_kit::NavigationEdge;
+    for edge in [NavigationEdge::Top, NavigationEdge::Bottom] {
+        let mut h = box_in_view();
+        h.app.preferences.navigation_bar.edge = edge;
+        h.app.run("inspect.section", json!({"plane":"YZ","offset":3})).unwrap();
+        h.frames(3);
+        let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+        let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+        let pill = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert!(bar.is_positive() && !pill.intersects(bar), "{edge:?}: status {pill:?} over the bar {bar:?}");
+        assert!(pill.center().y < bar.center().y || edge == NavigationEdge::Top, "at the bottom the status stays up top");
+    }
+    // A short bar off to one side is not in the way, so the status stays where it was.
+    let mut h = box_in_view();
+    h.app.preferences.navigation_bar.edge = NavigationEdge::Top;
+    h.app.preferences.navigation_bar.position = serde_json::from_value(json!("right")).unwrap();
+    h.app.preferences.navigation_bar.slots = vec!["home".into(), "fit".into()];
+    h.app.run("inspect.section", json!({"plane":"YZ","offset":3})).unwrap();
+    h.frames(4);
+    let effect = h.app.session.status_items().into_iter().find(|e| e.command == "inspect.section").unwrap();
+    let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+    let pill = crate::scenario::rect_of(&format!("viewport_status:{}:item", item.id)).unwrap();
+    let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+    assert!(!pill.x_range().intersects(bar.x_range()), "the bar is off to the side: {pill:?} {bar:?}");
+    assert!(pill.top() < bar.bottom(), "the status stays at the top: {pill:?} {bar:?}");
+}
+
 #[test]
 fn section_ribbon_toggle_and_setting_edit_have_separate_intent_and_compatibility() {
     let mut h = harness();
