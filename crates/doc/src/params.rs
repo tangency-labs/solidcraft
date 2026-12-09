@@ -1037,9 +1037,14 @@ impl Document {
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
         let names = rows.iter().map(|(name, ..)| name.clone()).collect();
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
+        }
+        // A text built from parameters must come to a text, as `parameters.add` asks of it: one
+        // that reads an unknown name, or texts built from each other in a circle, are refused.
+        if let Some((n, e)) = rows.iter().find_map(|(n, ..)| next.text_param(n).and_then(|_| next.text_value(n, &vals).err()).map(|e| (n, e))) {
+            return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
         *self = next;
