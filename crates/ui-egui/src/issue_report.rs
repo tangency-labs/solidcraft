@@ -1743,6 +1743,7 @@ mod tests {
 
     #[test]
     fn public_crash_draft_does_not_print_private_paths_or_names() {
+        solidcraft_engine_app::install();
         let marker = "Batch21PrivatePart";
         let path = format!("/Users/Example/Design Work/{marker}.sc");
         let report = json!({
@@ -1803,7 +1804,7 @@ mod tests {
 
     /// The sample with Fillet1 failing (the plate made narrower than its fillets).
     fn failing_sample() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
         SolveApp::new(s, Default::default())
@@ -2057,7 +2058,7 @@ mod tests {
         click_commands(&mut h, "Save design…");
         assert!(h.widget("Design saved. Drag the .json file into the GitHub draft to attach it.").is_some());
         assert_eq!((h.app.session.path.clone(), h.app.session.undo.len()), before, "a copy: the design keeps its file");
-        let mut reopened = Session::default();
+        let mut reopened = solidcraft_engine_app::session();
         reopened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(reopened.model.state().body("Stock").is_some(), "the saved design holds the body");
         let volume = reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
@@ -3538,7 +3539,7 @@ mod tests {
     #[test]
     fn a_failed_fillets_report_carries_its_kernel_code() {
         let wall = || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             for (c, p) in [
                 ("parameters.change", json!({"name":"top_radius", "expression":"0.5 mm"})),
                 ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
@@ -3738,7 +3739,7 @@ mod tests {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("crash-design");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut crashed = Session::default();
+        let mut crashed = solidcraft_engine_app::session();
         crashed.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let bytes = solidcraft_engine::io::write_design(&crashed.doc).unwrap();
         let design = dir.join("design.sc");
@@ -3793,7 +3794,7 @@ mod tests {
     fn ticket_report_in_an_empty_design_attaches_the_design_left_for_recovery() {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("recovery");
-        let mut left = Session::default();
+        let mut left = solidcraft_engine_app::session();
         left.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         std::sync::Arc::make_mut(&mut left.doc).name = "Light Switch".into();
         let mut saver = solidcraft_engine::recovery::Autosaver::new(&dir, std::time::Duration::from_secs(1)).unwrap();
