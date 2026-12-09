@@ -6671,6 +6671,8 @@ pub(crate) fn bar_drop(
     shift: egui::Vec2,
 ) {
     let Some(bar) = crate::canvas::nav_bar_in(ctx, bounds) else { return };
+    // The dialog moves to its new place on the next frame, with no input to wake it.
+    ctx.request_repaint();
     match crate::canvas::BarDock::beside(bar, dropped, crate::canvas::DIALOG_DOCK_SNAP) {
         Some(side) => {
             app.preferences.dialog_dock.insert(key.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());

@@ -2035,6 +2035,7 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
         {
             let dock = BarDock::near(bar, egui::Rect::from_min_size(to, r.size()));
             let changed = dock != box_dock(&ctx);
+            ctx.request_repaint();
             ctx.data_mut(|d| {
                 if dock.is_some() {
                     d.insert_temp(box_dropped_id(), None::<Pos2>);
