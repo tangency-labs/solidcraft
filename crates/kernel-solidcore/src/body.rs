@@ -1722,6 +1722,26 @@ impl Body {
         self.record.arc().clone()
     }
 
+    /// Whether `other` has the same content: the same topology and the same geometry, item for
+    /// item in canonical order, whatever its colour, paint or history. [`Body::same_shape`] is
+    /// the quick yes; otherwise the two records are compared (read, and counted, for a body
+    /// another kernel holds).
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same_shape(other) || *self.record() == *other.record()
+    }
+
+    /// Whether an open edge of the body (a sheet's rim) is a circle lying whole within `tol` of
+    /// the plane through `point` with normal `outward`: solidcore's exact bound
+    /// (`mid_joint::rim_on_plane`), no points sampled.
+    ///
+    /// # Errors
+    /// The kernel's refusal of a plane that is not finite, a normal of zero length, or a
+    /// tolerance that is not finite or is negative.
+    pub fn rim_on_plane(&self, point: Vec3, outward: Vec3, tol: f64) -> Result<bool> {
+        let on = solidcore_ops::face_pair::OutwardPlane { point: point.into(), outward: outward.into() };
+        solidcore_ops::mid_joint::rim_on_plane(self.record(), &on, tol).map_err(|e| ops_failure("a rim on a plane", e))
+    }
+
     /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).
     ///
     /// # Errors
