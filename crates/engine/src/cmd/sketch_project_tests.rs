@@ -6119,3 +6119,53 @@ fn intersect_curves_follow_their_faces_when_two_holes_swap_by_a_small_move() {
     let m = sk.points.iter().find(|p| p.id == "m").unwrap().pos;
     assert!((m.x - 36.536).abs() < 0.01, "the point stays on the r4 hole's left wall, now at 36.54: {m:?}");
 }
+
+#[test]
+fn intersect_line_ends_follow_their_faces_when_two_holes_swap_and_their_walls_turn() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"hx","expression":"10"}));
+    run(&mut s, "parameters.add", json!({"name":"hy","expression":"50-hx"}));
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"hx/5+2"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"operation":"new","body_name":"Plate"}));
+    // Two blind conical holes from below, their tips inside the plate at z 7: in a section through
+    // their axes each is two slanted lines of one face that meet only each other, at the tip.
+    run(&mut s, "solid.cone", json!({"radius":"r","height":8,"base":["hx",20,-1],"operation":"cut","targets":["Plate"]}));
+    run(&mut s, "solid.cone", json!({"radius":3,"height":8,"base":["hy",20,-1],"operation":"cut","targets":["Plate"]}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"20"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Plate"}]}));
+    let by_x = |s: &Session, lo: f64, hi: f64| -> Vec<String> {
+        let mut v: Vec<(f64, String)> =
+            intersect_line_spans(s, id).into_iter().filter(|(_, a, b)| *a >= lo && *b <= hi).map(|(i, a, _)| (a, i)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, i)| i).collect()
+    };
+    // The id of a line's end at the tip, the end further from the plate's bottom (z 0).
+    let tip = |s: &Session, line: &str| -> String {
+        let state = s.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        let c = sk.curves.iter().find(|c| c.id == line).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{line} is a line") };
+        let (a, b) = (&sk.points[a], &sk.points[b]);
+        if a.pos.y.abs() > b.pos.y.abs() { a.id.clone() } else { b.id.clone() }
+    };
+    // The wider hole's walls run from 6.5 to 10 and from 10 to 13.5, the narrower one's from
+    // 37.4 to 40 and from 40 to 42.6.
+    let (big, small) = (by_x(&s, 5.0, 15.0), by_x(&s, 36.0, 44.0));
+    assert_eq!((big.len(), small.len()), (2, 2));
+    let big_tip = tip(&s, &big[0]);
+    // A point of the sketch's own held on the wider hole's tip.
+    run(&mut s, "sketch.point", json!({"point":[3,-3],"id":"e","connect":false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":"e","b":big_tip}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The holes trade places and the wider one widens (r 4 to 10): its walls turn by about 25
+    // degrees (from 26.6 to 51.3 off upright), and its tip moves to (40, 7), where the narrower
+    // hole's tip was: by place alone the narrower hole's tip, now at (10, 7), is where it was.
+    run(&mut s, "parameters.change", json!({"name":"hx","expression":"40"}));
+    assert_eq!(by_x(&s, 30.0, 50.0), big, "the wider hole's lines keep their ids, left to right");
+    assert_eq!(by_x(&s, 6.0, 14.0), small, "the narrower hole's lines keep their ids, left to right");
+    assert_eq!((tip(&s, &big[0]), tip(&s, &big[1])), (big_tip.clone(), big_tip), "the turned walls' tip keeps its id");
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    let e = sk.points.iter().find(|p| p.id == "e").unwrap().pos;
+    assert!((e.x - 40.0).abs() < 0.01 && (e.y.abs() - 7.0).abs() < 0.01, "the point stays on the wider hole's tip, now at x 40: {e:?}");
+}

@@ -3,6 +3,7 @@
 //! constraints on the old ones move to the new ones that match them (the same corner, the same
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::FRAC_PI_2;
 
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
@@ -13,6 +14,9 @@ use crate::model::{ConstraintKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
+/// How near a right angle (radians, a cosine within about 1e-6 of 0) a face-named line may turn
+/// and still say which way it runs ([`face_curve_identities`]).
+const PERPENDICULAR: f64 = 1e-6;
 
 /// Centres of a link's circles closer than this, times one plus the smaller radius, are one
 /// centre when circles are matched. Circles fitted to the section of a body of revolution come
@@ -439,9 +443,11 @@ fn named_curve_identities(
 
 /// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
 /// a pair of the same kind of curve is the same curve. No geometry decides which curve is which,
-/// only that the pair is the same kind. A line's direction is witnessed when it runs exactly the
-/// same way or exactly the other way as it did ([`solidcraft_kernel::points::same_direction`]);
-/// a line that turned has no witness here (`None`), and the rebuild settles it from its ends.
+/// only that the pair is the same kind. A line runs the way it did, or the other way, by the angle
+/// between its old and new directions ([`cad_geom::vector::angle_between`]): under a right angle
+/// it runs the same way, past one the other way, however far it turned. A line that turned to
+/// within [`PERPENDICULAR`] of a right angle, or has no length, has no witness here (`None`), and
+/// the rebuild settles it from its ends.
 fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, Option<bool>)> {
     names
         .iter()
@@ -450,14 +456,9 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
             match (a, b) {
                 (LCurve::Line(a0, a1), LCurve::Line(b0, b1)) => {
                     let (was, now) = (*old.get(*a1)? - *old.get(*a0)?, *lay.pts.get(*b1)? - *lay.pts.get(*b0)?);
-                    let (was, now) = ([was.x, was.y, 0.0], [now.x, now.y, 0.0]);
-                    let back = [-now[0], -now[1], 0.0];
-                    let same = |a: [f64; 3], b: [f64; 3]| solidcraft_kernel::points::same_direction(a, b);
-                    let reverse = match (same(was, now), same(was, back)) {
-                        (true, false) => Some(false),
-                        (false, true) => Some(true),
-                        _ => None,
-                    };
+                    let reverse = cad_geom::vector::angle_between([was.x, was.y, 0.0], [now.x, now.y, 0.0], TOL * TOL)
+                        .filter(|angle| (angle - FRAC_PI_2).abs() >= PERPENDICULAR)
+                        .map(|angle| angle > FRAC_PI_2);
                     Some((i, (j, reverse)))
                 }
                 (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..)) => Some((i, (j, Some(false)))),
