@@ -5,7 +5,7 @@
 
 use solidcore_ops::bead::{
     beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
-    Between, End, Joint, Meet, Placed, Run, Size,
+    BeadFace, Between, End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
@@ -1688,6 +1688,206 @@ fn a_weld_between_two_parts_runs_on_across_a_split_curved_face() {
             [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()],
             before,
             "{name}: a part changed"
+        );
+    }
+}
+
+/// A bead of two halves ([`BeadFace::Halves`]) along the tee's corner, through the foot blend
+/// (never the planar bead): the flat bead's triangle, plus the convex half's segment over its
+/// half-chord, less the concave half's.
+#[test]
+fn a_two_half_bead_adds_one_half_and_takes_the_other() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let run = Run {
+        edge: e,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    };
+    let triangle = LEG * LEG / 2.0;
+    let half_chord = LEG * std::f64::consts::SQRT_2 / 2.0;
+    let signed = |h: f64| segment_area(half_chord, h).copysign(h);
+    for [a, b] in [[0.6, -0.3], [-0.3, 0.6], [0.5, -0.5]] {
+        let face = BeadFace::Halves([a, b]);
+        let bead = weld_body(&t, &order, &[run], face, &[], [End::Square; 2]).unwrap();
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        let want = (triangle + signed(a) + signed(b)) * LENGTH;
+        assert!((v - want).abs() <= 1e-6 * want, "{face:?}: {v} {want}");
+    }
+}
+
+/// Two beads of two halves in the inside corner at the foot of an L-shaped block on a plate:
+/// one body, and on each joint the convex half (`Halves([0.6, 0.0])`'s first) lies on the side
+/// of the face listed first, the plate's for one joint and the wall's for the other.
+#[test]
+fn two_half_beads_join_round_an_inside_corner_with_each_half_on_its_own_face() {
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let long = make_box([40.0, 40.0, 10.0], [20.0, 40.0, 20.0]).unwrap();
+    let wide = make_box([40.0, 40.0, 10.0], [40.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, long, wide]).unwrap();
+    // the walls' feet meet in the inside corner at (60, 60, 10)
+    let (a, order) = record_edge_at(&part, [60.0, 70.0, 10.0]);
+    let (b, _) = record_edge_at(&part, [70.0, 60.0, 10.0]);
+    let (floor, _) = record_face_at(&part, [90.0, 90.0, 10.0]);
+    let (wall_a, _) = record_face_at(&part, [60.0, 70.0, 20.0]);
+    let (wall_b, _) = record_face_at(&part, [70.0, 60.0, 20.0]);
+    let runs = [
+        Run {
+            edge: a,
+            faces: Some([floor, wall_a]),
+            size: Size::Legs([LEG, LEG]),
+        },
+        Run {
+            edge: b,
+            faces: Some([wall_b, floor]),
+            size: Size::Legs([LEG, LEG]),
+        },
+    ];
+    let face = BeadFace::Halves([0.6, 0.0]);
+    let bead = weld_body(&part, &order, &runs, face, &[], [End::Square; 2]).unwrap();
+    bead.check_solid().unwrap();
+    // in each joint's section: the floor's toe 6 out along the floor, the wall's 6 up it, the
+    // chord's middle at (3, 3) from the root; each half's middle stood 0.3 off its chord
+    // (inside the convex half's segment, outside the flat half)
+    let off = 0.3 / std::f64::consts::SQRT_2;
+    let (on_floor, on_wall) = ([4.5 + off, 1.5 + off], [1.5 + off, 4.5 + off]);
+    // joint a runs along y at x = 60, its bead toward +x; joint b along x at y = 60, toward +y
+    let at_a = |[out, up]: [f64; 2]| [60.0 + out, 70.0, 10.0 + up];
+    let at_b = |[out, up]: [f64; 2]| [70.0, 60.0 + out, 10.0 + up];
+    let probes = [at_a(on_floor), at_a(on_wall), at_b(on_wall), at_b(on_floor)];
+    let got: Vec<PointClass> = bead
+        .classify_points(&probes)
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            PointClass::Inside,
+            PointClass::Outside,
+            PointClass::Inside,
+            PointClass::Outside
+        ]
+    );
+}
+
+/// A half past its bound is refused naming that half ([`FitKind::SagittaFirstHalf`],
+/// [`FitKind::SagittaSecondHalf`]) with the height that fits it, a magnitude below the half's
+/// bound on its half-chord; a retry at it, the other half as asked, builds. The error says which
+/// half.
+#[test]
+#[allow(clippy::disallowed_methods)] // the bounds' closed forms
+fn a_two_half_bead_past_its_bound_names_the_half() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let runs = [Run {
+        edge: e,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    }];
+    let square = [End::Square; 2];
+    // the half-chord 3 sqrt 2, the toes at 45 degrees: a concave half below a quarter of the
+    // chord times tan(22.5), a convex one below the half circle, a quarter of the chord
+    let quarter = LEG * std::f64::consts::SQRT_2 / 4.0;
+    let concave = quarter * (std::f64::consts::PI / 8.0).tan();
+    for (face, kind, bound, retried) in [
+        (
+            BeadFace::Halves([0.3, -5.0]),
+            FitKind::SagittaSecondHalf,
+            concave,
+            true,
+        ),
+        (
+            BeadFace::Halves([-5.0, 0.3]),
+            FitKind::SagittaFirstHalf,
+            concave,
+            true,
+        ),
+        // the half circle is one piece's limit, at which its net does not build yet: refused
+        // naming the half, its retry left out
+        (
+            BeadFace::Halves([0.3, 20.0]),
+            FitKind::SagittaSecondHalf,
+            quarter,
+            false,
+        ),
+    ] {
+        let got = weld_body(&t, &order, &runs, face, &[], square);
+        let Err(
+            e @ Error::TooLarge {
+                size, kind: got, ..
+            },
+        ) = got
+        else {
+            panic!("{face:?}: {got:?}")
+        };
+        assert_eq!(got, kind, "{face:?}");
+        assert!(size > 0.0 && size <= bound, "{face:?}: {size} {bound}");
+        assert!(
+            e.to_string().contains(&format!("{kind:?}")),
+            "{face:?}: {e}"
+        );
+        if !retried {
+            continue;
+        }
+        let BeadFace::Halves([a, b]) = face else {
+            panic!("{face:?}")
+        };
+        let retry = match kind {
+            FitKind::SagittaFirstHalf => BeadFace::Halves([size.copysign(a), b]),
+            _ => BeadFace::Halves([a, size.copysign(b)]),
+        };
+        weld_body(&t, &order, &runs, retry, &[], square).unwrap();
+    }
+}
+
+/// Two beads of two halves round the outside corner at a block's foot on a plate, wrapped
+/// round it: one body, the halves split at the chord's middle in the wrap too (so the kink is
+/// an edge, and the body is sound), and along each side and halfway round the corner the
+/// convex half (`Halves([0.4, -0.2])`'s first) on the floor, the face listed first, and the
+/// concave half on the wall.
+#[test]
+fn two_half_beads_wrap_round_an_outside_corner_with_each_half_on_its_own_face() {
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, block]).unwrap();
+    let (a, order) = record_edge_at(&part, [50.0, 40.0, 10.0]);
+    let (b, _) = record_edge_at(&part, [40.0, 50.0, 10.0]);
+    let (floor, _) = record_face_at(&part, [10.0, 10.0, 10.0]);
+    let (wall_a, _) = record_face_at(&part, [50.0, 40.0, 20.0]);
+    let (wall_b, _) = record_face_at(&part, [40.0, 50.0, 20.0]);
+    let run = |edge, wall| Run {
+        edge,
+        faces: Some([floor, wall]),
+        size: Size::Legs([LEG, LEG]),
+    };
+    let face = BeadFace::Halves([0.4, -0.2]);
+    let runs = [run(a, wall_a), run(b, wall_b)];
+    let bead = weld_body(&part, &order, &runs, face, &[], [End::Square; 2]).unwrap();
+    bead.check_solid().unwrap();
+    // in a section: the floor half's middle 0.2 off its chord (inside its convex segment), the
+    // wall half's middle on its chord (outside: the concave half dips 0.2 below it there)
+    let off = 0.2 / std::f64::consts::SQRT_2;
+    let (on_floor, on_wall) = ([4.5 + off, 1.5 + off], [1.5, 4.5]);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let sections: [&dyn Fn([f64; 2]) -> [f64; 3]; 3] = [
+        &|[out, up]| [50.0, 40.0 - out, 10.0 + up],
+        &|[out, up]| [40.0 - out, 50.0, 10.0 + up],
+        &|[out, up]| [40.0 - out * diagonal, 40.0 - out * diagonal, 10.0 + up],
+    ];
+    for (i, at) in sections.iter().enumerate() {
+        let got: Vec<PointClass> = bead
+            .classify_points(&[at(on_floor), at(on_wall)])
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            got,
+            [PointClass::Inside, PointClass::Outside],
+            "section {i}"
         );
     }
 }

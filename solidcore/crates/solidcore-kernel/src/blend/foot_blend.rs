@@ -5347,15 +5347,38 @@ impl FootBlend {
         face: impl Into<BeadFace>,
     ) -> Result<BSplineCurve> {
         let face = face.into();
-        let made = self.section_rows(k, t, legs, face, None, None)?;
-        let (row, weights) = match made {
-            Ok((section, _)) => section,
+        let (row, weights) = self.end_rows(k, t, legs, face)?;
+        section_curve(&row, &weights, face)
+    }
+
+    /// [`Self::end_section`] as the curves of its faces ([`section_curves`]): one for the chord
+    /// or an arc; a curve each for two halves, foot 1's first, the kink between them a vertex,
+    /// for a caller that builds edges or faces from the section.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::end_section`].
+    pub fn end_section_curves(
+        &self,
+        k: &Kernel,
+        t: f64,
+        legs: [f64; 2],
+        face: impl Into<BeadFace>,
+    ) -> Result<Vec<BSplineCurve>> {
+        let face = face.into();
+        let (row, weights) = self.end_rows(k, t, legs, face)?;
+        section_curves(&row, &weights, face)
+    }
+
+    /// The rows and weights of [`Self::end_section`].
+    fn end_rows(&self, k: &Kernel, t: f64, legs: [f64; 2], face: BeadFace) -> Result<SectionRow> {
+        match self.section_rows(k, t, legs, face, None, None)? {
+            Ok((section, _)) => Ok(section),
             Err(miss) => {
                 let whole = [[self.interval.min(), self.interval.max()]];
-                return Err(self.refusal(k, miss, &whole, legs)?);
+                Err(self.refusal(k, miss, &whole, legs)?)
             }
-        };
-        section_curve(&row, &weights, face)
+        }
     }
 
     /// At the leader's parameter `t`: each support's rung (its section by the station's plane

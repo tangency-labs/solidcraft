@@ -22,7 +22,12 @@ use solidcore::blend::weld_bead::{
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
-use solidcore::surface::procedural_blend::bead::{equal_legs_for_throat, BeadDefinition, BeadSpan};
+/// A bead's face: one arc at a sagitta, or two halves meeting at the chord's middle, each at
+/// its own sagitta ([`weld_body`], [`weld_among`], [`legs_and_throat`]): the kernel's.
+pub use solidcore::surface::procedural_blend::bead::BeadFace;
+use solidcore::surface::procedural_blend::bead::{
+    legs_for_throat, throat_of, BeadDefinition, BeadSpan,
+};
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::topology::FaceId;
 use solidcore::{Brep, Kernel, Point3, SolidError};
@@ -240,8 +245,10 @@ pub struct Run {
 }
 
 /// One weld's beads along `runs` of `body` (its record order `order`), as one body: each with
-/// the profile `sagitta` (the arc's height over the chord between the toes: `> 0` convex, `< 0`
-/// concave, `0` flat), along the spans `spans` of each edge (fractions of its length from the
+/// the face `face` (one arc at its height over the chord between the toes, a sagitta: `> 0`
+/// convex, `< 0` concave, `0` flat; or two halves, each its own sagitta over its half of the
+/// chord, the first half at the first leg's toe: [`BeadFace`]), along the spans `spans` of each
+/// edge (fractions of its length from the
 /// start of its curve, in order; none: the whole edge) with `ends` at each span's start and
 /// end. The one entry point ([`bead_body`]) builds it, on a copy, so `body` is left as it was,
 /// built or refused.
@@ -250,22 +257,24 @@ pub struct Run {
 /// [`Error::Argument`] for no runs, a sagitta or a span end not finite, an edge or face index
 /// past the record, a leg or a throat not finite, positive and at most [`MAX_SIZE`] (a throat's
 /// legs too); the kernel's refusals as [`beads`] gives them ([`Error::TooLarge`] with the size
-/// that builds, [`Error::NoRoom`], [`Error::BlendFailed`], [`Error::Refused`]).
+/// that builds, a half's naming that half, [`Error::NoRoom`], [`Error::BlendFailed`],
+/// [`Error::Refused`]).
 pub fn weld_body(
     body: &Body,
     order: &Order,
     runs: &[Run],
-    sagitta: f64,
+    face: impl Into<BeadFace>,
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
+    let face = face.into();
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |r: &Run| match r.size {
         Size::Legs(legs) => legs.into_iter().all(ok),
         Size::Throat(a) => ok(a),
     };
     if runs.is_empty()
-        || !sagitta.is_finite()
+        || face.check().is_err()
         || !runs.iter().all(sized)
         || !spans.iter().flatten().all(|v| v.is_finite())
     {
@@ -293,7 +302,7 @@ pub fn weld_body(
                         Ok(angle) => angle,
                         Err(e) => return refused(k, b, e).map(Err),
                     };
-                    let leg = equal_legs_for_throat(a, angle, sagitta);
+                    let leg = legs_for_throat(a, angle, face).unwrap_or(f64::NAN);
                     if !ok(leg) {
                         return Ok(Err(Error::Argument));
                     }
@@ -316,7 +325,7 @@ pub fn weld_body(
             b,
             &edges,
             &sizes,
-            sagitta,
+            face,
             &pairs,
             &along,
             ends.map(bead_end),
@@ -379,8 +388,8 @@ pub struct Between {
 
 /// One weld's beads along `joints` among the separate parts `parts` (each with its record order),
 /// as one body: edges of one part ([`Placed::Run`]) and joints between two parts
-/// ([`Placed::Between`]), joined where their ends meet, with the profile `sagitta`, the spans and
-/// the ends of [`weld_body`] (the kernel's `beads_among`). It is built on copies, so every part is
+/// ([`Placed::Between`]), joined where their ends meet, with the face `face`, the spans and the
+/// ends of [`weld_body`] (the kernel's `beads_among`). It is built on copies, so every part is
 /// left as it was, built or refused.
 ///
 /// # Errors
@@ -391,10 +400,11 @@ pub struct Between {
 pub fn weld_among(
     parts: &[(&Body, &Order)],
     joints: &[Placed],
-    sagitta: f64,
+    face: impl Into<BeadFace>,
     spans: &[[f64; 2]],
     ends: [End; 2],
 ) -> Result<Body> {
+    let face = face.into();
     let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let sized = |s: Size| match s {
         Size::Legs(legs) => legs.into_iter().all(ok),
@@ -415,7 +425,7 @@ pub fn weld_among(
     };
     if joints.is_empty()
         || !distinct
-        || !sagitta.is_finite()
+        || face.check().is_err()
         || !joints.iter().all(valid)
         || !spans.iter().flatten().all(|v| v.is_finite())
     {
@@ -444,7 +454,7 @@ pub fn weld_among(
                 let legs = match meet.size {
                     Size::Legs(legs) => legs,
                     Size::Throat(a) => match angle_of(k, &refs, first) {
-                        Ok(angle) => [equal_legs_for_throat(a, angle, sagitta); 2],
+                        Ok(angle) => [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
                         Err(e) => return first_refused(k, &refs, e),
                     },
                 };
@@ -474,9 +484,9 @@ pub fn weld_among(
                         Size::Legs(legs) => Size::Legs(legs),
                         Size::Throat(a) => {
                             match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
-                                Ok(angle) => {
-                                    Size::Legs([equal_legs_for_throat(a, angle, sagitta); 2])
-                                }
+                                Ok(angle) => Size::Legs(
+                                    [legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2],
+                                ),
                                 Err(e) => return refused(k, b, e).map(Err),
                             }
                         }
@@ -498,7 +508,9 @@ pub fn weld_among(
                     let size = match between.size {
                         Size::Legs(legs) => Size::Legs(legs),
                         Size::Throat(a) => match angle_of(k, &refs, &joint) {
-                            Ok(angle) => Size::Legs([equal_legs_for_throat(a, angle, sagitta); 2]),
+                            Ok(angle) => {
+                                Size::Legs([legs_for_throat(a, angle, face).unwrap_or(f64::NAN); 2])
+                            }
                             Err(e) => return first_refused(k, &refs, e),
                         },
                     };
@@ -527,7 +539,7 @@ pub fn weld_among(
             &mut refs,
             &placed,
             &sizes,
-            sagitta,
+            face,
             &along,
             ends.map(bead_end),
         ) {
@@ -893,21 +905,33 @@ fn angle_and_middle(
 }
 
 /// A bead's legs and its effective throat (the height of the largest triangle inside its
-/// section) for `size` between faces at `angle` (radians), with the profile `sagitta` (`> 0`
-/// convex, `< 0` concave), as the kernel builds the bead: a throat gives the kernel's equal legs
-/// for it, legs the kernel's throat of them. `None` where the kernel has no bead for them (an
-/// angle it cannot fill, a size that is not finite and positive).
+/// section) for `size` between faces at `angle` (radians), with the face `face` (an arc's
+/// sagitta `> 0` convex, `< 0` concave; or two halves, [`BeadFace`]), as the kernel builds the
+/// bead: a throat gives the kernel's equal legs for it, legs the kernel's throat of them. `None`
+/// where the kernel has no bead for them (an angle it cannot fill, a size or a sagitta that is
+/// not finite, a size that is not positive).
 #[must_use]
-pub fn legs_and_throat(size: Size, angle: f64, sagitta: f64) -> Option<([f64; 2], f64)> {
+pub fn legs_and_throat(
+    size: Size,
+    angle: f64,
+    face: impl Into<BeadFace>,
+) -> Option<([f64; 2], f64)> {
+    let face = face.into();
     let positive = |l: f64| l.is_finite() && l > 0.0;
     match size {
         Size::Throat(a) => {
-            let leg = equal_legs_for_throat(a, angle, sagitta);
+            let leg = legs_for_throat(a, angle, face).ok()?;
             (positive(a) && positive(leg)).then_some(([leg; 2], a))
         }
         Size::Legs(legs) => {
             let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), angle).ok()?;
-            let throat = BeadDefinition::new(chamfer, sagitta).ok()?.throat();
+            let throat = match face {
+                BeadFace::Arc(sagitta) => BeadDefinition::new(chamfer, sagitta).ok()?.throat(),
+                BeadFace::Halves(_) => {
+                    face.check().ok()?;
+                    throat_of(&chamfer, face)
+                }
+            };
             positive(throat).then_some((legs, throat))
         }
     }
@@ -1002,15 +1026,26 @@ pub fn pair_angle(
 /// ([`crate::blend::failure`]); any other error as it is.
 fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
     // no leg or sagitta builds: nothing to retry with
-    if matches!(e.none_builds(), Some(FitMeasure::Leg | FitMeasure::Sagitta)) {
+    if matches!(
+        e.none_builds(),
+        Some(
+            FitMeasure::Leg
+                | FitMeasure::Sagitta
+                | FitMeasure::SagittaFirstHalf
+                | FitMeasure::SagittaSecondHalf
+        )
+    ) {
         return Ok(Error::NoRoom);
     }
     if let Some(fit) = e.fit() {
         let kind = match fit.measure {
             FitMeasure::Leg => Some(FitKind::Leg),
             FitMeasure::Sagitta => Some(FitKind::Sagitta),
+            FitMeasure::SagittaFirstHalf => Some(FitKind::SagittaFirstHalf),
+            FitMeasure::SagittaSecondHalf => Some(FitKind::SagittaSecondHalf),
             _ => None,
         };
+
         if let Some(kind) = kind {
             let site = e.site();
             let edge = fit.edge.or_else(|| site.and_then(|s| s.edge));

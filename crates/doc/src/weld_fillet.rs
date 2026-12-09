@@ -337,7 +337,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld, &[weld.part], spans, ends)?
         }
     };
-    let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
+    let body = bead::weld(weld.part, &runs, bead::BeadFace::Arc(sagitta), &spans, weld.ends)?;
     Ok(Fillet { body, notices, start })
 }
 
@@ -782,7 +782,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
+    let body = bead::weld_among(&parts, &joints, bead::BeadFace::Arc(sagitta), &spans, weld.ends)?;
     Ok(Fillet { body, notices, start })
 }
 
