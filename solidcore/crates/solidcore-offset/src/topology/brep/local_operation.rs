@@ -319,31 +319,32 @@ pub fn offset_complete_cylinder(
     if r_new.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
         return Ok(None);
     }
-    // The offset support, on whichever side of the surface's own normal the face's outward
-    // normal is: required at the radius the move gives, so a ring on the wrong side (which the
-    // union would leave the body unchanged by) is never built.
-    let mut new = None;
-    for signed in [distance, -distance] {
-        let Some(s) = old.create_offset_surface(k, signed, tol)? else {
-            continue;
-        };
-        let at = match s.kind() {
-            SurfaceKind::Cone(d) if d.cylinder => d.radius(lo),
-            _ => continue,
-        };
-        if (at - r_new).abs() <= tol {
-            new = Some(s);
-            break;
-        }
+    // a move within the tolerance leaves no ring between the radii to build
+    if (r_new - r_old).abs() <= tol {
+        return Ok(None);
     }
-    let Some(new) = new else {
+    // The ring lies between the smaller radius (inner) and the larger (outer).
+    let grows = r_new > r_old;
+    // The offset support at the radius the move gives. The cylinder is not inside out, so its
+    // own normal points away from the axis and its offset by the radius's signed change is the
+    // new wall: chosen before anything is built, not matched within the tolerance, which a move
+    // smaller than twice the tolerance would let the opposite side pass. The support must then
+    // lie at the new radius, on the side of the old one the move goes to.
+    let signed = if grows {
+        distance.abs()
+    } else {
+        -distance.abs()
+    };
+    let Some(new) = old.create_offset_surface(k, signed, tol)? else {
         return Ok(None);
     };
     let SurfaceKind::Cone(d) = new.kind() else {
         return Ok(None);
     };
-    // The ring lies between the smaller radius (inner) and the larger (outer).
-    let grows = r_new > r_old;
+    let at = d.radius(lo);
+    if !d.cylinder || (at - r_new).abs() > tol || (at > r_old) != grows {
+        return Ok(None);
+    }
     let (outer_c, inner_c) = if grows { (d, c) } else { (c, d) };
     let Some(mut slab) = coaxial_slab(outer_c, inner_c, tol)? else {
         return Ok(None);
@@ -356,6 +357,12 @@ pub fn offset_complete_cylinder(
     slab.heights = [range[0] + shift, range[1] + shift];
     slab.caps = [true, true];
     let old_rims = rims_by_end(b, f, (c.rev.position, 0.5 * (lo + hi)), &[])?;
+    // One rim edge at each end, so each old rim's marks go to the one new rim that replaces it.
+    // A rim split into arcs (a coplanar face across the hole's mouth) moves the general way,
+    // which keeps each arc's marks on its own new arc.
+    if old_rims.iter().any(|rim| rim.len() != 1) {
+        return Ok(None);
+    }
     let axis = (outer_c.rev.position, 0.5 * (range[0] + range[1]));
     let (outer_s, inner_s) = if grows {
         (new.copy(k)?, old.copy(k)?)
@@ -373,11 +380,14 @@ pub fn offset_complete_cylinder(
             let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
             let new_rims = rims_by_end(&tool, wall, axis, &[])?;
             for (from, onto) in old_rims.iter().zip(&new_rims) {
-                for &e in from {
-                    for &to in onto {
-                        pairs.push((EntityRef::Edge(e), EntityRef::Edge(to)));
-                    }
-                }
+                let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
+                    // the swept wall's rims are its two whole end circles
+                    return Err(SolidError::topology(
+                        OP,
+                        TopologyFailure::RadialRimWithoutEdge,
+                    ));
+                };
+                pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
             }
             crate::offset::offset_executive::p2::copy_local_sweep_attributes(
                 k, b, &pairs, &mut tool,
@@ -397,6 +407,7 @@ pub fn offset_complete_cylinder(
         },
         Result::is_ok,
     )?;
+    // (counted here, and taken back by the caller's rollback where the call is not kept)
     k.work_counters.add_cylinder_ring();
     Ok(Some(()))
 }

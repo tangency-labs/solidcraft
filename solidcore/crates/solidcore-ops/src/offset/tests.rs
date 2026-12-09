@@ -2914,6 +2914,57 @@ fn walls_the_ring_is_not_proved_for_move_the_general_way() {
     assert_eq!(rings, 0, "no ring for the boss under a rounded cap");
 }
 
+/// The hole of the ring tests, M6's radius 2.5 through [`block`].
+fn drilled_block() -> Body {
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// A hole moved by less than its body's tolerance (#27064, CodeRabbit on #28584): there is no
+/// ring between two radii that close, so the wall moves the general way, and the move still
+/// succeeds. The new support's side is chosen from the move, not by matching each side within
+/// the tolerance: with a quarter of the tolerance both sides match, and the opposite side's
+/// ring, once built, failed as `RadialRimsNotAnnulus`, which now ends the call.
+#[test]
+fn a_hole_moved_by_less_than_its_tolerance_moves_the_general_way() {
+    all_fixes();
+    let b = drilled_block();
+    let d = b.tolerance().unwrap() / 4.0;
+    let r = 2.5 - d;
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        d,
+        ABC - PI * r * r * 10.0,
+        2.0 * PI * 2.5 * 10.0,
+    );
+    assert_eq!(rings, 0, "no ring within the tolerance");
+}
+
+/// A hole whose top rim is split into two arcs (CodeRabbit on #28584): a box resting on the
+/// block from x = 15, the hole's axis, imprints the line x = 15 on the top face, which cuts it
+/// in two and the hole's top rim with it, leaving the wall whole. Each arc may carry its own
+/// marks, and the ring maps one old rim onto one new rim, so such a wall moves the general way,
+/// which keeps each arc's marks on its own arc; the volume is the smaller hole's.
+#[test]
+fn a_hole_whose_rim_is_split_into_arcs_moves_the_general_way() {
+    all_fixes();
+    let lid = make_box([15.0, -5.0, 10.0], [30.0, 30.0, 5.0]).unwrap();
+    let (b, cut) = crate::boolean::imprint_with(drilled_block(), lid, Contract::Proved).unwrap();
+    assert!(cut, "the lid's edge splits the top face");
+    let r = 2.458734_f64;
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        2.5 - r,
+        ABC - PI * r * r * 10.0,
+        2.0 * PI * 2.5 * 10.0,
+    );
+    assert_eq!(rings, 0, "a rim in two arcs");
+}
+
 /// #27064's plate, 60 x 40 x 5, with its four holes of diameter 5, on one kernel: each hole cut
 /// and then its wall moved 0.0175 into the material, as a modelled thread sizes its hole before
 /// it cuts the groove. A face move copies every face of the body back from its working copy

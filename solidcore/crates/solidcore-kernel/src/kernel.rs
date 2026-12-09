@@ -864,7 +864,9 @@ impl WorkCounters {
 
     /// Whole cylinder walls moved by a ring and committed
     /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
-    /// Boolean ran and its result passed the local operation's final gate. Not the fork's.
+    /// Boolean ran and its result passed the local operation's final gate; a call that is then
+    /// not kept (cancelled, out of fuel, refused) puts the count back
+    /// ([`WorkCounters::set_cylinder_rings`]). Not the fork's.
     #[must_use]
     pub fn cylinder_rings(&self) -> u64 {
         self.cylinder_rings.get()
@@ -1083,6 +1085,12 @@ impl WorkCounters {
     pub fn add_cylinder_ring(&self) {
         self.cylinder_rings
             .set(self.cylinder_rings.get().saturating_add(1));
+    }
+
+    /// Puts the count of [`WorkCounters::cylinder_rings`] back to `n`, taken before a call
+    /// whose edit was then not kept: its ring was rolled back with the body.
+    pub fn set_cylinder_rings(&self, n: u64) {
+        self.cylinder_rings.set(n);
     }
 
     /// Counts one union of two solids made side by side.
