@@ -105,8 +105,8 @@
 
 use crate::error::boolean::BooleanStage;
 use crate::error::{Result, SolidError};
-use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::geom::extent1d::Extent1d;
+use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
     ClassGeometry, ClassObject, PointClassType, PointClassification,
 };

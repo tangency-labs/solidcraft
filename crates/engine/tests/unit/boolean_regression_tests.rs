@@ -4757,7 +4757,10 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
             ("sketch.create", json!({"plane": "XZ"})),
             ("sketch.line", json!({"points": [[R - 1.0, -11], [R, -11], [R, -19], [R - 1.0, -19]], "closed": true})),
             ("sketch.finish", json!({})),
-            ("solid.revolve", json!({"axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -15]}]})),
+            (
+                "solid.revolve",
+                json!({"axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -15]}]}),
+            ),
             ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
         ]);
         for (command, params) in steps {
