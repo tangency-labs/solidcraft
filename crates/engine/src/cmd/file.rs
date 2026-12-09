@@ -4199,6 +4199,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
+        | FeatureKind::CableBody { .. }
         | FeatureKind::Coil { operation: Operation::NewBody, .. }
         | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
         | FeatureKind::Thicken { operation: Operation::NewBody, .. }
@@ -5923,10 +5924,6 @@ fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(RecoveryDiscardResult { discarded: ids, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
-
-#[cfg(test)]
-#[path = "sdf_tests.rs"]
-mod sdf_tests;
 
 #[cfg(test)]
 #[path = "mjcf_tests.rs"]

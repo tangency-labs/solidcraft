@@ -454,6 +454,7 @@ dependencies = [
  "solidcore-forms",
  "solidcore-kernel",
  "solidcore-local",
+ "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
@@ -529,6 +530,14 @@ name = "solidcore-local"
 version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
 ]
 
 [[package]]
