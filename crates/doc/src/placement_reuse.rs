@@ -592,6 +592,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             far: _,
+            clearance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
