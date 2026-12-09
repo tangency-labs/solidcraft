@@ -52,6 +52,8 @@ pub(crate) struct Counts {
     pub cut: usize,
     pub cylinder_search: usize,
     pub tapped_wall: usize,
+    /// Faces of those bodies whose extent the hole read from the body's mesh.
+    pub tapped_wall_faces: usize,
     pub miss_intersects: usize,
     pub cut_tools: usize,
     pub apart_unions: usize,
@@ -122,6 +124,7 @@ thread_local! {
             cut: 0,
             cylinder_search: 0,
             tapped_wall: 0,
+            tapped_wall_faces: 0,
             miss_intersects: 0,
             cut_tools: 0,
             apart_unions: 0,
@@ -288,6 +291,7 @@ pub(crate) fn add(delta: Counts) {
         cut,
         cylinder_search,
         tapped_wall,
+        tapped_wall_faces,
         miss_intersects,
         cut_tools,
         apart_unions,
@@ -337,6 +341,7 @@ pub(crate) fn add(delta: Counts) {
         c.cut += cut;
         c.cylinder_search += cylinder_search;
         c.tapped_wall += tapped_wall;
+        c.tapped_wall_faces += tapped_wall_faces;
         c.miss_intersects += miss_intersects;
         c.cut_tools += cut_tools;
         c.apart_unions += apart_unions;
@@ -15109,6 +15114,150 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     model.evaluate(&doc);
     assert!(!model.is_stale());
     all_noted(&model, "after live frames and a Move");
+}
+
+/// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
+/// cylindrical face of a body from its mesh before testing it; and how many faces it read.
+fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
+    let tol = (radius * 1e-6).max(1e-6);
+    let (mut walls, mut read): (Vec<(f64, f64, Vec3)>, usize) = (Vec::new(), 0);
+    for body in &st.bodies {
+        let far = super::more::exact_box(&body.body).map_or(f64::INFINITY, |b| (b.min - entry).len().max((b.max - entry).len()) + b.diagonal());
+        if far.is_finite() && super::more::line_beyond_reach(body, entry, inward, radius * 1.01 + tol + 1e-3 + 2e-4 * far) {
+            continue;
+        }
+        let mesh = body.mesh();
+        for face in 0..body.body.face_count() {
+            read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
+            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            let offset = entry - c.axis_point;
+            if !c.internal
+                || (c.radius - radius).abs() > tol
+                || c.axis.dot(inward).abs() < 1.0 - 1e-8
+                || (offset - c.axis * offset.dot(c.axis)).len() > tol
+            {
+                continue;
+            }
+            let a = (c.axis_point + c.axis * c.start - entry).dot(inward);
+            let b = (c.axis_point + c.axis * c.end - entry).dot(inward);
+            let (lo, hi) = (a.min(b).max(0.0), a.max(b));
+            let mid = (lo + hi) * 0.5;
+            if hi > lo + 1e-9 && lo < reach - 1e-6 && !walls.iter().any(|(l, h, _)| (*l..=*h).contains(&mid)) {
+                walls.push((lo, hi, entry + inward * mid + inward.any_perp() * radius));
+            }
+        }
+    }
+    walls.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (walls, read)
+}
+
+/// The walls' numbers as bits, to compare them exactly.
+fn wall_bits(walls: &[(f64, f64, Vec3)]) -> Vec<[u64; 5]> {
+    walls.iter().map(|(lo, hi, p)| [lo.to_bits(), hi.to_bits(), p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect()
+}
+
+/// A 120 x 120 x 10 plate with a 5 x 5 grid of holes through it, 22 mm apart, the `i`-th of
+/// radius `radius(i)`; a 4 mm counterbore 3 mm deep over the first, and a pin of the first's
+/// radius standing on its axis below the plate. The model, and each hole's centre and radius.
+fn holed_plate_sized(radius: impl Fn(usize) -> f64) -> (Model, Vec<(Vec3, f64)>) {
+    let mut doc = Document::new("holed plate");
+    block(&mut doc, "Plate", Vec3::ZERO, [120.0, 120.0, 10.0]);
+    let at = |i: usize| Vec3::new(16.0 + 22.0 * (i % 5) as f64, 16.0 + 22.0 * (i / 5) as f64, 0.0);
+    let holes: Vec<(Vec3, f64)> = (0..25).map(|i| (at(i), radius(i))).collect();
+    for &(c, r) in &holes {
+        doc.add_feature(cutter(c - Vec3::Z, r, 12.0), None).unwrap();
+    }
+    doc.add_feature(cutter(holes[0].0 + Vec3::Z * 7.0, 4.0, 4.0), None).unwrap();
+    shaft(&mut doc, "Pin", holes[0].0 - Vec3::Z * 30.0, holes[0].1, 20.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    (model, holes)
+}
+
+/// A tapped hole reads from the mesh only the faces on its own axis and of its own radius: it
+/// read every cylindrical face of the body, each a scan of all the body's triangles, so a part
+/// with many holes took a time growing with the square of their number (#28618).
+#[test]
+fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
+    let (model, holes) = holed_plate_sized(|_| 2.5);
+    let st = model.state();
+    let (mut before, mut after) = (0, 0);
+    for &(c, r) in &holes {
+        let (entry, inward) = (c + Vec3::Z * 10.0, -Vec3::Z);
+        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0));
+        let (old, read) = tapped_wall_before(&st, entry, inward, r, 10.0);
+        assert_eq!(wall_bits(&walls), wall_bits(&old), "the hole at {c:?}");
+        assert!(!walls.is_empty(), "the hole at {c:?} finds its wall");
+        assert!(work.tapped_wall_faces <= 3, "the hole at {c:?} read {} faces", work.tapped_wall_faces);
+        before += read;
+        after += work.tapped_wall_faces;
+    }
+    println!("tapped wall, 25 holes: {before} faces read from the mesh before, {after} now");
+    assert!(before >= 10 * after, "{before} faces read before, {after} now");
+}
+
+/// The walls found are the ones found before, bit for bit and in the same order, for holes of
+/// several sizes asked with their own radius and sizes a tolerance off, entries on the axes and
+/// a tolerance off them, tilted and reversed directions, short reaches, random lines, and
+/// numbers that are not finite.
+#[test]
+fn a_tapped_wall_is_found_as_before() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let sizes: Vec<f64> = (0..25).map(|_| [2.0, 2.5, 3.0][(next() * 3.0) as usize]).collect();
+    let (model, holes) = holed_plate_sized(|i| sizes[i]);
+    let st = model.state();
+    let mut asks: Vec<(Vec3, Vec3, f64, f64)> = Vec::new();
+    for &(c, r) in &holes {
+        let tol = (r * 1e-6).max(1e-6);
+        let top = c + Vec3::Z * 10.0;
+        for radius in [r, r + tol, r - tol, r + 2.0 * tol, r * (1.0 + 1e-6), 4.0] {
+            asks.push((top, -Vec3::Z, radius, 10.0));
+        }
+        for off in [tol, 2.0 * tol, 0.5 * tol] {
+            asks.push((top + Vec3::X * off, -Vec3::Z, r, 10.0));
+        }
+        for tilt in [1e-5, 1e-4, 2e-4, 1e-3] {
+            let d = Vec3::new(tilt, 0.0, -1.0);
+            asks.push((top, d * (1.0 / d.len()), r, 10.0));
+        }
+        asks.push((c, Vec3::Z, r, 10.0));
+        asks.push((c - Vec3::Z * 30.0, Vec3::Z, r, 50.0));
+        for reach in [0.0, 1e-6, 3.0, f64::INFINITY] {
+            asks.push((top, -Vec3::Z, r, reach));
+        }
+    }
+    for _ in 0..200 {
+        let entry = Vec3::new(next() * 130.0 - 5.0, next() * 130.0 - 5.0, next() * 50.0 - 30.0);
+        let inward = [Vec3::Z, -Vec3::Z, Vec3::X, -Vec3::Y][(next() * 4.0) as usize];
+        asks.push((entry, inward, [2.0, 2.5, 3.0, 4.0][(next() * 4.0) as usize], next() * 20.0));
+    }
+    let (c, r) = holes[0];
+    for (entry, inward, radius, reach) in [
+        (Vec3::new(f64::NAN, c.y, 10.0), -Vec3::Z, r, 10.0),
+        (c + Vec3::Z * 10.0, Vec3::new(0.0, 0.0, f64::NAN), r, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, f64::NAN, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, f64::INFINITY, 10.0),
+        (c + Vec3::Z * 10.0, -Vec3::Z, r, f64::NAN),
+        (Vec3::new(1e300, c.y, 10.0), -Vec3::Z, r, 10.0),
+        (c + Vec3::Z * 10.0, Vec3::ZERO, r, 10.0),
+    ] {
+        asks.push((entry, inward, radius, reach));
+    }
+    let mut found = 0;
+    for (entry, inward, radius, reach) in asks {
+        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
+        let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
+        assert_eq!(wall_bits(&walls), wall_bits(&old), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        found += walls.len();
+    }
+    assert!(found > 100, "the asks find walls ({found})");
 }
 
 /// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
