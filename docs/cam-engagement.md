@@ -60,7 +60,9 @@ is not 2.5D.
 
 ## Where this is going
 
-The order of work, and the gate before any name changes:
+The order of work, and the gate before any name changes — the phases in full, with the module
+plan, the algorithm, the guards and the order of work, are in
+[the adaptive clearing plan](cam-adaptive-plan.md):
 
 1. **Now — engagement analysis** (this). Offset toolpaths, measured afterwards.
 2. Engagement-limited offset spacing: spacing from the `acos(1 − ae/R)` relation for walls, loop
