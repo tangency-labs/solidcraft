@@ -9478,6 +9478,34 @@ fn cone_cut_flat_through_its_rim() -> Body {
     boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap()
 }
 
+/// Exact rim contact must keep the plane/cone section analytic, not fit it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed-form reference point
+fn plane_touching_a_cone_rim_keeps_its_exact_hyperbola() {
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::Vec3;
+
+    all_fixes();
+    let cone = make_cone([0.0; 3], 100.0, 50.0, 100.0).unwrap();
+    let tool = make_box([-150.0, 50.0, -10.0], [300.0, 200.0, 120.0]).unwrap();
+    let body = boolean(cone, tool, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    // At z = 50 the cone radius is 75; on y = 50 the positive branch
+    // is at x = sqrt(75^2 - 50^2). Do not require an exact pick to measure it.
+    let (k, brep) = common::kernel_copy(&body);
+    let q = Vec3::new(3125.0_f64.sqrt(), 50.0, 50.0);
+    let mut distance = f64::INFINITY;
+    for &edge in brep.edge_list() {
+        let nearest = edge_closest_point(&k, &brep, edge, q).unwrap();
+        distance = distance.min(nearest.closest.distance);
+    }
+    assert!(
+        distance <= 1e-12,
+        "exact plane/cone midpoint miss: {distance:e} mm"
+    );
+}
+
 /// The material outside a round of radius `r` in the corner between the planes `y = 50` and
 /// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
 #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
