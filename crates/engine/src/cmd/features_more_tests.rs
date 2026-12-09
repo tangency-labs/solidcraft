@@ -1691,6 +1691,33 @@ fn emboss_text_wraps_onto_a_half_tube() {
     }
 }
 
+/// #15517: text sketched on the YZ plane moved out to touch a solid cylinder's side, embossed
+/// 1 mm onto that side, was refused as "only orthogonal line profiles are supported on
+/// cylinders". It wraps round the cylinder now and adds the flat text's area times
+/// `(21² - 20²) / (2 x 20)`, the wrap keeping arc length.
+#[test]
+fn emboss_text_sketched_on_a_plane_touching_a_solid_cylinder_wraps_round_it() {
+    let mut flat = Session::default();
+    run(&mut flat, "solid.box", json!({"length": 80, "width": 60, "height": 20, "body_name": "Flat"}));
+    let flat_before = volume(&mut flat);
+    run(&mut flat, "sketch.create", json!({"plane": {"origin": [20, 20, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Text"}));
+    run(&mut flat, "sketch.text", json!({"text": "SolidCraft", "at": [-15, 17], "height": 6}));
+    run(&mut flat, "sketch.finish", json!({}));
+    run(&mut flat, "solid.emboss", json!({"sketch": "Text", "depth": 1}));
+    let area = volume(&mut flat) - flat_before;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Cylinder"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Text"}));
+    run(&mut s, "sketch.text", json!({"text": "SolidCraft", "at": [-15, 17], "height": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Text", "face": [20, 0, 20], "depth": "1 mm", "mode": "emboss"}));
+    assert_eq!(s.model.state().body("Cylinder").unwrap().body.shell_count(), 1);
+    let added = volume(&mut s) - before;
+    let want = area * (21.0 * 21.0 - 400.0) / 40.0;
+    assert!((added - want).abs() < 1e-4 * want, "{added} vs {want}");
+}
+
 #[test]
 fn emboss_text_wraps_across_a_rounded_edge_onto_the_faces_beside_it() {
     let mut flat = Session::default();
@@ -5824,8 +5851,9 @@ fn slotted_ball() -> Session {
 
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
-        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel::record_curve(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
