@@ -1374,6 +1374,10 @@ pub struct Session {
     /// How calls that break a command's parameter contract are treated (off by default). It
     /// belongs to the session, not the design, so it survives opening and starting designs.
     pub param_check: schema::ParamCheck,
+    /// Overlaps declared intended (`inspect.interference` with `exclude_pairs: [[a, b, reason]]`):
+    /// later checks call them intended and a step's delta leaves them out. Opening or starting a
+    /// design forgets them.
+    pub(crate) declared_overlaps: Vec<cmd::interference::DeclaredOverlap>,
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
@@ -2358,6 +2362,7 @@ impl Session {
             plugin_state: plugin::AppState::for_process(),
             plugin_forms_interactive: false,
             param_check: schema::ParamCheck::Off,
+            declared_overlaps: Vec::new(),
             easyprint_upload: None,
             keep_print_faces: true,
             appearance_library: None,
@@ -5607,6 +5612,7 @@ impl Session {
             },
             plugin_forms_interactive: self.plugin_forms_interactive,
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
             appearance_library: self.appearance_library.clone(),
@@ -5794,6 +5800,7 @@ impl Session {
             },
             plugin_forms_interactive: self.plugin_forms_interactive,
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
             keep_print_faces: self.keep_print_faces,
             appearance_library: None,

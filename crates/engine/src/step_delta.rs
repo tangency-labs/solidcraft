@@ -15,6 +15,10 @@
 //! not before) with `valid` true when there are none, and `warnings` (the measure's notes on the
 //! bodies the step touched). Two figures are equal within [`REL_TOL`] of the larger, with an
 //! [`ABS_TOL`] floor, as `batch`'s `report` compares them.
+//!
+//! When a step adds a solid body, or moves or resizes one, in a design of two or more solids, a
+//! `hint` names the `inspect.interference` call that checks those bodies against the rest. It is
+//! worked out from the figures alone; nothing is intersected until the caller asks.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -194,6 +198,9 @@ impl StepState {
                             .extend(f.notes.iter().filter(|n| old.get(name).is_none_or(|o| !o.notes.contains(n))).map(|n| format!("{name}: {n}")));
                     }
                 }
+                if let Some(h) = fit_hint(old, new) {
+                    out.insert("hint".into(), json!(h));
+                }
                 let removed: Vec<&String> = old.keys().filter(|n| !new.contains_key(*n)).collect();
                 out.insert("bodies".into(), json!({"added": add, "removed": removed, "changed": change}));
                 let (v0, v1) = (total_volume(old), total_volume(new));
@@ -222,6 +229,30 @@ impl StepState {
         }
         Value::Object(out)
     }
+}
+
+/// Most bodies a hint names; more, and it points at the whole design.
+const HINT_NAMES: usize = 8;
+
+/// The hint after a step that added a solid or moved or resized one, in a design with two or more
+/// solids: the `inspect.interference` call that checks them against the rest.
+fn fit_hint(old: &BTreeMap<String, Figures>, new: &BTreeMap<String, Figures>) -> Option<String> {
+    let solid = |f: &Figures| f.closed && f.error.is_none();
+    if new.values().filter(|f| solid(f)).count() < 2 {
+        return None;
+    }
+    let moved: Vec<&String> = new
+        .iter()
+        .filter(|(name, f)| solid(f) && old.get(*name).is_none_or(|o| !solid(o) || !same_opt(o.volume, f.volume) || !same_box(o.bbox, f.bbox)))
+        .map(|(name, _)| name)
+        .collect();
+    let (n, call) = match moved.len() {
+        0 => return None,
+        n if n > HINT_NAMES => (n, "{}".to_string()),
+        n => (n, json!({"bodies": moved, "against": "*"}).to_string()),
+    };
+    let what = if n == 1 { format!("{} was added or moved", moved.first()?) } else { format!("{n} bodies were added or moved") };
+    Some(format!("{what}; pictures cannot show whether parts overlap: check fit with inspect.interference {call}"))
 }
 
 fn same(a: f64, b: f64) -> bool {
