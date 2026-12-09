@@ -848,6 +848,49 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+/// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
+/// circle round to it again, with an opening of radius 11 about the same centre, which touches the
+/// post's circle at (34, 0). Extruded 10 mm, the region between the arc, the post's circle and
+/// the opening failed (or filled the opening), unless the opening stood off the post. It is the
+/// arc's disc less its lens with the post (two circles' overlap in closed form) and the opening,
+/// alone or joined to the post as one closed body.
+#[test]
+fn a_hook_whose_opening_touches_the_post_extrudes_around_the_opening() {
+    let (post, arc, opening, d): (f64, f64, f64, f64) = (34.0, 23.0, 11.0, 45.0);
+    let lens = arc * arc * ((d * d + arc * arc - post * post) / (2.0 * d * arc)).acos()
+        + post * post * ((d * d + post * post - arc * arc) / (2.0 * d * post)).acos()
+        - 0.5 * ((-d + arc + post) * (d + arc - post) * (d - arc + post) * (d + arc + post)).sqrt();
+    let hook = 10.0 * (PI * arc * arc - lens - PI * opening * opening);
+    // where the arc meets the post's circle
+    let x = (d * d + post * post - arc * arc) / (2.0 * d);
+    let y = (post * post - x * x).sqrt();
+    for joined in [false, true] {
+        let mut s = Session::default();
+        if joined {
+            run(&mut s, "solid.cylinder", json!({"radius": post, "height": 10, "body_name": "Post"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hook"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": post}));
+        run(&mut s, "sketch.circle.center", json!({"center": [d, 0], "radius": opening}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [d, 0], "start": [x, -y], "end": [x, y]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "Hook", "profiles": [{"point": [62, 0]}], "exact_regions": true, "distance": 10});
+        if joined {
+            p["operation"] = json!("join");
+            p["targets"] = json!(["Post"]);
+        }
+        if let Err(e) = s.execute("solid.extrude", &p) {
+            panic!("joined {joined}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "joined {joined}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "joined {joined}: {m}");
+        let want = hook + if joined { PI * post * post * 10.0 } else { 0.0 };
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-9, "joined {joined}: {v} vs {want}");
+    }
+}
+
 /// A bar 40 long, 16 wide and 10 tall whose far end is a half disc of radius 8 about (40, 8),
 /// with a disc of radius 8 about the same centre sketched on its top (the top's outline
 /// projected) and extruded 10 up, joined: the bar's sides run tangent into the cylinder.
