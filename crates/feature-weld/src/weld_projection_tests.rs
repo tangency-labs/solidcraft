@@ -459,6 +459,35 @@ fn an_edge_zone_held_to_a_hair_past_the_band_on_curved_sheets_is_left_out() {
     }
 }
 
+/// W14 (#24180): the edge zone of a ring and of an oval on the curved shells, held by the room to
+/// the shells' edge at z = 15. A ring (4 across, 2 inside) whose outer edge lies a hair (1e-10)
+/// inside it leaves its edge zone out, as the oval does: core and band on both faces. An oval whose
+/// edge zone is half the zone tolerance wide leaves it out too; one twice the zone tolerance wide
+/// draws it, a valid mark on each face.
+#[test]
+fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is_drawn() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let face = outer_face(&outer);
+    let zones = |got: &[SpotPiece], what: &str| {
+        for a in got {
+            check(&a.body, what);
+        }
+        got.iter().filter(|a| a.zone == SpotZone::Edge).count()
+    };
+    let ring = Projection { at: on_shell(52.5, 13.0 - 1e-10), shape: ProjectionShape::Ring { d1: 4.0, di: 2.0 } };
+    let got = projection_weld_on(both, 1, face, &[ring], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "a ring's mark beside the shells' edge")), (4, 0), "a ring's core and band on both faces");
+    let tol = solidcraft_kernel::profiles::zone_tolerance().unwrap();
+    // the oval's end, 5 past its centre, lies `room` inside the edge, its edge zone `room` wide
+    let oval =
+        |room: f64| Projection { at: on_shell(52.5, 10.0 - room), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
+    let got = projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "an oval's mark within the tolerance of the edge")), (14, 0), "left out");
+    let got = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
+}
+
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),
 /// moved by (10, -20, 5) and read back from their records.
 #[test]
