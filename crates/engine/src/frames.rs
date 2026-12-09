@@ -1232,7 +1232,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // Use the same name/id precedence as timeline.redefine, not the final model:
         // the existing transform or a later feature can have moved or removed this face.
         let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name(name).ok(),
+            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
             Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
             None => None,
         };

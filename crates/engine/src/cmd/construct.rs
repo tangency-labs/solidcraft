@@ -376,7 +376,7 @@ pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cm
     let construction = |f: &solidcraft_doc::Feature| {
         matches!(f.kind, FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. } | FeatureKind::ConstructionPlane { .. })
     };
-    s.doc.find_one_feature(key, construction).map_err(|ids| {
+    s.doc.find_one_feature_in(key, Some(s.active_component), construction).map_err(|ids| {
         let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
     })
