@@ -75,6 +75,7 @@ use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
@@ -3314,6 +3315,32 @@ fn blend_impl_in(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, #27832) rounds refused for a vertex no corner kind builds, where their
+        // chain passes a vertex at which its side wall has no height: the rounds either side
+        // of the vertex in turns, each ending there on the face that stands in its way
+        Err(refused @ Error::CornerUnsupported { .. })
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+            };
+            match pinched_wall_in_turns(body, asked, options) {
+                Ok(Some(made)) => return made,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                // a vertex whose plan cannot be read: the kernel's refusal stands
+                Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
     match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
@@ -3819,6 +3846,143 @@ fn touching_faces_first(
         holes: Vec::new(),
         made,
     }))
+}
+
+/// (#27832) The rounds of `asked` built in two turns where their chain passes a vertex at
+/// which its side wall has no height ([`pinched_wall_plan`]): a window's side wall that a
+/// joined ring's ridge just reaches, so the wall is left in two plane parts (two faces, or one
+/// whose outline touches itself) that only touch at a point of the edge the round follows. Five edges meet there, two of them rounded, a
+/// vertex no corner kind builds, and no smaller radius fits, since the room on the wall goes
+/// to nothing at the vertex. Each side of the chain alone ends at the vertex as the End of one
+/// edge does: its rail on the wall stops where it meets the face standing in front of the wall,
+/// and that face, carried on behind the wall, closes the round. So the chain either side of
+/// the vertex is a blend of its own ([`in_turns`], the edges found again by their tags,
+/// `options` the options of both), the second on what the first left: the body with its edge
+/// rounded, less what the faces in front of the wall, carried on, keep. The turns are tried
+/// in the plan's order, then the other way round: which End builds on the body as it is
+/// depends on the faces there (on a revolved ring's cones only one order does).
+///
+/// `None`, `body` untouched, where no vertex is planned. `Some(Err)`, `body` untouched, where
+/// one is and the turns build in neither order: the refusal of a side that is too large
+/// alone ([`Error::TooLarge`], else [`Error::NoRoom`]), else [`Error::CornerUnsupported`]
+/// naming the first planned vertex and why.
+///
+/// # Errors
+/// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
+/// plan.
+fn pinched_wall_in_turns(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Result<Blended>>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    // the copy keeps the order: an edge's place in it is its place in the body
+    let planned = measure_body("blend_pinched_wall", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+    });
+    let Some(PinchedWall { pinches, turn_of }) = planned?? else {
+        return Ok(None);
+    };
+    let Some(first) = pinches.first() else {
+        return Ok(None);
+    };
+    let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
+    for sequence in [[0, 1], [1, 0]] {
+        let turned = Turned {
+            places: &places,
+            turn_of: &turn_of,
+            build: TurnBuild::Blend {
+                kind: Blend::Round,
+                each,
+                edge_turns,
+                options,
+            },
+            caps: None,
+            whole: false,
+        };
+        if let Some((out, made)) = in_turns(body, turned, &sequence)? {
+            body.take_from(&out);
+            return Ok(Some(Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            })));
+        }
+    }
+    // Neither order builds. Where a side alone is refused as too large, the rounds together
+    // are too (they are that side's and more): that refusal, of the two sides' the one naming
+    // the smaller size (one that names none only where neither names one), so a caller that
+    // reduces the size to fit has a size to look under.
+    let mut too_large: Option<(f64, Error)> = None;
+    let mut no_room = false;
+    for turn in [0, 1] {
+        let mine: Vec<usize> = (0..edges.len())
+            .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
+            .collect();
+        let side = |of: &[usize]| -> Vec<usize> {
+            mine.iter().filter_map(|&i| of.get(i).copied()).collect()
+        };
+        let side_each: Vec<f64> = mine.iter().filter_map(|&i| each.get(i).copied()).collect();
+        let side_turns: Vec<EdgeTurn> = mine
+            .iter()
+            .filter_map(|&i| edge_turns.get(i).copied())
+            .collect();
+        let (copy, mapped) = match order {
+            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m)))?,
+            None => (body.copy()?, None),
+        };
+        match blend_impl_in(
+            &copy,
+            mapped.as_ref(),
+            Blend::Round,
+            &side(edges),
+            &side_each,
+            &side_turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+        ) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e @ Error::TooLarge { size, .. }) => {
+                // a refusal that names no size (0) is past any that names one
+                let named = if size > 0.0 { size } else { f64::INFINITY };
+                if too_large.as_ref().is_none_or(|&(least, _)| named < least) {
+                    too_large = Some((named, e));
+                }
+            }
+            Err(Error::NoRoom) => no_room = true,
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Some((_, refused)) = too_large {
+        return Ok(Some(Err(refused)));
+    }
+    if no_room {
+        return Ok(Some(Err(Error::NoRoom)));
+    }
+    Ok(Some(Err(Error::CornerUnsupported {
+        why: Some(
+            "the face beside the rounded edges has no height at this point (its parts either \
+             side only touch there), and the rounds either side of it, each ending there, \
+             could not be built one after the other"
+                .into(),
+        ),
+        at: Some([first.at.x, first.at.y, first.at.z]),
+    })))
 }
 
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those

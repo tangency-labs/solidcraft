@@ -967,3 +967,43 @@ fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
     let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
     assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
 }
+
+/// #27832's shape, made here: a block 60 x 20 (z 15 to 30) with a ridged prism joined in front
+/// of its wall z = 15, the ridge along z at x = 25, rising 2 per mm to it and falling 0.3 per
+/// mm past it, its top `low` below the block's top (y = 20). With `low` 0 the ridge just
+/// reaches the top face: the wall has no height at (25, 20, 15), and its top edge is in two
+/// pieces that run on into each other there.
+fn ridge_before_a_wall(low: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let profile = [[16.0, 2.0 - low], [50.0, 2.0 - low], [50.0, 12.5 - low], [25.0, 20.0 - low]];
+    run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "new", "body_name": "Main"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "join"}));
+    s
+}
+
+/// #27832: a 2 mm round along the wall's top edge, picked on one side of the point where the
+/// ridge touches the top face and taken through it by its tangent chain, builds. Each side's
+/// round ends at the point on the ridge's face on its side, carried on behind the wall, so the
+/// round takes off its section (1 - π/4) r² along the 60 mm edge less what the two ridge faces
+/// keep, r³ (5/6 - π/4) / m for a face falling m per mm (the section's first moment in depth).
+#[test]
+fn a_round_builds_through_the_point_where_a_ridge_touches_its_face() {
+    let mut s = ridge_before_a_wall(0.0);
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let state = s.model.state();
+    let body = &state.body("Main").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let r: f64 = 2.0;
+    let expected = (1.0 - PI / 4.0) * r * r * 60.0 - r.det_powi(3) * (5.0 / 6.0 - PI / 4.0) * (1.0 / 2.0 + 1.0 / 0.3);
+    let removed = before - volume(&mut s);
+    assert!((removed - expected).abs() < 1e-3, "removed {removed}, expected {expected}");
+}
