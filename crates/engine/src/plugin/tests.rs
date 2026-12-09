@@ -8114,8 +8114,10 @@ fn file_list_excludes_hidden_entries_and_is_marked_read_only() {
         form_source: None,
     };
 
+    host.begin_transaction().unwrap();
     let listed = host.run_command("file.list", &json!({"path": data})).unwrap();
     let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["plate.sc"]);
     assert!(host.run_command("file.list", &json!({"path": hidden_dir})).is_err());
+    host.commit_transaction().unwrap();
 }
