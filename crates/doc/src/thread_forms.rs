@@ -8,8 +8,8 @@
 //! groove is at a radius. This module reads a designation through it ([`read_thread`],
 //! [`tapped_thread`]) and words its refusals, lists the series and their sizes ([`thread_series`],
 //! [`series_sizes`]), and holds a thread's options (hand, tip, the buttress's steep flank). It
-//! keeps one rule of the last release, as history: the series a Thread saved with no form was read
-//! in ([`formless_series`]). docs/threads.md.
+//! keeps the series of older threads saved without a form ([`formless_series`]) and the automatic
+//! metric sizes used to model them (`fit_saved_metric`). See docs/threads.md.
 //!
 //! The catalogue's last series, Custom, is a thread off the standards' lists: its designation
 //! names its diameter, pitch and profile (`Custom 10x1.5x60`, `Custom Tr20x2.5`, [`custom_designation`]), and the
@@ -641,6 +641,48 @@ pub fn fit(series: ThreadItem, diameter: f64, internal: bool, rule: FitRule) -> 
     kernel_threads::fit(series, diameter, side_of(internal), rule).and_then(|size| read_thread(&size).ok())
 }
 
+/// The automatic ISO metric coarse sizes and tap drills used by format 76 and earlier.
+/// These pairs are saved-design compatibility data from 0.53.0's ISO_COARSE and METRIC_DRILLS.
+/// The kernel still supplies the thread itself once its designation is known.
+pub(crate) fn fit_saved_metric(diameter: f64, internal: bool, rule: FitRule) -> Option<ScrewThread> {
+    const SIZES: &[(f64, f64)] = &[
+        (1.6, 1.25),
+        (2.0, 1.6),
+        (2.5, 2.1),
+        (3.0, 2.5),
+        (4.0, 3.3),
+        (5.0, 4.2),
+        (6.0, 5.0),
+        (8.0, 6.8),
+        (10.0, 8.5),
+        (12.0, 10.3),
+        (14.0, 12.0),
+        (16.0, 14.0),
+        (18.0, 15.5),
+        (20.0, 17.5),
+        (22.0, 19.5),
+        (24.0, 21.0),
+        (27.0, 24.0),
+        (30.0, 26.5),
+        (36.0, 32.0),
+        (42.0, 37.5),
+        (48.0, 43.0),
+        (56.0, 50.5),
+    ];
+    if !(diameter.is_finite() && diameter > 0.0) {
+        return None;
+    }
+    let nominal = internal && rule == FitRule::Nominal;
+    let target = |(major, drill): (f64, f64)| if internal { drill } else { major };
+    let distance = |size| (target(size) - diameter).abs();
+    let (major, _) = SIZES
+        .iter()
+        .copied()
+        .find(|(major, _)| nominal && (major - diameter).abs() <= 0.01 * diameter + 0.03)
+        .or_else(|| SIZES.iter().copied().min_by(|a, b| distance(*a).total_cmp(&distance(*b))).filter(|s| distance(*s) <= 0.15 * diameter))?;
+    read_thread(&format!("M{major}")).ok()
+}
+
 /// The side of a thread: a hole's (internal) or a shaft's (external).
 fn side_of(internal: bool) -> ThreadSide {
     if internal { ThreadSide::Internal } else { ThreadSide::External }
@@ -969,6 +1011,18 @@ mod tests {
             }
         }
         assert_eq!(kernel_threads::designations_on(ThreadItem::BsptR, ThreadSide::Internal).len(), 2 * series_sizes(ThreadItem::BsptR).len());
+    }
+
+    #[test]
+    fn saved_metric_sizes_keep_the_old_drills_nominal_range_and_limits() {
+        let pick = |dia, internal, rule| fit_saved_metric(dia, internal, rule).map(|t| t.designation);
+        assert_eq!(pick(12.1, true, FitRule::Nominal).as_deref(), Some("M12"));
+        assert_eq!(pick(12.1, true, FitRule::DrillOnly).as_deref(), Some("M14"));
+        // 11.13 is nearer the saved M12 drill (10.3) than M14's (12.0).
+        assert_eq!(pick(11.13, true, FitRule::DrillOnly).as_deref(), Some("M12"));
+        // A 9 mm shaft lies halfway between two entries. The first one wins.
+        assert_eq!(pick(9.0, false, FitRule::Nominal).as_deref(), Some("M8"));
+        assert!(pick(70.0, false, FitRule::Nominal).is_none());
     }
 
     /// Automatic sizing picks from the series' catalogue sizes made on the face's side, the

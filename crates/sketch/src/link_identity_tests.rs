@@ -1323,6 +1323,28 @@ fn rebuilt_face_keeps_constraints_on_edges_that_survive_and_reports_the_rest() {
     assert!(solve(&mut sk).ok());
 }
 
+/// A rebuild that takes a projected edge away releases the pieces cut from it (#8979): they stay
+/// as ordinary curves of the sketch and no longer name a source.
+#[test]
+fn a_rebuild_that_loses_the_source_releases_its_pieces() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &chamfered(10.0, 2.0)).unwrap();
+    let cut_edge = LinkGeom::Line(Vec2::new(10.0, 8.0), Vec2::new(8.0, 10.0));
+    let source = sk.link_curves(&link).into_iter().find(|c| sk.curve_link_geom(*c) == Some(cut_edge.clone())).unwrap();
+    let source_id = sk.curves[source].id.clone();
+    let a = sk.add_point(Vec2::new(10.0, 8.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(9.0, 9.0), None).unwrap();
+    let piece = sk.add_line_pts(a, b, None).unwrap();
+    let piece_id = sk.curves[piece].id.clone();
+    sk.curves[piece].cut_from = Some(source_id.clone());
+    assert!(sk.cut_source_of(source));
+    let update = sk.update_link_detail(&link, &square(10.0)).unwrap();
+    assert!(update.rebuilt);
+    assert!(sk.curve_index(&source_id).is_none(), "the chamfer edge is gone from the face");
+    let piece = sk.curve_index(&piece_id).expect("the piece stays where it lies");
+    assert!(sk.curves[piece].cut_from.is_none(), "and names no source");
+}
+
 /// A 0.5 mm chamfer cut into a corner of a 1000 mm face leaves two new points, each 0.5 mm from
 /// the old corner: neither is clearly the nearer, so neither takes its id. The constraint on the
 /// corner is reported dropped, not kept on one of the chamfer's ends. The other corners keep

@@ -5220,7 +5220,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-render-section-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let whole = render(&mut app, &dir.join("whole.png"));
-        app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         app.start("inspect.section");
         let Some(crate::dialogs::Kind::Section { offset, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no section dialog") };
         *offset = "15 mm".into();
@@ -5242,7 +5242,7 @@ pub(crate) mod tests {
             for hatch in [false, true] {
                 app.session.section_hatch = hatch;
                 assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
-                app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+                app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
                 app.start("inspect.section");
                 let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
                     panic!("no section dialog")
