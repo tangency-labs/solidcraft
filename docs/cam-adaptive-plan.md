@@ -58,12 +58,18 @@ a corner are chosen so the measured arc stays under the limit.
 What changes:
 
 - **Spacing.** A ring step from the inverse relation rather than a fixed stepover: `s = R(1 −
-  cos limit)` for a straight wall, computed per pass from the local wall curvature where the
-  offset curve is available (concave walls need less than `s`, convex more). This is the inverse
-  of the radial depth `R(1 − cos arc)` that `cam.engagement` reports. It is monotone, and so
-  meaningful, only for `limit ≤ π`: above π the straight-wall constraint is inactive — no
-  straight-wall pass engages more than half a turn, whatever the step — and only corners and
-  entries can still over-engage.
+  cos(limit/2))` for a straight wall, computed per pass from the local wall curvature where the
+  offset curve is available (concave walls need less than `s`, convex more). The half limit is
+  what the acceptance gate needs: it takes the maximum engaged arc over each move, and at the
+  start of a piece that is the static arc, the whole lens `2 acos(1 − s/R)` — twice the
+  steady-state `acos(1 − s/R)` the closed form assumes. Deriving the step from the full limit
+  instead left the measurement to halve it in retry until the delivered step was a quarter to an
+  eighth of the closed form. The relation is still the inverse of the radial depth `R(1 − cos
+  arc)` that `cam.engagement` reports, read at arc `limit/2`. It is monotone, and so meaningful,
+  only for `limit ≤ π`: above π the straight-wall constraint is inactive — no straight-wall pass
+  engages more than half a turn, whatever the step — and only corners and entries can still
+  over-engage, so it is their limits, not the spacing, that bound the transient at a piece's
+  start.
 - **Corners.** Where a corner would over-engage, replace the sharp vertex with a loop or a turn:
   a circular loop of the admissible radius, entered and left tangentially, or a rounded turn of
   the path. The decision rule is measured, not geometric: insert a loop when the stepping cannot
@@ -122,8 +128,9 @@ engagement stays at or under the limit, and loops go where stepping cannot.
   measured arc under the limit: shrink only while a step is rejected, never "until the arc equals
   the limit", which a straight wall never reaches. Bounds: a minimum step that still makes a
   clean cut, a maximum set by the chord tolerance. The spacing domain is phase 2's: `s = R(1 −
-  cos limit)` is monotone, and so meaningful, only for `limit ≤ π`; above π the straight-wall
-  constraint is inactive and only corners, loops and entries can over-engage.
+  cos(limit/2))` is monotone, and so meaningful, only for `limit ≤ π`; above π the straight-wall
+  constraint is inactive and only corners, loops and entries can over-engage. That half limit is
+  only the starting point here: the measurement along the step decides, its start included.
 - **Loops.** Where no step keeps the arc under the limit — a corner, a narrow channel, entry into
   virgin material — cut a loop instead: circular arcs, split when a turn reaches a full turn
   (`Move::Arc` is circular and `verify` requires equal radii, so an ellipse is not
