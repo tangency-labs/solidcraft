@@ -2156,6 +2156,19 @@ fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
     st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
 }
 
+pub(crate) fn require_solved_wire(ss: &SolvedSketch, wire: &solidcraft_sketch::Wire) -> Result<()> {
+    if wire.link.is_none()
+        && let Some(w) = ss.report.wires.as_ref().filter(|w| !w.ok)
+    {
+        return Err(DocError::Invalid(format!(
+            "sketch `{}` has unsolved 3D curves: {}",
+            ss.name,
+            w.failure(|f| format!("the 3D sketch constraints conflict ({f})"))
+        )));
+    }
+    Ok(())
+}
+
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face: a drawn arc as its arc, a drawn control point spline as its B-spline's spans, a
 /// drawn spline through three or more points as its spans, a drawn line as itself, a linked curve
@@ -2180,6 +2193,7 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
     }
     let mut out = Vec::with_capacity(picked.len());
     for w in picked {
+        require_solved_wire(ss, w)?;
         let segs = match w {
             solidcraft_sketch::Wire { arc: Some(arc), .. } => {
                 vec![kernel::PathSeg::Arc { a: arc.start, center: arc.center, axis: arc.normal, angle: solidcraft_sketch::arc_sweep(arc) }]
@@ -3132,6 +3146,7 @@ impl SolvedSketch {
         fingerprint_sketch(&mut sketch);
         serde_json::to_string(&sketch).unwrap_or_default().hash(&mut h);
         self.report.ok().hash(&mut h);
+        self.report.wires_ok().hash(&mut h);
         h.finish()
     }
 
@@ -20481,14 +20496,8 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     let mut pieces: Vec<kernel::PathPiece> = Vec::with_capacity(curves.len());
     for c in curves {
         if let Some(wi) = c.ss.sketch.wire_index(&c.id) {
-            if c.ss.sketch.wires.get(wi).is_some_and(|w| w.link.is_none())
-                && let Some(w) = c.ss.report.wires.as_ref().filter(|w| !w.ok)
-            {
-                return Err(DocError::Invalid(format!(
-                    "sketch `{}` has unsolved 3D curves: {}",
-                    c.ss.name,
-                    w.failure(|f| format!("the 3D sketch constraints conflict ({f})"))
-                )));
+            if let Some(w) = c.ss.sketch.wires.get(wi) {
+                require_solved_wire(&c.ss, w)?;
             }
             pieces.push(match c.ss.sketch.wires.get(wi) {
                 // A drawn 3D arc is its circle, from its start counter-clockwise about its normal

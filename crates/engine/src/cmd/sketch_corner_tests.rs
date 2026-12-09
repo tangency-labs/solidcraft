@@ -1871,10 +1871,19 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
 
         let pt = |id: &str| ss.sketch.wires.iter().find(|w| w.id == id).unwrap().pts[0];
         let (p0, p1, p2) = (pt(&q_wires[0]), pt(&q_wires[1]), pt(&q_wires[2]));
-        let (u, v) = ((p0 - p1).normalized().unwrap(), (p2 - p1).normalized().unwrap());
+        // Independently derive expected world positions from the hinge angle (rotation by
+        // `deg` about +Y at the origin) rather than trusting sketch anchors alone.
+        let (s_rad, c_rad) = deg.to_radians().sin_cos();
+        let expected_p0 = cad_values::Vec3::new(-20.0 * s_rad, 0.0, -20.0 * c_rad);
+        let expected_p1 = cad_values::Vec3::new(-10.0 * s_rad, 0.0, -10.0 * c_rad);
+        let expected_p2 = cad_values::Vec3::new(20.0, 0.0, -10.0);
+        assert!(p0.dist(expected_p0) < 1e-6, "deg={deg}: p0={p0:?} expected={expected_p0:?}");
+        assert!(p1.dist(expected_p1) < 1e-6, "deg={deg}: p1={p1:?} expected={expected_p1:?}");
+        assert!(p2.dist(expected_p2) < 1e-6, "deg={deg}: p2={p2:?} expected={expected_p2:?}");
+        let (u, v) = ((expected_p0 - expected_p1).normalized().unwrap(), (expected_p2 - expected_p1).normalized().unwrap());
         let alpha = u.cross(v).len().atan2(u.dot(v));
         let setback = 3.0 / (0.5 * alpha).tan();
-        let expected_len = (p0.dist(p1) - setback) + 3.0 * (PI - alpha) + (p2.dist(p1) - setback);
+        let expected_len = (expected_p0.dist(expected_p1) - setback) + 3.0 * (PI - alpha) + (expected_p2.dist(expected_p1) - setback);
         let expected_vol = PI * expected_len;
 
         let body = &st.body("B_pipe").expect("B_pipe built").body;
@@ -1939,8 +1948,14 @@ fn a_sweep_along_an_unsolved_3d_route_fails_instead_of_reading_stale_curves() {
     let arc = curves(&run(&mut s, "sketch.fillet", json!({"a": &lines[0], "b": &lines[1], "radius": 3})))[0].clone();
     run(&mut s, "sketch.finish", json!({}));
 
-    run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}));
-    run(&mut s, "sketch.create", json!({"plane": "B_start", "name": "B_section"}));
+    let along_path = run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}))
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    // Place the sweep profile on an independent plane so `B_sweep` hits `path_points`
+    // directly rather than failing only via `B_start`'s construction-plane dependency.
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": -20, "name": "B_section_plane"}));
+    run(&mut s, "sketch.create", json!({"plane": "B_section_plane", "name": "B_section"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
     run(&mut s, "sketch.finish", json!({}));
     let sweep = run(
@@ -1956,7 +1971,43 @@ fn a_sweep_along_an_unsolved_3d_route_fails_instead_of_reading_stale_curves() {
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 40}));
     let st = s.model.state();
     assert!(!st.sketch(route).unwrap().report.wires_ok(), "route 3D solve must fail when AlongAxis(Z) conflicts");
+    let plane_err = s.model.result(along_path).unwrap().error.as_deref().expect("construction plane along unsolved 3D route must error");
+    assert!(plane_err.contains("B_route") && plane_err.contains("unsolved 3D curves"), "unexpected plane error: {plane_err}");
     let sweep_err = s.model.result(sweep).unwrap().error.as_deref().expect("sweep must error on unsolved 3D route");
     assert!(sweep_err.contains("B_route") && sweep_err.contains("unsolved 3D curves"), "unexpected sweep error: {sweep_err}");
     assert!(st.body("B_pipe").is_none(), "stale pipe body must not be produced on error");
+}
+
+#[test]
+fn split_face_with_an_unsolved_3d_wire_fails_instead_of_reading_stale_curves() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "cut_h", "expression": "5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": "cut_h", "corner": [10, 0, 0], "operation": "new", "body_name": "Peg"}));
+    let cut_sk = run(&mut s, "sketch.create3d", json!({"name": "Cut3d"}))["sketch"].as_u64().unwrap();
+    let link =
+        run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [10, 0, 5], "body": "Peg"}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let q_wire = {
+        let k = sk(&s);
+        k.wires[k.link_wires(&link)[0]].id.clone()
+    };
+    let line = curves(&run(&mut s, "sketch.line3d", json!({"points": [[-10, 0, 5], [10, 0, 5]]})))[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": &q_wire}));
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": &line, "axis": "x"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let split = run(&mut s, "solid.split_face", json!({"faces": [[0, 0, 5]], "sketch": "Cut3d", "wires": [&line], "name": "Split1"}))["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(s.model.state().body("Plate").unwrap().body.topology().face_count(), 7);
+
+    // Raise the linked Peg vertex to z = 8 so Cut3d's AlongAxis(X) conflicts while keeping
+    // Cut3d's own dimension values unchanged (so parameters.change commits and re-evaluates).
+    run(&mut s, "parameters.change", json!({"name": "cut_h", "expression": "8 mm"}));
+    let st = s.model.state();
+    assert!(!st.sketch(cut_sk).unwrap().report.wires_ok(), "Cut3d 3D solve must fail when linked vertex lifts off z = 5");
+    let err = s.model.result(split).unwrap().error.as_deref().expect("split_face must error on unsolved 3D wire");
+    assert!(err.contains("Cut3d") && err.contains("unsolved 3D curves"), "unexpected split_face error: {err}");
+    assert_eq!(st.body("Plate").unwrap().body.topology().face_count(), 6, "stale split must not survive error");
 }
