@@ -1467,6 +1467,8 @@ fn command_error(command: &str, error: String) -> String {
     if normalized.is_empty() {
         return error;
     }
+    let near = (normalized.len() / 4).max(2);
+    let verb = id.rsplit(['.', ' ', '-']).find(|s| !s.is_empty());
     let words: Vec<_> = id.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
     let mut closest: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
@@ -1474,10 +1476,13 @@ fn command_error(command: &str, error: String) -> String {
             let candidate = normalize(spec.id);
             let distance = command_distance(&normalized, &candidate);
             let shared = spec.id.split('.').filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
+            let same_verb = verb.is_some_and(|v| spec.id.rsplit('.').next().is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id);
-            (alternative || distance <= (normalized.len() / 4).max(2) || shared > 0).then_some((
+            (alternative || distance <= near || same_verb || shared > 0).then_some((
                 normalized != candidate,
                 !alternative,
+                distance > near,
+                !same_verb,
                 distance,
                 std::cmp::Reverse(shared),
                 spec.id,
@@ -1485,7 +1490,7 @@ fn command_error(command: &str, error: String) -> String {
         })
         .collect();
     closest.sort_unstable();
-    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, id)| format!("`{id}`")).collect();
+    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, _, _, id)| format!("`{id}`")).collect();
     let mut message = format!("unknown command `{command}`");
     if !hints.is_empty() {
         message.push_str(&format!("; closest: {}", hints.join(", ")));
