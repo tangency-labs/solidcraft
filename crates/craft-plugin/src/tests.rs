@@ -2596,6 +2596,34 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
 
+/// A choice file inside an `anyOf`, `oneOf` or `allOf` branch is read and expanded like one on a
+/// property, and a bad one there is refused, never left in the schema unread.
+#[test]
+fn choice_files_in_schema_branches_expand_too() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{
+        "part":{"type":"string","anyOf":[{"oneOf":{"file":"choices/a.json"}}]},
+        "size":{"oneOf":[{"type":"string","oneOf":{"file":"choices/b.json"}}, {"type":"number"}]},
+        "fit":{"allOf":[{"type":"string","oneOf":{"file":"choices/c.json"}}]}
+    }}}]);
+    let text = serde_json::to_vec(&value).unwrap();
+    let options = json!([{"const":"pump","title":"Pump"}]);
+    let mut read = Vec::new();
+    let loaded = parse_manifest_with_layouts(&text, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        read.push(file.to_owned());
+        Ok(serde_json::to_vec(&options).unwrap())
+    })
+    .unwrap();
+    assert_eq!(read, ["choices/a.json", "choices/b.json", "choices/c.json"]);
+    let schema = &loaded.runtime.unwrap().entries[0].input_schema["properties"];
+    assert_eq!(schema["part"]["anyOf"][0]["oneOf"], options);
+    assert_eq!(schema["size"]["oneOf"][0]["oneOf"], options);
+    assert_eq!(schema["fit"]["allOf"][0]["oneOf"], options);
+    let error =
+        parse_manifest_with_layouts(&text, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(b"{}".to_vec())).unwrap_err().to_string();
+    assert!(error.contains("choices/"), "{error}");
+}
+
 #[test]
 fn choice_files_expand_with_independent_budgets_and_file_errors() {
     let mut value = manifest();
