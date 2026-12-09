@@ -325,7 +325,7 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                     }
                     (position, radiance, half_u, half_v, area)
                 }
-                Light::Punctual { .. } => unreachable!("already packed punctual emitter"),
+                Light::Punctual { .. } => return Err("punctual emitter reached the area light packing".into()),
             };
             if !bounded(pos) || !nonnegative(rgb) {
                 return Err("invalid light position, intensity or radiance".into());
@@ -506,7 +506,11 @@ impl Device {
         let mut result = Vec::new();
         result.try_reserve_exact(rays.len())?;
         for p in mapped.as_chunks::<32>().0 {
-            let word = |i: usize| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
+            let mut words = [0u32; 8];
+            for (w, b) in words.iter_mut().zip(p.as_chunks::<4>().0) {
+                *w = u32::from_le_bytes(*b);
+            }
+            let word = |i: usize| words[i];
             let point = [0, 1, 2].map(|i| f32::from_bits(word(i)));
             let ordinal = word(5);
             if word(6) != 0 || ordinal == 0 || point.into_iter().any(|v| !v.is_finite()) {

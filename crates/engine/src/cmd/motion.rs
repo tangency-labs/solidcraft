@@ -850,6 +850,13 @@ fn drive_with_contact_within(
         sol = set(s, 1.0);
     }
     let mut stopped_by_loop = None;
+    // The loops were not followed to the end: they ran out of work, not room. Unless the drive may
+    // stop at a budget, that fails it, at once rather than after a search that runs out the same
+    // way; where it may, the search below finds how far they do follow.
+    let loop_work_ran_out = sol.loop_work_ran_out;
+    if loop_work_ran_out && !stop_at_budget {
+        return Err(bad("joint.drive", contact_sweep::OUT_OF_LOOP_WORK));
+    }
     if !sol.conflicts.is_empty() {
         let open_at_start = open_at_start.get_or_insert_with(|| {
             let mut start_s = s.scratch();
@@ -869,8 +876,12 @@ fn drive_with_contact_within(
             }
             sol = set(s, lo);
             stopped = None;
-            budget_lo = None;
-            stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
+            if loop_work_ran_out {
+                (budget_lo, ran) = (Some(lo), Some("work"));
+            } else {
+                budget_lo = None;
+                stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
+            }
         }
     }
     let values: Vec<Value> = want.iter().map(|(id, _)| json!({"joint": id, "values": effective_values(s, *id)})).collect();
@@ -1280,7 +1291,8 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), joints::occurrence_world(&s.doc, o.id))).collect();
+    let worlds = joints::occurrence_worlds(&s.doc);
+    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
