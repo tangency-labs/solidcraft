@@ -445,14 +445,25 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 ],
             );
         }
-        // a fillet's and an edge weld's bead take end shapes (a fillet closed round its joint has
-        // no ends)
+        // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
+        // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
+        // section.
         let ring = state.weld_type == WeldType::Fillet && state.closed_run;
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
+            let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
             render(
                 sink,
-                [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
+                [Field::choice("ends", "Start end", &mut state.ends, &shapes), Field::choice("last_end", "Last end", &mut state.last_end, &shapes)],
             );
+            if state.spans && state.extent_built() {
+                render(
+                    sink,
+                    [Field::hint(
+                        "ends_hint",
+                        "Every intermittent length takes both: the start end's shape where it starts, the last end's where it ends.",
+                    )],
+                );
+            }
         }
     });
 }

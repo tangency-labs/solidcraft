@@ -981,12 +981,23 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     let has = |ids: &[String], id: &str| ids.iter().any(|field| field == id);
     let mut state = WeldPanelState::default();
     let open = shown(&mut state);
-    assert!(has(&open, "side") && has(&open, "ends") && has(&open, "all_around") && !has(&open, "all_around_hint"), "{open:?}");
+    assert!(
+        has(&open, "side") && has(&open, "ends") && has(&open, "last_end") && has(&open, "all_around") && !has(&open, "all_around_hint"),
+        "{open:?}"
+    );
+    // 6c: intermittent, both shapes go to every length
+    assert!(!has(&open, "ends_hint"), "{open:?}");
+    state.spans = true;
+    assert!(has(&shown(&mut state), "ends_hint"));
+    state.spans = false;
     // a ring round a stud is all around by itself: no other side, no ends
     state.closed_run = true;
     state.side = 1;
     let closed = shown(&mut state);
-    assert!(has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends"), "{closed:?}");
+    assert!(
+        has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
+        "{closed:?}"
+    );
     assert_eq!((state.side, state.both_sides), (0, false));
     // all around an open joint: a bead on each side, so no side to choose; its ends stay
     state.closed_run = false;

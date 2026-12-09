@@ -758,6 +758,83 @@ fn a_staggered_fillet_s_other_side_lies_in_the_gaps_opposite() {
     assert!(near2([near[0].min(far[0]), near[1].max(far[1])], [-20.0, 20.0]) && !near2(near, far), "staggered: {near:?}, {far:?}");
 }
 
+/// The volume of `bodies` on the side of the plane through `at` square to `normal` it points to
+/// (`positive`) or away from.
+fn volume_beside(bodies: &[Body], at: [f64; 3], normal: [f64; 3], positive: bool) -> f64 {
+    use solidcraft_geom::PlaneGeom;
+    use solidcraft_kernel::api::Vec3;
+    let plane = solidcraft_kernel::api::Plane::from_normal(Vec3::from(at), Vec3::from(normal)).unwrap();
+    bodies.iter().filter_map(|b| solidcraft_kernel::half_space(b, &plane, positive).unwrap().0).map(|b| b.volume_at(1e-9).unwrap()).sum()
+}
+
+/// 6c: a fillet's start end and last end take their own shapes, the start's at the end its saved
+/// start touches: tapered at the start and square at the last end, the web's 40 foot (y -20 to
+/// 20) loses bead at the start's half only, alike from either end.
+#[test]
+fn a_fillet_s_start_and_last_end_take_their_own_shapes() {
+    let [web, base] = web_on_base(false);
+    let parts = [("web", &web), ("base", &base)];
+    let halves = |end: f64| {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 1, length_mm: 10.0, pitch_mm: 25.0 }, false);
+        (s.spans, s.extent, s.ends, s.last_end) = (None, Some([0.0, 40.0]), "tapered".into(), Some("square".into()));
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        let bodies = built(&s, &parts);
+        let whole: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!(whole < 12.5 * 40.0 - 1.0, "from y = {end}: {whole}");
+        let [lower, upper] = [false, true].map(|positive| volume_beside(&bodies, [0.0; 3], [0.0, 1.0, 0.0], positive));
+        assert!((lower + upper - whole).abs() < 1e-6, "from y = {end}: {lower} + {upper} of {whole}");
+        [lower, upper]
+    };
+    let [lower, upper] = halves(-20.0);
+    assert!(lower < upper - 1.0 && (upper - 12.5 * 20.0).abs() < 1e-6, "from y = -20: {lower}, {upper}");
+    let turned = halves(20.0);
+    assert!((turned[0] - upper).abs() < 1e-6 && (turned[1] - lower).abs() < 1e-6, "from y = 20: {turned:?}");
+}
+
+/// 6c: an edge weld's ends are shaped (they were left square whatever was set): along plates 30
+/// long (y 0 to 30), a taper at the start alone takes bead off the start's half only, from either
+/// end; tapered and rounded ends each take some, and stop at the plates' ends. Intermittent, each length takes both shapes: 2 of 10 at 20, rounded, are two equal pieces
+/// less than a third of the square weld each.
+#[test]
+fn an_edge_weld_s_ends_are_shaped_each_its_own() {
+    let volume = |bodies: &[Body]| -> f64 { bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum() };
+    let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+    let parts = [("a", &a), ("b", &b)];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let weld = |ends: &str, last_end: Option<&str>, end: f64| {
+        let p = [1.5, end, -7.5];
+        let s = saved("edge", &[("w", 6.0)], vec![("area", area.clone())], |s| {
+            (s.extent, s.ends, s.last_end) = (Some([0.0, 30.0]), ends.into(), last_end.map(Into::into));
+            s.picks.insert("start".into(), vec![face("a", face_at(&a, [0.0, if end > 0.0 { 1.0 } else { -1.0 }, 0.0], p), p)]);
+        });
+        built(&s, &parts)
+    };
+    let square = volume(&weld("square", None, 0.0));
+    let halves = |end: f64| {
+        let bodies = weld("tapered", Some("square"), end);
+        assert!(near2(reach_along(&bodies, 1), [0.0, 30.0]), "from y = {end}: {:?}", reach_along(&bodies, 1));
+        [false, true].map(|positive| volume_beside(&bodies, [0.0, 15.0, 0.0], [0.0, 1.0, 0.0], positive))
+    };
+    let [lower, upper] = halves(0.0);
+    assert!(lower < upper - 0.1 && (upper - square / 2.0).abs() < 1e-6, "from y = 0: {lower}, {upper} of {square}");
+    let turned = halves(30.0);
+    assert!((turned[0] - upper).abs() < 1e-6 && (turned[1] - lower).abs() < 1e-6, "from y = 30: {turned:?}");
+    for shape in ["tapered", "rounded"] {
+        let bodies = weld(shape, None, 0.0);
+        assert!(near2(reach_along(&bodies, 1), [0.0, 30.0]), "{shape}: {:?}", reach_along(&bodies, 1));
+        assert!(volume(&bodies) < square - 0.2, "{shape}: {} of {square}", volume(&bodies));
+    }
+
+    let s = saved("edge", &[("w", 6.0)], vec![("area", area.clone())], |s| {
+        (s.spans, s.ends) = (Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 20.0 }), "rounded".into());
+    });
+    let pieces = built(&s, &parts);
+    let each: Vec<f64> = pieces.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+    assert!(matches!(each[..], [v, w] if (v - w).abs() < 1e-6 && v < square / 3.0 - 0.1), "{each:?} against {square}");
+}
+
 /// The reach along `k` (0 x, 1 y, 2 z) of `bodies` together.
 fn reach_along(bodies: &[Body], k: usize) -> [f64; 2] {
     bodies.iter().map(|b| b.exact_bounds().unwrap()).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| {

@@ -260,8 +260,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         }
         notices.dedup();
     }
-    let (spans, start, from) = match weld.row {
-        None => (weld.spans.clone(), None, None),
+    // each span's end shapes, the start's at the end the row is laid from (6c)
+    let (spans, start, from, shapes) = match weld.row {
+        None => (weld.spans.clone(), None, None, weld.ends),
         Some(row) => {
             let ([run], [joint]) = (runs.as_slice(), joints.as_slice()) else {
                 return Err(FilletRefusal::RowOnSeveralEdges { edges: runs.len() });
@@ -269,12 +270,12 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             let spans = row_spans(row, edge_length(weld.part, run.edge)?, *joint, &mut notices)?;
             let ends =
                 edge_ends(weld.part, run.edge).ok_or(FilletRefusal::Invalid("the joint's edge has no ends to start intermittent lengths from"))?;
-            let (spans, start, from) = from_start(weld.start, &[weld.part], spans, ends)?;
-            (spans, start, Some(from))
+            let (spans, start, from, turned) = from_start(weld.start, &[weld.part], spans, ends)?;
+            (spans, start, Some(from), if turned { [weld.ends[1], weld.ends[0]] } else { weld.ends })
         }
     };
     let length = runs.iter().map(|run| edge_length(weld.part, run.edge).ok()).sum();
-    let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
+    let body = bead::weld(weld.part, &runs, sagitta, &spans, shapes)?;
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of) })
 }
 
@@ -282,20 +283,20 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
 /// saved start `start` touches ([`FilletWeld::start`]): turned round when that is the joint's last
 /// end. A start that touches neither end alone is chosen afresh at the first end, with a face of
 /// `parts` touching it and not the other end, for the weld to save. With the joint's ends from
-/// the one the spans are laid from.
+/// the one the spans are laid from, and whether that is the joint's last end (the spans turned).
 pub(crate) fn from_start(
     start: Option<(&Body, usize)>,
     parts: &[&Body],
     spans: Vec<[f64; 2]>,
     ends: [Vec3; 2],
-) -> Result<(Vec<[f64; 2]>, Option<RowStart>, [Vec3; 2])> {
+) -> Result<(Vec<[f64; 2]>, Option<RowStart>, [Vec3; 2], bool)> {
     let reach = profiles::zone_tolerance()?;
     if let Some((part, face)) = start {
         let touches = |p: Vec3| -> Result<bool> { Ok(part.point_lies_on_face(face, p, reach)?.is_some()) };
         match (touches(ends[0])?, touches(ends[1])?) {
-            (true, false) => return Ok((spans, None, ends)),
+            (true, false) => return Ok((spans, None, ends, false)),
             (false, true) => {
-                return Ok((spans.iter().rev().map(|&[from, to]| [1.0 - to, 1.0 - from]).collect(), None, [ends[1], ends[0]]));
+                return Ok((spans.iter().rev().map(|&[from, to]| [1.0 - to, 1.0 - from]).collect(), None, [ends[1], ends[0]], true));
             }
             _ => {}
         }
@@ -304,11 +305,11 @@ pub(crate) fn from_start(
     for (place, part) in parts.iter().enumerate() {
         for (face, _) in part.faces_within(at, reach)? {
             if part.point_lies_on_face(face, far, reach)?.is_none() {
-                return Ok((spans, Some(RowStart { part: place, face, at: [at.x, at.y, at.z] }), ends));
+                return Ok((spans, Some(RowStart { part: place, face, at: [at.x, at.y, at.z] }), ends, false));
             }
         }
     }
-    Ok((spans, None, ends))
+    Ok((spans, None, ends, false))
 }
 
 /// `ends` as coordinates.
@@ -483,8 +484,9 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         }
         notices.dedup();
     }
-    let (spans, start, from) = match weld.row {
-        None => (weld.spans.clone(), None, None),
+    // each span's end shapes, the start's at the end the row is laid from (6c)
+    let (spans, start, from, shapes) = match weld.row {
+        None => (weld.spans.clone(), None, None, weld.ends),
         Some(row) => {
             let [(only, joint, _)] = placed.as_slice() else {
                 return Err(FilletRefusal::RowOnSeveralEdges { edges: placed.len() });
@@ -503,8 +505,8 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 _ => return Err(FilletRefusal::Invalid("intermittent lengths on a joint of this kind")),
             };
             let spans = row_spans(row, length, *joint, &mut notices)?;
-            let (spans, start, from) = from_start(weld.start, &parts, spans, ends)?;
-            (spans, start, Some(from))
+            let (spans, start, from, turned) = from_start(weld.start, &parts, spans, ends)?;
+            (spans, start, Some(from), if turned { [weld.ends[1], weld.ends[0]] } else { weld.ends })
         }
     };
     let length = placed
@@ -519,7 +521,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         })
         .sum();
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
+    let body = bead::weld_among(&parts, &joints, sagitta, &spans, shapes)?;
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of) })
 }
 

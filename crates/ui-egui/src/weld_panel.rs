@@ -236,7 +236,9 @@ pub struct WeldPanelState {
     pub path_run: Option<[[f64; 3]; 2]>,
     pub both_sides: bool,
     pub staggered: bool,
+    /// The start end's shape and the last end's (6c): square, tapered, rounded.
     pub ends: usize,
+    pub last_end: usize,
     pub sharp_mitre: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
@@ -322,6 +324,7 @@ impl Default for WeldPanelState {
             both_sides: false,
             staggered: false,
             ends: 0,
+            last_end: 0,
             sharp_mitre: false,
             merge_crossing: true,
             different_halves: false,

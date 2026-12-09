@@ -58,6 +58,30 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(request(d).unwrap()["replace"], id);
 }
 
+/// 6c: the start end and the last end are saved apart, the last only where it differs, and Edit
+/// Weld brings both back (a weld saved before has one shape for both).
+#[test]
+fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    (state.panel.ends, state.panel.last_end) = (1, 1);
+    let p = request(&d).unwrap();
+    assert_eq!((&p["ends"], &p["last_end"]), (&json!("tapered"), &Value::Null), "the same shape: no last_end");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.last_end = 2;
+    assert_eq!(request(&d).unwrap()["last_end"], "rounded");
+    for (saved, want) in [(json!({"ends":"tapered","last_end":"rounded"}), (1, 2)), (json!({"ends":"rounded"}), (2, 2))] {
+        let mut params = json!({"weld_type":"fillet"});
+        params.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
+        app.run("weld.create", params).unwrap();
+        let id = app.session.doc.welds.last().unwrap().id;
+        edit(&mut app, id);
+        let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+        assert_eq!((state.panel.ends, state.panel.last_end), want, "{saved}");
+    }
+}
+
 #[test]
 fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     use crate::weld_panel::WeldType;

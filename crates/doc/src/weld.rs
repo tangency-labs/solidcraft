@@ -129,7 +129,13 @@ pub struct WeldSettings {
     pub passes: Vec<u32>,
     pub penetration_shown: bool,
     pub side: String,
+    /// The shape of the weld's start end (square, tapered or rounded), and of its last end too
+    /// when `last_end` is none; each intermittent length's ends likewise.
     pub ends: String,
+    /// The shape of the weld's last end, where it differs from its start's (`ends`). Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<String>,
     pub process: Option<String>,
     pub spot_look: String,
     pub reference_plane: String,
@@ -205,6 +211,7 @@ impl Default for WeldSettings {
             penetration_shown: false,
             side: "arrow".into(),
             ends: "square".into(),
+            last_end: None,
             process: None,
             spot_look: "marks".into(),
             reference_plane: "sketch".into(),
@@ -394,6 +401,7 @@ impl WeldSettings {
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
             ("side", self.side.as_str(), &["arrow", "other"][..]),
             ("ends", self.ends.as_str(), &["square", "tapered", "rounded"][..]),
+            ("last_end", self.last_end.as_deref().unwrap_or("square"), &["square", "tapered", "rounded"][..]),
             ("spot_look", self.spot_look.as_str(), &["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"][..]),
             ("reference_plane", self.reference_plane.as_str(), &["sketch"][..]),
         ] {

@@ -46,7 +46,14 @@ fn end(b: &Body, x: f64, y: f64) -> usize {
 }
 
 fn straight(across: [f64; 2], face: EdgeFace) -> EdgeWeld {
-    EdgeWeld { start: [3.0, 0.0, 0.0], path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }], normal: [0.0, 0.0, 1.0], across: vec![across], face }
+    EdgeWeld {
+        start: [3.0, 0.0, 0.0],
+        path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
+        normal: [0.0, 0.0, 1.0],
+        across: vec![across],
+        face,
+        ends: [End::Square; 2],
+    }
 }
 
 #[test]
@@ -76,6 +83,7 @@ fn a_cap_along_a_line_then_an_arc_follows_the_path() {
         normal: [0.0, 0.0, 1.0],
         across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.5 },
+        ends: [End::Square; 2],
     };
     let e = edge_weld(&weld).unwrap();
     check(&e.body, "line + arc");
@@ -92,6 +100,7 @@ fn a_cap_wraps_round_a_corner_with_a_notice() {
         normal: [0.0, 0.0, 1.0],
         across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.5 },
+        ends: [End::Square; 2],
     };
     let e = edge_weld(&weld).unwrap();
     check(&e.body, "corner");
@@ -111,6 +120,7 @@ fn an_arc_tighter_than_the_cap_is_refused() {
         normal: [0.0, 0.0, 1.0],
         across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.0 },
+        ends: [End::Square; 2],
     };
     assert!(matches!(edge_weld(&weld), Err(EdgeRefusal::ArcTighterThanCap { piece: 0 })));
 }
@@ -130,7 +140,15 @@ fn on_two(second: f64, gap: f64, face: Option<EdgeFace>) -> Result<Edge> {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0 + gap, 6.0 + gap, second));
     let (ra, rb) = (a.record().clone(), b.record().clone());
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5 + gap, 15.0) }];
-    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, &WeldSettings::default(), Level::C);
+    let got = edge_weld_on(
+        &plates,
+        [3.0, 0.0, 0.0],
+        &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
+        face,
+        [End::Square; 2],
+        &WeldSettings::default(),
+        Level::C,
+    );
     assert_eq!(a.record(), &ra, "plate 1 changed");
     assert_eq!(b.record(), &rb, "plate 2 changed");
     got
@@ -154,7 +172,16 @@ fn three_plates_take_one_cap() {
         EdgePlate { body: &b, end: end(&b, 1.5, 15.0) },
         EdgePlate { body: &c, end: end(&c, 2.5, 15.0) },
     ];
-    let e = edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
+    let e = edge_weld_on(
+        &plates,
+        [0.0, 0.0, 0.0],
+        &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }],
+        None,
+        [End::Square; 2],
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
     close(volume(&e.body), segment(3.0, 0.75) * 30.0, 1e-9, "three plates");
 }
 
@@ -192,7 +219,16 @@ fn a_gap_within_a_tenth_of_the_thinner_plate_is_silent() {
 fn plates_reaching_into_each_other_give_a_notice() {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(2.7, 5.7, 0.0));
     let plates = [EdgePlate { body: &a, end: end(&a, 1.0, 15.0) }, EdgePlate { body: &b, end: end(&b, 5.0, 15.0) }];
-    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
+    let e = edge_weld_on(
+        &plates,
+        [3.0, 0.0, 0.0],
+        &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
+        None,
+        [End::Square; 2],
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
     check(&e.body, "overlap");
     assert!(matches!(e.notices[..], [EdgeNotice::Overlap { by }] if (by - 0.3).abs() < 1e-9), "{:?}", e.notices);
 }
@@ -206,7 +242,16 @@ fn a_leaning_end_gives_a_notice() {
     let turn = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [4.5 - 4.5 * c, 0.0, 4.5 * s, 1.0]];
     let b = solidcraft_kernel::transform_matrix(&b, turn).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
-    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
+    let e = edge_weld_on(
+        &plates,
+        [3.0, 0.0, 0.0],
+        &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
+        None,
+        [End::Square; 2],
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
     check(&e.body, "leaning end");
     assert!(e.notices.iter().any(|n| matches!(n, EdgeNotice::Tilt { degrees } if (degrees - 2.0).abs() < 1e-6)), "{:?}", e.notices);
 }
@@ -220,7 +265,7 @@ fn a_stack_that_widens_along_the_path_takes_each_width_with_a_notice() {
     let b = solidcraft_kernel::union_all(&[&near, &wide]).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 5.0) }];
     let path = [SeamPiece::Line { to: [3.0, 15.0, 0.0] }, SeamPiece::Line { to: [3.0, 30.0, 0.0] }];
-    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, &WeldSettings::default(), Level::C).unwrap();
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap();
     check(&e.body, "widening");
     assert!(matches!(e.notices[..], [EdgeNotice::Drift { by }] if (by - 0.5).abs() < 1e-9), "{:?}", e.notices);
     close(volume(&e.body), segment(6.0, 1.5) * 15.0 + segment(6.5, 1.5) * 15.0, 1e-9, "each piece its own width");
@@ -232,7 +277,7 @@ fn on_two_changing(near: Body, beyond: Body) -> Result<Edge> {
     let b = solidcraft_kernel::union_all(&[&near, &beyond]).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 5.5, 5.0) }];
     let path = [SeamPiece::Line { to: [3.0, 15.0, 0.0] }, SeamPiece::Line { to: [3.0, 30.0, 0.0] }];
-    edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, &WeldSettings::default(), Level::C)
+    edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, [End::Square; 2], &WeldSettings::default(), Level::C)
 }
 
 #[test]
@@ -273,7 +318,15 @@ fn one_plate_is_refused() {
     let a = plate(0.0, 3.0, 0.0);
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }];
     assert!(matches!(
-        edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C),
+        edge_weld_on(
+            &plates,
+            [0.0, 0.0, 0.0],
+            &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }],
+            None,
+            [End::Square; 2],
+            &WeldSettings::default(),
+            Level::C
+        ),
         Err(EdgeRefusal::OnePlate)
     ));
 }
@@ -290,7 +343,7 @@ fn found_at(parts: [&Body; 2], mid: [f64; 3]) -> FoundJoint {
 #[test]
 fn the_weld_on_a_flush_joint_found_between_two_plates_is_the_one_on_its_picks() {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
-    let found = edge_weld_found([&a, &b], &found_at([&a, &b], [3.0, 15.0, 0.0]), None, &WeldSettings::default(), Level::C).unwrap();
+    let found = edge_weld_found([&a, &b], &found_at([&a, &b], [3.0, 15.0, 0.0]), None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap();
     let picked = on_two(0.0, 0.0, None).unwrap();
     check(&found.body, "found");
     close(volume(&found.body), volume(&picked.body), 1e-9, "found against picked");
@@ -305,7 +358,9 @@ fn the_weld_on_a_found_joint_follows_the_plates_turned_and_read_back() {
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
     let moved = |p: &Body| Body::from_record(solidcraft_kernel::transform_matrix(p, m).unwrap().record().clone()).unwrap();
-    let weld = |a: &Body, b: &Body, mid: [f64; 3]| edge_weld_found([a, b], &found_at([a, b], mid), None, &WeldSettings::default(), Level::C).unwrap();
+    let weld = |a: &Body, b: &Body, mid: [f64; 3]| {
+        edge_weld_found([a, b], &found_at([a, b], mid), None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap()
+    };
     let here = weld(&a, &b, [3.0, 15.0, 0.0]);
     let there = weld(&moved(&a), &moved(&b), solidcraft_kernel::affine::apply_point(&m, [3.0, 15.0, 0.0]));
     close(volume(&there.body), volume(&here.body), 1e-9, "moved");
@@ -322,12 +377,12 @@ fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
     let stem = plate(-1.5, 1.5, 15.0);
     let corner = found_at([&base, &stem], [1.5, 15.0, 0.0]);
     assert_eq!(corner.kind, JointKind::InsideCorner);
-    let got = edge_weld_found([&base, &stem], &corner, None, &WeldSettings::default(), Level::C);
+    let got = edge_weld_found([&base, &stem], &corner, None, [End::Square; 2], &WeldSettings::default(), Level::C);
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
     let mut joint = found_at([&a, &b], [3.0, 15.0, 0.0]);
     joint.faces[1].part = 2;
-    let got = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C);
+    let got = edge_weld_found([&a, &b], &joint, None, [End::Square; 2], &WeldSettings::default(), Level::C);
     assert!(matches!(got, Err(EdgeRefusal::Invalid(_))), "{got:?}");
 }
 
@@ -346,7 +401,7 @@ fn runs_on(mids: &[[f64; 3]]) -> Vec<EdgeRun> {
     mids.iter()
         .map(|&mid| {
             let joint = found_at([&a, &b], mid);
-            let edge = edge_weld_found([&a, &b], &joint, None, &WeldSettings::default(), Level::C).unwrap();
+            let edge = edge_weld_found([&a, &b], &joint, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap();
             EdgeRun { edge, path: joint.path, normal: joint.air }
         })
         .collect()

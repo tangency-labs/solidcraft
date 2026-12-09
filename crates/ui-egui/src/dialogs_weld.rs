@@ -480,6 +480,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         }
     }
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
+    // the last end's shape saved only where it differs from the start's (6c)
+    let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| p.last_end != p.ends);
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
     let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
@@ -529,6 +531,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
         "ends":ends,
+        "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
         "reference_plane":"sketch",
@@ -780,6 +783,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
+    p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     if let Some(process) = &s.process {
         p.process = process.clone();
     }

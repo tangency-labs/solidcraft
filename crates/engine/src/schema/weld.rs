@@ -89,6 +89,7 @@ mod tests {
                 "field_weld",
                 "filler",
                 "groove",
+                "last_end",
                 "merge_crossing",
                 "ndt",
                 "overlap",
@@ -230,9 +231,13 @@ pub struct WeldCreateParams {
     /// Semantic side: arrow (default) or other.
     #[serde(default)]
     pub side: Option<String>,
-    /// End treatment: square (default), tapered or rounded.
+    /// End treatment: square (default), tapered or rounded; the start's, and the last end's too
+    /// unless last_end is given.
     #[serde(default)]
     pub ends: Option<String>,
+    /// The last end's treatment where it differs from the start's: square, tapered or rounded.
+    #[serde(default)]
+    pub last_end: Option<String>,
     /// Optional ISO 4063 process: 1-3 digits ("135", group "13"), an optional variant ("131-D"), several joined by + for a hybrid ("522+15").
     #[serde(default)]
     pub process: Option<String>,
