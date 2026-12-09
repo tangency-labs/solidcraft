@@ -68,12 +68,6 @@
 //! - **Not upstream (WR-528).** `CloseIntersectionLoop` relates the target edge to the
 //!   sole other edge between the mated vertices only when its midpoint drops within the
 //!   edges' tolerance (the fork's tangency-labs/smlib@e881cdb).
-//! - **Not upstream (#28719).** `IIREdgeBrep` snapshots the edge's curve right before
-//!   `MergeCurveClasses` (after `TopologySolver::brep_curve_solve` has finished using the
-//!   live edge-curve handle so `curve_edge` keeps its edge identity and tolerance).
-//!   Splitting the edge inside `MergeCurveClasses` trims the edge's live curve in place via
-//!   `MakeVertexSplitEdge`, which for a B-spline drops the discarded half's knots and would
-//!   clamp subsequent evaluations on that half to the split vertex.
 //! - **Deleted curves.** `IntersectTopology` and `IntersectInsertRelate` return the
 //!   curve handles deleted (by `SplitIntersectingProtoEdges`, the resolution, the
 //!   imprint and the manager's destructor), as [`p1`](super::p1) does.
@@ -1043,23 +1037,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // add curve/Brep intersections to CrvClass2
         cc_insert_topology_intersections(k, &*brep, &mut crv_class2, &solutions)?;
-
-        // Not upstream (#28719): snapshot `edge`'s curve right before merging, after
-        // `brep_curve_solve` has finished using the live edge-curve handle (so `curve_edge`
-        // keeps its edge identity and tolerance during solving). Splitting `edge` during
-        // `merge_curve_classes` calls `MakeVertexSplitEdge`, which trims `edge`'s live curve
-        // in place to one half; for a B-spline that drops the other half's knots, so
-        // `merge_point_class` and `merge_edge_interval` (and the target-side imprint) would
-        // clamp evaluations on the discarded half to the split vertex.
-        let curve_ref_live = curve_of(&*brep, Some(curve))?;
-        if matches!(curve_ref_live.kind(), CurveKind::BSpline(_)) {
-            let curve_copy = curve_ref_live.clone();
-            let snapshot = brep
-                .insert_curve(curve_copy)
-                .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
-            crv_class1.set_curve(Some(snapshot), false);
-            crv_class2.set_curve(Some(snapshot), false);
-        }
 
         // merge curveClassifications into Breps
         let (merge, status) = if swap_order {
