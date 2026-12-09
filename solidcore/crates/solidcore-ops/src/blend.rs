@@ -53,7 +53,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -2867,6 +2867,26 @@ fn blend_impl(
         }),
         made => made,
     };
+    // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
+    // whose tangent chain runs on past an end of theirs: the blend cannot end there (the kernel
+    // builds such an end only for a round alone, WR-674), so it is refused naming that end, not
+    // the step that failed past it. A failure of any other class keeps its class, status and
+    // statement.
+    let made = match made {
+        Err(
+            e @ Error::BlendFailed {
+                class: solidcore::error::ErrorKind::Failed,
+                ..
+            },
+        ) => match chain_runs_on(body, order, edges) {
+            Some((edge, continues_into)) => Err(Error::ContinuesInto {
+                edge,
+                continues_into,
+            }),
+            None => Err(e),
+        },
+        made => made,
+    };
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -2950,6 +2970,48 @@ fn blend_impl(
     }
 }
 
+/// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
+/// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
+/// blend that is not among them, as a tangent chain takes it on
+/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
+/// index and the index of the edge it runs on into. `None` where none does, or where the
+/// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
+/// blend that has failed, it decides nothing but the refusal's reason.
+fn chain_runs_on(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Option<(usize, usize)> {
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let mut picked = Vec::new();
+        for &i in edges {
+            match list.get(i) {
+                Some(&e) => picked.push(e),
+                None => return Ok(None),
+            }
+        }
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+            return Ok(None);
+        };
+        let at = |x: EdgeId| list.iter().position(|&y| y == x);
+        Ok(at(e).zip(at(f)))
+    };
+    match order {
+        Some(order) => {
+            let (copy, mapped) = body.copy_with_order(order).ok()?;
+            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
+                .ok()
+                .flatten()
+        }
+        None => measure_body("chain_runs_on", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            run(k, b, &list)
+        })
+        .ok()
+        .flatten(),
+    }
+}
+
 /// Whether `e` is the fillet executive's corner failure "Fillet Corner Error: Unable to Compute
 /// Geometry" (status 1001): no geometry was found for a corner where the rounds meet.
 #[allow(deprecated)] // the status the corner step reports
@@ -3018,7 +3080,14 @@ fn blend_impl_in(
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
+    // an index repeated is refused here, before any early construction (the threaded rim's
+    // cone, the turns) that does not go through `each_once`
+    let repeated = edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
+        || repeated
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
@@ -3052,6 +3121,20 @@ fn blend_impl_in(
         };
         if let Some(made) = turned_over_in_turns(body, asked, options)? {
             return Ok(made);
+        }
+        // (not upstream, #12993) an equal chamfer of a bore's rim (or a boss's) that a modelled
+        // thread's groove crosses, an event of the geometry ([`rim_cone::chamfer_by_cone`]: the
+        // kernel's plan). The executives refuse every such rim, where the flat face narrows to
+        // a point beside the groove, so there the chamfer is the cut by its cone and nothing
+        // else is tried; on any other edge the plan does not apply and the blend goes on as
+        // before
+        if let Some(made) = rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)?
+        {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
         }
     }
     // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
@@ -3206,7 +3289,7 @@ fn blend_impl_in(
         }
         other => other,
     };
-    let blended = match blended {
+    match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -3280,45 +3363,6 @@ fn blend_impl_in(
                 }
             }
             Err(refused)
-        }
-        other => other,
-    };
-    // (not upstream, #12993) An equal chamfer of a bore's rim (or a boss's) that a thread's
-    // groove crosses, which the kernel refuses where the flat face narrows to a point beside
-    // the groove, or as too large for the strips of face the groove leaves beside the crest,
-    // and which no pass above builds: the cut by the chamfer's cone
-    // ([`rim_cone::chamfer_by_cone`]), where the kernel's plan applies (a rim a thread's
-    // groove crosses, nothing else) and the cone holds only the ring; elsewhere, or where it
-    // does not build, the refusal stands. It runs last, so a chamfer the passes above build is
-    // built as before.
-    match blended {
-        Err(refused)
-            if kind == Blend::Chamfer
-                && in_turn == InTurn::No
-                && corners == Corners::Filled
-                && setbacks.is_empty()
-                && (refused.is_generic_kernel_failure()
-                    || matches!(
-                        refused,
-                        Error::FaceClosesToPoint { .. }
-                            | Error::BlendFailed { .. }
-                            | Error::Unsupported(..)
-                            | Error::CornerUnsupported { .. }
-                            | Error::NoRoom
-                            | Error::TooLarge { .. }
-                    )) =>
-        {
-            match rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract) {
-                Ok(Some(made)) => Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                }),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Ok(None) | Err(_) => Err(refused),
-            }
         }
         other => other,
     }
@@ -4274,8 +4318,9 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// some of them have no length: a plate's upright edges rounded at half its thickness, whose
 /// two corner balls are one ([`exact_round::full_round_shorts`]). Built in two turns on a copy
 /// of `body`: those short edges first, then the rest with the arcs the first turn left on the
-/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex edges,
-/// square corners whose balls coincide) either order takes the same solid. One fillet session
+/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex short
+/// edges square to the planes they end on, corners whose balls coincide) either order takes the
+/// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
 /// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
 /// where the rounds are not such, an asked edge is not found again or a turn is refused.
