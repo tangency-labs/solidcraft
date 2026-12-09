@@ -2203,7 +2203,7 @@ mod tests {
 
     #[test]
     fn study_keys_by_joint_id() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -2233,7 +2233,7 @@ mod tests {
 
     #[test]
     fn the_dialog_makes_the_study_parameters_again_only_when_they_may_change() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();
@@ -2321,7 +2321,7 @@ mod tests {
 
     #[test]
     fn study_tracks_keeps_parametric_expressions_through_round_trip() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (name, x) in [("A", 0), ("B", 30)] {
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
             s.execute("component.create", &json!({ "name": name })).unwrap();

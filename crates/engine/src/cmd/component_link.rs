@@ -6287,24 +6287,18 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
         s.model.result(feature).map(|r| r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()).unwrap_or_default();
     let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
     let alive: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-    let survivors = made.iter().zip(slots).filter(|(name, _)| alive.contains(name));
-    for (old, slot) in survivors.map(|(n, slot)| (n.clone(), slot)).collect::<Vec<_>>() {
-        let old = &old;
-        let Some(target) = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty()) else { continue };
-        if old == target {
-            continue;
-        }
-        let before = s.doc.clone();
-        // Syncing a linked body's name doesn't move a body local history removed (#28147).
-        match super::browser::rename_one(s, "component.relink", old, target, false) {
-            Ok(_) => s.refresh(),
-            Err(e) => {
-                s.doc = before;
-                s.refresh();
-                warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
-            }
-        }
-    }
+    let candidates: Vec<(String, usize, String)> = made
+        .iter()
+        .zip(slots)
+        .filter(|(name, _)| alive.contains(name))
+        .filter_map(|(old, slot)| {
+            let target = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty())?;
+            (old != target).then(|| (old.clone(), slot, target.to_string()))
+        })
+        .collect();
+    // Syncing linked bodies' names doesn't move a body local history removed (#28147); apply
+    // all accepted renames in a single pass and refresh inside rename_import_bodies_batch.
+    super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings);
     let name = source_name.trim();
     let own = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let taken = s.doc.features.iter().any(|f| f.name == name && f.id != feature);

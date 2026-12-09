@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(printed("11"), command("edit.undo"));
         assert_eq!(printed("12"), command("edit.redo"));
         for &(number, id) in ENTERPRISE_COMMANDS {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(button_name("smed 256f:c633", number, false).parse::<u8>().is_ok_and(|key| (1..=12).contains(&key)), "{number}");
         }
         for device in ["hid 256f:c633", "web 256f:c633", "hid 046d:c62b", "smed 046d:c62b", "spacenavd"] {

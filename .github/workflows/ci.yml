@@ -1409,7 +1409,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: doc-tests
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1478,7 +1483,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: oracle
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1539,7 +1549,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       # One test at a time: WARP's shader JIT crashes now and then (a null read in
       # d3d10warp.dll's JIT optimizer, about 1 run in 60) when several devices compile compute
       # pipelines at once, which the parallel tests do. Minidumps showed it in WARP itself, not
@@ -1567,7 +1580,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       - name: Backend order and probing on Windows
         run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
@@ -1576,9 +1592,11 @@ jobs:
       # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
       # `test-support`, which only adds test helpers), so this reuses the test step's build instead
       # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
-      # (4m19s on this runner).
+      # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
+      # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
+      # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked --features solidcraft-ui-kit/test-support
+        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app

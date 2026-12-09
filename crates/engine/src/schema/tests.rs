@@ -18,6 +18,12 @@ use crate::Session;
 mod helpers;
 pub(crate) use helpers::*;
 
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
+
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
 }

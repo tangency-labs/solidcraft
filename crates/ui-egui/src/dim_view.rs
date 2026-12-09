@@ -1912,10 +1912,17 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
     // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    // A named driven dimension (#29314) names its read-only parameter and what it measures.
     let tip = hover.as_deref().and_then(|id| {
-        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
-        let expr = app.session.doc.param(param)?.expr.as_str();
-        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+        let d = drawn.iter().find(|d| d.id == id)?;
+        if let Some(param) = d.param.as_deref() {
+            let expr = app.session.doc.param(param)?.expr.as_str();
+            return Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)));
+        }
+        let name = d.driven.as_deref()?;
+        let c = sk.constraints.iter().find(|c| c.id == id)?;
+        let (_, expr) = crate::params_dialog::driven_expression(&app.session.doc, &c.kind)?;
+        Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = name, expr = &expr)))
     });
     HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
     if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {

@@ -3453,6 +3453,26 @@ fn hovering_a_dimension_names_its_parameter() {
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }
 
+/// #29314: a named driven dimension shows its name on hover as a driving one does, with what it
+/// measures; an unnamed one shows no tip.
+#[test]
+fn hovering_a_named_driven_dimension_names_it() {
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1"],"driven":true,"text_at":[10,8]})).unwrap();
+    let id = r["created"]["dimensions"][0].as_str().expect("the dimension's id").to_owned();
+    h.settle();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip(), None, "an unnamed driven dimension has no name to show");
+    h.app.run("sketch.toggle_driven", json!({"constraint": id, "driven": true, "name": "span"})).unwrap();
+    h.settle();
+    h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip().as_deref(), Some("Parameter span = 20 mm"));
+    assert!(crate::scenario::rect_of("sketch:dimension_tip").is_some(), "the tip is drawn");
+}
+
 /// A real right-click on the view at `at` (sketch coordinates), through the same input path a
 /// mouse takes, and the rows of the menu it opened as `ui.menu` reports them: (id, label).
 fn right_click_menu(h: &mut Harness, at: [f64; 2]) -> Vec<(String, String)> {

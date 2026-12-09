@@ -77,7 +77,7 @@ fn component_origin_picks_use_world_geometry_and_follow_the_placement() {
     let expected = Vec3::new(20., 30., 40.);
     assert!(s.origin_plane(&plane).unwrap().origin.dist(expected) < 1e-8);
     assert!(s.origin_plane(&plane).unwrap().normal().dist(-Vec3::Y) < 1e-8);
-    s.selection = vec![crate::Sel::Plane { name: plane.clone() }];
+    s.selection = vec![crate::Sel::Plane { name: plane.clone(), feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(expected) < 1e-8);
@@ -2819,12 +2819,12 @@ fn look_at_keeps_the_world_planes_for_their_names() {
     // The commands refuse a plane named like a world plane today; an older design predates
     // that check, so the fixture renames it by hand.
     s.doc_mut().features.iter_mut().find(|f| f.name == "Old plane").unwrap().name = "XY".into();
-    s.selection = vec![crate::Sel::Plane { name: "XY".into() }];
+    s.selection = vec![crate::Sel::Plane { name: "XY".into(), feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(Vec3::ZERO) < 1e-9, "the design's XY plane, not the construction plane of the same name at {:?}", camera.target);
     let key = origins::key(&[occurrence], "XY");
-    s.selection = vec![crate::Sel::Plane { name: key }];
+    s.selection = vec![crate::Sel::Plane { name: key, feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(Vec3::new(0., 0., 5.)) < 1e-9, "the datum follows its placement: {:?}", camera.target);

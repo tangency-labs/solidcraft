@@ -1189,8 +1189,8 @@ fn shell_and_post(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Valu
     shell_and_post_with(shell, profile, to, p)
 }
 
-/// [`shell_and_post`] with the extrude's own params (its sketch, direction and To are set here).
-fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Value) -> Session {
+/// The revolved shell `Body1` (cone, cylinder or torus) below z = 0.
+fn revolved_shell(shell: &str) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Sketch1"}));
     match shell {
@@ -1202,6 +1202,12 @@ fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra:
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "construction": true, "ids": ["axis1"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "axis1", "angle": "360 deg", "operation": "new", "body_name": "Body1"}));
+    s
+}
+
+/// [`shell_and_post`] with the extrude's own params (its sketch, direction and To are set here).
+fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Value) -> Session {
+    let mut s = revolved_shell(shell);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchR"}));
     let [[x0, y0], [x1, y1]] = profile;
     run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true}));
@@ -1312,6 +1318,63 @@ fn two_sided_new_body_extrude_to_a_curved_face_is_one_body() {
         let v2 = b["volume_mm3"].as_f64().unwrap_or(f64::NAN);
         assert!((v2 - v1 - 5.0 * area).abs() < 1e-6 * v2, "{shell}: {v2} against {v1} + {}", 5.0 * area);
         assert!((b["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-6, "{shell}: {b}");
+    }
+}
+
+/// Two profiles that lie apart, but in boxes that overlap, make two new bodies when they are
+/// extruded To a cone, cylinder or torus face, with a second side as without one: each profile's
+/// second side joins that profile's own first side, not its neighbour's. The profiles are an L
+/// along two sides of the post's section in the tests above (0.51 of its area) and a square in
+/// the L's corner, 0.2 of the section's width and height from it (0.25 of its area). Each body's
+/// second side adds 5 times its own profile's area.
+#[test]
+fn two_sided_new_body_extrude_to_a_curved_face_keeps_one_body_for_each_profile() {
+    let cases = [
+        ("cone", [[6.0, 0.0], [7.0, 1.0]], [7.0, 0.5, -5.196]),
+        ("cylinder", [[4.2, 0.0], [4.8, 1.0]], [4.5, 0.5, -5.0]),
+        ("torus", [[7.0, 0.0], [8.0, 1.0]], [7.5, 0.5, -6.0]),
+    ];
+    for (shell, [[x0, y0], [x1, y1]], to) in cases {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let at = |u: f64, v: f64| [x0 + u * w, y0 + v * h];
+        let posts = |extra: Value| {
+            let mut s = revolved_shell(shell);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchR"}));
+            let l = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 0.3), at(0.3, 0.3), at(0.3, 1.0), at(0.0, 1.0)];
+            run(&mut s, "sketch.line", json!({"points": l, "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [at(0.5, 0.5), at(1.0, 0.5), at(1.0, 1.0), at(0.5, 1.0)], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({
+                "sketch": "SketchR",
+                "exact_regions": true,
+                "profiles": [{"point": at(0.15, 0.15)}, {"point": at(0.75, 0.75)}],
+                "direction": "negative",
+                "to": to,
+                "operation": "new",
+            });
+            if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(e.clone());
+            }
+            run(&mut s, "solid.extrude", p);
+            // The bodies the extrude made: every body but the shell.
+            let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n != "Body1").collect();
+            let volumes: Vec<f64> = names.iter().map(|n| body(&mut s, n)["volume_mm3"].as_f64().unwrap_or(f64::NAN)).collect();
+            let tops: Vec<f64> = names.iter().map(|n| body(&mut s, n)["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN)).collect();
+            (names, volumes, tops)
+        };
+        let (names1, one, tops1) = posts(json!({}));
+        let (names2, two, tops2) = posts(json!({"distance2": "5 mm"}));
+        assert_eq!(names1.len(), 2, "{shell}: one side: {names1:?}");
+        assert_eq!(names2, names1, "{shell}: two sides make the bodies one side makes");
+        assert!(tops1.iter().all(|z| z.abs() < 1e-6), "{shell}: one side reaches z {tops1:?}");
+        assert!(tops2.iter().all(|z| (z - 5.0).abs() < 1e-6), "{shell}: side two must reach z 5, got {tops2:?}");
+        // The square's body and the L's, whichever comes first.
+        let mut added: Vec<f64> = two.iter().zip(&one).map(|(v2, v1)| v2 - v1).collect();
+        added.sort_by(f64::total_cmp);
+        for (got, part) in added.iter().zip([0.25, 0.51]) {
+            let want = 5.0 * part * w * h;
+            assert!((got - want).abs() < 1e-6 * want.max(1.0), "{shell}: side two adds {added:?}, want {want} for {part} of the section");
+        }
     }
 }
 
