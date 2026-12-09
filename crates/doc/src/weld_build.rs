@@ -789,12 +789,9 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         // only for now); the gap builder takes one joint, so more picks keep the refusal
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
             let pair = [parts[order[0]].1, parts[order[1]].1];
-            let legs = match size {
-                FilletSize::Legs([z1, z2]) if z1 == z2 => z1,
-                // shortcut: the legs of a throat taken at a right angle; the gap's joints are planar
-                FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
-                FilletSize::Legs(_) => return Err(e.into()),
-            };
+            if matches!(size, FilletSize::Legs([z1, z2]) if z1 != z2) {
+                return Err(e.into());
+            }
             let joints = find_joints(pair, DEFAULT_REACH_MM)?;
             let corner = nearest(&joints, Some(JointKind::InsideCorner), &line, order[0]);
             // picked where the parts are level with each other (a tube frame's flush sides): no
@@ -810,6 +807,26 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             }
             let Some(joint) = corner else {
                 return Err(e.into());
+            };
+            let legs = match size {
+                FilletSize::Legs([z, _]) => z,
+                // the throat's equal legs at the corner's own angle θ, as the direct build takes
+                // them: (a + a concave face's depth) / cos(θ / 2) (a·√2 only at 90°; a sloped
+                // frame member stands at 30-60°)
+                FilletSize::Throat(a) => {
+                    let normal = |f: crate::weld_joints::PartFace| pair[f.part].face_plane_normal(f.face).ok().flatten().map(|n| n.value);
+                    let [on, rising] = joint.faces;
+                    let (Some(n), Some(m)) = (normal(on), normal(rising)) else {
+                        return Err(e.into());
+                    };
+                    // the outward normals open by 180° less θ: cos(θ / 2) = √((1 - n·m) / 2)
+                    let half = ((1.0 - dot(n, m)) / 2.0).max(0.0).sqrt();
+                    if half < 1e-6 {
+                        return Err(e.into());
+                    }
+                    let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
+                    (a + dip) / half
+                }
             };
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
             let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;

@@ -57,6 +57,30 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
 }
 
 #[test]
+fn a_fillet_asked_by_its_throat_keeps_it_in_a_60_degree_corner_between_two_parts() {
+    use solidcraft_kernel::{BoolOp, affine, boolean, transform_matrix};
+    // a plate leaning 30° towards +x, its foot cut flat on the base (a sloped frame member coped to
+    // the tube under it): a 60° corner on its +x side
+    let base = block([-30.0, -20.0, -8.0], [30.0, 20.0, 0.0]);
+    let turn = affine::rotation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 30f64.to_radians()).unwrap();
+    let leaning = transform_matrix(&block([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
+    let web = boolean(&leaning, &block([-60.0, -30.0, -40.0], [60.0, 30.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+    let (c, h) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (w, b) = ([4.0 * c + (10.0 + 4.0 * h) / c * h, 0.0, 10.0], [15.0, 0.0, 0.0]);
+    let line = vec![face("web", face_at(&web, [c, 0.0, -h], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let bead = built(&s, &[("web", &web), ("base", &base)]);
+    // from the root along the corner's bisector to the bead's face: the throat asked
+    let root = [4.0 * c + 4.0 * h * h / c, 0.0, 0.0];
+    let half = 30f64.to_radians();
+    let dir = [half.cos(), 0.0, half.sin()];
+    let from = [root[0] - 0.5 * dir[0], 0.0, -0.5 * dir[2]];
+    let hits = bead.iter().flat_map(|b| b.face_hits_by_ray(from, dir).unwrap());
+    let throat = hits.map(|hit| hit.distance - 0.5).fold(f64::NAN, f64::max);
+    assert!((throat - 3.0).abs() < 0.02, "throat {throat} in the 60° corner");
+}
+
+#[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
         let [left, right] = placed([block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])], there);
