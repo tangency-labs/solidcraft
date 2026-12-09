@@ -192,7 +192,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
-         contents?: bool (with tree_folders of groups only: also the groups inside them and every item in them, in one step); \
+         contents?: bool (with tree_folders of groups or Sketches folders only, such as c0/g7 or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
     ),
@@ -938,7 +938,7 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "unisolate requires visible:true"));
     }
-    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate"].iter().any(|k| p.get(*k).is_some()) {
+    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
@@ -999,14 +999,17 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`contents` must be true or false")),
     };
     if contents && p.get("tree_folders").is_none() {
-        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups"));
+        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups or Sketches folders"));
     }
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
     }
+    if p.get("path").is_some_and(|v| !v.is_null()) && p.get("features").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
+    }
     if let Some(value) = p.get("tree_folders") {
-        if ["items", "folder", "joints", "paths"].iter().any(|k| p.get(*k).is_some()) {
-            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `joints` or `paths`, not several"));
+        if ["items", "folder", "features", "joints", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints` or `paths`, not several"));
         }
         let keys = value
             .as_array()
@@ -1057,8 +1060,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if p.get("items").is_some() || p.get("folder").is_some() {
-            return Err(bad(cmd, "give paths, items or folder, not several"));
+        if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if bool_(p, "isolate").unwrap_or(false) {
@@ -1245,8 +1248,9 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
 }
 
 /// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
-/// the items in all of them. A key that is not an existing group's is refused. An item the group
-/// still lists but the design no longer has is left out.
+/// the items in all of them. A Sketches folder's key (#29117) stands for the folder, its groups and
+/// its component's sketches. Any other key is refused. An item the group still lists but the design
+/// no longer has is left out.
 fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String>, Vec<Shown>)> {
     let world = s.world_state()?;
     let state = s.model.state();
@@ -1257,12 +1261,41 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
     let mut seen = HashSet::new();
     let (mut groups, mut items) = (Vec::new(), Vec::new());
     for key in keys {
+        // A Sketches folder (#29117): the folder, the groups in it and every sketch it lists.
+        if let Some(scope) = key.strip_suffix("/sketches") {
+            let component =
+                sketches_folder_component(s, scope).ok_or_else(|| bad(cmd, format!("`{key}` is not a Sketches folder the Browser lists")))?;
+            if seen.insert(key.clone()) {
+                groups.push(key.clone());
+            }
+            for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == "sketches") {
+                let k = format!("{scope}/g{}", g.id);
+                if seen.insert(k.clone()) {
+                    groups.push(k);
+                }
+            }
+            let live = s.doc.marker.unwrap_or(s.doc.features.len());
+            items.extend(
+                s.doc
+                    .features
+                    .iter()
+                    .take(live)
+                    .filter(|f| f.component == component && matches!(f.kind, FeatureKind::Sketch { .. }))
+                    .map(|f| Shown::Sketch(f.id)),
+            );
+            continue;
+        }
         let group = key
             .rsplit_once('/')
             .and_then(|(scope, last)| Some((scope, last.strip_prefix('g')?.parse::<u64>().ok()?)))
             .filter(|(_, id)| s.doc.browser_group(*id).is_some());
         let Some((scope, id)) = group else {
-            return Err(bad(cmd, format!("`contents` takes the keys of existing groups, such as `c0/g7`; `{key}` is not one")));
+            return Err(bad(
+                cmd,
+                format!(
+                    "`contents` takes the keys of existing groups, such as `c0/g7`, or of Sketches folders, such as `c0/sketches`; `{key}` is not one"
+                ),
+            ));
         };
         // A group lists its component's own body names; a placement (`o:<ids>`) shows each under
         // its placed name (`KB (K:2)`), and that is the body whose eye the group's row stands for.
@@ -1308,6 +1341,17 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
         }
     }
     Ok((groups, items))
+}
+
+/// The component whose Sketches folder a scope key names: `c0` the design's own, `o:<ids>` an
+/// existing placement's, spelt as the Browser keys it.
+fn sketches_folder_component(s: &Session, scope: &str) -> Option<u64> {
+    if scope == "c0" {
+        return Some(0);
+    }
+    let path: Vec<u64> = scope.strip_prefix("o:")?.split('/').map(|id| id.parse().ok()).collect::<Option<_>>()?;
+    let spelt = format!("o:{}", path.iter().map(u64::to_string).collect::<Vec<_>>().join("/"));
+    (spelt == scope).then(|| s.occurrence_placement(&path).ok().map(|p| p.component)).flatten()
 }
 
 /// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
@@ -5614,9 +5658,27 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "contents": true, "visible": true}));
         assert!(!s.visibility.hidden_sketches.contains(&sketch) && !s.folder_hidden(&sketches_key));
 
+        // The Sketches folder (#29117): the folder, its groups and every sketch in it, grouped
+        // or not, in one undo step. Bodies keep their state.
+        let loose = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.point", json!({"point": [1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "visible": false}));
+        let (bodies, undo) = (s.visibility.hidden_bodies.clone(), s.undo.len());
+        let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "contents": true, "visible": false}));
+        assert_eq!(r["changed"], 4, "the folder, its group and two sketches: {r}");
+        assert!(s.visibility.hidden_sketches.contains(&sketch) && s.visibility.hidden_sketches.contains(&loose));
+        assert!(s.folder_hidden("c0/sketches") && s.folder_hidden(&sketches_key));
+        assert_eq!((s.visibility.hidden_bodies.clone(), s.undo.len()), (bodies, undo + 1), "bodies stay; one undo step");
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "contents": true, "visible": true}));
+        assert!(s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility.hidden_sketches);
+        assert!(!s.folder_hidden("c0/sketches") && !s.folder_hidden(&sketches_key));
+
         // Hostile input is refused, and nothing changes.
         let before = s.visibility.clone();
         for p in [
+            json!({"tree_folders": ["o:999999/sketches"], "contents": true, "visible": false}),
+            json!({"tree_folders": ["o:01/sketches"], "contents": true, "visible": false}),
             json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": false}),
             json!({"tree_folders": ["c0/g999999"], "contents": true, "visible": false}),
             json!({"tree_folders": [outer_key.clone(), "c0/bodies"], "contents": true, "visible": false}),
@@ -5851,6 +5913,45 @@ mod tests {
         assert!(all.as_array().unwrap().contains(&one[0]) && one[0] != all[0], "the copy's body: {one} of {all}");
         let e = s.execute("browser.visibility", &json!({"visible": false, "features": ["Sphere1"], "path": [first]})).expect_err("other component");
         assert!(e.to_string().contains("component"), "{e}");
+    }
+
+    #[test]
+    fn visibility_rejects_path_without_features_and_conflicting_selectors() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root"}));
+        let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        let box_id = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}))["feature"].as_u64().unwrap();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+
+        for (params, expected_terms) in [
+            (json!({"visible": false, "path": [first]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "folder": "all"}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "items": ["Root"]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "paths": [[first]]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "tree_folders": ["c0/bodies"]}), vec!["path", "features", "paths"]),
+            (json!({"visible": true, "path": [first], "unisolate": true}), vec!["unisolate takes no targets"]),
+            (json!({"visible": false, "paths": [[first]], "features": [box_id]}), vec!["not several"]),
+            (json!({"visible": false, "tree_folders": ["c0/bodies"], "features": [box_id]}), vec!["not several"]),
+        ] {
+            let before = s.visibility.clone();
+            let err = s.execute("browser.visibility", &params).expect_err("must reject").to_string();
+            for term in expected_terms {
+                assert!(err.contains(term), "{params}: expected `{term}` in `{err}`");
+            }
+            assert_eq!(s.visibility, before, "{params}: rejected call must not mutate visibility");
+        }
+
+        run(&mut s, "browser.visibility", json!({"visible": false, "features": [box_id], "path": [second]}));
+        assert_eq!(s.visibility.hidden_bodies.len(), 1);
+        run(&mut s, "browser.visibility", json!({"visible": true, "features": [box_id], "path": [second]}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+
+        run(&mut s, "browser.visibility", json!({"visible": false, "paths": [[first]]}));
+        assert_eq!(s.visibility.hidden_occurrences, vec![vec![first]]);
+
+        run(&mut s, "browser.visibility", json!({"visible": true, "path": null, "folder": "bodies"}));
+        assert!(s.visibility.hidden_occurrences.is_empty());
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     use solidcraft_doc::{BrowserEntry, MAX_GROUP_NESTING};

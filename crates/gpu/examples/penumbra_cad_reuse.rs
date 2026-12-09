@@ -54,6 +54,7 @@ fn params() -> Value {
     })
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let out = std::env::args_os().nth(1).ok_or("usage: penumbra_cad_reuse NEW_DIRECTORY")?;
     fs::create_dir(&out)?;
     let out = fs::canonicalize(out)?;
