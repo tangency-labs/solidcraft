@@ -178,8 +178,7 @@ use super::coincident_strip::FacePairIntersection;
 const OP: &str = "boolean::topology_intersector::duplicate_edge_run::drop_duplicate_edge_runs";
 const OP_MERGE: &str =
     "boolean::topology_intersector::duplicate_edge_run::merge_runs_read_on_neighbour_edges";
-const OP_LOOSE: &str =
-    "boolean::topology_intersector::duplicate_edge_run::drop_loose_edge_touches";
+const OP_LOOSE: &str = "boolean::topology_intersector::duplicate_edge_run::drop_loose_edge_touches";
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
 fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
