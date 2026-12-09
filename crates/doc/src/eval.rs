@@ -27336,6 +27336,11 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
     })?;
     let report = &repaired.report;
     if !report.closed() {
+        if report.shells_sharing_edges {
+            return Err(DocError::Invalid(
+                "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into(),
+            ));
+        }
         // A lone sheet is said to be one: it is no damage the repair failed at.
         let sheets = match report.sheets_left_open {
             0 => String::new(),
