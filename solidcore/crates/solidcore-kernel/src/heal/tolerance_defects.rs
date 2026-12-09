@@ -16,7 +16,7 @@
 //! | [`collapse_coincident_two_edge_faces`], [`cut_degenerate_pieces`], [`heal_short_edges_and_slivers`] | none |
 //!
 //! **Certificates.** Every acceptance is an outward-rounded bound over the whole curve, never a
-//! sample (`docs/definitions-and-certificates.md` Ã‚Â§7.5, Ã‚Â§7.6):
+//! sample (`docs/definitions-and-certificates.md` §7.5, §7.6):
 //! - vertices joined by edges shorter than their tolerance form clusters, and each cluster's
 //!   point `P` is the centre of the box of its vertices ([`squeeze_targets`]; for one short
 //!   edge, the midpoint of its two vertices). An edge is squeezed into `P` only when its whole
@@ -43,7 +43,7 @@
 //!   ([`crate::heal::stitch::bounds::curves`], under their endpoint correspondence), the kept
 //!   edge's curve is within half its tolerance of the face across the removed edge (the face
 //!   that will use it), and the kept edge's tolerance is the larger;
-//! - a piece of no length is cut out of a B-spline (a BÃƒÂ©zier piece between two C0 joints whose
+//! - a piece of no length is cut out of a B-spline (a Bézier piece between two C0 joints whose
 //!   control points the check calls one point) only when the cut moves the curve no farther
 //!   than the edge's tolerance and the new curve is within half of it from its faces. Several
 //!   cuts on one edge are bounded by the sum of their bounds, from the curve as read.
@@ -606,7 +606,7 @@ fn binom(n: usize, k: usize) -> f64 {
     row.get(k).copied().unwrap_or(0) as f64
 }
 
-/// Extracts the outward-rounded homogeneous BÃƒÂ©zier control-point intervals `[x, y, z, w]` of `orig`
+/// Extracts the outward-rounded homogeneous Bézier control-point intervals `[x, y, z, w]` of `orig`
 /// over `[t_lo, t_hi]` inside knot `span` (`u[span] <= t_lo < t_hi <= u[span + 1]`). Returns
 /// `None` if prerequisites fail, a knot denominator is unproved, or any interval overflows.
 fn extract_span_bezier_ivl(
@@ -720,7 +720,7 @@ fn extract_span_bezier_ivl(
         }
     }
 
-    // 2. Insert `t_hi` `p` times to isolate BÃƒÂ©zier CPs of [t_lo, t_hi].
+    // 2. Insert `t_hi` `p` times to isolate Bézier CPs of [t_lo, t_hi].
     let mut bezier: Vec<[Ivl; 4]> = Vec::new();
     bezier.push(*q.first()?);
     for r in 1..=p {
@@ -2282,7 +2282,7 @@ fn piece_is_tiny(piece: &[CPoint], metric: Option<[f64; 3]>) -> Result<bool> {
 }
 
 /// The curve `nurb` (a clamped B-spline of degree `p >= 1` with positive finite weights) with one
-/// degenerate BÃƒÂ©zier piece of no length cut out, and the certified bound of how far the cut moves
+/// degenerate Bézier piece of no length cut out, and the certified bound of how far the cut moves
 /// it (in the curve's own coordinate space: 3D mm for `dim == 3`, 2D UV for `dim == 2`).
 ///
 /// Handles interior C0 spans (`mult_a == p && mult_b == p`, including rational curves by rescaling
@@ -2724,24 +2724,62 @@ fn clean_non_c0_internal_pole(
     if curve_has_pole(k, cut_bs, dim, trim_surface)? {
         return Ok(None);
     }
-    if has_interior_join {
-        let Ok(e_left) = cut_bs.evaluate(join_knot, 1, false, false) else {
-            return Ok(None);
-        };
-        let Ok(e_right) = cut_bs.evaluate(join_knot, 1, true, false) else {
-            return Ok(None);
-        };
-        let (Some(d1), Some(d2)) = (e_left.get(1), e_right.get(1)) else {
-            return Ok(None);
-        };
-        let (Ok(u1), Ok(u2)) = (d1.unitize(), d2.unitize()) else {
-            return Ok(None);
-        };
-        if u1.dot(u2) < COSINE_TOL {
-            return Ok(None);
-        }
+    if has_interior_join && !join_is_smooth(cut_bs.nurb_ref()?, join_knot, metric)? {
+        return Ok(None);
     }
     Ok(Some((cut_curve, bound)))
+}
+
+/// Whether `nurb` turns by no more than [`COSINE_TOL`] at its C0 join at knot `join` (a knot of
+/// multiplicity at least the degree), comparing the directions from the join's control point to
+/// the nearest control point on each side that is not within [`PIECE_POLE_TOL`] of it (mapped
+/// by `metric` for 2D UV trims).
+///
+/// At a C0 join the curve passes through that control point, and its tangent on each side is
+/// the first such leg of the control polygon. The one-sided derivatives at the join are not
+/// used: next to a collapsed span they come from pieces whose control points nearly coincide,
+/// so they are near zero and point anywhere. `false` (refuse) when a side has no such point.
+fn join_is_smooth(nurb: &Nurbs, join: f64, metric: Option<[f64; 3]>) -> Result<bool> {
+    let (p, u, pw) = (nurb.degree(), nurb.knots(), nurb.cpts());
+    let Some(k) = u.iter().position(|&t| t == join) else {
+        return Ok(false);
+    };
+    let m = u.get(k..).unwrap_or(&[]).iter().take_while(|&&t| t == join).count();
+    // the control point the curve passes through at a knot of multiplicity `m >= p`
+    let Some(idx) = (k + m).checked_sub(p + 1) else {
+        return Ok(false);
+    };
+    if m < p {
+        return Ok(false);
+    }
+    let Some(at) = pw.get(idx).map(|q| apply_metric(cpoint_euclid(q), metric)) else {
+        return Ok(false);
+    };
+    let leg = |q: &CPoint| -> Result<Option<Point3>> {
+        let pt = apply_metric(cpoint_euclid(q), metric);
+        Ok((bounds::points(at, pt)? > PIECE_POLE_TOL).then_some(pt))
+    };
+    let mut before = None;
+    for q in pw.get(..idx).unwrap_or(&[]).iter().rev() {
+        if let Some(pt) = leg(q)? {
+            before = Some(pt);
+            break;
+        }
+    }
+    let mut after = None;
+    for q in pw.get(idx + 1..).unwrap_or(&[]) {
+        if let Some(pt) = leg(q)? {
+            after = Some(pt);
+            break;
+        }
+    }
+    let (Some(before), Some(after)) = (before, after) else {
+        return Ok(false);
+    };
+    let (Ok(u1), Ok(u2)) = ((at - before).unitize(), (after - at).unitize()) else {
+        return Ok(false);
+    };
+    Ok(u1.dot(u2) >= COSINE_TOL)
 }
 
 enum EndTrimOutcome {
@@ -3458,7 +3496,7 @@ fn clean_ellipse_edge(
     }
 }
 
-/// Certified 3D Lipschitz bounds `(max |Ã¢Ë†â€šS/Ã¢Ë†â€šu|, max |Ã¢Ë†â€šS/Ã¢Ë†â€šv|, net_eps)` of `surface` over the UV
+/// Certified 3D Lipschitz bounds `(max |∂S/∂u|, max |∂S/∂v|, net_eps)` of `surface` over the UV
 /// bounding box of `curves`, where `net_eps` encloses `|S(uv) - N(uv)|` (positive for certified
 /// `ProceduralBlend`, `0.0` for exact surfaces), returning `None` for uncertified surfaces.
 fn surface_uv_lipschitz(
@@ -4792,8 +4830,10 @@ mod tests {
         .unwrap();
         let kink_bs = BSplineCurve::from_nurb(kinked, 3, false);
         assert!(kink_bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
-        let res_kink = clean_non_c0_internal_pole(&k, &kink_bs, 1e-12, 3, None, None).unwrap();
-        assert!(res_kink.is_none());
+        // the same budget the smooth spline heals within, well above the cut's ~1e-8 bound:
+        // only the tangent check across the join can refuse it
+        let res_kink = clean_non_c0_internal_pole(&k, &kink_bs, 1e-4, 3, None, None).unwrap();
+        assert!(res_kink.is_none(), "a kink across the collapsed span must be refused");
         let _ = &mut k;
     }
 }
