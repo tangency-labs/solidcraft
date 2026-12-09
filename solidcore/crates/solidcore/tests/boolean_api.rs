@@ -1917,6 +1917,92 @@ fn a_slot_across_a_hole_tangent_to_its_face_cuts() {
     );
 }
 
+// ---- a corner cut whose arc ends on a groove's knife edge ------------------------------
+
+/// tangency-labs/solidcore#3410, reported through the in-app reporter: the block
+/// `[-10, 10] x [-25, 25] x [0, 150]` less a groove of radius 15 across its side `y = 25`,
+/// the cylinder about the line `y = 25`, `z = 135` along x. The groove reaches the top
+/// `z = 150` at `y = 25`, tangent to it, so the block ends there in a knife edge. The tool
+/// is the block's corner `x` in `[0, 10]`, `y` in `[15, 25]` outside the circle of radius
+/// 10 about `(0, 15)`, swept through the block's height. Its arc is tangent to its side
+/// `y = 25` at `(0, 25)`, on the knife edge, and its wall meets the groove in a curve that
+/// stays within `x^4 / 12000` of the top up to that point.
+fn knife_corner_cut(k: &mut Kernel, swept_down: bool) -> solidcore::Result<Brep> {
+    use solidcore::primitive::api_curves as curves;
+    let block = api::create_box(k, Point3::new(-10.0, -25.0, 0.0), 20.0, 50.0, 150.0)?;
+    let frame = Axis2Placement::new(
+        Point3::new(-10.0, 25.0, 135.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let groove = api::create_cylinder_on(k, &frame, 15.0, 20.0)?;
+    let block = boolean_difference(k, block, groove)?;
+    let z = if swept_down { 150.0 } else { 0.0 };
+    let p = |x: f64, y: f64| Point3::new(x, y, z);
+    let line = |a: Point3, b: Point3| Curve::from(curves::create_line_segment(a, b).unwrap());
+    let profile = [
+        Curve::from(curves::create_arc(p(0.0, 15.0), 10.0, 0.0, 90.0)?),
+        line(p(0.0, 25.0), p(10.0, 25.0)),
+        line(p(10.0, 25.0), p(10.0, 15.0)),
+    ];
+    let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+    let up = if swept_down { -1.0 } else { 1.0 };
+    let tool = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, up), 150.0, true)?;
+    boolean_difference(k, block, tool)
+}
+
+/// The volume of [`knife_corner_cut`]'s result: the block, less the groove's half cylinder
+/// (`π 15² / 2 · 20`) and the corner (`(100 - 25 π) 150`), plus their overlap. Over the
+/// corner, at depth `t = 25 - y` the groove is `2 sqrt(225 - t²)` long in z, so with
+/// `x = 10 sin θ` the corner reaches the depth `h = 10 (1 - cos θ)` and the overlap is
+/// `∫ F(h) 10 cos θ dθ` over `[0, π/2]`, `F(h) = h sqrt(225 - h²) + 225 asin(h / 15)`;
+/// the integrand is smooth, and Simpson's rule with 2000 panels.
+fn knife_corner_cut_volume() -> f64 {
+    let inner = |h: f64| h * det::sqrt(225.0 - h * h) + 225.0 * det::asin(h / 15.0);
+    let f = |t: f64| inner(10.0 * (1.0 - det::cos(t))) * 10.0 * det::cos(t);
+    let n = 2000;
+    let step = PI / 2.0 / f64::from(n);
+    let mut sum = f(0.0) + f(PI / 2.0);
+    for i in 1..n {
+        sum += f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    let overlap = sum * step / 3.0;
+    150_000.0 - PI * 225.0 / 2.0 * 20.0 - (100.0 - 25.0 * PI) * 150.0 + overlap
+}
+
+/// The cut of [`knife_corner_cut`] with the tool swept either way. It leaves the top, the
+/// bottom, the sides `x = -10` and `y = -25`, the side `x = 10` below `y = 15`, the side
+/// `y = 25` left of the tool under the groove, the groove left of the tool, and two pieces
+/// of the tool's wall, below and above the groove: 9 faces. The vertices are the five
+/// corners of the top and of the bottom, the two where the tool's line `x = 10`, `y = 15`
+/// meets the groove, and the groove's lower edge at `x = 0` and at `x = -10`: 14; one
+/// shell, so 21 edges. Swept up from `z = 0`, the wall's curve on the groove ended at
+/// `x = 0.033`, 5.4e-5 off the knife edge, and its piece beyond lay on the top only: the
+/// groove was
+/// not split, the classification flooded from inside the tool to the rest of the block, and
+/// every face of it was deleted ("every region of it is void").
+#[test]
+fn a_corner_cut_whose_arc_ends_on_a_grooves_knife_edge_cuts() {
+    let want = knife_corner_cut_volume();
+    for swept_down in [true, false] {
+        let mut k = rig_kernel();
+        let mut result = knife_corner_cut(&mut k, swept_down)
+            .unwrap_or_else(|e| panic!("swept down {swept_down}: {e}"));
+        let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
+        assert!(
+            check.is_valid(),
+            "swept down {swept_down}: Level2 {:?}",
+            check.lines()
+        );
+        assert_eq!(counts(&result), [9, 21, 14], "swept down {swept_down}");
+        let got = volume_of(&k, &mut result);
+        assert!(
+            (got - want).abs() <= VOLUME_REL_TOL * want,
+            "swept down {swept_down}: volume {got} vs {want}"
+        );
+    }
+}
+
 // ---- a box face beside a sphere's seam or past its poles --------------------------------
 
 /// The band within which two entities of the default tolerance (1e-5 each) touch.
