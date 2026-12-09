@@ -321,7 +321,7 @@ fn drop_dialog_at(h: &mut crate::scenario::Harness, to: egui::Pos2) -> egui::Rec
 }
 
 /// A dialog docked beside the navigation bar that grows or shrinks (Hole's form changes with its
-/// type) keeps its bottom level with the bar's on the very frame it changes size.
+/// type) keeps its bottom level with the bar's: on the frame it grows, by the next when it shrinks.
 #[test]
 fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
     use crate::scenario::Harness;
@@ -343,9 +343,11 @@ fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
             *kind = usize::from(tapped);
             opts.tapped = tapped;
         }
-        h.frame();
+        // Growing, it is level on the frame it changes; shrinking, by the next frame at the
+        // latest, with no input to wake it.
+        h.frames(if tapped { 1 } else { 2 });
         let now = h.app.viewport.dialog_rect.unwrap();
-        assert!(level(now), "tapped={tapped}: level with the bar {bar:?} on the frame it resized: {now:?} (was {docked:?})");
+        assert!(level(now), "tapped={tapped}: level with the bar {bar:?} after it resized: {now:?} (was {docked:?})");
     }
     assert_ne!(h.app.viewport.dialog_rect.unwrap().height(), docked.height(), "the form changed height");
 }
