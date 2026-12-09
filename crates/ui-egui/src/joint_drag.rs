@@ -1619,6 +1619,7 @@ mod tests {
         run(&mut h, "joint.create", json!({"type": "slider", "a": at(rail), "b": at(carriage), "flip": true, "name": "Carriage slide"}));
         let top = Vec3::new(20.0, 15.0, 25.0);
         assert!(apply_point(&joints::occurrence_world(&h.app.session.doc, carriage), top).dist(top) < 1e-6, "Carriage stays in place");
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.target = Vec3::new(60.0, 15.0, 10.0);
         h.app.cam.distance = 250.0;
@@ -1684,6 +1685,7 @@ mod tests {
         run(&mut h, "joint.create", json!({"type": "slider", "a": slide_at(rail), "b": slide_at(carriage), "flip": true, "name": "Slide"}));
         let hinge_at = |o: u64| json!({"occurrence": o, "point": [20, 15, 10], "z": [0, 0, 1]});
         run(&mut h, "joint.create", json!({"type": "revolute", "a": hinge_at(carriage), "b": hinge_at(arm), "flip": true, "name": "Hinge"}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.target = Vec3::new(40.0, 20.0, 15.0);
         h.app.cam.distance = 220.0;
@@ -1711,6 +1713,7 @@ mod tests {
             group.members.push(lug);
         }
         run(&mut h, "occurrence.ground", json!({"occurrence": cap, "grounded": true}));
+        run(&mut h, "assemble.begin", json!({}));
         h.frames(3);
         let before = joints::occurrence_world(&h.app.session.doc, carriage);
         press_and_move(&mut h, a, b);
@@ -1762,6 +1765,7 @@ mod tests {
         run(&mut h, "occurrence.ground", json!({"occurrence": sub, "grounded": true}));
         let copy = run(&mut h, "occurrence.copy", json!({"component": "Sub", "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
         run(&mut h, "occurrence.ground", json!({"occurrence": copy, "grounded": true}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.target = Vec3::new(0.0, 100.0, 3.0);
         h.app.cam.distance = 120.0;
