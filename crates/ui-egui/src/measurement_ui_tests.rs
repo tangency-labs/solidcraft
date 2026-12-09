@@ -846,6 +846,67 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     assert_eq!(measure_picks(&h), 1);
 }
 
+#[test]
+fn measure_preserves_preselected_component_and_body_and_keeps_viewport_face_picking() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.set_origin_shown(false);
+    let occ_a = h.app.run("component.create", json!({"name": "PartA"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BoxA"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let occ_b = h.app.run("component.create", json!({"name": "PartB"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "BoxB"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(3);
+
+    // 1. Preselect an occurrence and press `I`: preselection is preserved in Measure and measured immediately.
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occ_a]}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().expect("Measure opens on I");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![occ_a] }]);
+    assert_eq!(result(&h)["items"][0]["type"], "occurrence");
+    assert!((result(&h)["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+    assert!(h.app.highlighted().contains(&Sel::Occurrence { path: vec![occ_a] }));
+    let texts = painted_text(&mut h);
+    let expected_vol = crate::prefs::show_measure(&h.app, 1000.0, 3, false);
+    assert!(texts.iter().any(|t| t.contains("PartA:1")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains(&expected_vol)), "{expected_vol}: {texts:?}");
+
+    // 2. Clicking the second occurrence in the Browser adds it and measures distance (20 mm).
+    let handle_b = format!("row:occurrence:{occ_b}");
+    h.step(&json!({"click": {"handle": &handle_b}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![occ_a] }, Sel::Occurrence { path: vec![occ_b] }]);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{}", result(&h));
+
+    // 3. Guardrail: clicking a face in the 3D viewport while Measure is open STILL picks the face, not Sel::Body!
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occ_a]}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    h.frames(2);
+    h.step(&json!({"click": {"world": [32.0, 2.5, 10.0]}})).unwrap();
+    h.frames(2);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0], Sel::Occurrence { path: vec![occ_a] });
+    assert!(matches!(items[1], Sel::Face { .. }), "viewport click must pick Face, not Body/Occurrence: {items:?}");
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{}", result(&h));
+
+    // 4. Preselecting a body directly also stays preserved when opening Measure.
+    h.call("ui.key", json!({"key": "Escape"}));
+    let body_b = h.app.session.occurrence_bodies(&[occ_b], true).unwrap()[0].clone();
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": body_b}]})).unwrap();
+    h.call("ui.key", json!({"key": "I"}));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: body_b }]);
+    assert_eq!(result(&h)["items"][0]["type"], "body");
+    assert!((result(&h)["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+}
+
 /// Optional full-size evidence of the spacing measurement's panel and view labels.
 fn spacing_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };

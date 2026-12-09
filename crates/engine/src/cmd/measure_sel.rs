@@ -336,6 +336,29 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
     let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
+    let body_tris_and_volume = |body: &solidcraft_doc::ModelBody,
+                                definitions: &solidcraft_doc::ModelState|
+     -> Option<(Vec<[Vec3; 3]>, bool, Option<f64>)> {
+        let closed = body.is_closed();
+        let m = body.mesh();
+        let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
+        let volume = if !closed {
+            None
+        } else {
+            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
+            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
+            // the display mesh's, which runs inside every curved face. A perforated sheet has no
+            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
+            // selection of it is still described.
+            let v = match super::inspect::measure_body(body, Some(definitions)) {
+                Ok(measured) => measured.volume,
+                Err(_) if !perforated => m.measure().volume,
+                Err(_) => return None,
+            };
+            Some(v)
+        };
+        Some((tris, closed, volume))
+    };
     match sel {
         Sel::Plane { name } => {
             let (point, normal) = plane_named(s, name)?;
@@ -468,21 +491,53 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
         }
         Sel::Body { name } => {
             let body = st.body(name)?;
-            let closed = body.is_closed();
-            let m = body.mesh();
-            let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
             let definitions = s.model.state();
-            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
-            // The body's exact volume, as the body list of `inspect.measure` gives it (#9086), not
-            // the display mesh's, which runs inside every curved face. A perforated sheet has no
-            // other volume; any other body the kernel cannot measure keeps its mesh's, so a
-            // selection of it is still described.
-            let v = match super::inspect::measure_body(body, Some(&definitions)) {
-                Ok(measured) => measured.volume,
-                Err(_) if !perforated => m.measure().volume,
-                Err(_) => return None,
-            };
-            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
+            let (tris, closed, volume) = body_tris_and_volume(body, &definitions)?;
+            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": volume}))
+        }
+        Sel::Occurrence { path } => {
+            if path.is_empty() {
+                return None;
+            }
+            let placement = s.occurrence_placement(path).ok()?;
+            let names = s.occurrence_bodies(path, true).ok()?;
+            let definitions = s.model.state();
+            let mut tris = Vec::new();
+            let mut body_count = 0usize;
+            let mut all_closed = true;
+            let mut volume = 0.0;
+            let mut has_volume = false;
+            for name in names {
+                if !s.body_visible(&name) {
+                    continue;
+                }
+                let Some(body) = st.body(&name) else { continue };
+                let (body_tris, body_closed, body_vol) = body_tris_and_volume(body, &definitions)?;
+                body_count += 1;
+                tris.extend(body_tris);
+                if body_closed {
+                    if let Some(v) = body_vol {
+                        volume += v;
+                        has_volume = true;
+                    }
+                } else {
+                    all_closed = false;
+                }
+            }
+            if body_count == 0 || tris.is_empty() {
+                return None;
+            }
+            plain(
+                Geo::Tris(tris),
+                None,
+                json!({
+                    "type": "occurrence",
+                    "name": placement.name,
+                    "closed": all_closed,
+                    "body_count": body_count,
+                    "volume_mm3": has_volume.then_some(volume),
+                }),
+            )
         }
         Sel::SketchCurve { id, sketch } => {
             sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
@@ -805,6 +860,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let duplicate = sels.iter().any(|x| match (x, &sel) {
             (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. })
             | (Sel::Face { body: a, index: i, .. }, Sel::Face { body: b, index: j, .. }) => a == b && i == j,
+            (Sel::Body { name: a }, Sel::Body { name: b }) => a == b,
+            (Sel::Occurrence { path: a }, Sel::Occurrence { path: b }) => a == b,
             _ => false,
         });
         if !duplicate {
@@ -825,7 +882,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     for x in &sels {
         described.push(
             describe(s, &world, x)
-                .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"))?,
+                .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, components, sketch curves or profiles)"))?,
         );
     }
     let mut out =
