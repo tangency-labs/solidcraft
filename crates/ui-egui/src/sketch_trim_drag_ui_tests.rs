@@ -277,3 +277,36 @@ fn trimming_construction_source_and_offsets_by_click_or_drag_is_independent() {
         assert_eq!(h.app.session.doc.to_json(), before);
     }
 }
+
+/// A click that trims a projected edge cuts a live copy and says the piece follows the edge (#8979).
+#[test]
+fn clicking_a_projected_edge_with_trim_says_the_piece_follows_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut h, "sketch.create", json!({"plane":"XY"}));
+    run(&mut h, "sketch.project", json!({"refs":[{"body":"Body1"}],"projection_link":true}));
+    run(&mut h, "sketch.line", json!({"points":[[3,-30],[3,30]],"connect":false,"infer":false}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 80.0;
+    h.frames(3);
+    h.call("ui.start", json!({"command": "sketch.trim"}));
+    h.frames(2);
+    let edges_before = sketch(&h).curves.iter().filter(|c| c.link.is_some() && c.cut_from.is_none()).count();
+    for y in [-10.0, 10.0, 0.0, 20.0] {
+        for x in [7.0, -7.0, 13.0, 17.0] {
+            h.step(&json!({"click":{"sketch":[x, y]}})).unwrap();
+            h.frames(2);
+            if sketch(&h).curves.iter().any(|c| c.cut_from.is_some()) {
+                break;
+            }
+        }
+        if sketch(&h).curves.iter().any(|c| c.cut_from.is_some()) {
+            break;
+        }
+    }
+    let sk = sketch(&h);
+    assert!(sk.curves.iter().any(|c| c.cut_from.is_some()), "a projected edge was cut live: {:?}", h.app.status);
+    assert_eq!(sk.curves.iter().filter(|c| c.link.is_some() && c.cut_from.is_none()).count(), edges_before, "the edges stay in the link");
+    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("follows the projected edge")), "{:?}", h.app.status);
+}

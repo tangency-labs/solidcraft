@@ -225,6 +225,8 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
+    /// The press now down closed the right-click menu of a circle or arc being drawn: its click is no point.
+    pub(crate) menu_press: bool,
     /// The platform identified this frame's tip press.
     pub(crate) pen_line_press: Option<Pos2>,
     /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
@@ -627,6 +629,9 @@ pub struct ViewportState {
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
     pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// In Assemble mode the left button was pressed on a part that can't move: the status line
+    /// says why, and the press draws no selection box until the button goes up.
+    pub(crate) refused_press: bool,
     /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
@@ -4842,8 +4847,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // Its curves are sampled before its profiles, which share their budget: past it a fill
         // goes missing rather than a curve.
         let mut typed_curves: std::collections::HashMap<usize, Vec<Vec<Vec3>>> = if here {
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             (0..ss.sketch.curves.len())
-                .filter(|i| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, *i))
+                .filter(|i| shown.get(*i).copied().unwrap_or(false))
                 .map(|i| (i, uncached.curve(&ss.sketch, i, &ss.plane, proj, ppp)))
                 .collect()
         } else {
@@ -6609,8 +6615,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
         let mut mids = Near::new(all);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, curve) in ss.sketch.curves.iter().enumerate() {
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+            if !shown.get(i).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(at) = crate::selection::line_midpoint(&ss.sketch, i)
@@ -6814,9 +6821,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         });
         let (selected_splines, _) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -11524,6 +11532,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
+    }
+    let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
@@ -11915,6 +11927,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.viewport.draw_drag.is_none()
             && !freehand
             && !app.viewport.trim_drag
+            && !app.viewport.menu_press
             && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press()
             && !held
@@ -11937,6 +11950,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // release picks nothing, accepts no dimension and opens no menu.
         let (left_chord, right_chord) = side_chord_presses(app, ui);
         let reference_pick = (resp.clicked() || resp.double_clicked())
+            && !menu_click
             && !left_chord
             && !midpoint_geometry
             && !held
@@ -11960,6 +11974,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         if resp.clicked()
+            && !menu_click
             && !left_chord
             && !finish_tap
             && !ink_color_pick
@@ -12214,9 +12229,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::pen_wheel::open(app, p, held_mods, true);
         }
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
-            if crate::dim_view::placing_radial(app).is_some() {
-                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
-                // Radius / Diameter at its top (`context_menu::viewport_items`).
+            if crate::tools::placing_radial_switch(app).is_some() {
+                // Placing a dimension on a circle or arc, or drawing a circle or arc: the view's own
+                // menu, with Switch to Radius / Diameter at its top (`context_menu::viewport_items`);
+                // the tool and the shape stay.
                 crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
@@ -12524,6 +12540,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
         {
@@ -12568,6 +12585,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
+    let refused_press = app.viewport.refused_press;
+    if refused_press && (resp.drag_stopped() || !primary_down) {
+        app.viewport.refused_press = false;
+    }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
     // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
     // is already running: the release never starts one.
@@ -12607,6 +12628,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
@@ -13524,6 +13546,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // What the selection filter lets through (window: wholly inside; crossing: touching).
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
         let (selected_splines, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
             if accepts
                 .is_some_and(|a| a & crate::selection::CURVES == 0 && (a & crate::selection::AXES == 0 || !matches!(c.kind, CurveKind::Line { .. })))
@@ -13531,7 +13554,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 continue;
             }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
@@ -13761,8 +13784,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let active = crate::sketch_view::active_sketch(app);
         for sid in visible_sketches(app) {
             let Some(ss) = st.sketch(sid) else { continue };
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             for (i, c) in ss.sketch.curves.iter().enumerate() {
-                if solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                if shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                     out.push(crate::selection::curve_pick(&c.id, sid, active));
                 }
             }
@@ -13787,10 +13811,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             let Some(ss) = st.sketch(sid) else { continue };
             if pick_curves {
+                let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
                 for (i, c) in ss.sketch.curves.iter().enumerate() {
                     // Frame Member's Lines take only the lines a member is laid on.
                     let takes = !frame || solidcraft_engine::doc::frame::is_member_line(&ss.sketch, i);
-                    if takes && solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                    if takes && shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                         out.push(Sel::ExternalSketchCurve { sketch: sid, id: c.id.clone() });
                     }
                 }

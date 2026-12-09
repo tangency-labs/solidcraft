@@ -593,6 +593,7 @@ fn end_plate_mirror_holes_and_centre_plate() {
 fn end_plate_local_history_is_available_to_toolbar_undo_and_redo() {
     use crate::toolbar::FileAction;
     let mut h = crate::scenario::Harness::new();
+    h.app.preferences.tablet_layout = true;
     h.app.home.open = false;
     h.app.session.undo.clear();
     h.app.session.redo.clear();

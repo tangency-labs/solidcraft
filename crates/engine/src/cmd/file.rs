@@ -3101,7 +3101,7 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
         }
     }
     // Annotate mode's entry finds its place the same way.
-    if let Some(entry) = s.annotating.as_mut() {
+    if let Some(entry) = s.mode.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);
@@ -4020,11 +4020,13 @@ impl Session {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
             rename_design(self, &from, &to);
         }
-        if adopt_name && base_unmodified && *self.doc != *done.doc {
+        // The save's copy may differ only by what the save normalized (pinned body and link
+        // names): take that up so the design is not left unsaved (#29330). A rebuild still pending
+        // here (another build's saved model) is settled by this session itself (`settle_recheck`),
+        // which realigns imports in the undo history and commits the design token; the copy
+        // settled its own, so its document is not taken up then.
+        if adopt_name && base_unmodified && self.recheck.is_none() && *self.doc != *done.doc {
             self.doc = done.doc.clone();
-            if self.recheck.is_some() && done.recheck.is_none() {
-                self.recheck = None;
-            }
             self.refresh();
         }
         self.path.clone_from(&done.path);
@@ -6652,6 +6654,58 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
     }
 
+    /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
+    /// both bodies as shells of their own, not an object with components: SuperSlicer 2.7.62
+    /// splits an object with components into its parts and drops each onto the bed, so Bar came
+    /// down into Base. The mesh has as many vertices as the two bodies sent alone (none merged),
+    /// and Bar still floats 4 mm above Base. `file.export` with `objects: "component"` still
+    /// writes components.
+    #[test]
+    fn a_component_sent_to_a_slicer_is_one_mesh_with_a_shell_per_body() {
+        let model = |bytes: &[u8]| {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut x = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("3D/3dmodel.model").unwrap(), &mut x).unwrap();
+            x
+        };
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let sent = easyprint::export_bodies(&s, "file.send_to_slicer", &members, Format::ThreeMf).unwrap();
+        let x = model(&sent.bytes);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<object ").count(), 1, "{x}");
+        // each body's own vertices, as when it is sent alone: none merged with the other body's
+        let alone: usize = members
+            .iter()
+            .map(|b| {
+                model(&easyprint::export_bodies(&s, "file.send_to_slicer", std::slice::from_ref(b), Format::ThreeMf).unwrap().bytes)
+                    .matches("<vertex ")
+                    .count()
+            })
+            .sum();
+        assert_eq!(x.matches("<vertex ").count(), alone, "{x}");
+        let mut levels: Vec<f64> = x.split("z=\"").skip(1).filter_map(|r| r.split('"').next().and_then(|z| z.parse().ok())).collect();
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        // Base spans 0 to 10 and Bar 14 to 16, with nothing between: Bar still floats above Base
+        assert_eq!((levels.first(), levels.last()), (Some(&0.0), Some(&16.0)), "{levels:?}");
+        assert!(levels.contains(&10.0) && levels.contains(&14.0), "{levels:?}");
+        assert!(!levels.iter().any(|z| *z > 10.0 && *z < 14.0), "{levels:?}");
+
+        // The export's object with parts is unchanged.
+        let path = std::env::temp_dir().join(format!("sc-28199-{}.3mf", std::process::id()));
+        s.execute("file.export", &json!({"path": path.to_string_lossy(), "objects": "component"})).unwrap();
+        let exported = model(&std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(exported.contains("<components>"), "{exported}");
+    }
+
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.
     fn glb_json(bytes: &[u8]) -> Value {
         let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
@@ -7823,6 +7877,17 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(copy.doc.features.len(), 4, "the rebuild was taken before the bytes were made");
         let reread = solidcraft_io::read_design_file_once(&again.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         assert!(reread.model.is_some(), "this build's model, saved as this build's");
+
+        // The window takes the save up without the copy's document: it settles its own rebuild,
+        // which realigns its history and commits the design token (#29330 review).
+        saving.adopt_save(&copy);
+        assert!(saving.rechecking(), "the window's own rebuild is still pending");
+        assert!(!std::sync::Arc::ptr_eq(&saving.doc, &copy.doc), "the copy's document is not taken up");
+        assert_eq!(saving.doc.features.len(), 2, "only the save's name is taken up before the window settles");
+        assert_eq!(saving.doc.name, copy.doc.name);
+        let _ = saving.settle_recheck(true);
+        assert!(!saving.rechecking());
+        assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
 
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();

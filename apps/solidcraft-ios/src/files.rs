@@ -495,6 +495,8 @@ mod tests {
 
     #[test]
     fn review_markups_are_refused_in_private_documents_and_worker_copies() {
+        solidcraft_ui_egui::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
         let sandbox = Sandbox::new();
         let files = sandbox.files();
         let mut session = solidcraft_engine_app::session();

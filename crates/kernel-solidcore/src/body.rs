@@ -4020,6 +4020,22 @@ impl Body {
         Ok(best)
     }
 
+    /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]
+    /// measures it: `false` only when `p` is out of `reach` of both of its
+    /// [`Body::edge_point_bounds`] (one of which holds every point its edges are sampled at, so
+    /// every segment between two of them), past the rounding margin of
+    /// [`solidcore_ops::affine::point_may_reach_box`]. `true` where no box is proved (a body
+    /// another kernel holds, an intersection curve solved off its leader, a spline weight that is
+    /// not above zero), and for anything not finite.
+    #[must_use]
+    pub fn edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        let Some(boxes) = self.edge_point_bounds() else {
+            return true;
+        };
+        let corner = |v: Vec3| [v.x, v.y, v.z];
+        boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside

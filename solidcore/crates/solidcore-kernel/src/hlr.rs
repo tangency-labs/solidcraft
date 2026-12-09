@@ -127,6 +127,10 @@ impl Placement {
         let [a, b, c] = self.rotation;
         a * p.x + b * p.y + c * p.z + self.translation
     }
+    fn world_dir(&self, v: Vec3) -> Vec3 {
+        let [a, b, c] = self.rotation;
+        a * v.x + b * v.y + c * v.z
+    }
     fn local_dir(&self, v: Vec3) -> Vec3 {
         let [a, b, c] = self.rotation;
         Vec3::new(a.dot(v), b.dot(v), c.dot(v))
@@ -2699,6 +2703,73 @@ fn piece_geometry(
                 }
                 (a0, a0 + dir * turn)
             };
+            // A circle or ellipse seen edge-on projects to an exact straight line on the
+            // orthographic screen (`u2` and `v2` collinear). Emit the exact interval `[s_min, s_max]`
+            // covered along that line (bounded by `a0`, `a1`, and any interior extrema `phi + kπ`)
+            // as one analytic segment instead of folded overlapping pieces or degenerate collinear
+            // conics (which downstream would chord and downgrade from `CurveAccuracy::Analytic`).
+            let o2 = s(o);
+            let u2 = Vec2::from(view.screen(p.world_dir(u)));
+            let v2 = Vec2::from(view.screen(p.world_dir(v)));
+            let u2_len2 = u2.x * u2.x + u2.y * u2.y;
+            let v2_len2 = v2.x * v2.x + v2.y * v2.y;
+            let scale2 = u2_len2 + v2_len2;
+            let cross = (u2.x * v2.y - u2.y * v2.x).abs();
+            if scale2 > 0. && cross <= 1e-12 * scale2 {
+                let basis = if u2_len2 >= v2_len2 { u2 } else { v2 };
+                let basis_len = det::hypot(basis.x, basis.y);
+                if basis_len > 0. {
+                    if !(a0.is_finite() && a1.is_finite()) {
+                        return chords();
+                    }
+                    let dir = Vec2::new(basis.x / basis_len, basis.y / basis_len);
+                    let cu = u2.x * dir.x + u2.y * dir.y;
+                    let cv = v2.x * dir.x + v2.y * dir.y;
+                    let amp = det::hypot(cu, cv);
+                    let phi = det::atan2(cv, cu);
+                    let along = |a: f64| cu * det::cos(a) + cv * det::sin(a);
+                    let at = |t: f64| Vec2::new(o2.x + dir.x * t, o2.y + dir.y * t);
+                    let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+                    let s0 = along(a0);
+                    let s1 = along(a1);
+                    let (mut s_min, mut s_max) = if s0 <= s1 { (s0, s1) } else { (s1, s0) };
+                    if hi - lo >= std::f64::consts::TAU {
+                        // A span of one full turn or more (e.g. `[0, 20π]`) covers the entire
+                        // projected diameter `[-amp, +amp]`.
+                        s_min = -amp;
+                        s_max = amp;
+                    } else if hi - lo > 2e-12 {
+                        let pi = std::f64::consts::PI;
+                        let lo_k = ((lo - phi) / pi).floor();
+                        let hi_k = ((hi - phi) / pi).ceil();
+                        if !(lo_k.is_finite()
+                            && hi_k.is_finite()
+                            && hi_k >= lo_k
+                            && hi_k - lo_k <= 4.)
+                        {
+                            return chords();
+                        }
+                        let count = (hi_k - lo_k) as u32;
+                        for step in 0..=count {
+                            let e = phi + (lo_k + f64::from(step)) * pi;
+                            if e > lo && e < hi {
+                                let se = along(e);
+                                s_min = s_min.min(se);
+                                s_max = s_max.max(se);
+                            }
+                        }
+                    }
+                    let (a, b) = if s0 <= s1 {
+                        (at(s_min), at(s_max))
+                    } else {
+                        (at(s_max), at(s_min))
+                    };
+                    if s_max - s_min <= 1e-12 * amp {
+                        return (vec![Seg2::Line { a, b: a }], CurveAccuracy::Analytic);
+                    }
+                    return (vec![Seg2::Line { a, b }], CurveAccuracy::Analytic);
+                }
+            }
             let pieces = ((a1 - a0).abs() / std::f64::consts::FRAC_PI_2)
                 .ceil()
                 .max(1.) as usize;

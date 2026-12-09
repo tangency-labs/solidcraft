@@ -3088,10 +3088,7 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     } else if item.id == "selection_lasso" {
         app.ui.lasso_select = !app.ui.lasso_select;
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
-        // A collapsed group keeps the running-tool toggle before the shared catalog dispatch.
-        if !end_running_tool(app, command.id) {
-            RibbonPlace::Menu.activate_at(app, command.id, rect);
-        }
+        RibbonPlace::Menu.activate_at(app, command.id, rect);
     } else {
         crate::context_menu::run_item(app, item, rect.map_or(egui::Pos2::ZERO, |rect| rect.left_bottom()));
     }
@@ -3107,7 +3104,8 @@ pub(crate) enum RibbonPlace {
 
 impl RibbonPlace {
     fn activate_at(self, app: &mut SolveApp, id: &str, opener: Option<Rect>) {
-        if self != Self::Menu && end_running_tool(app, id) {
+        // Tablet menus keep the same running-tool toggle as their full ribbon buttons.
+        if (self != Self::Menu || crate::tablet::chrome(app)) && end_running_tool(app, id) {
             return;
         }
         match self {
@@ -3852,7 +3850,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                 }
                 // Select All's key (Ctrl+A by default) works on the drawing's sheet.
-                _ if !shown && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
+                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
                     let key = crate::keymap::key_name(k, mods);
                     if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
@@ -4998,6 +4997,30 @@ mod header_report_tests {
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
         assert!(h.widget("Save As…").is_some(), "the File menu has a Save As row");
+    }
+
+    /// Ctrl+S saves the design while a drawing is open, as it does in the model (#29427): the
+    /// drawing's sheet tools did not leave it a key that is a command of its own.
+    #[test]
+    fn ctrl_s_saves_while_a_drawing_is_open() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("drawn.solidcraft");
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("drawing.create", json!({"name":"Plan"})).unwrap();
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let (id, sheet) = (drawing.id, drawing.sheets[0].id);
+        crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Sheet, Some(crate::sheet_views::subject(id, sheet)), false);
+        h.app
+            .run("drawing.note.add", json!({"anchor":{"sheet":solidcraft_engine::doc::ids::encode(sheet)},"at":[80,80],"content":"Edited"}))
+            .unwrap();
+        h.frames(3);
+        assert!(crate::drawing_workspace::active(&h.app), "a drawing is open");
+        assert!(h.app.session.is_dirty());
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(3);
+        h.settle();
+        assert!(!h.app.session.is_dirty(), "Ctrl+S saved the design with the drawing open");
     }
 
     /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening

@@ -535,7 +535,7 @@ mod tests {
     use crate::test_support::play;
 
     fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-        h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+        crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     }
 
     fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -683,8 +683,8 @@ mod tests {
     }
 
     /// #15648: a grounded cover over the arm's far end hides that end from above. With nothing
-    /// selected, a drag there draws a selection box; with the arm selected in the Browser, the
-    /// same drag turns the arm.
+    /// selected, a drag there grabs the cover, which stays and says it is grounded; with the arm
+    /// selected in the Browser, the same drag turns the arm.
     #[test]
     fn a_selected_jointed_part_turns_where_a_grounded_part_is_in_front() {
         let (mut h, end, a, b) = hinged_arm();
@@ -695,7 +695,9 @@ mod tests {
         run(&mut h, "select.set", json!({"items": []}));
         h.frames(2);
         press_and_move(&mut h, a, b);
-        assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_some(), "with nothing selected, the cover in front takes the drag");
+        assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_none(), "with nothing selected, the cover in front takes the drag");
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("grounded"), "{status:?}");
         release(&mut h, b);
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
         let arm = h.app.session.doc.find_component("Arm").and_then(|c| h.app.session.doc.occurrence_of(c)).map(|o| o.id).expect("the arm");

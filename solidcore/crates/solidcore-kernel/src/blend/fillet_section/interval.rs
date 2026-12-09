@@ -5,4 +5,6 @@
 //! Fork: `sm_Ivl` and its helpers in `source/SMLib/src/SmFilletSection.cpp`
 //! (tangency-labs/smlib@11ea2d9); see [`super`] for the table.
 
-pub use cad_geom::interval::{cmax, cmin, round_down, round_up, sin_cos_certified, Ivl};
+pub use cad_geom::interval::{
+    box3, cmax, cmin, round_down, round_up, sin_cos_certified, tan_certified, Ivl,
+};

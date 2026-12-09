@@ -607,17 +607,22 @@ mod tests {
     fn review_commands_refuse_missing_sidecars_without_losing_embedded_pictures() {
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_ui_egui::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
         let sandbox = Sandbox::new();
         let mut h = Harness::new();
         let files = Files { documents: sandbox.0.join("Documents"), bridge: Rc::new(Bridge), state: Rc::default(), ctx: h.ctx.clone() };
         let original = files.documents.join("Imported.sc");
         // A .sc imported without permission to its neighbouring sidecar can
         // still contain review pictures. The host must retain those bytes.
-        let image = "markups/00000000000000000000000000000001.png";
+        // Document keys are basenames; the container writer adds markups/.
+        let image = "00000000000000000000000000000001.png";
         let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
         h.app.session.doc_mut().markup_images.insert(image.into(), png.clone().into());
         h.app.session.execute("file.save_as", &json!({"path":original})).unwrap();
         let original_bytes = std::fs::read(&original).unwrap();
+        let imported = solidcraft_engine::io::read_design(&original_bytes).unwrap();
+        assert_eq!(imported.markup_images[image].as_bytes(), png, "the imported fixture contains the embedded picture");
         files.configure_session(&mut h.app.session);
 
         // The review list calls the session directly; panel writes and intent
