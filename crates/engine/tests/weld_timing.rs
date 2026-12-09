@@ -24,6 +24,28 @@ fn weld(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)>
 
 type Box3 = ([f64; 3], [f64; 3]);
 
+/// How many faces of `beads` lie on each kind of surface (bherbruck: welds as analytic surfaces),
+/// e.g. "plane 6 cylinder 2 spline 1".
+fn face_kinds(beads: &[Body]) -> String {
+    use solidcraft_doc::kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind};
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for b in beads {
+        for f in 0..b.face_count() {
+            let kind = match face_surface_kind(b, f) {
+                FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }) => "plane",
+                FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. }) => "cylinder",
+                FaceSurfaceKind::Analytic(FaceSurface::Cone { .. }) => "cone",
+                FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => "sphere",
+                FaceSurfaceKind::Analytic(FaceSurface::Torus { .. }) => "torus",
+                FaceSurfaceKind::Spline => "spline",
+                FaceSurfaceKind::Other => "other",
+            };
+            *counts.entry(kind).or_default() += 1;
+        }
+    }
+    counts.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(" ")
+}
+
 /// Per weld: the Weld panel's preview (the groove read, whether the run closes, the bead build:
 /// what `dialogs_weld.rs` runs off the window thread). Per model: finding the joints of each part
 /// set, building every weld that built, then moving one welded part 0.5 mm and building the welds
@@ -247,7 +269,7 @@ fn weld_timing_on_the_playground_models() {
             let build_ms = ms(start);
             solidcraft_profile::set_enabled(false);
             let outcome = match &built {
-                Ok((beads, _)) => format!("{} beads", beads.len()),
+                Ok((beads, _)) => format!("{} beads, faces {}", beads.len(), face_kinds(beads)),
                 Err(why) => format!("REFUSED: {why}"),
             };
             println!(
