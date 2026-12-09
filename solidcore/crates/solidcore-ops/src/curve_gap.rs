@@ -3,7 +3,8 @@
 //! ([`Body::curve_face_gap_bound`]) so applications name no kernel type for it, and the gap of a
 //! record pcurve from its edge's curve at equal parameters on a record face's surface
 //! ([`GapFace::same_parameter_gap`]), for an importer that sets an edge's tolerance before the
-//! body exists. Only the conversion and the call: the bound is the kernel's.
+//! body exists. Only the conversion and the call: the bound is the kernel's (for a line, the
+//! kernel's bound on its end segment plus the kernel's bound on the segment's distance from it).
 
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::curve::curve::CurveKind;
@@ -193,16 +194,14 @@ impl GapFace {
                 Err(SolidError::InvalidInput { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            // A line is bounded as the segment of its points at the interval's ends, each within
-            // its rounding of the line's exact point there (`Line::segment_over`); the line and
-            // the segment are both affine in the parameter, so they are that far apart at most,
-            // and it is added to the segment's bound. The kernel's own data for a line (its NURB
-            // over the line's whole extent) carries a slack of its own, about 4.3e-8 mm on a
-            // 30 mm seam of a rational cylinder, which kept every bound on a seam above half a
-            // 1e-7 mm tolerance and raised it (#17740).
+            // A line is bounded as the segment of its points at the interval's ends, plus the
+            // kernel's bound on how far the line is from that segment (`Line::segment_gap_over`).
+            // The kernel's own data for a line (its NURB over the line's whole extent) carries a
+            // slack of its own, about 4.3e-8 mm on a 30 mm seam of a rational cylinder, which
+            // kept every bound on a seam above half a 1e-7 mm tolerance and raised it (#17740).
             let (edge, slack) = match edge.curve.kind() {
                 CurveKind::Line(line) => {
-                    let Some([(p, e), (q, f)]) = line.segment_over(&edge.interval) else {
+                    let Some(([p, q], slack)) = line.segment_gap_over(&edge.interval) else {
                         return Ok(None);
                     };
                     let [t0, t1] = [edge.interval.min(), edge.interval.max()];
@@ -218,24 +217,22 @@ impl GapFace {
                         Err(SolidError::InvalidInput { .. }) => return Ok(None),
                         Err(e) => return Err(e),
                     };
-                    // (each coordinate within `e` or `f`: the distance within √3 times the larger)
-                    let slack = (e.max(f) * 1.732_050_807_568_877_4).next_up().next_up();
                     (made, slack)
                 }
                 _ => (edge, 0.0),
             };
-            if !slack.is_finite() {
-                return Ok(None);
-            }
             let uv = match uv_trim_on_edge(&trim, interval, &edge.interval, self.0.scale) {
                 Ok(uv) => uv,
                 Err(SolidError::InvalidInput { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            // (a cutoff that is not finite stays as it is; one below the rounding is 0)
-            let less = |x: f64| {
+            // The segment's gap within `enough - slack` puts the line's within `enough`; past
+            // `over + slack`, the line's past `over` (a cutoff that is not finite stays as it is,
+            // one below the rounding is 0).
+            let shift = |x: f64, by: f64| {
                 if slack > 0.0 && x.is_finite() {
-                    (Ivl::from(x) - Ivl::from(slack)).lo.max(0.0)
+                    let x = Ivl::from(x) + Ivl::from(by);
+                    if by < 0.0 { x.lo.max(0.0) } else { x.hi }
                 } else {
                     x
                 }
@@ -247,7 +244,7 @@ impl GapFace {
                 &uv,
                 [edge.interval.min(), edge.interval.max()],
                 floor,
-                [less(enough), less(over)],
+                [shift(enough, -slack), shift(over, slack)],
                 None,
             )?;
             Ok(bound.map(|b| {
