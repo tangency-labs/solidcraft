@@ -536,8 +536,7 @@ impl Document {
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
                     if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state) {
-                        let n = resolved.normal();
-                        resolved.origin = centre - n * (centre - resolved.origin).dot(n);
+                        resolved.origin = resolved.to_world(resolved.to_local(centre));
                     }
                     *plane = PlaneRef::Custom { plane: resolved };
                     Ok(note)

@@ -280,8 +280,7 @@ fn capture_impl(
                 let picked = match solidcraft_doc::face_anchor::face_centroid(body, &[index]).filter(|_| centred) {
                     Some(middle) => {
                         let middle = apply_point(&relative, middle);
-                        let n = picked.normal();
-                        Plane::new(middle - n * (middle - picked.origin).dot(n), picked.x, picked.y)
+                        Plane::new(picked.to_world(picked.to_local(middle)), picked.x, picked.y)
                             .ok_or_else(|| bad(cmd, "invalid selected planar face"))?
                     }
                     None => picked,

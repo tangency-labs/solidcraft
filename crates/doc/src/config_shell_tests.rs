@@ -270,7 +270,10 @@ fn saved_former_strip_projection_asks_for_its_face_again_without_expanding_healt
     sketch.links[0].face_name = Some(former.clone());
     let sk = doc
         .add_feature(
-            FeatureKind::Sketch { plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None, centred: false }, sketch },
+            FeatureKind::Sketch {
+                plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None, centred: false },
+                sketch,
+            },
             Some("Saved strip sketch"),
         )
         .unwrap();

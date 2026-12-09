@@ -62,8 +62,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 return Some((pl.origin, Some(pl.normal())));
             }
             Sel::Face { body, index, .. } => {
-                if let (Some(middle), Some((pl, n))) = (face_middle(&st, body, *index), crate::dialogs::planar_face(&app.session, body, *index)) {
-                    return Some((middle - n * n.dot(middle - pl), Some(n)));
+                if let (Some(middle), Some(pl)) = (
+                    face_middle(&st, body, *index),
+                    crate::dialogs::planar_face(&app.session, body, *index).and_then(|(on, n)| cad_values::Plane::from_normal(on, n)),
+                ) {
+                    return Some((pl.to_world(pl.to_local(middle)), Some(pl.normal())));
                 }
             }
             _ => {}
