@@ -4303,7 +4303,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         section_face_order,
         pattern_names_in_order,
-        inserted,
+        made_component,
         link_faces,
         link_threads,
         touching,
@@ -4335,7 +4335,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
-        && *inserted == b.inserted
+        && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && *touching == b.touching

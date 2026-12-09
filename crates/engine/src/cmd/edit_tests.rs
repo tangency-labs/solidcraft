@@ -4009,7 +4009,7 @@ fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
 
     let updated = s.doc.feature(import_id).unwrap();
     assert_eq!(updated.component, comp_id);
-    assert!(updated.inserted);
+    assert_eq!(updated.made_component, Some(comp_id));
     let solidcraft_doc::FeatureKind::Import { step, records, .. } = &updated.kind else {
         panic!("expected Import feature");
     };

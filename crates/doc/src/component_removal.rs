@@ -34,12 +34,13 @@ impl Document {
         Cow::Owned(active)
     }
 
-    /// Did feature `f` make the component tree it sits at the top of: an inserted file
-    /// (`Feature::inserted`) or a linked design's bodies? Deleting it then removes that tree.
+    /// Did feature `f` make the component tree it sits at the top of: an inserted file that made
+    /// this very component (`Feature::made_component`), or a linked design's bodies? Deleting it
+    /// then removes that tree. An import moved into another component owns nothing there.
     pub fn feature_owns_component(&self, f: &crate::Feature) -> bool {
         f.component != 0
             && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. })
-            && (f.inserted || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
+            && (f.made_component == Some(f.component) || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
     }
 
     /// Remove component `root` with every component inside it, the features made in them, their
