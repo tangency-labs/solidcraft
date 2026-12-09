@@ -365,8 +365,12 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
                 return Err(DocError::Invalid(forms::CUSTOM_NEEDS_DESIGNATION.into()));
             }
             let rule = if ask.old_auto_size { forms::FitRule::DrillOnly } else { forms::FitRule::Nominal };
-            forms::fit(series, dia, cyl.internal, rule)
-                .ok_or_else(|| DocError::Invalid(format!("no {} thread fits a {dia:.2} mm {place}", forms::series_name(series))))?
+            let size = if ask.face_as_drawn && series == forms::ThreadItem::IsoMetricCoarse {
+                forms::fit_saved_metric(dia, cyl.internal, rule)
+            } else {
+                forms::fit(series, dia, cyl.internal, rule)
+            };
+            size.ok_or_else(|| DocError::Invalid(format!("no {} thread fits a {dia:.2} mm {place}", forms::series_name(series))))?
         }
     };
     let text = ask.designation.map_or_else(|| thread.designation.clone(), |t| t.trim().to_string());

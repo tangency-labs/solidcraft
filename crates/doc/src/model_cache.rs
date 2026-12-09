@@ -1003,6 +1003,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1766,6 +1769,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1857,6 +1863,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2368,6 +2378,11 @@ fn cache_adopted_result(
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
     key.reached
+}
+
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
 }
 
 #[cfg(test)]
