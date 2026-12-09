@@ -103,6 +103,36 @@ fn line_ends(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
     }
 }
 
+/// Whether a click at `at` on circle or arc `c` lies on its far side from `other`, a line or
+/// another circle or arc: in the half of the circle that faces away from it (#26202). A dimension
+/// between them then goes to the far edge of `c`. False for any other pair, and when the side
+/// cannot be told (`other` passes through the centre of `c`, or the centres coincide).
+pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if c == other || !round(c) {
+        return false;
+    }
+    let Some(centre) = sk.center(c) else { return false };
+    // Towards `other` from the centre of `c`: to the nearest point of the line, or to the other
+    // centre.
+    let toward = if let Some((a, b)) = line_ends(sk, other) {
+        let d = (b - a).normalized().unwrap_or(Vec2::X);
+        a + d * (centre - a).dot(d) - centre
+    } else if round(other) {
+        match sk.center(other) {
+            Some(o) => o - centre,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    let reach = toward.len();
+    if !reach.is_finite() || reach <= 1e-9 * (1.0 + centre.len()) {
+        return false;
+    }
+    toward.dot(at - centre) < 0.0
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -152,14 +182,14 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let p0 = if matches!(k, LinearDiameter { .. }) { foot * 2.0 - q } else { foot };
             DimFrame::Linear { p0, p1: q, dir: unit(q - foot, d.perp()) }
         }
-        LineCircleDistance { l, c, .. } => {
+        LineCircleDistance { l, c, far, .. } => {
             // From the line to the circle's edge point nearest it (beyond it when the line cuts
-            // the circle), along the line's normal.
+            // the circle), or with `far` the one farthest from it, along the line's normal.
             let (a, b) = line_ends(sk, l)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
             let d = unit(b - a, Vec2::X);
             let normal = unit(centre - (a + d * (centre - a).dot(d)), d.perp());
-            let p1 = centre - normal * r;
+            let p1 = if far { centre + normal * r } else { centre - normal * r };
             let p0 = a + d * (p1 - a).dot(d);
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, normal) }
         }
@@ -173,13 +203,17 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
         }
         CircleCircleDistance { a, b, circles, .. } => {
             // Along the line through the centres, between the edge points that face each other:
-            // for nested circles, where the inner one comes nearest the outer one.
+            // for nested circles, where the inner one comes nearest the outer one. A far edge is
+            // the edge point that faces away from the other circle.
             let ((ca, ra), (cb, rb)) = ((sk.center(a)?, sk.radius(a)?), (sk.center(b)?, sk.radius(b)?));
             let u = unit(cb - ca, Vec2::X);
             let (p0, p1) = match circles {
                 TwoCircles::Nested if ra >= rb => (cb + u * rb, ca + u * ra),
                 TwoCircles::Nested => (ca - u * ra, cb - u * rb),
                 TwoCircles::Apart | TwoCircles::Crossing => (ca + u * ra, cb - u * rb),
+                TwoCircles::Overall => (ca - u * ra, cb + u * rb),
+                TwoCircles::FarA => (ca - u * ra, cb - u * rb),
+                TwoCircles::FarB => (ca + u * ra, cb + u * rb),
             };
             DimFrame::Linear { p0, p1, dir: u }
         }
