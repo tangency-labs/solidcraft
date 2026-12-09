@@ -176,6 +176,7 @@ fn edge_along(k: &Kernel, b: &Brep, e: EdgeId, curves: &[Curve], tol: f64) -> Re
         let mut on = true;
         for i in 0..=4u32 {
             let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+            k.work_counters.add_keep_feature_edge_drop();
             let dropped = c.drop_point(
                 k,
                 &c.natural_interval(),
@@ -1238,14 +1239,21 @@ impl FilletSession<'_> {
             }
         }
         let sheet_edges = crate::topology::brep::p1::edges(sheet, None)?;
+        // whether each sheet edge is a lamina edge off the bosses' creases: the sheet does not
+        // change in this loop, so each is decided once, at the first face, in the same order
+        let mut boundary: Vec<Option<bool>> = sheet_edges.iter().map(|_| None).collect();
         let mut stops: BTreeSet<EdgeId> = BTreeSet::new();
         for f in crate::topology::brep::p1::faces(self.objects.target, None)? {
             let mut on: Vec<Curve> = Vec::new();
-            for &e in &sheet_edges {
-                if !eu1::edge_is_lamina(sheet, e)? {
-                    continue;
-                }
-                if edge_along(k, sheet, e, &boss_creases, on_tol)? {
+            for (&e, known) in sheet_edges.iter().zip(boundary.iter_mut()) {
+                let is_boundary = match *known {
+                    Some(is_boundary) => is_boundary,
+                    None => *known.insert(
+                        eu1::edge_is_lamina(sheet, e)?
+                            && !edge_along(k, sheet, e, &boss_creases, on_tol)?,
+                    ),
+                };
+                if !is_boundary {
                     continue;
                 }
                 if !edge_on_surface(k, sheet, e, self.objects.target, f, on_tol)? {
