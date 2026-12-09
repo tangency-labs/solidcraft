@@ -755,6 +755,7 @@ fn screw_label(
             swapped: false,
         },
         bound: 0.0,
+        normal_offset: None,
     };
     let held = solidcore_convert::sweep::sweep(&definition)?;
     definition.bound = solidcore::surface::procedural_sweep::record::sweep_of(&held)
