@@ -65,11 +65,11 @@ fn the_method_asked_for_holds_the_window_when_more_is_picked() {
     let mut d = h.app.dialog.take().unwrap();
     set_method(&h.app, &mut d, "construct.plane.at_angle");
     if let Some(a) = &mut d.auto {
-        a.toggle(Sel::Plane { name: "XY".into() });
+        a.toggle(Sel::Plane { name: "XY".into(), feature: None });
     }
     sync(&h.app, &mut d);
     assert_eq!(d.command(), Some("construct.plane.at_angle"));
-    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "XY".into() }], "the plane is its base");
+    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "XY".into(), feature: None }], "the plane is its base");
     assert_eq!(d.inputs[1].items, vec![hinge], "the line is still its axis");
 }
 
@@ -80,7 +80,7 @@ fn a_pick_the_asked_method_can_hold_fills_its_row_though_an_older_one_cannot() {
     let (mut h, _) = plane_window_on_one_line();
     let mut d = h.app.dialog.take().unwrap();
     set_method(&h.app, &mut d, "construct.plane.offset");
-    let xy = Sel::Plane { name: "XY".into() };
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
     if let Some(a) = &mut d.auto {
         a.toggle(xy.clone());
     }
@@ -127,8 +127,10 @@ fn the_point_window_builds_a_point_from_two_crossing_construction_axes() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "center": [30, 20, 10], "operation": "new"})).unwrap();
     h.app.run("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [60, 40, 20]}, "name": "DiagA"})).unwrap();
     h.app.run("construct.axis.two_points", json!({"a": {"vertex": [60, 0, 20]}, "b": {"vertex": [0, 40, 20]}, "name": "DiagB"})).unwrap();
-    let axis_a = Sel::Axis { name: "DiagA".into() };
-    let axis_b = Sel::Axis { name: "DiagB".into() };
+    let feature = |name: &str| h.app.session.doc.find_feature(name).map(|f| f.id);
+    let (diag_a, diag_b) = (feature("DiagA"), feature("DiagB"));
+    let axis_a = Sel::Axis { name: "DiagA".into(), feature: diag_a };
+    let axis_b = Sel::Axis { name: "DiagB".into(), feature: diag_b };
 
     // Preselected axes choose Point Through Two Edges and build their intersection.
     h.app.session.selection = vec![axis_a.clone(), axis_b.clone()];
@@ -140,8 +142,8 @@ fn the_point_window_builds_a_point_from_two_crossing_construction_axes() {
     assert_eq!(d.inputs[1].items, vec![axis_b.clone()]);
     let cmds = apply_commands(&h.app, d).expect("two crossing axes build a point");
     assert_eq!(cmds[0].0, "construct.point.two_edges");
-    assert_eq!(cmds[0].1["a"], json!({"axis": "DiagA"}));
-    assert_eq!(cmds[0].1["b"], json!({"axis": "DiagB"}));
+    assert_eq!(cmds[0].1["a"], json!({"axis": Sel::pick_key("DiagA", diag_a)}));
+    assert_eq!(cmds[0].1["b"], json!({"axis": Sel::pick_key("DiagB", diag_b)}));
     for (command, params) in cmds {
         h.app.run(&command, params).unwrap();
     }
