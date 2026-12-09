@@ -2186,6 +2186,44 @@ fn slider_crank_moves_the_piston() {
     }
 }
 
+/// A motion study that turns a slider-crank's crank whole turns ends on its last step where it
+/// started: the full turn is followed to 360° (the pose of 0°) and does not stop short. The
+/// loop solver's work grows with how far the crank travels; a fixed budget ran out short of the
+/// last step on a crank whose loops cost more per turn (a radial engine stopped near 335° after
+/// a minute's search), and here, with the same budget per degree, short of a hundred turns.
+#[test]
+fn a_study_turning_a_crank_whole_turns_ends_where_it_started() {
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 12, "keys": [{"joint": "Crank", "points": [[0, 0], [12, 360]]}]}));
+    for step in [11, 12] {
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+    }
+    let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": 12}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 360.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+    // A hundred turns from 0° in one step.
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turns", "steps": 4, "keys": [{"joint": "Crank", "points": [[0, 0], [4, 36000]]}]}));
+    let r = run(&mut s, "motion.play", json!({"study": "Turns", "step": 4}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 36000.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+}
+
+/// The loop solver's work is capped however far a drive takes the crank: past the cap the drive
+/// fails with the budget's error, rather than running on, or searching for a stop the same
+/// budget can't reach and naming a joint whose loop never came apart.
+#[test]
+fn a_crank_driven_past_the_loop_work_cap_fails_with_the_budget() {
+    let (mut s, ..) = slider_crank();
+    let design = s.doc.clone();
+    let e = s.execute("joint.drive", &json!({"joint": "Crank", "value": 3.6e7})).expect_err("ten thousand turns");
+    assert!(e.to_string().contains("loop solver's work budget"), "{e}");
+    assert_eq!(*s.doc, *design, "a failed drive changes nothing");
+}
+
 /// A slotted-arm drive: a clamp turns about the origin (Yaw) and carries a pin 26 from it; an arm
 /// turns about a shaft 52 out on a motor fixed to the ground, and the pin slides in the arm's slot
 /// (Slot: its frame at the shaft, x along the slot towards the pin). Every joint of the loop
