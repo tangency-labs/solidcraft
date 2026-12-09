@@ -200,7 +200,13 @@ pub struct WeldPanelState {
     pub add_fillet: bool,
     pub focus_dimension: Option<&'static str>,
     pub picks: Picks,
-    pub picks_expanded: bool,
+    /// The box each pick of the list the type shows is in (0: the joint; a butt weld's backing
+    /// strip or a stud's plate: 1), in the same order. The dialog fills it.
+    pub pick_roles: Vec<usize>,
+    /// The pick whose row is under the pointer, lit in the view.
+    pub pick_hovered: Option<usize>,
+    /// Size up to's box was clicked: the next pick in the view is what the weld reaches.
+    pub size_target_active: bool,
     pub size: SizeValues,
     pub size_by_leg: bool,
     /// A fillet sized by its two legs z1 and z2 (the a or z box is then hidden, its value kept).
@@ -270,6 +276,9 @@ pub struct WeldPanelState {
     pub ndt_note: String,
     /// A saved weld's testing methods with their extents, kept as they are when it is edited.
     pub ndt_methods: std::collections::BTreeMap<String, f64>,
+    /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
+    /// and whether it is the one edited now. The dialog fills it.
+    pub made: Vec<(u64, String, bool)>,
 }
 
 impl Default for WeldPanelState {
@@ -286,7 +295,9 @@ impl Default for WeldPanelState {
             add_fillet: false,
             focus_dimension: None,
             picks: Picks::default(),
-            picks_expanded: false,
+            pick_roles: Vec::new(),
+            pick_hovered: None,
+            size_target_active: false,
             size: SizeValues::default(),
             size_by_leg: false,
             unequal_legs: false,
@@ -334,7 +345,20 @@ impl Default for WeldPanelState {
             tail_text: String::new(),
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
+            made: Vec::new(),
         }
+    }
+}
+
+/// The colour of a box of picks in the panel and of its picks in the view: the joint's in the
+/// selection colour, a second part's (a backing strip, a stud's plate) and Size up to's each in
+/// a colour of its own (theme tokens, no new ones).
+pub(crate) fn pick_colour(role: usize) -> egui::Color32 {
+    let t = solidcraft_theme::Tokens::get();
+    match role {
+        0 => t.sel_face,
+        1 => t.principal_axis_1,
+        _ => t.principal_axis_3,
     }
 }
 
@@ -525,6 +549,8 @@ pub enum WeldPanelEvent {
     WeldStretch(usize, usize),
     /// The fillet's size measured up to the last pick.
     SizeUpTo,
+    /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
+    EditMade(u64),
 }
 
 pub(super) fn tr(id: &str) -> &str {

@@ -231,45 +231,65 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 WhereKind::Area => "ui.weld.where.area",
             }
         };
-        let expanded = state.picks_expanded;
-        let selected = picks(state);
-        let count = selected.len();
-        let summary = if count == 0 { tr(pick_label).to_owned() } else { tr!("dialog.selected_count", count = &count.to_string()).to_string() };
-        let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
-        let item_label = |index| selected.get(index).cloned().unwrap_or_default();
-        let pick = solidcraft_panel_layout::form::GeometryPick {
-            label: solidcraft_ui_text::tr_label("Geometry"),
-            prompt: &summary,
-            help,
-            active: false,
-            filled: count > 0,
-            available: can_pick,
-            clearable: count > 0,
-            expanded: Some(expanded),
-            chain: None,
-            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0, turn: None }),
+        // a box per part the picks are read as, each listing its picks in its own colour (the
+        // colour they are drawn with in the view); the boxes do not route the clicks: the picks
+        // go to their part in pick order, as weld.create reads them
+        // (no backing strip box: a backing strip is no longer offered, 8a)
+        let roles: &[&str] = match state.weld_type {
+            WeldType::Stud => &["Stud", "Plate"],
+            _ => &["Geometry"],
         };
-        let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
-        render(
-            sink,
-            [Field::accessory("pick_geometry", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:pick_geometry")],
-        );
-        if outcome.clear {
-            selected.clear();
-            *event = WeldPanelEvent::PicksChanged;
-        } else if let Some(index) = outcome.removed.filter(|&index| index < selected.len()) {
-            selected.remove(index);
-            *event = WeldPanelEvent::PicksChanged;
-        } else if outcome.activate {
-            *event = WeldPanelEvent::Pick(kind);
+        let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
+        let prompt = tr(pick_label).to_owned();
+        let in_role: Vec<usize> = state.pick_roles.clone();
+        let selected = picks(state);
+        let mut hovered = None;
+        for (role, name) in roles.iter().enumerate() {
+            // the picks of this box, as their places in the whole list
+            let mine: Vec<usize> = (0..selected.len()).filter(|&i| in_role.get(i).copied().unwrap_or(0).min(roles.len() - 1) == role).collect();
+            let item_label = |index: usize| mine.get(index).and_then(|&i| selected.get(i)).cloned().unwrap_or_default();
+            let count = mine.len();
+            let pick = solidcraft_panel_layout::form::GeometryPick {
+                label: solidcraft_ui_text::tr_label(name),
+                prompt: &prompt,
+                help,
+                active: false,
+                filled: count > 0,
+                available: can_pick,
+                clearable: count > 0,
+                expanded: None,
+                chain: None,
+                listed: (count > 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0, turn: None }),
+                colour: Some(crate::weld_panel::pick_colour(role).to_array()),
+            };
+            let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+            let (id, target) = if role == 0 {
+                ("pick_geometry".to_owned(), "dialog:action:pick_geometry".to_owned())
+            } else {
+                (format!("pick_geometry_{role}"), format!("dialog:action:pick_geometry_{role}"))
+            };
+            render(sink, [Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target(&target)]);
+            hovered = hovered.or(outcome.hovered.and_then(|index| mine.get(index).copied()));
+            if outcome.clear {
+                for &i in mine.iter().rev() {
+                    selected.remove(i);
+                }
+                *event = WeldPanelEvent::PicksChanged;
+            } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
+                selected.remove(i);
+                *event = WeldPanelEvent::PicksChanged;
+            } else if outcome.activate {
+                *event = WeldPanelEvent::Pick(kind);
+            }
+            if matches!(event, WeldPanelEvent::PicksChanged) {
+                break;
+            }
         }
-        if outcome.toggle {
-            state.picks_expanded = !expanded;
-        }
+        state.pick_hovered = hovered;
         // the side is a choice only where the bead can be built on either: a fillet's corner on
         // the other side of the standing part, a groove weld from the plates' other face
         if sided(state) {
-            side_choice(sink, state, "side", "Side", &["ui.weld.arrow", "ui.weld.other", "ui.weld.both_sides"]);
+            side_choice(sink, state, "side", "Side");
             let side_hint = if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
             } else if state.weld_type == WeldType::Edge {
@@ -317,15 +337,31 @@ pub(super) fn sided(state: &WeldPanelState) -> bool {
     }
 }
 
-/// Arrow side, other side or both sides, as one control. Both sides is kept as `both_sides`
-/// with the arrow side: the document knows the two sides only, and a flag for both.
-pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str, targets: &[&str; 3]) {
+/// The side choice's options, as their hover text (catalog keys).
+pub(super) const SIDE_LABELS: [&str; 3] = ["ui.weld.arrow", "ui.weld.other", "ui.weld.both_sides"];
+
+/// Arrow side, other side or both sides, as one control of three icons (the words did not fit
+/// the panel: they are the icons' hover text). Both sides is kept as `both_sides` with the arrow
+/// side: the document knows the two sides only, and a flag for both.
+pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) {
     if state.both_sides {
         state.side = 0;
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    render(sink, [Field::segments(id, label, &mut selected, &[tr!("ui.weld.arrow"), tr!("ui.weld.other"), tr!("ui.weld.both_sides")], targets)]);
+    render(
+        sink,
+        [Field::control(
+            id,
+            Control::Icons {
+                leading: None,
+                label,
+                labels: &SIDE_LABELS,
+                icons: &["weld_side_arrow", "weld_side_other", "weld_side_both"],
+                selected: &mut selected,
+            },
+        )],
+    );
     if selected != current {
         state.both_sides = selected == 2;
         state.side = usize::from(selected == 1);
@@ -538,12 +574,12 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // between the plates as modelled)
     state.root_gap.clear();
     state.add_fillet = false;
-    // what is inside, said on the closed row (English for now)
+    // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,
+    // weld playground): it goes in the weld table; a saved weld's density is kept as it is.
     let inside = match state.weld_type {
-        WeldType::Fillet => "Penetration, density",
-        WeldType::Butt => "Multiple passes, density",
-        WeldType::Edge | WeldType::Plug => "Density",
-        WeldType::Surfacing | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => return,
+        WeldType::Fillet => "Penetration",
+        WeldType::Butt => "Multiple passes",
+        WeldType::Edge | WeldType::Plug | WeldType::Surfacing | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => return,
     };
     group(host, "advanced", |sink| {
         render(
@@ -557,29 +593,18 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if state.weld_type == WeldType::Butt {
             look::passes(sink, state);
         }
-        let mut rows = Vec::new();
-        if state.weld_type == WeldType::Fillet {
-            rows.push(SizeRow {
-                name: "s",
-                label: "Throat with penetration",
-                letter: Some("s"),
-                value: &mut state.size.s,
-                placeholder: "",
-                unit: tr!("ui.weld.mm"),
-                hint: Some(
-                    "The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section.",
-                ),
-            });
+        if state.weld_type != WeldType::Fillet {
+            return;
         }
-        rows.push(SizeRow {
-            name: "density",
-            label: tr!("ui.weld.density"),
-            letter: None,
-            value: &mut state.density,
+        let rows = vec![SizeRow {
+            name: "s",
+            label: "Throat with penetration",
+            letter: Some("s"),
+            value: &mut state.size.s,
             placeholder: "",
-            unit: tr!("ui.weld.kg_m3"),
-            hint: Some("ui.weld.no_mass_hint"),
-        });
+            unit: tr!("ui.weld.mm"),
+            hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
+        }];
         render(
             sink,
             [Field::accessory(
@@ -691,12 +716,32 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
     event
 }
 
+/// The welds placed with this panel while it is open (New weld bead), first: each one opened in
+/// the panel again by its Edit button, so several welds are made and changed in one use of the
+/// tool. English for now (weld playground).
+fn made(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPanelEvent) {
+    if state.made.is_empty() {
+        return;
+    }
+    group_titled(host, "made", "Welds made", |sink| {
+        let keys: Vec<String> = state.made.iter().map(|(id, ..)| format!("made_{id}")).collect();
+        for ((id, name, current), key) in state.made.iter().zip(&keys) {
+            let mut clicked = false;
+            render(sink, [Field::labeled_action(key, name, if *current { "Editing" } else { "Edit" }, !*current, &mut clicked)]);
+            if clicked {
+                *event = WeldPanelEvent::EditMade(*id);
+            }
+        }
+    });
+}
+
 /// The whole panel, top to bottom: what the weld is, where it goes, how big it is, how it is
 /// finished and made, how it looks, then the rare things, its symbol, and what is wrong with it.
 pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick: bool) -> WeldPanelEvent {
     let mut event = WeldPanelEvent::None;
     // (welds in spans along the joint are not built yet: never kept)
     state.spans = false;
+    made(host, state, &mut event);
     types(host, state, &mut event);
     where_section(host, state, can_pick, &mut event);
     size::show(host, state, &mut event);

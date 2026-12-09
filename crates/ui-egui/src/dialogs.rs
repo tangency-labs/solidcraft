@@ -5427,6 +5427,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             expanded,
             chain: inp.chain,
             listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
+            colour: None,
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5478,6 +5479,7 @@ impl PickSlot {
                 missing: 0,
                 turn: Some(&*self.list_turn),
             }),
+            colour: None,
         }
     }
 

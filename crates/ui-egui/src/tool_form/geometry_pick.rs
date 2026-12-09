@@ -17,11 +17,19 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
 pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
     let t = solidcraft_theme::Tokens::get();
     out.shown = true;
+    // the box's colour: a strip down the left of its chip and of each of its rows
+    let strip = |ui: &egui::Ui, rect: egui::Rect| {
+        if let Some([r, g, b, a]) = pick.colour {
+            let at = egui::Rect::from_min_size(rect.min, egui::vec2(t.space_4, rect.height()));
+            ui.painter().rect_filled(at, 0.0, egui::Color32::from_rgba_premultiplied(r, g, b, a));
+        }
+    };
     kit::row(ui, pick.label, |ui| {
         ui.horizontal(|ui| {
             let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
                 .backing_on_hover_text(pick.help);
             let chip_rect = chip.rect;
+            strip(ui, chip_rect);
             out.activate = chip.clicked();
             out.chip_hovered = chip.hovered();
             if pick.clearable {
@@ -64,6 +72,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                     }
                     None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
                 };
+                strip(ui, row.rect);
                 if row.hovered() {
                     out.hovered = Some(index);
                 }

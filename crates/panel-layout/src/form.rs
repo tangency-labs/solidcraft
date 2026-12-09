@@ -288,6 +288,8 @@ pub struct GeometryPick<'a> {
     pub chain: Option<bool>,
     /// Descriptions are resolved on demand for the range presented by the host.
     pub listed: Option<PickList<'a>>,
+    /// A strip beside the box and its rows in the colour its picks are drawn with in the view.
+    pub colour: Option<[u8; 4]>,
 }
 pub struct PickList<'a> {
     pub count: usize,

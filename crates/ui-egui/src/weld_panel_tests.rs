@@ -919,6 +919,71 @@ fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
 }
 
 #[test]
+fn weld_made_list_shows_each_weld_and_its_edit_button_opens_it() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+
+    #[derive(Default)]
+    struct Host(Vec<(String, bool)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if field.id.starts_with("made_")
+                    && let Element::Action { enabled, clicked, .. } = field.element
+                {
+                    self.0.push((field.id.to_string(), enabled));
+                    // the second weld's button is clicked
+                    *clicked = field.id == "made_8";
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    let mut host = Host::default();
+    assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
+    assert!(host.0.is_empty(), "no list before a weld is made");
+    state.made = vec![(7, "W1 Fillet".into(), true), (8, "W2 Spot".into(), false)];
+    let mut host = Host::default();
+    assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::EditMade(8));
+    // the weld edited now has no button to open it
+    assert_eq!(host.0, [("made_7".to_owned(), false), ("made_8".to_owned(), true)]);
+}
+
+#[test]
+fn weld_advanced_has_no_density() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                self.0.push(field.id.into());
+                if let Element::Accessory(Accessory::WeldSize(section)) = field.element {
+                    self.0.extend(section.rows.iter().map(|row| row.name.to_string()));
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    for weld_type in [WeldType::Fillet, WeldType::Butt, WeldType::Edge, WeldType::Plug] {
+        let mut state = WeldPanelState { advanced_open: true, ..WeldPanelState::default() };
+        state.pick_type(weld_type);
+        let mut host = Host::default();
+        let _event = show_body(&mut host, &mut state);
+        assert!(!host.0.iter().any(|id| id == "density"), "{weld_type:?}: {:?}", host.0);
+        // only a fillet's penetration and a groove's passes are left there
+        assert_eq!(host.0.iter().any(|id| id == "advanced"), matches!(weld_type, WeldType::Fillet | WeldType::Butt), "{weld_type:?}");
+    }
+}
+
+#[test]
 fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
     crate::i18n::install();
     let mut state = WeldPanelState::default();
@@ -975,6 +1040,41 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
         assert!(ctx.memory(|m| m.focused().is_some()), "{letter} focuses an expression editor");
         assert!(state.focus_dimension.is_none(), "{letter} was consumed by its field");
     }
+}
+
+#[test]
+fn weld_side_is_three_icons_with_the_side_names_as_hover_text() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Control, Element, Field};
+
+    #[derive(Default)]
+    struct Host(Vec<(Vec<String>, Vec<String>)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if field.id == "side"
+                    && let Element::Control(Control::Icons { labels, icons, selected, .. }) = field.element
+                {
+                    // the other side is clicked
+                    *selected = 1;
+                    self.0.push((labels.iter().map(|s| s.to_string()).collect(), icons.iter().map(|s| s.to_string()).collect()));
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    let mut host = Host::default();
+    let _event = show_body(&mut host, &mut state);
+    let [(labels, icons)] = host.0.as_slice() else { panic!("one side control: {:?}", host.0) };
+    assert_eq!(labels, &["ui.weld.arrow", "ui.weld.other", "ui.weld.both_sides"]);
+    for (label, icon) in labels.iter().zip(icons) {
+        assert_ne!(tr(label), label.as_str(), "{label} has hover text");
+        assert_ne!(crate::icon_svg::resolve(icon).master, crate::icon_svg::PLACEHOLDER, "{icon} is drawn");
+    }
+    assert_eq!((state.side, state.both_sides), (1, false));
 }
 
 #[test]
