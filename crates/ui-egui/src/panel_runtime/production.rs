@@ -324,6 +324,11 @@ impl Product {
                 .map(|action| {
                     let follow_action = action.id.0 == "follow-opened-tabs";
                     let dedicated_action = action.id.0 == "dedicated-assistant";
+                    let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
+                        "ui.agent_follow_opened_tabs_off_tip"
+                    } else {
+                        action.label_key.as_str()
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
@@ -331,7 +336,7 @@ impl Product {
                     let label = if dedicated_action && app.docs.active_dedicated_chat {
                         tr!("ui.agent_chat_view_dedicated_tip")
                     } else {
-                        solidcraft_ui_text::tr_by_id(&action.label_key)
+                        solidcraft_ui_text::tr_by_id(label_key)
                     };
                     RuntimeAction {
                         id: action.id,

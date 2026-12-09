@@ -1200,9 +1200,9 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let dedicated_owner = crate::agent_chat::dedicated_owner_tab_for_turn(app, req.chat_turn.as_ref());
     let dedicated_background = kind == Kind::Open && dedicated_owner.is_some();
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
-    let tab =
-        (req.chat_turn.is_some() && !opens_own_tab && !(kind == Kind::Open && dedicated_owner.is_some()) && !app.preferences.agent_shared_session)
-            .then(|| app.docs.active_tab());
+    let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !dedicated_background && !background_open)
+        .then(|| app.docs.active_tab());
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
@@ -2344,6 +2344,13 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     if r.cancelled() || job.is_err() || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh) || r.request.sheet_in_reply() {
         return Land::Now;
     }
+    let agent_background_open = r.request.kind == Kind::Open
+        && r.request.chat_turn.is_some()
+        && !app.preferences.agent_follow_opened_tabs
+        && !app.edit_in_place.pending_matches(&r.request.path);
+    if agent_background_open {
+        return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
+    }
     if app.preferences.file_operations_wait {
         if r.request.reads_again() && !r.matches(&app.session) && r.request.tries < MAX_TRIES {
             return Land::Again;
@@ -2366,11 +2373,6 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     if let Some(tab) = provisional_tab(app, r) {
         return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
     }
-    let agent_background_open = r.request.kind == Kind::Open
-        && r.request.chat_turn.is_some()
-        && !app.preferences.agent_follow_opened_tabs
-        && !app.edit_in_place.pending_matches(&r.request.path)
-        && (opens_own_tab || !crate::documents::can_replace_blank_on_adopt(app) || r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()));
     match r.request.kind {
         Kind::Open if r.request.dedicated_background => {
             if r.request.reply.is_some() {
@@ -2379,7 +2381,6 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
                 Land::Wait
             }
         }
-        Kind::Open if agent_background_open => Land::Behind,
         Kind::Open if !opens_own_tab && r.request.chat_turn.is_some() && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) => {
             if r.request.reply.is_some() { Land::Behind } else { Land::Wait }
         }
