@@ -1656,7 +1656,12 @@ fn sketch_color(t: &Tokens, c: Rgb) -> [u8; 4] {
 
 /// Whether a sketch curve in `ink` is too close to the colour `body` behind it to read (#28149).
 fn blends_into(ink: [u8; 4], body: Color32) -> bool {
-    solidcraft_theme::contrast_ratio(Color32::from_rgb(ink[0], ink[1], ink[2]), body) < 3.0
+    let luminance = |[r, g, b]: [u8; 3]| {
+        let linear = solidcraft_color::srgb::decode8;
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let (a, b) = (luminance([ink[0], ink[1], ink[2]]), luminance([body.r(), body.g(), body.b()]));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05) < 3.0
 }
 
 /// The appearance colour of the shown body that sketch `sid` is drawn on, if it has one: the
