@@ -290,23 +290,21 @@ fn a_ring_through_the_commands_is_refused_and_picked_faces_skip_none() {
     assert!(bends.len() == 3 && bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9), "{flat}");
 }
 
-/// #29448: the point a refusal names for a face that can't be a panel lies on that face alone, so
-/// passed back as `skip` it leaves that face out (it was the middle of an edge, which the face
-/// beside it shares).
+/// #29448: a face that can't be a panel is refused by its name as well as a point on its edge
+/// (which the face beside it shares), and that name passed back as `skip` leaves it out.
 #[test]
-fn the_point_a_refused_face_is_named_by_skips_it() {
+fn a_refused_face_is_named_so_skip_can_leave_it_out() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Body1"}));
     run(&mut s, "solid.sphere", json!({"center": [20, 20, 10], "diameter": 20, "operation": "join"}));
     let refused = s.execute("sheet.convert", &json!({"body": "Body1"})).unwrap_err().to_string();
-    assert!(refused.contains("is not developable. Skip it to leave it out"), "{refused}");
-    let at = refused.split("the face at (").nth(1).and_then(|r| r.split(')').next()).unwrap_or_default();
-    let point: Vec<f64> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-    assert_eq!(point.len(), 3, "{refused}");
-    let sphere = |p: &[f64]| ((p[0] - 20.0).powi(2) + (p[1] - 20.0).powi(2) + (p[2] - 10.0).powi(2)).sqrt();
-    assert!((sphere(&point) - 10.0).abs() < 1e-2 && point[2] > 10.0 + 1e-3, "not inside the sphere's face: {refused}");
-    if let Err(again) = s.execute("sheet.convert", &json!({"body": "Body1", "skip": [point]})) {
-        assert!(!again.to_string().contains(&format!("the face at ({at})")), "skipping the named point: {again}");
+    assert!(refused.contains("is not developable. Skip it (`"), "{refused}");
+    let name = refused.split("Skip it (`").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default().to_string();
+    assert!(refused.contains(&format!("the face `{name}` at (")), "{refused}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    assert!(faces.to_string().contains(&format!("\"{name}\"")), "{name} is no face of model.faces: {faces}");
+    if let Err(again) = s.execute("sheet.convert", &json!({"body": "Body1", "skip": [name]})) {
+        assert!(!again.to_string().contains(&format!("`{name}`")), "skipping `{name}`: {again}");
     }
 }
 
