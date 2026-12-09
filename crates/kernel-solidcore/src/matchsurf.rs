@@ -16,10 +16,11 @@
 //! of the target meet, with shapes that part company, is a seam the target itself does not hold
 //! beyond that order, and no surface can be told to carry a condition the target has not got.
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
 use crate::body::Body;
 use crate::bridge::{self, Continuity, Frame};
@@ -248,7 +249,7 @@ impl Side {
     }
 
     /// The point at the normalized station `t` along the side.
-    fn at(surf: &SurfaceEval, ranges: &[(f64, f64); 2], side: Side, t: f64) -> Result<Vec3> {
+    fn at(surf: &ExactSurface, ranges: &[(f64, f64); 2], side: Side, t: f64) -> Result<Vec3> {
         let (u, v) = (ranges[0], ranges[1]);
         let (fixed, along) = side.fixed_and_along(u, v);
         let t = along.0 + (along.1 - along.0) * t.clamp(0.0, 1.0);
@@ -258,14 +259,14 @@ impl Side {
 
 /// A face read as a tensor patch: its record surface and its parameter box.
 struct Patch {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     ranges: [(f64, f64); 2],
 }
 
 impl Patch {
     fn of(r: &b::Brep, face: usize) -> Result<Patch> {
         let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("no face {face}")))?;
-        let surface = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("match: face {face}: {e}")))?;
+        let surface = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("match: face {face}: {e}")))?;
         let [[u0, u1], [v0, v1]] = f.domain;
         Ok(Patch { surface, ranges: [(u0, u1), (v0, v1)] })
     }
@@ -347,7 +348,7 @@ fn chain_polyline(r: &b::Brep, chain: &Chain) -> Result<Vec<Vec3>> {
     let mut out = Vec::with_capacity(chain.len() * (PER_EDGE + 1));
     for &(e, forward) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-        let c = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Failed(format!("match: {err}")))?;
+        let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("match: {err}")))?;
         let [t0, t1] = edge.interval;
         let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
         for k in 0..=PER_EDGE {
@@ -422,7 +423,7 @@ fn side_edges(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> 
         for u in edges {
             let e = u.edge as usize;
             let Some(edge) = r.edges.get(e) else { continue };
-            let Ok(c) = CurveEval::new(edge.parameters()) else { continue };
+            let Ok(c) = ExactCurve::read(edge.parameters()) else { continue };
             let Some(p) = c.point(0.5 * (edge.interval[0] + edge.interval[1])) else { continue };
             let Some(uv) = patch.parameters(p) else { continue };
             if patch.surface.point(uv).is_none_or(|q| q.dist(p) > tol) {

@@ -128,7 +128,7 @@ impl Profile {
                 let uv = surface.parameters(point, None, tolerance)?;
                 maximum = maximum.max(from_kernel(surface.surface.eval(uv[0], uv[1]).0).dist(point));
             }
-            exact_guides = super::SelectionGuides::Native(guides.exact);
+            exact_guides = super::SelectionGuides::Native(Box::new(guides.exact));
             guides.samples
         } else if roots.is_none() && patch.face_count() > 1 {
             let (source, face) = self.resolve(state)?;
@@ -137,7 +137,7 @@ impl Profile {
             match quilt::display_routed(&patch, &fit.open, &source.body, &edges, &rim, &original, tolerance) {
                 Ok(sampled) => {
                     mesh = sampled.sampled.mesh;
-                    exact_guides = super::SelectionGuides::Native(sampled.exact);
+                    exact_guides = super::SelectionGuides::Native(Box::new(sampled.exact));
                     sampled.sampled.guides
                 }
                 Err(reason) => {

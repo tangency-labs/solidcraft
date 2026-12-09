@@ -617,6 +617,12 @@ fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
     let mut blocked: Vec<(&[u64], u64, String)> = Vec::new();
     for path in places {
         let Some(&occ_id) = path.last() else { continue };
+        // Move/Copy places a component on purpose, so a grounded one moves and stays grounded
+        // (`move_grounded`). Grounding stops drags and joints, not this dialog. A design's
+        // first component is grounded when it is made, so without this it could never move here.
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
         if let Err(err) = s.drag_group(path) {
             blocked.push((path.as_slice(), occ_id, err.to_string()));
         }
@@ -875,6 +881,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "space": "world",
                     "capture": false,
                 });
+                if is_grounded(app, occurrence) {
+                    cmd_params["move_grounded"] = json!(true);
+                }
                 if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);
@@ -901,6 +910,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         out.push(("solid.move".to_string(), p));
     }
     Ok(out)
+}
+
+/// Whether the occurrence `id` is grounded.
+fn is_grounded(app: &SolveApp, id: u64) -> bool {
+    app.session.doc.occurrences.iter().any(|o| o.id == id && o.grounded)
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
@@ -1145,9 +1159,9 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -1338,10 +1352,10 @@ fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
-/// always did.
-pub(crate) fn keeps_axes(_app: &SolveApp, d: &Dialog) -> bool {
-    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or(false)
+/// Whether Keep Axes With Body is ticked. It starts ticked in Creative Mode and unticked
+/// otherwise, so an ordinary Move moves what it always did.
+pub(crate) fn keeps_axes(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or_else(|| crate::creative_mode::on(app))
 }
 
 /// The construction axes held only by fixed points (a Center Pole) whose line runs through one
@@ -1370,14 +1384,19 @@ pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[Strin
     through
 }
 
-/// Whether the construction axis `feature` is drawn through two fixed points (or the origin), so
-/// nothing a Move does takes it along unless it is carried.
+/// Whether the construction axis `feature` is a Center Pole: drawn through two fixed points (or
+/// the origin), or square to a body's face through a fixed point on it, as Creative Mode's face
+/// pole is. A Move takes neither along unless it is carried; an axis from a point of a body out to
+/// a fixed point (a tether) is neither, and stays.
 fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
+    use solidcraft_engine::doc::FeatureKind::ConstructionAxis;
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
-    app.session.doc.feature(feature).is_some_and(
-        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b } } if fixed(a) && fixed(b)),
-    )
+    app.session.doc.feature(feature).is_some_and(|f| match &f.kind {
+        ConstructionAxis { def: AxisDef::TwoPoints { a, b } } => fixed(a) && fixed(b),
+        ConstructionAxis { def: AxisDef::NormalToFace { face: GeoRef::Face { .. }, point } } => fixed(point),
+        _ => false,
+    })
 }
 
 /// The current type's move, or what it still needs picked.

@@ -12,7 +12,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 /// An arc, a line and a control-point spline meeting end to end (the line leaves the arc's end
 /// and the spline leaves the line's end going the same way).
 fn chain() -> (Session, Vec<String>) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let mut ids = Vec::new();
     let mut id_of = |v: Value| ids.push(v["curves"][0].as_str().unwrap().to_string());

@@ -1,6 +1,7 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
+pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
 use solidcraft_geom::prelude::*;
 
@@ -131,7 +132,12 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     Ok(())
 }
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
-    let (body, report, _) = convert_source(definition, tolerance)?;
+    convert_with(definition, tolerance, StarFit::Independent)
+}
+/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
+/// finished Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
+    let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
     Ok((body, report))
 }
 /// Exact skin and logical guide routes from the very same source fit.
@@ -146,19 +152,20 @@ pub fn convert_with_selection(
     definition: &Definition,
     tolerance: f64,
 ) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides, SelectionFrames)> {
-    let (body, report, source) = convert_source_with_preview(definition, tolerance, true)?;
+    let (body, report, source) = convert_source_with_preview(definition, tolerance, true, StarFit::Independent)?;
     let mut frames = SelectionFrames::from_faces(definition, &source);
     let guides = selection_guides::from_source(definition, source);
     frames.add_guides(definition, &guides);
     Ok((body, report, guides, frames))
 }
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
-    convert_source_with_preview(definition, tolerance, false)
+    convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
 }
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
     compact_preview: bool,
+    stars: StarFit,
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     validate_definition(definition)?;
     #[cfg(test)]
@@ -170,7 +177,7 @@ fn convert_source_with_preview(
         .transpose()
         .map_err(|error| DocError::Invalid(error.to_string()))?
         .unwrap_or_default();
-    let mut source = fitted_source(definition, tolerance)?;
+    let mut source = fitted_source_with(definition, tolerance, stars)?;
     for (face, rim) in caps {
         quad_cap::FittedQuadCap::append(definition, &mut source, face, rim)?;
     }
@@ -336,6 +343,9 @@ struct FittedSource {
     quad_caps: Vec<quad_cap::FittedQuadCap>,
 }
 fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource> {
+    fitted_source_with(definition, tolerance, StarFit::Independent)
+}
+fn fitted_source_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<FittedSource> {
     if let Some(hierarchy) = &definition.hierarchy
         && hierarchy.has_trim_wall()
     {
@@ -358,7 +368,7 @@ fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource
     {
         return Ok(FittedSource { fit, sheets, trimmed_roots: true, quad_caps: Vec::new() });
     }
-    let mut fit = definition.cage.fit_patches(tolerance).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let mut fit = definition.cage.fit_patches_with(tolerance, stars).map_err(|e| DocError::Invalid(e.to_string()))?;
     if let Some(hierarchy) = &definition.hierarchy {
         filter_evaluator_patches(&mut fit, hierarchy)?;
     }
@@ -805,18 +815,19 @@ mod tests {
     fn surface_rim_parameters_keep_exact_closed_seam_identity_and_refuse_unrelated_rewrites() {
         use solidcraft_kernel::api::Vec3;
         let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 2.0).unwrap();
-        let source = body.record().edges.iter().find(|edge| edge.vertices[0] == edge.vertices[1]).unwrap();
+        let topology = body.topology();
+        let seam = (0..topology.edge_count()).find(|&edge| topology.edge_vertices(edge).is_some_and(|[a, b]| a == b)).unwrap();
+        let source = &body.edge_exact(seam).unwrap();
         let [low, high] = source.interval;
         let middle = 0.5 * low + 0.5 * high;
-        let parameter = super::profile::quilt::rim_parameter;
+        let parameter = |source, value, interval| super::profile::quilt::rim_parameter(source, true, value, interval);
         assert_eq!(parameter(source, low, [middle, high]), Some(high));
         assert_eq!(parameter(source, high, [low, middle]), Some(low));
         assert_eq!(parameter(source, middle, [low, middle]), Some(middle));
         assert_eq!(parameter(source, middle, [middle + 0.25 * (high - low), high]), None, "interior parameters never wrap");
         assert_eq!(parameter(source, f64::from_bits(low.to_bits() + 1), [middle, high]), None, "near an endpoint is not that endpoint");
-        let mut open = source.clone();
-        open.vertices[1] = open.vertices[0] + 1;
-        assert_eq!(parameter(&open, low, [middle, high]), None, "an open edge does not establish a seam alias");
+        let open = super::profile::quilt::rim_parameter(source, false, low, [middle, high]);
+        assert_eq!(open, None, "an open edge does not establish a seam alias");
         assert_eq!(parameter(source, low, [middle, high - 0.01 * (high - low)]), None, "the other exact endpoint must belong to the known interval");
         assert_eq!(parameter(source, f64::NAN, [low, high]), None);
     }
@@ -1263,7 +1274,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
         };
-        let guides = SelectionGuides::Native(native.clone());
+        let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
         let normal = |u: f64, v: f64| Vec3::new(10.0, 0.0, 2.0 * v).cross(Vec3::new(0.0, 6.0, 2.0 * u)).normalized().unwrap();
         let on_cell = frames.faces[&0];
@@ -1286,7 +1297,7 @@ mod tests {
         assert_eq!(unowned.edges[&[4, 5]], routed);
         let mut kinked = native.clone();
         kinked.edges.last_mut().unwrap().pieces[0].points[2] = DisplayGuidePoint::Surface([0.5, 0.8]);
-        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(kinked));
+        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(Box::new(kinked)));
         assert!(!refused.edges.contains_key(&[4, 5]), "two incompatible sided tangents cannot define the central station");
         assert_eq!(refused.faces[&0], on_cell);
 
@@ -1295,7 +1306,7 @@ mod tests {
         let mut placed = definition;
         placed.placement = Placement::from_matrix(&matrix).unwrap();
         native.body = moved.clone();
-        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(native));
+        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(Box::new(native)));
         for (actual, original) in [(frames.faces[&0], on_cell), (frames.edges[&[0, 1]], on_edge), (frames.points[&0], at_point)] {
             for (actual, original) in actual.into_iter().zip(original) {
                 assert!(actual.dist(original) < 1e-10, "native world derivatives are stored in Form-local axes once");
@@ -1540,6 +1551,7 @@ mod tests {
     #[test]
     fn moved_circular_surface_quilt_retains_the_resized_source_rim_at_saved_tolerance() {
         use solidcraft_kernel::api::Vec3;
+        use solidcraft_kernel::api::eval::CurveEval as _;
         let mut doc = crate::Document::new("Moved circular Surface display");
         let source = doc
             .add_feature(
@@ -1617,8 +1629,8 @@ mod tests {
         };
         let origins = map(fit.patch.history().unwrap()).unwrap();
         let outer = fit.patch.record().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
-        let source_edge = &state.bodies[0].body.record().edges[origins[outer].unwrap()];
-        let patch_edge = &fit.patch.record().edges[outer];
+        let source_edge = &state.bodies[0].body.edge_exact(origins[outer].unwrap()).unwrap();
+        let patch_edge = &fit.patch.edge_exact(outer).unwrap();
         assert_ne!(source_edge.parameters(), patch_edge.parameters(), "the fixture must exercise actual native coefficient roundoff");
         let retained = super::profile::quilt::retained_parameters;
         assert!(retained(source_edge, patch_edge));
@@ -1631,7 +1643,7 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         for knot in knots {
@@ -1640,33 +1652,33 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::record_curve(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::record_curve(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);

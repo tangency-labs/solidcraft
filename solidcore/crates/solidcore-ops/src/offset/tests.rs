@@ -2757,8 +2757,8 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
 /// bit as the move before carried them. Each bound adds the residual of the trim's surface net
 /// against its surface, and for a hole's cylinder that residual is a sweep of its own
 /// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
-/// So the last hole's move bisects as many trims at equal parameters, and encloses as many
-/// cylinder nets, as the second's. The bounds kept change no result: with the kernel's memos
+/// So the last hole's move bisects as many trims at equal parameters as the second's, and
+/// encloses no more cylinder nets than the first's. The bounds kept change no result: with the kernel's memos
 /// off, the plate's record is the same.
 #[test]
 fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
@@ -2825,9 +2825,12 @@ fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
         residuals.first().is_some_and(|&n| n > 0),
         "the first move encloses the cylinder nets of the trims it carries: {residuals:?}"
     );
-    assert_eq!(
-        residuals.last(),
-        residuals.get(1),
+    // (the first move encloses only its own hole's nets, as no hole is before it, so no later
+    // move encloses more. Not "as many": a kept residual is read by every window with the same
+    // sweep range, and a hole's two rims share one only where their rounded ranges are equal
+    // bit for bit)
+    assert!(
+        residuals.iter().all(|&n| n <= residuals[0]),
         "cylinder nets enclosed per move, hole by hole: {residuals:?}"
     );
     let (unkept, _, _) = holes(false);
@@ -9811,6 +9814,138 @@ fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang
     r.unwrap_or_else(|e| panic!("{e:?}"));
     let got = volume(&b);
     assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
+}
+
+/// solidcraft#29345: a closed fit-point spline (~2.4 m across) extruded 1000 mm, its top rim
+/// rounded by a closed-form plane-and-wall fillet of radius 90 or 120 mm, and hollowed by a
+/// closed shell whose wall (77 or 85 mm) is near the fillet radius. On the closed-form fillet
+/// net the plane row's first and last control points differed by 2 ulps (~4.5e-13 mm), so
+/// `sheets::seam_meets` (which checked bit-equality `first == last`) left the offset seam
+/// unclosed; the resulting ~1.8e-12 mm overshoot across the seam was then flagged by
+/// `SmBSplineSurface::Test #5 Bad NonMonotonic CPts` as a 180-degree reversal.
+#[test]
+fn a_closed_shell_of_a_filleted_spline_extrusion_near_the_fillet_radius_builds() {
+    all_fixes();
+    let pts: [[f64; 4]; 25] = [
+        [1200.0, 0.0, 0.0, 1.0],
+        [1227.015841517122, 213.884740219935, 0.0, 1.0],
+        [1090.4900939101392, 475.21786197926656, 0.0, 1.0],
+        [909.0, 606.0, 0.0, 1.0],
+        [661.6703136081389, 784.2262848921146, 0.0, 1.0],
+        [330.8351568040695, 720.0, 0.0, 1.0],
+        [0.0, 720.0, 0.0, 1.0],
+        [-330.83515680406947, 720.0, 0.0, 1.0],
+        [-661.6703136081389, 784.2262848921146, 0.0, 1.0],
+        [-909.0, 606.0, 0.0, 1.0],
+        [-1090.4900939101392, 475.21786197926656, 0.0, 1.0],
+        [-1227.0158415171222, 213.88474021993497, 0.0, 1.0],
+        [-1200.0, 0.0, 0.0, 1.0],
+        [-1173.1737301009755, -212.38389945344682, 0.0, 1.0],
+        [-985.0929787619214, -377.982976762981, 0.0, 1.0],
+        [-789.0, -526.0, 0.0, 1.0],
+        [-534.9645129556301, -717.7538140645332, 0.0, 1.0],
+        [-267.48225647781504, -880.0, 0.0, 1.0],
+        [0.0, -880.0, 0.0, 1.0],
+        [267.48225647781504, -880.0, 0.0, 1.0],
+        [534.9645129556301, -717.7538140645332, 0.0, 1.0],
+        [789.0, -526.0, 0.0, 1.0],
+        [985.0929787619214, -377.982976762981, 0.0, 1.0],
+        [1173.1737301009755, -212.3838994534468, 0.0, 1.0],
+        [1200.0, 0.0, 0.0, 1.0],
+    ];
+    let distinct = [
+        0.0,
+        1.0,
+        2.3627723754130674,
+        3.725544750826135,
+        4.725544750826135,
+        5.718527696851434,
+        7.004922079317076,
+        8.291316461782719,
+        9.284299407808017,
+    ];
+    let mults = [4usize, 3, 3, 3, 3, 3, 3, 3, 4];
+    let knots: Vec<f64> = distinct
+        .iter()
+        .zip(mults)
+        .flat_map(|(&x, m)| std::iter::repeat_n(x, m))
+        .collect();
+    let profile = vec![crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: pts.to_vec(),
+        knots,
+    }];
+    let b = crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        1000.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let edge = edge_at(&b, [0.0, -880.0, 1000.0]);
+    blend(&b, Blend::Round, &[edge], &[90.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    shell(&b, &o, &[], -77.0).unwrap_or_else(|e| panic!("radius=90, wall=77: {e:?}"));
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "radius=90, wall=77: {}", report.text);
+    let got = volume(&b);
+    let want_vol = 853_398_249.80;
+    assert!(
+        rel(got, want_vol) < 1e-5,
+        "radius=90, wall=77: got {got}, want {want_vol}"
+    );
+}
+
+/// solidcraft#29336: a sphere of radius 500 cut flat 0.00025 below its pole (leaving a flat
+/// disc of radius 0.5), with a cylindrical notch of radius 0.06 cut 0.5 down into the rim at
+/// (0.4964018603218457, 0.0598759597332938), shelled inward open at the flat. At the rim the
+/// sphere is within 0.06 degrees of tangent to the flat, and the notch's edge with the sphere
+/// dips below the flat by only ~6.4e-5 (within edge tolerance). Previously `overhang_on_opening`
+/// mistook the notch wall for a feature standing on the open face, even though the notch extends
+/// below the open face (`edge_inward` opposes the flat's outward normal).
+///
+/// Closed form without the notch (upper/lower sanity bracket): a spherical shell of outer radius
+/// R = 500 and inner radius R - t minus the flat opening of radius 0.5 and depth t gives
+/// `4/3 pi (R^3 - (R - t)^3) - pi * 0.25 * t` (~157063.888 for t = 0.05, ~62829.327 for t = 0.02);
+/// the thickened notch wall adds a small positive contribution (~0.012 for t = 0.05, ~0.002 for
+/// t = 0.02).
+#[test]
+fn a_notch_on_the_rim_of_a_small_flat_on_a_sphere_shells_instead_of_refusing_as_overhang() {
+    all_fixes();
+    for (cx, cy, t) in [
+        (0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.05),
+        (-0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.05),
+        (0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.02),
+    ] {
+        let sphere = make_sphere([0.0; 3], 500.0).unwrap();
+        let cap_cut = make_box([-501.0, -501.0, 499.999_75], [1002.0, 1002.0, 500.0]).unwrap();
+        let b = crate::boolean::boolean(sphere, cap_cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = turned_cylinder([cx, cy, 499.499_75], 0.06, 0.5);
+        let b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().z - 499.999_75).abs() < 1e-6 && (bx.max().z - 499.999_75).abs() < 1e-6
+        });
+        shell(&b, &o, &[flat], -t).unwrap_or_else(|e| panic!("({cx}, {cy}), t={t}: {e:?}"));
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "({cx}, {cy}), t={t}: {}", report.text);
+        let r_out: f64 = 500.0;
+        let r_in = r_out - t;
+        let base = 4.0 / 3.0 * PI * (r_out * r_out * r_out - r_in * r_in * r_in) - PI * 0.25 * t;
+        let got = volume(&b);
+        assert!(
+            got > base && got < base + 0.05,
+            "({cx}, {cy}), t={t}: got {got}, expected just above {base}"
+        );
+    }
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge

@@ -2,7 +2,7 @@
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 use serde_json::Value;

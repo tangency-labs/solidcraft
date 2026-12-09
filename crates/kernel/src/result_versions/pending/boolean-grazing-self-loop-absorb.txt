@@ -1,0 +1,1 @@
+boolean: absorb grazing face self-loops into their proto vertex instead of leaving a dangling spur (#29332)

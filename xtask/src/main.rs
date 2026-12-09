@@ -27,6 +27,7 @@ mod known_failing;
 mod layers;
 mod licences;
 mod lists;
+mod maths_copies;
 mod mesh_decisions;
 mod naming_corpus;
 mod package_includes;
@@ -98,7 +99,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--kernel NAME [--strict]]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -129,6 +130,9 @@ commands:
                   kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
                   --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
                   lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --base-results FILE --versions-only: the result-number check alone, against main's
+                  recorded results.json (pull requests and merge groups): a feature whose bodies
+                  differ from main's with the same inputs and result numbers fails; no time compared
                   --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
@@ -145,10 +149,12 @@ commands:
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
   perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
-                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
+                  the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
                   reaches (CI's plan, from the files changed since REF, default upstream/main), and the
-                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
-                  incremental build next time); fails on a case dramatically slower or worse
+                  ladder, on this tree's CLI and the base's (profiling builds, the base's in
+                  target/perf-base, kept for an incremental build next time); fails on a case
+                  dramatically slower or worse. Run it before you push a kernel speed change: CI
+                  compares speed only nightly, on main
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -212,13 +218,22 @@ commands:
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
   app-geometry [--print] [--base REF]
-                  check that apps compute no geometry: fails on a function in crates/doc, engine,
-                  ui-egui, io, kernel or geom that does vector maths, solves or mesh queries, is
-                  new since the base (git merge-base HEAD REF with --base, which ci --base passes
-                  on, else git merge-base HEAD origin/main, else HEAD~1) and
-                  xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
-                  on stale lines; prints the listed count per crate. --print writes the sites
-                  found, in the list's format
+                  check that apps compute no geometry: in every workspace crate outside solidcore/
+                  and xtask (from cargo metadata), fails on a function that does vector maths,
+                  component arithmetic on x/y/z, transcendentals or roots on coordinates, solves or
+                  mesh queries, is new since the base (git merge-base HEAD REF with --base, which ci
+                  --base passes on, else git merge-base HEAD origin/main, else HEAD~1) and
+                  xtask/app-geometry.txt does not list; on a listed one that uses an operation more
+                  often than its line says; and on a crate whose lines grew against the base's list
+                  (a line moved to another crate). Reports unlisted sites from main, warns on stale or
+                  too-high lines, prints the listed count per crate. --print writes the sites found,
+                  in the list's format
+  maths-copies [--print]
+                  check that no app crate copies solidcore's maths: fails on a non-test function or
+                  type in a workspace crate outside solidcore/ and xtask named in
+                  xtask/maths-names.txt (each name with the solidcore item it copies) that
+                  xtask/maths-copies.txt does not list, on a listed copy that is gone, and on a name
+                  whose solidcore home defines no such item. --print writes today's copies
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -264,11 +279,12 @@ commands:
   ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
-                  mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 
@@ -315,6 +331,7 @@ fn main() -> ExitCode {
         Some("mesh-decisions") => mesh_decisions::run(&root()),
         Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
+        Some("maths-copies") => maths_copies::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),

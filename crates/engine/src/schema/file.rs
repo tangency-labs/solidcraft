@@ -111,8 +111,8 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
-    /// Write the model annotations' datums and geometric tolerances as AP242 semantic PMI on the
-    /// faces they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
+    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
@@ -125,7 +125,9 @@ pub struct PmiWritten {
     pub datums: usize,
     /// Geometric tolerances written.
     pub tolerances: usize,
-    /// Each datum or frame not written, with why.
+    /// Dimensions written, with their ± tolerances.
+    pub dimensions: usize,
+    /// Each datum, frame or dimension not written, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -383,6 +385,11 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
+    /// False writes `<gravity>false</gravity>` on every link, so Gazebo does not pull them down
+    /// (File > Export SDF Model asks, and leaves gravity off unless told otherwise). Default: true,
+    /// every link under gravity, as before.
+    #[serde(default)]
+    pub gravity: Option<bool>,
     /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
     /// `model.sdf`. Default: false.
     #[serde(default)]
@@ -399,9 +406,11 @@ pub struct ExportSdfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
-    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, an STL mesh
-    /// for each link, instead of the one link the bodies make. Refused with `bodies` and written
-    /// without decals. With it `static` defaults to false. Default: false, the one link, as before.
+    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, instead of
+    /// the one link the bodies make, as File > Export SDF Model does: a link per placement, each
+    /// copy of a sub-assembly with joints of its own, one STL per component and each mesh or image
+    /// written once, each decal on every link of its component. Refused with `bodies`. With it
+    /// `static` defaults to false. Default: false, the one link, as before.
     #[serde(default)]
     pub kinematics: Option<bool>,
     /// Read the designs linked components name and put their links, joints, joint dynamics and
@@ -545,6 +554,9 @@ pub struct ExportParams {
     /// SDF only: true for scenery Gazebo never moves, false gives the link its mass. Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
+    /// SDF only: false writes `<gravity>false</gravity>` on every link. Default: true.
+    #[serde(default)]
+    pub gravity: Option<bool>,
     /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
@@ -714,6 +726,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             writer: None,
             name: None,
             is_static: None,
+            gravity: None,
             model_uris: None,
             mimic: None,
             place_meshes: None,
@@ -823,6 +836,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
+            out.gravity = flag::<D::Error>(&m, "gravity")?;
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
             out.kinematics = flag::<D::Error>(&m, "kinematics")?;
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -1807,7 +1821,3 @@ pub struct ImportCacheClearResult {
     /// Number of cached imports removed. Open designs and stand-up answers are retained.
     pub removed: usize,
 }
-
-#[cfg(test)]
-#[path = "file_tests.rs"]
-mod tests;
