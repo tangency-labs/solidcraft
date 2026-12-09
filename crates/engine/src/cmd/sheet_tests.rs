@@ -80,6 +80,19 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
         assert_eq!(msg, "there is no sheet metal body: start one with Flange > Base, or turn a body into sheet metal with Convert to Sheet Metal");
         assert_eq!(s.doc.to_json(), before);
     }
+    // #29495: Unfold and the other commands that name a plain solid say how it becomes sheet
+    // metal; after Recognize Sheet Metal the same Unfold builds
+    let body = s.model.state().bodies[0].name.clone();
+    let hint = format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)");
+    for (command, params) in
+        [("sheet.unfold", json!({"body": body})), ("sheet.flat_pattern", json!({"body": body})), ("sheet.bend_notes.add", json!({"body": body}))]
+    {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(&hint), "{command}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    run(&mut s, "sheet.recognize", json!({"body": body}));
+    run(&mut s, "sheet.unfold", json!({"body": body}));
 }
 
 #[test]

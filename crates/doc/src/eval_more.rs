@@ -775,7 +775,7 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
     // so no thin wall is stepped over (#16874).
     let limit = reach * 2.0 + 1.0;
     let step = (limit / 400.0).max(1e-3);
-    let hits = |sign: f64| -> Vec<(f64, f64)> {
+    let hits = |sign: f64| -> Vec<(Vec3, f64, f64)> {
         let dir = normal * sign;
         let mut out = Vec::new();
         for q in &along {
@@ -792,8 +792,8 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
                     from += tol;
                 }
             }
-            if let Some(h) = ray_entry(cuts, tol, |s| inside(*q + dir * s)).filter(|(h, _)| *h <= limit) {
-                out.push(h);
+            if let Some((h, out_d)) = ray_entry(cuts, tol, |s| inside(*q + dir * s)).filter(|(h, _)| *h <= limit) {
+                out.push((*q, h, out_d));
             }
         }
         out
@@ -811,11 +811,17 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
         None => {
             // The farthest entry, and into its material at most half way through it, so the
             // wall does not come out beyond a plate thinner than the overlap (#16874).
-            let Some((far, out)) = reached.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0)) else {
+            let Some((_, far, out)) = reached.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)) else {
                 return Err(DocError::Invalid("the rib curves do not face a body along the sketch normal (give a depth)".into()));
             };
             far + (t * 0.5).max(step).min(0.5 * (out - far))
         }
+    };
+    let dir = normal * sign;
+    let probes: Vec<Vec3> = if depth.is_none() {
+        reached.iter().filter(|(_, h_in, _)| *h_in > tol).map(|(q, h_in, _)| *q + dir * (0.5 * h_in)).collect()
+    } else {
+        Vec::new()
     };
     let half = t / 2.0;
     let (a, b) = if sign > 0.0 { (0.0, h) } else { (-h, 0.0) };
@@ -831,7 +837,8 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         thin.owners = owners.iter().filter_map(|(seg, k)| k.map(|(k, left)| (*seg, k, left))).collect();
         let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-        return Ok(roles.tool(body, None));
+        let traced = roles.tool(body, None);
+        return Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced });
     }
     // The curves widened to `t`: each point offset by half the thickness along the miter of its
     // neighbours, both sides joined into one band.
@@ -860,7 +867,57 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), a, b)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     let roles = crate::lineage::ProfileRoles { thin: Some(&thin), ..crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)) };
-    Ok(roles.tool(body, None))
+    let traced = roles.tool(body, None);
+    Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
+}
+
+/// For a normal-direction rib with default ("to the next face") depth, trim away any pieces of the
+/// extruded plate that poke out past the body's outer surfaces (#29467). Subtracting the solid
+/// bodies from the plate splits exterior overhangs into disconnected lumps; only the lumps
+/// containing at least one probe between the sketch curve and the first body entry are kept. When
+/// nothing pokes out (`<= 1` lump), the original plate is kept unchanged.
+fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Traced {
+    if probes.is_empty() || st.bodies.is_empty() {
+        return band;
+    }
+    let mut rem = band.clone();
+    for mb in &st.bodies {
+        if mb.body.is_mesh() || mb.body.is_surface() {
+            continue;
+        }
+        let Ok(Some(next)) = kernel::boolean(&rem.body, &mb.body, BoolOp::Cut) else {
+            return band;
+        };
+        let target = mb.traced();
+        rem = Traced::step(next, &[&rem, &target]);
+    }
+    let Ok(lumps) = rem.body.lumps() else {
+        return band;
+    };
+    if lumps.len() <= 1 {
+        return band;
+    }
+    let kept: Vec<usize> = lumps
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, lump)| {
+            lump.classify_points(probes)
+                .ok()
+                .is_some_and(|classes| classes.into_iter().any(|c| c == solidcraft_kernel::PointClass::Inside))
+                .then_some(idx)
+        })
+        .collect();
+    if kept.is_empty() || kept.len() == lumps.len() {
+        return band;
+    }
+    let Ok(mut parts) = rem.body.parts(&[kept]) else {
+        return band;
+    };
+    let Some(body) = parts.pop() else {
+        return band;
+    };
+    let lineage = crate::lineage::Lineage::lumps(&rem.body, rem.lineage.as_ref(), std::slice::from_ref(&body)).into_iter().next().flatten();
+    Traced { body, lineage, recipe: None }
 }
 
 /// A rib band along the sketch normal from the curves' exact pieces: the region a thin
@@ -1322,7 +1379,7 @@ fn segment_runs(
 /// body, or there is none.
 fn no_sheet(body: &Option<crate::BodyName>) -> DocError {
     match body {
-        Some(n) => DocError::Invalid(format!("`{n}` is not a sheet metal body")),
+        Some(n) => DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())),
         None => DocError::Invalid("there is no sheet metal body".into()),
     }
 }
@@ -2297,7 +2354,7 @@ pub(super) fn sheet_eval(
                     st.surface_sheets
                         .iter()
                         .position(|s| &s.body == n)
-                        .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                        .ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?,
                 ],
                 None => (0..st.surface_sheets.len()).collect(),
             };
@@ -2372,11 +2429,9 @@ pub(super) fn sheet_eval(
                 s.bead_line(origin, normal, crate::apply_point(&m, a), crate::apply_point(&m, b))
             };
             let i = match body {
-                Some(n) => st
-                    .surface_sheets
-                    .iter()
-                    .position(|s| &s.body == n)
-                    .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                Some(n) => {
+                    st.surface_sheets.iter().position(|s| &s.body == n).ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?
+                }
                 None => {
                     let on: Vec<usize> =
                         (0..st.surface_sheets.len()).filter(|&i| st.surface_sheets.get(i).is_some_and(|s| on(s, a0, b0).is_ok())).collect();

@@ -536,12 +536,15 @@ pub(super) fn edit_solve<T>(
 
 /// A solve's outcome as commands return it: `dof` counts the 3D curves' freedoms too, and a
 /// sketch with drawn 3D curves also gives the planar sketch's alone (`planar_dof`, #10608).
+/// `dof` leaves out infinite lines' points sliding along them (#28843); `planar_dof` keeps them,
+/// so a sketch with such a point gives it too, and a constraint that ties the point still
+/// removes a freedom there.
 /// `solved` is the planar sketch's; a sketch with drawn 3D curves also gives `wires_solved`.
 pub(super) fn solve_info(rep: &SolveReport) -> SketchSolve {
     SketchSolve {
         solved: rep.keeps_orientation(),
         dof: rep.shown_dof(),
-        planar_dof: rep.wires.is_some().then_some(rep.dof),
+        planar_dof: (rep.wires.is_some() || rep.sliding > 0).then_some(rep.dof),
         wires_solved: rep.wires.is_some().then(|| rep.wires_ok()),
     }
 }
@@ -6996,7 +6999,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,
-            "dof": solved.report.dof,
+            "dof": solved.report.shown_dof(),
             "failing": solved.report.failing,
             "profiles": profiles,
         }));

@@ -1948,6 +1948,7 @@ fn cpu_saved_closed_optics_do_not_broaden_geometry_or_guess_stale_targets() {
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
 fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offline() {
+    use cad_geom::det::DetMath;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("solidcraft-cpu-saved-sheet-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -2684,6 +2685,7 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         let channel = |i: usize| f32::from_bits(word(bytes, offset + 8 + i * 4));
         [channel(3), channel(2), channel(1), channel(0)]
     }
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_doc::render_coat::SavedCoat;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};

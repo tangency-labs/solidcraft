@@ -643,6 +643,13 @@ impl Settings {
                 if !pos(rel_tol) || !pos(abs_tol) || !pos(min_step) || !pos(max_step) || min_step > max_step {
                     return Err(DynamicsError::InvalidSettings("tolerances and step bounds must be positive, min ≤ max".into()));
                 }
+                // No step is longer than `max_step` or crosses an output sample, so a run takes at
+                // least this many: one that can't fit the cap is refused now, as a fixed step's is,
+                // not after the cap's worth of steps.
+                let steps = (self.duration / max_step.min(self.output_interval)).ceil();
+                if !(steps < MAX_STEPS as f64) {
+                    return Err(DynamicsError::TooLarge(format!("{steps} steps at the longest step (at most {MAX_STEPS})")));
+                }
             }
         }
         Ok(())

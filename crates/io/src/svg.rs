@@ -597,6 +597,21 @@ fn not_drawn(name: &str, a: &[(String, String)], referenced: bool) -> bool {
     (defined_only(name) || hidden(a)) && !referenced
 }
 
+/// The radii of a `rect`'s corners (SVG 1.1, 9.2): `rx` along its width and `ry` along its
+/// height, each standing in for the other where only one is given, and neither more than half the
+/// side it runs along. Both zero where the corners are square.
+fn corner_radii(a: &[(String, String)], w: f64, h: f64) -> (f64, f64) {
+    // A negative radius is an error there: it is read as not given.
+    let given = |k: &str| attr(a, k).map(numbers).and_then(|v| v.first().copied()).filter(|r| *r >= 0.0);
+    let (rx, ry) = match (given("rx"), given("ry")) {
+        (Some(rx), Some(ry)) => (rx, ry),
+        (Some(r), None) | (None, Some(r)) => (r, r),
+        (None, None) => (0.0, 0.0),
+    };
+    let (rx, ry) = (rx.min(w / 2.0), ry.min(h / 2.0));
+    if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) }
+}
+
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
 fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) {
@@ -900,9 +915,23 @@ impl SvgReader<'_> {
                 "rect" => {
                     let (x, y, w, h) = (num_attr(&a, "x"), num_attr(&a, "y"), num_attr(&a, "width"), num_attr(&a, "height"));
                     if w > 0.0 && h > 0.0 {
-                        let c = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)];
-                        for i in 0..4 {
-                            self.out.line(tf, c[i], c[(i + 1) % 4])?;
+                        // The four sides in turn, each ending where its corner starts.
+                        let (rx, ry) = corner_radii(&a, w, h);
+                        let sides = [
+                            (Vec2::new(x + rx, y), Vec2::new(x + w - rx, y)),
+                            (Vec2::new(x + w, y + ry), Vec2::new(x + w, y + h - ry)),
+                            (Vec2::new(x + w - rx, y + h), Vec2::new(x + rx, y + h)),
+                            (Vec2::new(x, y + h - ry), Vec2::new(x, y + ry)),
+                        ];
+                        for (i, (from, to)) in sides.into_iter().enumerate() {
+                            self.out.line(tf, from, to)?;
+                            if rx > 0.0 {
+                                // A rounded corner is a quarter of the ellipse whose centre is
+                                // `rx` and `ry` in from the corner's two sides.
+                                let centre = Vec2::new(if i < 2 { x + w - rx } else { x + rx }, if i == 1 || i == 2 { y + h - ry } else { y + ry });
+                                let quarter = std::f64::consts::FRAC_PI_2;
+                                self.out.elliptic(tf, centre, rx, ry, 0.0, (i as f64 - 1.0) * quarter, quarter)?;
+                            }
                         }
                     }
                 }
@@ -1406,6 +1435,64 @@ mod tests {
         assert!(gz.contains("gzip"), "{gz}");
         for bytes in [&[0xFF, 0xFE, 0x3C][..], &[0xFE, 0xFF, 0xD8, 0x00][..], &[][..]] {
             assert!(decode_svg(bytes).is_ok());
+        }
+    }
+
+    /// SVG 1.1, 9.2: `rx` and `ry` round a rectangle's corners. Each stands in for the other where
+    /// only one is given, and neither is more than half the side it runs along.
+    #[test]
+    fn a_rect_with_corner_radii_has_rounded_corners() {
+        let read = |rect: &str| read_svg(&format!(r#"<svg width="100mm" height="50mm" viewBox="0 0 100 50">{rect}</svg>"#)).unwrap();
+        let p = Vec2::new;
+        let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+        // The four sides in turn, each followed by the corner it ends at; y is flipped.
+        let sides =
+            [(p(15.0, -10.0), p(45.0, -10.0)), (p(50.0, -15.0), p(50.0, -25.0)), (p(45.0, -30.0), p(15.0, -30.0)), (p(10.0, -25.0), p(10.0, -15.0))];
+        let centres = [p(45.0, -15.0), p(45.0, -25.0), p(15.0, -25.0), p(15.0, -15.0)];
+        for radii in [r#"rx="5""#, r#"ry="5""#, r#"rx="5" ry="5""#] {
+            let g = read(&format!(r#"<rect x="10" y="10" width="40" height="20" {radii}/>"#));
+            assert_eq!(g.len(), 8, "{radii}: {g:?}");
+            for i in 0..4 {
+                let (from, to) = sides[i];
+                assert!(matches!(g[2 * i], Geom2::Line(a, b) if near(a, from) && near(b, to)), "{radii}: side {i} of {g:?}");
+                // An arc runs anticlockwise from `a` to `b`: here from the next side back to this one.
+                let next = sides[(i + 1) % 4].0;
+                assert!(
+                    matches!(g[2 * i + 1], Geom2::Arc { c, a, b } if near(c, centres[i]) && near(a, next) && near(b, to)),
+                    "{radii}: corner {i} of {g:?}"
+                );
+            }
+        }
+        // Radii of half the sides leave no straight side: a square becomes a circle in four arcs.
+        let g = read(r#"<rect x="10" y="10" width="20" height="20" rx="10"/>"#);
+        assert_eq!(g.len(), 4, "{g:?}");
+        assert!(g.iter().all(|x| matches!(x, Geom2::Arc { c, a, .. } if near(*c, p(20.0, -20.0)) && (a.dist(*c) - 10.0).abs() < 1e-9)), "{g:?}");
+        // A radius of more than half its side is half its side: `rx` of 30 on a width of 40 is 20,
+        // so the top and bottom have no straight part and the outline starts at the top's middle.
+        let g = read(r#"<rect x="10" y="10" width="40" height="20" rx="30" ry="4"/>"#);
+        let lines: Vec<&Geom2> = g.iter().filter(|x| matches!(x, Geom2::Line(..))).collect();
+        assert!(
+            matches!(lines[..], [Geom2::Line(a, b), Geom2::Line(c, d)] if near(*a, p(50.0, -14.0)) && near(*b, p(50.0, -26.0)) && near(*c, p(10.0, -26.0)) && near(*d, p(10.0, -14.0))),
+            "{g:?}"
+        );
+        assert!(
+            matches!(g.first(), Some(Geom2::Spline { pts, control: true, degree: 3 }) if pts.first().is_some_and(|q| near(*q, p(30.0, -10.0)))),
+            "{g:?}"
+        );
+        assert!(
+            matches!(g.last(), Some(Geom2::Spline { pts, control: true, degree: 3 }) if pts.last().is_some_and(|q| near(*q, p(30.0, -10.0)))),
+            "{g:?}"
+        );
+        // No radius, a radius of nothing along one side, and a negative one (an error in SVG)
+        // leave the corners square.
+        let square = vec![
+            Geom2::Line(p(10.0, -10.0), p(50.0, -10.0)),
+            Geom2::Line(p(50.0, -10.0), p(50.0, -30.0)),
+            Geom2::Line(p(50.0, -30.0), p(10.0, -30.0)),
+            Geom2::Line(p(10.0, -30.0), p(10.0, -10.0)),
+        ];
+        for radii in ["", r#"rx="0" ry="5""#, r#"rx="5" ry="0""#, r#"rx="-5""#] {
+            assert_eq!(read(&format!(r#"<rect x="10" y="10" width="40" height="20" {radii}/>"#)), square, "{radii}");
         }
     }
 

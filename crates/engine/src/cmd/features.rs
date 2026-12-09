@@ -3334,10 +3334,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -3457,6 +3454,18 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
     let foot = c.point((lo + hi) / 2.0)?;
     let d = foot.dist(q);
     d.is_finite().then_some((d, foot))
+}
+
+/// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
+/// away. Edges meet at a point they share. A pick off them all is only as near to each, and they
+/// need not meet anywhere: the two edges of a thin wall, picked from between them (#12906). The
+/// refusal then says how far they are.
+fn tied_edges(chains: usize, nearest: f64) -> String {
+    if nearest > 1e-3 {
+        format!("is equally near {chains} edges, {nearest:.3} mm from each: give a point on one of them, such as its midpoint")
+    } else {
+        format!("is where {chains} edges meet: give a point along one edge, such as its midpoint")
+    }
 }
 
 /// The direction an edge's polyline leaves `pt` in, when `pt` is one of its ends; `None` when
@@ -7118,6 +7127,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // Never given: a hole made or redefined now sets its modelled thread's wall to the
             // thread's size. Only the format note keeps an older design's as drilled.
             face_as_drawn: false,
+            // Never given: a hole made now is cut with continuous flanks.
+            half_turn_flanks: false,
             to: to.map(FacePick),
             to_ref,
             references,
