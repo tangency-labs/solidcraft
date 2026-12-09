@@ -78,3 +78,39 @@ fn boolean_union_of_crossing_creases_has_no_dangling_vertex_refs() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The union keeps A's face on y = 10 whole (#27209). The tiny triangle B's crease cuts from
+/// it at d = 1e-5 is squeezed away by the vertex glue, which deletes the last edge between
+/// the triangle and the rest of the face; when the triangle's face is the one that survives,
+/// it must take the rest's domain with its loops. It kept its own 1.4e-5 wide box: the trims
+/// built later on that face were clamped into it, one of its edges grew to 10 in the union
+/// (three more to sqrt(500) when its area was taken), and the area was 100 short of 1600.
+#[test]
+fn boolean_union_of_crossing_creases_keeps_the_crossed_face_whole() {
+    use solidcore::mass::integrator::properties::face_area;
+    let mut failures = Vec::new();
+    for d in [3e-6, 1e-5, 3e-5, 1e-4] {
+        let mut k = Kernel::default();
+        let (a, b) = operands(&mut k, d);
+        let Ok(mut u) = boolean_union(&mut k, a, b) else {
+            continue;
+        };
+        // read before the areas, whose trims may raise them
+        for e in p1::edges(&u, None).unwrap() {
+            let tol = edge::tolerance(&u, e).unwrap();
+            if tol > 1e-3 {
+                failures.push(format!("d={d:e}: {e:?} tolerance {tol:e}"));
+            }
+        }
+        let mut total = 0.0;
+        for f in p1::faces(&u, None).unwrap() {
+            total += face_area(&k, &mut u, f, 1e-4).unwrap();
+        }
+        // A's 600 and B's 1000, less the boundary of their overlap, a wedge of depth d
+        // whose faces are under 1e-8: 1600 to within 1e-3
+        if (total - 1600.0).abs() > 1e-3 {
+            failures.push(format!("d={d:e}: total area {total}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
