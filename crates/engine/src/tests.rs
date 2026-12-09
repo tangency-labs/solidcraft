@@ -1914,8 +1914,9 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
                                         ))
+                                    || (id == "diagnostics.profile" && k == "trace")
                                 {
-                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export, package and trace files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
