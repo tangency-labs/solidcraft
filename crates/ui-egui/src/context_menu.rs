@@ -775,13 +775,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         _ => {}
                     }
                 }
-                // Delete and Remove take every selected body, as the Del key and Modify > Remove
-                // do (#29449). With a locked one among them, the row keeps them for its own body.
-                if !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b)) {
-                    let items: Vec<Sel> = selected.iter().map(|b| Sel::Body { name: b.clone() }).collect();
-                    for item in v.iter_mut().filter(|i| i.id == "ui.delete" || i.id == "solid.remove") {
-                        item.params = Some(if item.id == "ui.delete" { json!({ "items": items }) } else { json!({ "bodies": selected }) });
-                    }
+                // Remove takes every selected body that is not locked, as Delete leaves the locked
+                // ones (#29449).
+                let unlocked: Vec<&String> = selected.iter().filter(|b| !app.session.visibility.locked_bodies.contains(*b)).collect();
+                if let Some(item) = v.iter_mut().find(|i| i.id == "solid.remove") {
+                    item.enabled = !unlocked.is_empty();
+                    item.params = Some(json!({ "bodies": unlocked }));
                 }
                 // Remove N Tubes, when the selection is all members of this Frame Member.
                 // With a locked one among them, the row keeps Remove Tube for its own tube.
@@ -791,6 +790,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     item.label = all.label;
                     item.params = all.params;
                 }
+            }
+            if selected.contains(name) {
+                delete_selected(app, &mut v);
             }
             v
         }
@@ -1537,6 +1539,20 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
         .map(|f| f.id)
 }
 
+/// Delete on a Browser row that is part of a selection of more than one acts on the selection,
+/// with the parameters the Del key sends (#29449): locked bodies left out, a whole-body
+/// selection as its scope, picked components as their placements.
+fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
+    let several = app.session.all_bodies_selected() || app.session.selection.len() + app.tree.picked_components.len() > 1;
+    if !several {
+        return;
+    }
+    if let Some(item) = menu.iter_mut().find(|i| i.id == "ui.delete") {
+        item.params = Some(crate::delete::selection_params(app));
+        item.enabled = !crate::delete::nothing_to_delete(app);
+    }
+}
+
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let names = json!(bodies);
     let all_hidden = bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
@@ -1937,12 +1953,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         "occurrence.copy" => item.params = Some(json!({"occurrence": placement.occurrence, "translate": [10,10,0]})),
         "ui.paste" | "ui.pasteNew" => item.params = Some(json!({"component": placement.component, "path": path})),
         "component.create" => item.params = Some(json!({"parent": placement.component, "parent_path": path})),
-        // Every selected placement goes, as the Del key takes them (#29449).
-        "ui.delete" => {
-            let occurrences: Vec<u64> =
-                selected_paths.iter().filter_map(|p| app.session.occurrence_placement(p).ok()).map(|p| p.occurrence).collect();
-            item.params = Some(json!({ "occurrences": occurrences }));
-        }
+        "ui.delete" => item.params = Some(json!({"occurrences": [placement.occurrence]})),
         "ui.hide" | "ui.show" => {
             item.id = "browser.visibility".into();
             item.params = Some(json!({"visible": show_selected, "paths": selected_paths}));
@@ -1979,6 +1990,9 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         _ => {}
     });
+    if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
+        delete_selected(app, &mut entries);
+    }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
@@ -2255,6 +2269,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     // the selection, and added an empty group to this component instead (#27732).
     let picked = &app.tree.picked_components;
     let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    if id != 0 && picked.contains(&id) {
+        delete_selected(app, &mut v);
+    }
     let mut organize = Vec::new();
     if !several {
         organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
