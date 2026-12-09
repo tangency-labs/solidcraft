@@ -141,6 +141,28 @@ fn a_leg_off_its_face_is_refused() {
 }
 
 #[test]
+fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
+    // the plate leans 34° and its foot is cut flat on the base (a mitred tube end): on its far
+    // side the corner opens to 124° and the plate's material at the root is a 56° wedge (Test_Frame)
+    let lean = 34f64.to_radians();
+    let turn = affine::rotation([0.0; 3], [0.0, 1.0, 0.0], lean).unwrap();
+    let leaning = transform_matrix(&cuboid([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
+    let web = boolean(&leaning, &cuboid([-60.0, -30.0, -40.0], [60.0, 30.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), web];
+    let j = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| {
+            let rising = j.faces.iter().find(|f| f.part == 1);
+            rising.is_some_and(|f| p[1].face_plane_normal(f.face).unwrap().unwrap().value[0] < -0.5) && j.kind == JointKind::InsideCorner
+        })
+        .unwrap();
+    let w = weld(&p, &j, &iso()).unwrap_or_else(|e| panic!("{e}"));
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.0 * 6.0 / 2.0 * (90f64.to_radians() + lean).sin() * 40.0);
+    assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
+}
+
+#[test]
 fn a_notch_under_a_leg_between_the_joint_s_ends_is_refused() {
     // a slot across the base from x 9 to its edge, y 6..8: under the leg on the base (x 4..10),
     // away from the joint's ends and middle

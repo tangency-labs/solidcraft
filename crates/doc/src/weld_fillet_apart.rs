@@ -179,10 +179,12 @@ pub fn fillet_weld_between(
     let start = largest.max(0.0) / rise;
     let web_from = Vec2::new(on_web.x * start / size, on_web.y * start / size);
     let into = |v: [f64; 3]| in_frame(affine::parallelogram_point(o, v, o, -1.0, 0.0));
-    for (part, body, from, toe, leg, inward) in
-        [(0, base, Vec2::new(0.0, 0.0), on_base, size, into(n)), (1, web, web_from, on_web, size - start, into(m))]
-    {
-        if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, zone)? {
+    // the rising part stands on the other face: its slab is kept above that face's plane
+    for (part, body, from, toe, leg, inward, above) in [
+        (0, base, Vec2::new(0.0, 0.0), on_base, size, into(n), None),
+        (1, web, web_from, on_web, size - start, into(m), Some(web_from.y)),
+    ] {
+        if leg <= 0.0 || !whole_under(body, &frame, length, [from, toe], leg, inward, above, zone)? {
             return Err(FilletRefusal::LegPastFace { part, legs: size });
         }
     }
@@ -203,8 +205,21 @@ pub fn fillet_weld_between(
 /// Whether `body` is whole under a leg `leg` long from `from` to `toe` (in the section's frame,
 /// on a face whose way into the part is `inward`) all along the joint: a thin slab just under the
 /// leg, cut by the part, leaves nothing, so a notch or a hole under the leg is caught (as
-/// `weld_groove`'s `whole_under`).
-fn whole_under(body: &Body, frame: &Plane, length: f64, [from, toe]: [Vec2; 2], leg: f64, inward: Vec2, zone: f64) -> Result<bool> {
+/// `weld_groove`'s `whole_under`). A part standing on the other face (`above`: that face's height
+/// in the frame under the leg's start) holds no material below it, so near the root of an obtuse
+/// corner (a mitred tube's end, the material a thin wedge) the slab starts further up the leg,
+/// where it is `gap` above that plane.
+#[allow(clippy::too_many_arguments)]
+fn whole_under(
+    body: &Body,
+    frame: &Plane,
+    length: f64,
+    [from, toe]: [Vec2; 2],
+    leg: f64,
+    inward: Vec2,
+    above: Option<f64>,
+    zone: f64,
+) -> Result<bool> {
     let gap = zone * ALLOWANCE;
     let (dx, dy) = (toe.x - from.x, toe.y - from.y);
     if leg <= 2.0 * gap || length <= 2.0 * gap {
@@ -212,7 +227,17 @@ fn whole_under(body: &Body, frame: &Plane, length: f64, [from, toe]: [Vec2; 2], 
     }
     let at = |s: f64, depth: f64| Vec2::new(from.x + dx * s + inward.x * depth, from.y + dy * s + inward.y * depth);
     let (a, b) = (gap / leg, 1.0 - gap / leg);
-    let mut corners = [at(a, gap), at(b, gap), at(b, MARK_HEIGHT), at(a, MARK_HEIGHT)];
+    // where the slab's start may stand at `depth`: `gap` above the other face's plane
+    let start = |depth: f64| match above {
+        Some(floor) if dy > 0.0 => a.max((floor + gap - from.y - inward.y * depth) / dy),
+        _ => a,
+    };
+    let (near, deep) = (start(gap), start(MARK_HEIGHT));
+    if near >= b || deep >= b {
+        // a wedge too thin all along the leg to hold a slab: nothing under it to read
+        return Ok(true);
+    }
+    let mut corners = [at(near, gap), at(b, gap), at(b, MARK_HEIGHT), at(deep, MARK_HEIGHT)];
     // counter-clockwise
     if dx * inward.y - dy * inward.x < 0.0 {
         corners.reverse();
