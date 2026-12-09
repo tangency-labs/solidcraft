@@ -3334,10 +3334,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -3459,6 +3456,18 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
     d.is_finite().then_some((d, foot))
 }
 
+/// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
+/// away. Edges meet at a point they share. A pick off them all is only as near to each, and they
+/// need not meet anywhere: the two edges of a thin wall, picked from between them (#12906). The
+/// refusal then says how far they are.
+fn tied_edges(chains: usize, nearest: f64) -> String {
+    if nearest > 1e-3 {
+        format!("is equally near {chains} edges, {nearest:.3} mm from each: give a point on one of them, such as its midpoint")
+    } else {
+        format!("is where {chains} edges meet: give a point along one edge, such as its midpoint")
+    }
+}
+
 /// The direction an edge's polyline leaves `pt` in, when `pt` is one of its ends; `None` when
 /// the edge runs on through `pt`.
 fn leaving(points: &[Vec3], pt: Vec3) -> Option<Vec3> {
@@ -3547,9 +3556,11 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Pushed in: the extrude cuts the other way by as much (a bare number stays one, so it keeps
-    // being read as a bare number typed into the extrude).
-    let flipped = match distance.trim().parse::<f64>() {
-        Ok(v) if solidcraft_doc::expr::is_bare_number(&distance) => Expr::new(format!("{}", -v)),
+    // being read as a bare number typed into the extrude). The number is read as an expression
+    // reads it: `-2,5`, `-2 1/2` and `=-2.5` are bare numbers too, which Rust's parser refuses.
+    let read = solidcraft_doc::expr::eval_with(&distance, &|name| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))));
+    let flipped = match read {
+        Ok(v) if solidcraft_doc::expr::is_bare_number(&distance) => Expr::new(format!("{}", -v.v)),
         _ => Expr::new(format!("-({distance})")),
     };
     let (dist, dir, op) = if d > 0.0 { (distance, "positive", "join") } else { (flipped, "negative", "cut") };

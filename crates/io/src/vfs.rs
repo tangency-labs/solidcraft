@@ -14,6 +14,10 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// A file opened for reading at any position: what [`with_reader`] lends.
+pub trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -54,6 +58,17 @@ mod imp {
         check(path)?;
         touched();
         std::fs::metadata(path).map(|m| m.len())
+    }
+    /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
+    /// of a file too large to [`read`], such as a `.zip`'s list of entries.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        check(path)?;
+        touched();
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(f(&mut file))
     }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
@@ -180,6 +195,11 @@ mod imp {
     }
     pub fn len(path: &str) -> Result<u64> {
         FILES.with(|f| f.borrow().get(path).map(|b| b.len() as u64)).ok_or_else(|| missing(path))
+    }
+    /// `f` with the file's bytes open for reading, to match the native signature.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
+        Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
     }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {

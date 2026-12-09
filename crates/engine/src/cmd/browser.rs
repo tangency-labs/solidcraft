@@ -1848,7 +1848,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .params
             .iter()
-            .filter(|p| !p.model && p.unit.is_empty() && solidcraft_doc::expr::is_literal(&p.expr) && p.expr.trim().parse::<f64>().is_ok())
+            .filter(|p| !p.model && p.unit.is_empty() && solidcraft_doc::expr::is_bare_number(&p.expr))
             .map(|p| (p.name.clone(), p.expr.trim().to_string()))
             .collect();
         for (name, e) in bare {
@@ -4921,6 +4921,23 @@ mod tests {
         assert!((width(&mut s) - 50.8).abs() < 1e-6, "still 50.8 mm: {r}");
         assert_eq!(r["kept"], json!(["w"]));
         assert_eq!(s.doc.param("w").map(|p| p.expr.as_str()), Some("2 in"));
+    }
+
+    /// A decimal comma, a mixed number and a formula's `=` are bare numbers as much as `12.5` is:
+    /// a width typed that way keeps its millimetres when the design goes to inches.
+    #[test]
+    fn a_bare_width_typed_with_a_comma_or_as_a_fraction_keeps_its_millimetres() {
+        for typed in ["12,5", "=12.5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": typed, "unit": ""}));
+            run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10}));
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}");
+            let r = run(&mut s, "document.units", json!({"units": "in"}));
+            assert_eq!(r["kept"], json!(["w"]), "{typed}");
+            assert_eq!(s.doc.param("w").map(|p| p.expr.clone()), Some(format!("{typed} mm")));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
     }
 
     #[test]
