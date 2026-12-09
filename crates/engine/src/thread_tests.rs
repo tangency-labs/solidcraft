@@ -5779,3 +5779,48 @@ fn a_clearance_moves_a_modelled_threads_whole_profile_away_from_the_material() {
         assert_eq!(s.doc.to_json(), saved);
     }
 }
+
+/// A modelled shaft thread's chamfered ends follow its clearance (#4087): an M6 shaft with a 0.2 mm
+/// clearance has its crest at 2.8 mm, so a 0.1 mm deep chamfer's foot is 2.7 mm, measured from that
+/// crest. Before, the foot was taken from the nominal crest (2.9 mm), above the moved crest, so the
+/// chamfer met nothing and was left out without a word: the threaded shaft with `tip: both` had the
+/// same volume as the one without. Now both ends are cut: the part is smaller by the two cones.
+#[test]
+fn a_shaft_threads_chamfer_is_measured_from_the_crest_its_clearance_moved() {
+    let volume = |tip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        let mut ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": 0.2, "tip": tip});
+        if tip != "none" {
+            ask["chamfer_depth"] = json!("0.1 mm");
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "tip {tip}: {made}");
+        exact_volume(&s, "Part")
+    };
+    let (plain, chamfered) = (volume("none"), volume("both"));
+    assert!(chamfered < plain - 1e-3, "the chamfers took nothing: {chamfered} against {plain}");
+}
+
+/// A clearance that is neither a length nor an expression (`true`, a list) is refused with the
+/// reason, the document unchanged, as a strict schema check refuses it; leaving it out or giving
+/// null is no clearance. Before, such a value was read as no clearance and the thread was cut at
+/// its own size without a word.
+#[test]
+fn a_clearance_that_is_no_length_is_refused_not_read_as_none() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        s
+    };
+    for bad in [json!(true), json!([]), json!({})] {
+        let mut s = part();
+        let saved = s.doc.to_json();
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": bad});
+        let e = s.execute("solid.thread", &ask).expect_err("a clearance of no length was taken").to_string();
+        assert!(e.contains("`clearance` must be a number or an expression"), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+    let mut s = part();
+    run(&mut s, "solid.thread", json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": null}));
+}

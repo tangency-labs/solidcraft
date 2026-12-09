@@ -228,6 +228,10 @@ pub(super) struct ThreadOn {
     /// than it needs: the radius the bore is narrowed to (the thread's minor radius) before the
     /// groove is cut ([`narrowed_bore`]). None for every other thread.
     narrow: Option<f64>,
+    /// How far a modelled thread's clearance moves its crest (#4087): out in a hole, in on a shaft
+    /// (negative), 0 without one. Its groove is already moved; a shaft's chamfered ends are
+    /// measured from the moved crest ([`tip_ends`]).
+    pub shift: f64,
     /// A shoulder keeps the square stop because the kernel couldn't check whether it stays beyond
     /// the face's end.
     shoulder_unchecked: bool,
@@ -734,6 +738,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         from: side,
         size,
         narrow,
+        shift,
         shoulder_unchecked: unchecked,
     })
 }
@@ -1690,7 +1695,8 @@ fn cut_with_flanks(
     cone_tip: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
-    let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shoulder_unchecked } = on;
+    let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shift, shoulder_unchecked } =
+        on;
     // The service's drill, which a refusal of an internal thread advises.
     let drill = if t.internal { thread.tap_drill().ok() } else { None };
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
@@ -1715,8 +1721,11 @@ fn cut_with_flanks(
     // thread of an older design (no `cone_tip`) keeps the ring it cut its ends with
     // ([`legacy_chamfer_ends`]): before the groove with continuous flanks, after it without, so
     // its faces and the names saved on them stay as they were.
-    let tips =
-        if tip == ThreadTip::None { Vec::new() } else { tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper)? };
+    let tips = if tip == ThreadTip::None {
+        Vec::new()
+    } else {
+        tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?
+    };
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
         input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
@@ -1789,7 +1798,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
-    let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper)?;
+    let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper, on.shift)?;
     let input = if cone_tip {
         chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
     } else {
@@ -1869,6 +1878,7 @@ fn tip_ends(
     angle: Option<f64>,
     depth: Option<f64>,
     taper: Option<(f64, usize)>,
+    shift: f64,
 ) -> Result<Vec<TipEnd>> {
     let a = angle.unwrap_or(std::f64::consts::FRAC_PI_4);
     if !(a > 1f64.to_radians() && a < 89f64.to_radians()) {
@@ -1882,6 +1892,11 @@ fn tip_ends(
         Some((d0, _)) => d0 + (t.end - t.start) * groove.taper.unwrap_or(0.0),
         None => t.major_diameter,
     };
+    // A shaft's crest where its clearance moved it in (#4087; `shift` is 0 without one): its
+    // chamfer's foot is measured from there, else a shallow chamfer's foot would lie above the
+    // crest and cut nothing. A hole's countersink is measured from its minor radius, which the
+    // moved groove already gives.
+    let crest = |side: usize| if t.internal { major(side) } else { major(side) + 2.0 * shift };
     // The thread's depth, from its crest to its root.
     let thread_depth = (groove.root_r - groove.crest_r).abs();
     let iso_4753 = !t.internal && matches!(kernel::threads::item(t.series).tip, Some(TipStandard::Iso4753));
@@ -1891,7 +1906,7 @@ fn tip_ends(
         None if iso_4753 => 17.0 / 24.0 * t.pitch * 3f64.sqrt() / 2.0,
         None => thread_depth * TIP_DEPTH_PER_THREAD_DEPTH,
     };
-    let smallest = major(0).min(major(1)) / 2.0;
+    let smallest = crest(0).min(crest(1)) / 2.0;
     if !(depth > 0.0 && (t.internal || smallest - depth > 1e-3)) {
         return Err(DocError::Invalid(if t.internal {
             "the chamfer's depth must be above 0 mm".to_string()
@@ -1921,8 +1936,8 @@ fn tip_ends(
             out_dir,
             // Axial room along the threaded cylindrical face from this free end to its far end.
             room: if side == 0 { (span.1 - at).max(0.0) } else { (at - span.0).max(0.0) },
-            foot: if t.internal { minor + depth } else { here / 2.0 - depth },
-            major: here,
+            foot: if t.internal { minor + depth } else { crest(side) / 2.0 - depth },
+            major: crest(side),
             minor,
             // How the crest's radius changes going in from this end: a taper's, half its
             // diameter's change along the thread.
@@ -1947,7 +1962,7 @@ struct TipEnd {
     /// The radius of the chamfer's foot on the end face: d_f / 2 on a shaft, the countersink's
     /// radius in a hole.
     foot: f64,
-    /// The thread's major diameter at the end.
+    /// The thread's major diameter at the end, a shaft's moved in by its clearance.
     major: f64,
     /// A hole's minor radius at the end.
     minor: f64,

@@ -8373,7 +8373,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
-    let clearance = expr(p, "clearance");
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
     if let Some(c) = &clearance {
         check_expr(s, c, Kind::Length, cmd, "clearance")?;
         let value = s.doc.eval(c, Kind::Length).map_err(|err| bad(cmd, format!("clearance: {err}")))?;
