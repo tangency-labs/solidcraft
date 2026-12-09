@@ -2057,6 +2057,20 @@ const MAX_UNDO_SUPERSEDED_BYTES: usize = 512 * 1024 * 1024;
 /// [`MAX_UNDO_SUPERSEDED_BYTES`].
 const MIN_UNDO_STEPS: usize = 4;
 
+/// The sketch feature `f` holds, if it is a sketch. Read from the feature itself: a loop over the
+/// features that looked each one up by id again (`Document::sketch`) searched the whole list per
+/// feature, which in a design of thousands of features cost every command a few percent.
+fn feature_sketch(f: &solidcraft_doc::Feature) -> Option<&solidcraft_sketch::Sketch> {
+    match &f.kind {
+        solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        _ => None,
+    }
+}
+
+fn has_dropped_link(sketch: &solidcraft_sketch::Sketch) -> bool {
+    sketch.links.iter().any(|l| l.name_dropped)
+}
+
 fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
 }
@@ -4082,7 +4096,7 @@ impl Session {
     /// Whether `doc` has any sketch link saved with a dropped guessed name (`#17229`) that
     /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
     pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
-        doc.features.iter().any(|f| doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+        doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
     }
 
     /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
@@ -4261,7 +4275,7 @@ impl Session {
 
     /// Whether a link of a sketch still has the guessed name its design dropped as it opened.
     pub(crate) fn has_dropped_link_names(&self) -> bool {
-        self.doc.features.iter().any(|f| self.doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+        self.doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
     }
 
     /// The names `whole` (this design with its whole timeline evaluated, names pinned) found for
@@ -4269,7 +4283,8 @@ impl Session {
     pub(crate) fn dropped_link_pins(&self, whole: &Session) -> Vec<(u64, String, Option<String>, Option<String>)> {
         let mut pins = Vec::new();
         for f in &self.doc.features {
-            let (Ok(mine), Ok(theirs)) = (self.doc.sketch(f.id), whole.doc.sketch(f.id)) else { continue };
+            let Some(mine) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
+            let Ok(theirs) = whole.doc.sketch(f.id) else { continue };
             for l in mine.links.iter().filter(|l| l.name_dropped) {
                 let Some(found) = theirs.links.iter().find(|x| x.id == l.id && !x.name_dropped) else { continue };
                 if found.vertex_name.is_some() || found.edge_name.is_some() {
@@ -4291,10 +4306,7 @@ impl Session {
         }
         let mut pins: Vec<(u64, String, Option<String>, Option<String>)> = Vec::new();
         for f in &self.doc.features {
-            let Ok(saved) = self.doc.sketch(f.id) else { continue };
-            if !saved.links.iter().any(|l| l.name_dropped) {
-                continue;
-            }
+            let Some(saved) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
             let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let Some(solved) = r.state.sketch(f.id) else { continue };
             for l in saved.links.iter().filter(|l| l.name_dropped) {
