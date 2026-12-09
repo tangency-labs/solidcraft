@@ -87,16 +87,20 @@ pub enum LinkSource {
     SketchPoint { sketch: u64, point: String },
     /// The model origin.
     Origin,
-    /// A named construction point (#12075).
-    ConstructionPoint { name: String },
-    /// An origin axis (`X`, `Y`, `Z`).
+    /// A construction point, by feature id (#12075, #28953).
+    ConstructionPoint { feature: u64 },
+    /// A construction axis, by feature id (#28953).
+    ConstructionAxis { feature: u64 },
+    /// An origin axis (`X`, `Y`, `Z`) or a component origin's axis, by its datum key.
     Axis { name: String },
     /// One of the sketch's own axes (`x` or `y`): the line through the sketch origin along it,
     /// whatever plane the sketch is on (see [`sketch_axis_geom`]).
     SketchAxis { name: String },
-    /// An origin plane (`XY`, `XZ`, `YZ`) or a construction plane (by name): its trace on the
-    /// sketch plane.
+    /// An origin plane (`XY`, `XZ`, `YZ`) or a component origin's plane, by its datum key: its
+    /// trace on the sketch plane.
     Plane { name: String },
+    /// A construction plane, by feature id (#28953): its trace on the sketch plane.
+    ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
     /// own sketch (`direction`, #6994).
@@ -201,8 +205,14 @@ impl TextExprs {
 }
 
 impl LinkSource {
-    /// Short description for messages and the browser.
+    /// Short description for messages and the browser. A construction feature is named by its
+    /// id; [`Self::describe_with`] names it as the design does.
     pub fn describe(&self) -> String {
+        self.describe_with(&|id| format!("#{id}"))
+    }
+
+    /// [`Self::describe`], with `feature` naming a construction feature from its id.
+    pub fn describe_with(&self, feature: &dyn Fn(u64) -> String) -> String {
         match self {
             LinkSource::Edge { body, .. } => of_body("edge", body),
             LinkSource::Face { body, .. } => of_body("face", body),
@@ -212,12 +222,14 @@ impl LinkSource {
             LinkSource::SketchCurve { curve, .. } => format!("sketch curve {curve}"),
             LinkSource::SketchPoint { point, .. } => format!("sketch point {point}"),
             LinkSource::Origin => "origin".into(),
-            LinkSource::ConstructionPoint { name } => format!("point {name}"),
+            LinkSource::ConstructionPoint { feature: id } => format!("point {}", feature(*id)),
+            LinkSource::ConstructionAxis { feature: id } => format!("{} axis", feature(*id)),
             LinkSource::Axis { name } => format!("{name} axis"),
             LinkSource::SketchAxis { name } => format!("sketch {name} axis"),
             LinkSource::Plane { name } => format!("{name} plane"),
+            LinkSource::ConstructionPlane { feature: id } => format!("{} plane", feature(*id)),
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
-            LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe(), b.describe()),
+            LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
@@ -250,9 +262,11 @@ impl LinkSource {
             | LinkSource::SketchPoint { .. }
             | LinkSource::Origin
             | LinkSource::ConstructionPoint { .. }
+            | LinkSource::ConstructionAxis { .. }
             | LinkSource::Axis { .. }
             | LinkSource::SketchAxis { .. }
             | LinkSource::Plane { .. }
+            | LinkSource::ConstructionPlane { .. }
             | LinkSource::Text { .. } => Vec::new(),
         }
     }
@@ -1882,7 +1896,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[], None).map(|(update, _)| update)
+        self.update_link_read(id, geom, false, &[], None, false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -1922,6 +1936,18 @@ impl Sketch {
     /// index): the pieces a saved link holds one edge in, given back cut where it held them,
     /// share that edge's name, which alone cannot tell them apart.
     pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, pieces, false)
+    }
+
+    /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
+    /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
+    /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
+    pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, &[], true)
+    }
+
+    /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
+    fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -1977,7 +2003,7 @@ impl Sketch {
                 }
             }
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, precomputed_lay)?;
+        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, precomputed_lay, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2199,7 +2225,8 @@ impl Sketch {
     /// [`Sketch::update_link`], and for each curve of the link after it (in [`Sketch::link_curves`]
     /// order), the piece of `geom` it stands for, where that is known (the link's curves are
     /// `geom` one for one). `in_name_order`: `geom` was put in the order of the link's curves by
-    /// their edges' names ([`Sketch::update_link_named`]).
+    /// their edges' names ([`Sketch::update_link_named`]). `picked`: `geom` is a new source picked
+    /// on purpose, so a boundary that can't be matched is rebuilt, not refused ([`Sketch::relink`]).
     fn update_link_read(
         &mut self,
         id: &str,
@@ -2207,6 +2234,7 @@ impl Sketch {
         in_name_order: bool,
         identities: &[(usize, usize)],
         precomputed_lay: Option<Layout>,
+        picked: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
             return Err(SketchError::Unknown(id.into()));
@@ -2417,6 +2445,7 @@ impl Sketch {
         } else {
             false
         };
+        let mut ambiguous = false;
         if let Some(cur) = &cur
             && points.len() == lay.pts.len()
             && cur.len() == lay.curves.len()
@@ -2434,7 +2463,8 @@ impl Sketch {
                 && !flat(cur, &old)
                 && !flat(&lay.curves, &lay.pts);
             let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, in_name_order && one_for_one)).flatten();
-            if loop_roles_required && loop_roles.is_none() {
+            ambiguous = loop_roles_required && loop_roles.is_none();
+            if ambiguous && !picked {
                 self.set_link_lost(id, true);
                 return Err(SketchError::Invalid(
                     "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
@@ -2488,7 +2518,7 @@ impl Sketch {
                     }
                 }
                 return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, in_order()));
-            } else {
+            } else if !ambiguous {
                 let (a, b) = match &loop_roles {
                     Some(roles) => (roles.old_normal.clone(), roles.fresh_normal.clone()),
                     None => (normalized(&old), normalized(&lay.pts)),
@@ -2649,13 +2679,15 @@ impl Sketch {
         // Equal topology alone does not identify a face boundary: an outer rim and a
         // hole can have identical point graphs. Never move saved curve ids between them
         // when the geometric match is ambiguous; the document reports a lost link.
-        if same && !same_order_agrees && self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty()) {
+        // A source picked on purpose is rebuilt below instead.
+        let unmatched = same && !same_order_agrees && self.link(id).is_some_and(|l| closed_boundary(l) && l.omit_edges.is_empty());
+        if unmatched && !picked {
             self.set_link_lost(id, true);
             return Err(SketchError::Invalid(
                 "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
             ));
         }
-        if same {
+        if same && !unmatched {
             for (k, pi) in points.iter().enumerate() {
                 let p = order.get(k).and_then(|li| lay.pts.get(*li)).copied();
                 if let (Some(p), Some(sp)) = (p, self.points.get_mut(*pi)) {
@@ -2718,7 +2750,15 @@ impl Sketch {
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
         let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
-        self.rebuild_link(id, &lay, &points, &curves, cur.as_deref(), if one_for_one { identities } else { &[] })?;
+        // A picked face can have a hole where the old one had its outer side: outer sides only
+        // become outer sides. Where the loops of a boundary taken only because it was picked can't
+        // be told apart, nothing is matched, and the constraints on it are reported.
+        let depths = cur.as_ref().filter(|_| picked && self.link(id).is_some_and(closed_boundary)).and_then(|cur| {
+            let old: Vec<Vec2> = points.iter().map(|i| self.point(*i)).collect::<Option<_>>()?;
+            loops::depths(cur, &old).zip(loops::depths(&lay.curves, &lay.pts))
+        });
+        let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
+        self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();

@@ -771,6 +771,9 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub label: String,
+    /// How many commands this one step takes back: 1, or more for a step that grouped several (an
+    /// agent chat message's changes, Move/Copy).
+    pub steps: usize,
     pub doc: Arc<Document>,
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -807,6 +810,7 @@ impl Snapshot {
     pub fn of(s: &Session, label: &str) -> Snapshot {
         Snapshot {
             label: label.to_string(),
+            steps: 1,
             doc: s.doc.clone(),
             active_sketch: s.active_sketch,
             sketching_view: s.sketching_view,
@@ -828,6 +832,7 @@ impl Snapshot {
     pub fn with_doc(doc: Arc<Document>) -> Snapshot {
         Snapshot {
             label: String::new(),
+            steps: 1,
             doc,
             active_sketch: None,
             sketching_view: None,
@@ -850,6 +855,7 @@ impl Snapshot {
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
         Snapshot {
             label: self.label.clone(),
+            steps: self.steps,
             doc: self.doc.clone(),
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -1121,9 +1127,10 @@ impl ComputedCommands {
             return;
         }
         let part = self.computed.undo[0].part;
+        let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, steps, ..Snapshot::of(&self.source, label) };
         }
     }
 
@@ -1412,6 +1419,11 @@ pub struct Session {
     /// save leaves them out of the file and an opened design starts without them. The user's,
     /// like `param_check`, so it survives opening and starting designs.
     pub keep_print_faces: bool,
+    /// Whether undo and redo steps keep a [`solidcraft_doc::KeptEvaluation`] of the model
+    /// before each edit (within [`solidcraft_doc::step_evaluation_bytes`]). On by default; batch
+    /// CLI runs whose scripts contain no undo, redo or checkpoint commands turn it off so edits
+    /// do not pin superseded states across evaluation.
+    keep_step_evaluations: bool,
     /// The local appearance library the user keeps (the Appearance panel's, a
     /// `solidcraft-library` file): `appearance.assign` finds a look in it by name when the
     /// built-in library has none (#23643). The app sets it from its preference before each
@@ -1611,6 +1623,9 @@ pub struct Session {
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
     pub camera: Option<solidcraft_viewport::Camera>,
+    /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
+    /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
+    pub render_camera: Option<solidcraft_viewport::Camera>,
     /// Host-owned viewport metadata, never saved or included in history.
     render_viewport: Option<Arc<render::ExecutorDescriptor>>,
     render_jobs: render_jobs::Jobs,
@@ -2411,6 +2426,7 @@ impl Session {
             param_check: schema::ParamCheck::Off,
             easyprint_upload: None,
             keep_print_faces: true,
+            keep_step_evaluations: true,
             appearance_library: None,
             linked_bodies: true,
             live_links: None,
@@ -2484,6 +2500,7 @@ impl Session {
             opened_import: None,
             visibility,
             camera: None,
+            render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
             dimension_values: Default::default(),
@@ -2539,6 +2556,7 @@ impl Session {
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
+        let keep_step_evaluations = self.keep_step_evaluations;
         let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
@@ -2582,6 +2600,7 @@ impl Session {
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
+        self.keep_step_evaluations = keep_step_evaluations;
         self.appearance_library = appearance_library;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
@@ -5017,7 +5036,13 @@ impl Session {
         let (_nested, outermost) = frames::Nested::enter(spec.id);
         // The model's evaluation goes with the step an undoable edit saves (not a drag's frames):
         // undoing the edit takes it back. Taken back below once undo or redo offered a step's own.
-        if outermost && spec.undoable && live.is_none() && before.part.is_none() {
+        if outermost
+            && spec.undoable
+            && live.is_none()
+            && before.part.is_none()
+            && self.keep_step_evaluations
+            && solidcraft_doc::step_evaluation_bytes() > 0
+        {
             before.evaluated = self.model.kept_evaluation();
         }
         let offered_before = self.model.primed_count();
@@ -5236,6 +5261,11 @@ impl Session {
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
                         None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
+                    }
+                    // Now that `self.model` holds its new states, drop any kept step evaluation
+                    // whose unshared footprint exceeds the byte budget (#29271).
+                    if !render_only && !display_only {
+                        self.trim_step_evaluations();
                     }
                     // A row the change added takes its item number in the same undo step; numbers
                     // draw nothing, so the model and the placed world stay.
@@ -5696,6 +5726,7 @@ impl Session {
             param_check: self.param_check,
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
+            keep_step_evaluations: self.keep_step_evaluations,
             appearance_library: self.appearance_library.clone(),
             linked_bodies: self.linked_bodies,
             live_links: None,
@@ -5768,6 +5799,7 @@ impl Session {
             replacements: 0,
             visibility: self.visibility.clone(),
             camera: self.camera,
+            render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
             // The open drawing's lines are the sheet page's: a copy for an export takes them
@@ -5790,6 +5822,12 @@ impl Session {
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
+    }
+
+    /// The active render camera: a pending viewport request (`camera`) if set, otherwise the last
+    /// explicit render camera (`render_camera`) retained after the viewport consumed it.
+    pub fn effective_render_camera(&self) -> Option<solidcraft_viewport::Camera> {
+        self.camera.or(self.render_camera)
     }
 
     fn crash_copy_enabled(&self) -> bool {
@@ -5918,6 +5956,7 @@ impl Session {
             param_check: self.param_check,
             easyprint_upload: None,
             keep_print_faces: self.keep_print_faces,
+            keep_step_evaluations: self.keep_step_evaluations,
             appearance_library: None,
             linked_bodies: self.linked_bodies,
             live_links: None,
@@ -5987,6 +6026,7 @@ impl Session {
             replacements: 0,
             visibility: Default::default(),
             camera: None,
+            render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
             drawing_scenes: Default::default(),
@@ -6435,19 +6475,75 @@ impl Session {
         self.model.unprime();
     }
 
-    /// Keeps the model's evaluation only with the newest [`STEP_EVALUATIONS`] undo steps and
-    /// the newest as many redo steps, and never inside checkpoints. An evaluation holds the states
-    /// its features left, which it shares with the model and the other steps except where an edit
-    /// changed them: a step that keeps one costs at most one more evaluated model. Older steps are
-    /// undone as before, through the evaluation cache.
-    pub fn trim_step_evaluations(&mut self) {
-        for steps in [&mut self.undo, &mut self.redo] {
-            for step in steps.iter_mut().rev().filter(|step| step.evaluated.is_some()).skip(STEP_EVALUATIONS) {
-                step.evaluated = None;
-            }
+    /// Whether undo and redo steps capture kept model evaluations ([`Self::set_keep_step_evaluations`]).
+    pub fn keep_step_evaluations(&self) -> bool {
+        self.keep_step_evaluations
+    }
+
+    /// Control whether undo and redo steps capture kept model evaluations. Turning this off also
+    /// drops any evaluations currently kept on the undo and redo stacks.
+    pub fn set_keep_step_evaluations(&mut self, keep: bool) {
+        self.keep_step_evaluations = keep;
+        if !keep {
+            self.forget_step_evaluations();
         }
+    }
+
+    /// Keeps the model's evaluation only with the newest [`STEP_EVALUATIONS`] undo steps and
+    /// the newest as many redo steps whose combined unshared memory fits within
+    /// [`solidcraft_doc::step_evaluation_bytes`], and never inside checkpoints. Older or
+    /// over-budget steps are undone as before, through the evaluation cache.
+    pub fn trim_step_evaluations(&mut self) {
+        let max_bytes = if self.keep_step_evaluations { solidcraft_doc::step_evaluation_bytes() } else { 0 };
+        self.trim_step_evaluations_with(STEP_EVALUATIONS, max_bytes);
+    }
+
+    /// [`Self::trim_step_evaluations`] with explicit count and byte limits.
+    pub(crate) fn trim_step_evaluations_with(&mut self, max_steps: usize, max_bytes: usize) {
         for checkpoint in &mut self.checkpoints {
             checkpoint.strip_evaluations();
+        }
+        if max_steps == 0 || max_bytes == 0 {
+            self.forget_step_evaluations();
+            return;
+        }
+        let mut undo_kept = Vec::with_capacity(max_steps);
+        let mut redo_kept = Vec::with_capacity(max_steps);
+        for (steps, kept_indices) in [(&mut self.undo, &mut undo_kept), (&mut self.redo, &mut redo_kept)] {
+            for (idx, step) in steps.iter_mut().enumerate().rev() {
+                if step.evaluated.is_some() {
+                    if kept_indices.len() < max_steps {
+                        kept_indices.push(idx);
+                    } else {
+                        step.evaluated = None;
+                    }
+                }
+            }
+        }
+        if undo_kept.is_empty() && redo_kept.is_empty() {
+            return;
+        }
+        let mut ledger = self.model.step_evaluation_ledger();
+        let mut used = 0usize;
+        for rank in 0..max_steps {
+            if let Some(&idx) = undo_kept.get(rank)
+                && let Some(step) = self.undo.get_mut(idx)
+                && let Some(kept) = step.evaluated.as_ref()
+            {
+                match ledger.try_charge(kept, max_bytes.saturating_sub(used)) {
+                    Some(added) => used = used.saturating_add(added),
+                    None => step.evaluated = None,
+                }
+            }
+            if let Some(&idx) = redo_kept.get(rank)
+                && let Some(step) = self.redo.get_mut(idx)
+                && let Some(kept) = step.evaluated.as_ref()
+            {
+                match ledger.try_charge(kept, max_bytes.saturating_sub(used)) {
+                    Some(added) => used = used.saturating_add(added),
+                    None => step.evaluated = None,
+                }
+            }
         }
     }
 
@@ -7349,6 +7445,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         notes,
         annotations,
         welds,
+        weld_execution_class,
         bend_notes,
         visibility,
         drawings,
@@ -7360,6 +7457,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         linked_bodies_left_out,
         container_generator,
         kernel,
+        // The names of deleted features change only with the features.
+        deleted_feature_names: _,
     } = a;
     *plugin_data == b.plugin_data
         && *markup_images == b.markup_images
@@ -7412,6 +7511,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
+        && *weld_execution_class == b.weld_execution_class
         && *bend_notes == b.bend_notes
         && *visibility == b.visibility
         && *drawings == b.drawings

@@ -2914,6 +2914,46 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
 }
 
+/// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick
+/// (what `nearest_edge` finds): on a box and on tilted cylinders (their rims are not in the box's
+/// planes), with picks from on an edge to far off; anything not finite keeps the search.
+#[test]
+fn edges_may_reach_never_rules_out_an_edge_within_reach() {
+    let mut seed = 29324u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut bodies = vec![box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 5.0, 4.0)).unwrap()];
+    for k in 0..6 {
+        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd());
+        bodies.push(cylinder(Vec3::new(rnd() * 50.0, rnd() * 50.0, 0.0), axis, 1.0 + f64::from(k) * 4.0, 0.5 + rnd() * 20.0).unwrap());
+    }
+    let (mut ruled_out, mut checked) = (0, 0);
+    for body in &bodies {
+        let size = body.size();
+        let (tol, reach) = ((size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let lines = body.edge_polylines(tol).unwrap();
+        for _ in 0..400 {
+            let line = &lines[(rnd() * lines.len() as f64) as usize];
+            // Any direction, from a hundredth of the body's size to ten times it.
+            let off = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * (size * 10f64.powf(rnd() * 3.0 - 2.0));
+            let p = line[(rnd() * line.len() as f64) as usize] + off;
+            let (_, d) = body.nearest_edge(p, tol).unwrap().unwrap();
+            checked += 1;
+            if !body.edges_may_reach(p, reach) {
+                ruled_out += 1;
+                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but ruled out");
+            }
+        }
+        assert!(body.edges_may_reach(Vec3::new(f64::NAN, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
+    }
+    assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
+}
+
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box
 /// faces from inside and out, crossing cylinders touching along a line (their seams used to lie
 /// exactly where the other body cut them).

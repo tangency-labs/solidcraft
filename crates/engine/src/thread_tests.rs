@@ -95,6 +95,32 @@ fn a_modelled_thread_is_listed_by_model_threads_and_in_its_reply() {
     );
 }
 
+/// A modelled tapped hole keeps its thread record as a Thread feature's modelled thread does:
+/// `model.threads` lists it (an internal M8 on the plate, along the hole's axis), and so does the
+/// model cache a reopened design is served from.
+#[test]
+fn a_modelled_tapped_hole_is_listed_by_model_threads() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "direction": [0, 0, -1], "thread": "M8", "modeled": true}));
+    let check = |s: &mut Session, when: &str| {
+        let listed = run(s, "model.threads", json!({}));
+        let threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+        assert_eq!(threads.len(), 1, "{when}: model.threads lists the tapped thread: {listed}");
+        let t = threads[0];
+        assert!(t["designation"] == "M8" && t["body"] == "Plate" && t["internal"] == true, "{when}: {listed}");
+        assert!((t["axis"][2].as_f64().unwrap_or(0.0).abs() - 1.0).abs() < 1e-9, "{when}: along the hole's axis: {listed}");
+    };
+    check(&mut s, "built");
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+    check(&mut s, "reopened");
+    // A model cache saved before the record was kept lists none, so it is evaluated again.
+    let mut old_cache = s.model.saved(&s.doc).unwrap();
+    old_cache.records.as_object_mut().unwrap().remove("tapped_thread_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
+}
+
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
 /// its records must be kept before that: model.threads lists both grouped threads.
 #[test]
@@ -3525,6 +3551,24 @@ fn a_saved_automatic_thread_keeps_its_old_size() {
     let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
     let thread = saved["features"].as_array().unwrap().iter().find(|f| f["type"] == json!("thread")).unwrap();
     assert_eq!(thread["old_auto_size"], json!(true));
+}
+
+/// Before format 77 the automatic metric sizes skipped M9. A 9 mm bore took M10
+/// by its tap drill. Reopening the design must keep that bore and thread (#27778).
+#[test]
+fn reopening_an_older_automatic_metric_thread_keeps_its_size_and_bore() {
+    let mut s = block_with_bore(9.0);
+    run(&mut s, "solid.thread", json!({"face": [4.5, 0, 10], "modeled": true}));
+    let size = |s: &mut Session| run(s, "model.threads", json!({}))["threads"][0]["designation"].clone();
+    assert_eq!(size(&mut s), "M9");
+
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/65");
+    old.as_object_mut().unwrap().remove("format_pending");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(size(&mut reopened), "M10");
+    assert!((across_crests(&reopened, "Blk") - 9.0).abs() < 1e-6);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
 /// Editing a saved automatic thread (which keeps its old size) does not change its size.

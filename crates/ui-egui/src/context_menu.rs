@@ -1277,9 +1277,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
-        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
-        // the sketch's usual menu (#26649).
-        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+        // A dimension, circle or arc being placed: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649, #26227).
+        if let Some(diameter) = crate::tools::placing_radial_switch(app) {
             let label =
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
@@ -2465,7 +2465,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -2925,7 +2927,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.togglePlacementDiameter" => {
-            crate::dim_view::toggle_radial_placement(app);
+            if !crate::dim_view::toggle_radial_placement(app)
+                && let Some(t) = app.tool.as_mut()
+            {
+                crate::sketch_dims::toggle_radial(t);
+            }
         }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();

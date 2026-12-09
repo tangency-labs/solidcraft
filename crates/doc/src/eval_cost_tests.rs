@@ -46,6 +46,8 @@ pub(crate) struct Counts {
     pub faces_at: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
+    /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
+    pub edge_lookups: usize,
     pub measures: usize,
     pub body_searches: usize,
     pub feature_searches: usize,
@@ -104,6 +106,9 @@ pub(crate) struct Counts {
     /// Parameter values a refingerprint worked out afresh, not taken from the evaluation
     /// ([`super::Model::refingerprint_from`]).
     pub refingerprint_values: usize,
+    /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
+    /// [`super::edge_through`]).
+    pub edge_searches: usize,
 }
 
 thread_local! {
@@ -118,6 +123,7 @@ thread_local! {
             joint_faces: 0,
             faces_at: 0,
             smooth_edges: 0,
+            edge_lookups: 0,
             measures: 0,
             body_searches: 0,
             feature_searches: 0,
@@ -157,6 +163,7 @@ thread_local! {
             held_states_read: 0,
             literal_reads: 0,
             refingerprint_values: 0,
+            edge_searches: 0,
         })
     };
 }
@@ -285,6 +292,7 @@ pub(crate) fn add(delta: Counts) {
         joint_faces,
         faces_at,
         smooth_edges,
+        edge_lookups,
         measures,
         body_searches,
         feature_searches,
@@ -324,6 +332,7 @@ pub(crate) fn add(delta: Counts) {
         held_states_read,
         literal_reads,
         refingerprint_values,
+        edge_searches,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -335,6 +344,7 @@ pub(crate) fn add(delta: Counts) {
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
         c.smooth_edges += smooth_edges;
+        c.edge_lookups += edge_lookups;
         c.measures += measures;
         c.body_searches += body_searches;
         c.feature_searches += feature_searches;
@@ -374,6 +384,7 @@ pub(crate) fn add(delta: Counts) {
         c.held_states_read += held_states_read;
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
+        c.edge_searches += edge_searches;
     });
 }
 
@@ -2036,7 +2047,7 @@ fn a_coil_cut_recipe_requires_a_numeric_axis() {
 
     let mut referenced = feature.clone();
     let FeatureKind::Coil { axis_ref, .. } = &mut referenced.kind else { panic!("expected a Coil") };
-    *axis_ref = Some(AxisRef::Construction { name: "Spine".into() });
+    *axis_ref = Some(AxisRef::Construction { feature: 1.into() });
     assert!(super::tool_recipe(&doc, &referenced, &vals).is_none());
 }
 
@@ -9585,7 +9596,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -9968,7 +9979,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -10030,7 +10041,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
     sk_flush
         .add_link(
             solidcraft_sketch::LinkKind::Project,
-            solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
             &[solidcraft_sketch::LinkGeom::Line(Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0))],
         )
         .unwrap();
@@ -12917,7 +12928,7 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
 
     // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
     //    coil's frame through its part's placement) is not local.
-    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+    for axis in [AxisRef::Construction { feature: 1.into() }, AxisRef::World { axis: "Z".into() }] {
         let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
         let coil = add_named(
             &mut doc,
@@ -16328,4 +16339,66 @@ mod driven_steps {
         assert_eq!(taken[1], taken[0], "and as many before a driven sketch: {taken:?}");
         assert_eq!(taken[2], 0, "and none after one: {taken:?}");
     }
+}
+
+/// A chamfer of every edge of a box whose stored edge names no longer resolve fails asking to
+/// reselect, and looks each name up a fixed number of times: once to find it, and once more, for
+/// the whole blend, to tell the edges the other names still find from the lost ones. It once
+/// looked every other edge up again for each lost name, so the work grew with the square of the
+/// edges picked (#27928).
+#[test]
+fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times() {
+    let mut doc = Document::new("lost names");
+    let bx = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "40".into(),
+                width: "30".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box1"),
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mid = |a: [f64; 3], b: [f64; 3]| Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0);
+    let (x, y, z) = (40.0, 30.0, 20.0);
+    let mut picks = Vec::new();
+    for (py, pz) in [(0.0, 0.0), (y, 0.0), (0.0, z), (y, z)] {
+        picks.push(mid([0.0, py, pz], [x, py, pz]));
+    }
+    for (px, pz) in [(0.0, 0.0), (x, 0.0), (0.0, z), (x, z)] {
+        picks.push(mid([px, 0.0, pz], [px, y, pz]));
+    }
+    for (px, py) in [(0.0, 0.0), (x, 0.0), (0.0, y), (x, y)] {
+        picks.push(mid([px, py, 0.0], [px, py, z]));
+    }
+    let names = crate::naming::edge_names_at(&model.state().bodies[0], &picks);
+    let dead = format!("F{}", bx + 1000);
+    let names: Vec<String> = names.iter().map(|n| n.replace(&format!("F{bx}"), &dead)).collect();
+    assert!(names.iter().all(|n| n.contains(&dead)), "names of the box's edges, made dead: {names:?}");
+    let edges = picks.len();
+    let chf = doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: picks.into_iter().map(Position).collect(),
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            },
+            Some("Chamfer1"),
+        )
+        .unwrap();
+    doc.feature_mut(chf).unwrap().edge_names = names;
+    let work = counted(|| model.evaluate(&doc));
+    let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
+    assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }

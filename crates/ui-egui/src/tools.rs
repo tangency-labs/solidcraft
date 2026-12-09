@@ -150,6 +150,9 @@ pub struct Tool {
     /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
     /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
     pub dimension_orientation: crate::dim_view::DimensionOrientation,
+    /// A circle or arc tool's size box is a diameter (`Some(true)`) or a radius, as the placement
+    /// menu's switch left it; `None` keeps the tool's own.
+    pub radial: Option<bool>,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -226,6 +229,7 @@ impl Tool {
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             spline_degree: 3,
             dimension_orientation: Default::default(),
+            radial: None,
             preselected: false,
             finished: false,
             spline_handles: Vec::new(),
@@ -1590,6 +1594,12 @@ pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     t.pts.pop();
     crate::sketch_dims::reset(t);
     true
+}
+
+/// Whether a right-click now offers the radius/diameter switch: the Dimension tool on a circle or
+/// arc, or a circle or arc being drawn. `Some(true)`: the size shown is a diameter.
+pub(crate) fn placing_radial_switch(app: &SolveApp) -> Option<bool> {
+    crate::dim_view::placing_radial(app).or_else(|| app.tool.as_ref().and_then(crate::sketch_dims::radial_box))
 }
 
 /// Right click / Esc: end the current chain (line) or cancel the tool.

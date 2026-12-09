@@ -2484,6 +2484,32 @@ fn tool_unknown_commands_suggest_equivalent_verbs() {
 }
 
 #[test]
+fn tool_unknown_commands_suggest_same_verb_across_namespaces() {
+    let mut s = server();
+    for (id, wanted) in [
+        ("file.open", "doc.open"),
+        ("FILE.OPEN", "doc.open"),
+        ("doc.save", "file.save"),
+        ("doc.save_as", "file.save_as"),
+        ("file.savee", "file.save"),
+    ] {
+        for name in ["describe_command", "execute", "batch"] {
+            let step = json!({"command": id, "params": {}});
+            let args = match name {
+                "describe_command" => json!({"id": id}),
+                "batch" => json!({"commands": [step]}),
+                _ => step,
+            };
+            let r = raw_tool(&mut s, name, args);
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            let prefix = if name == "describe_command" { "did you mean" } else { "closest:" };
+            assert!(text.contains(&format!("{prefix} `{wanted}`")), "{name}({id}): {text}");
+        }
+    }
+}
+
+#[test]
 fn tool_unknown_command_errors_explain_packed_params() {
     let mut s = server();
     for id in ["solid.cube {side: 20}", "solid.box(20)"] {
@@ -8585,6 +8611,116 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     };
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
+}
+
+/// Several clients bridged to one window (#27584): a call that names no `document` acts on the tab
+/// this client last created or showed by its id, not on a tab another client showed since; when
+/// that tab is closed the call is refused instead of acting on another design.
+#[test]
+fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
+    solidcraft_engine_app::install();
+    use std::sync::{Arc, Mutex};
+    // The window: its open tabs, the tab it shows, and how many designs it made.
+    let window = Arc::new(Mutex::new((vec!["first".to_string()], "first".to_string(), 0usize)));
+    // The `document` each request named.
+    let targets = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (app, targeted) = (window.clone(), targets.clone());
+    let (addr, _seen) = scripted_app(move |req| {
+        targeted.lock().unwrap().push(req["params"]["document"].clone());
+        let mut w = app.lock().unwrap();
+        let (open, shown, made) = &mut *w;
+        let command = req["params"]["command"].as_str();
+        // As the app does, a command that turns to a tab ignores `document`; any other names an open tab.
+        let global = matches!(command, Some("file.new" | "doc.open" | "document.activate"));
+        let target = req["params"]["document"].as_str().filter(|_| !global).map(str::to_owned);
+        if let Some(t) = &target
+            && !open.contains(t)
+        {
+            return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
+        }
+        let on = target.unwrap_or_else(|| shown.clone());
+        match (req["method"].as_str(), command) {
+            // So a batch runs step by step, each step its own request.
+            (Some("engine.batch"), _) => json!({"ok": false, "error": "unknown method `engine.batch`"}),
+            (Some("engine.execute"), Some("file.new" | "doc.open")) => {
+                *made += 1;
+                let id = format!("made-{made}");
+                open.push(id.clone());
+                *shown = id.clone();
+                // Like the app, `file.new` in a new tab names it and `doc.open` does not.
+                if command == Some("file.new") {
+                    json!({"ok": true, "result": {"document_id": id}})
+                } else {
+                    json!({"ok": true, "result": {"path": "other.sc"}})
+                }
+            }
+            (Some("engine.execute"), Some("document.activate")) => {
+                *shown = req["params"]["params"]["document_id"].as_str().unwrap_or_default().to_string();
+                json!({"ok": true, "result": {"document_id": shown.clone()}})
+            }
+            (Some("engine.execute"), Some("file.save")) => json!({"ok": true, "result": {"saved": on}}),
+            (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": shown.clone(), "revision": 1}}),
+            (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null, "document_id": on, "revision": 1}}),
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let show = |id: &str| window.lock().unwrap().1 = id.to_string();
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+
+    // A client that has turned to no tab acts on the tab shown, as before.
+    assert_eq!(tool(&mut s, "save", json!({"path": "box.sc"}))["saved"], "first");
+
+    // Its new design stays its own while another client shows another tab.
+    tool(&mut s, "new_design", json!({"new_tab": true}));
+    show("first");
+    assert_eq!(tool(&mut s, "save", json!({"path": "box.sc"}))["saved"], "made-1");
+    let executed = tool(&mut s, "execute", json!({"command": "file.save", "params": {}}));
+    assert_eq!(executed["saved"], "made-1", "execute acts on it too");
+
+    // Naming `document` still targets that tab.
+    assert_eq!(tool(&mut s, "save", json!({"document": "first"}))["saved"], "first");
+
+    // An open's reply names no tab, and the file may open behind the tab shown: the client
+    // follows the tab shown again, as before, rather than guess.
+    tool(&mut s, "open", json!({"path": "other.sc", "new_tab": true}));
+    show("first");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
+
+    // Showing a tab by its id makes that one its own.
+    tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": "made-2"}}));
+    show("made-1");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
+
+    // A batch read from a file is judged by its steps, as one given inline: this one only saves,
+    // so it saves this client's tab, and the tab stays its own.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("save.json");
+    std::fs::write(&script, r#"[{"command": "file.save", "params": {}}]"#).unwrap();
+    let ran = tool(&mut s, "batch", json!({"path": script.to_string_lossy(), "rollback": false}));
+    assert_eq!(ran["results"][0]["saved"], "made-2", "{ran}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
+
+    // A batch whose first step replaces the design shown runs as before: none of its requests
+    // names this client's tab (its save must reach the new design), and the client then follows
+    // the tab shown.
+    targets.lock().unwrap().clear();
+    let ran = tool(
+        &mut s,
+        "batch",
+        json!({"rollback": false, "commands": [{"command": "new_design", "params": {}}, {"command": "file.save", "params": {"path": "c.sc"}}]}),
+    );
+    assert_eq!(ran["results"][1]["saved"], "made-3", "the save reaches the new design: {ran}");
+    assert!(!targets.lock().unwrap().contains(&json!("made-2")), "{:?}", targets.lock().unwrap());
+    show("first");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
+    tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": "made-2"}}));
+
+    // Its tab closed: refused, saying why, rather than saving another design.
+    window.lock().unwrap().0.retain(|id| id != "made-2");
+    let refused = raw_tool(&mut s, "save", json!({}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let said = refused["result"]["content"].to_string();
+    assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
 }
 
 #[test]
