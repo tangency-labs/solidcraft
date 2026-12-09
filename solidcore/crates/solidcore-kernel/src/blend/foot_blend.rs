@@ -63,7 +63,7 @@ use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
-use crate::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge};
+use crate::error::{Bound, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
@@ -900,6 +900,18 @@ impl FootBlend {
         Ok(det::atan2(a.cross(b).length(), a.dot(b)))
     }
 
+    /// The root at the middle of the leader, where [`FootBlend::middle_angle`] reads the angle.
+    /// (not upstream, #28032: the point a weld reads its parts' thickness at, on the stretch two
+    /// parts' faces really meet along, where a part ends before the other's edge does.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    pub fn middle_root(&self, k: &Kernel) -> Result<Point3> {
+        self.root_at(k, self.interval.evaluate(0.5))
+            .map(|(root, _)| root)
+    }
+
     /// Support `i`'s foot at the root `root` (tangent `tangent`) at the leg `z`: from the
     /// root's direction into the face, and, where that misses, from `near`'s foot (the
     /// previous station's). The foot, its parameters and the root's, or why it was missed.
@@ -1234,7 +1246,7 @@ impl FootBlend {
                         )
                         .or_at(Site { face, ..site(at) });
                         match fit {
-                            Some(size) => f.with_fit(Fit::new(size, FitMeasure::Leg, edge)),
+                            Some(size) => f.with_fit(Fit::closed(size, FitMeasure::Leg, Bound::AtMost, edge)),
                             None => f,
                         }
                     }
@@ -1274,7 +1286,9 @@ impl FootBlend {
                 )
                 .or_at(site(Some(root)));
                 match fit {
-                    Some(size) => f.with_fit(Fit::new(size, FitMeasure::Sagitta, edge)),
+                    Some(size) => {
+                        f.with_fit(Fit::closed(size, FitMeasure::Sagitta, Bound::AtMost, edge))
+                    }
                     None => f,
                 }
             }
@@ -1758,8 +1772,12 @@ impl FootBlend {
             SolidError::Failed(failure) => failure,
             other => return Ok(other),
         };
-        let Some(fit) = failure.fit else {
-            return Ok(SolidError::Failed(failure));
+        // where no size builds, the search runs as for a size of 0, below which it finds none;
+        // an error of its evaluations is returned as for any size
+        let fit = match (failure.fit, failure.none_builds) {
+            (Some(fit), _) => fit,
+            (None, Some(measure)) => Fit::closed(0.0, measure, Bound::AtMost, None),
+            (None, None) => return Ok(SolidError::Failed(failure)),
         };
         let size = match fit.measure {
             FitMeasure::Leg if no_toe => {
@@ -1789,7 +1807,10 @@ impl FootBlend {
                 .min(self.sagitta_that_fits(k, legs, sagitta, within)?),
             _ => fit.size,
         };
-        failure.fit = Some(Fit::new(size, fit.measure, fit.edge));
+        // the same fit at the size found: its bound and whether it is met hold for it too
+        let mut fit = fit;
+        fit.size = size;
+        failure.set_fit(fit);
         Ok(SolidError::Failed(failure))
     }
 
@@ -2477,7 +2498,7 @@ impl FootBlend {
             at: foot,
             ..Site::default()
         })
-        .with_fit(Fit::new(lo, FitMeasure::Leg, edge))
+        .with_fit(Fit::closed(lo, FitMeasure::Leg, Bound::AtMost, edge))
         .into_error())
     }
 

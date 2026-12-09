@@ -23,6 +23,7 @@
 
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::round_room::RoundRefusal;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
@@ -32,9 +33,11 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO_RAD, EFF_ZERO_SQRT, PI};
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::{gamma, NOW};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -88,10 +91,33 @@ fn leaving_tangent(
     }
 }
 
-/// How far past an end vertex a rail can project along `edge_id` when a side edge of
-/// one of `edge_id`'s faces leaves that vertex obliquely backward (past the end of
-/// `edge_id` at an obtuse interior corner). Returns `0.0` when no side edge runs
-/// backward past either end vertex (orthogonal or acute corners, or a closed edge).
+/// A line or a B-spline with its whole control polygon on a line to roundoff.
+fn straight_side(curve: &Curve, chord: f64) -> bool {
+    match curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(spline) if chord.is_finite() && chord > 0.0 => {
+            // Positive rational weights keep the entire curve in the control hull.
+            let Ok(points) = spline.control_points() else {
+                return false;
+            };
+            if !points
+                .iter()
+                .all(|p| p.w == NOW || (p.w.is_finite() && p.w > 0.0))
+            {
+                return false;
+            }
+            // The hull check uses differences from its first point. Allow roundoff
+            // at the side's scale for the difference, unit vector, projection and norm.
+            matches!(is_straight(curve, gamma(32) * chord), Ok(true))
+        }
+        _ => false,
+    }
+}
+
+/// How far past an end vertex a rail can project along `edge_id` when a straight
+/// side edge of one of `edge_id`'s faces leaves that vertex obliquely backward
+/// (past the end of `edge_id` at an obtuse interior corner). Returns `0.0` when
+/// neither end has such a side edge, or when the filleted edge is closed.
 fn oblique_end_reach(
     k: &Kernel,
     target: &Brep,
@@ -121,6 +147,7 @@ fn oblique_end_reach(
             continue;
         };
         for side in vertex::edges(target, v, None)? {
+            k.check_cancelled(OP)?;
             if side == edge_id || edge::is_closed(target, side)? {
                 continue;
             }
@@ -135,6 +162,19 @@ fn oblique_end_reach(
             let cos_back = t_side.dot(-t_fil);
             let sin_theta = t_side.cross(t_fil).length();
             if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
+                // The cotangent gives the run along a straight side. Curved sides
+                // can turn away from their tangent, so their trims are intersected
+                // as curves in the rail solve.
+                let Some(side_curve) = edge::curve(target, side)? else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = edge::start_end_vertices(target, side)? else {
+                    continue;
+                };
+                let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
+                if !straight_side(side_curve, chord) {
+                    continue;
+                }
                 let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
                 if proj.is_finite() {
                     max_along = smos_max(max_along, proj);
@@ -363,7 +403,58 @@ mod tests {
     use super::*;
     use crate::blend::fillet_executive::session::{FilletObject, FilletSession};
     use crate::blend::fillet_executive::{FilletLaw, FilletLawKind};
+    use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
     use crate::primitive::api_primitives::create_box;
+
+    #[test]
+    fn oblique_side_linearity_uses_the_whole_polygon_in_local_coordinates() {
+        // A straight quadratic displaced far from the origin. Its stored points
+        // are exactly collinear, though sampled curve positions can round off line.
+        let far = 1.0e12;
+        let line = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Point3::new(far, 0.0, 0.0),
+                    Point3::new(far + 0.5, 0.5, 0.0),
+                    Point3::new(far + 1.0, 1.0, 0.0),
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        assert!(straight_side(&line, det::sqrt(2.0)));
+
+        // A bump supported strictly between the samples at 1/9 and 2/9.
+        let bump = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &[
+                    Point3::ZERO,
+                    Point3::new(0.12, 0.0, 0.0),
+                    Point3::new(0.16, 0.01, 0.0),
+                    Point3::new(0.20, 0.0, 0.0),
+                    Point3::X,
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[2, 1, 1, 1, 2],
+                knots: &[0.0, 0.12, 0.16, 0.20, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        assert!(!straight_side(&bump, 1.0));
+    }
 
     /// #21908: a law evaluation that fails is the error, not its status number (1001)
     /// taken as the radius, which set a reach of `(2 / tan(45 deg) + 1) * 1001` across the
@@ -422,8 +513,6 @@ mod tests {
 
     #[test]
     fn oblique_end_corner_sets_along_edge_trace_reach() {
-        use crate::curve::curve::Curve;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::sweep::api_brep::create_linear_sweep;
 
         let mut k = Kernel::default();
@@ -486,6 +575,15 @@ mod tests {
                     && (mid.z - 50.0).abs() < 1e-4
             })
             .unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        k.set_cancel_token(cancelled);
+        assert!(matches!(
+            oblique_end_reach(&k, &bar, chamfer_top, [None, None], 1.0, 1.0),
+            Err(SolidError::Cancelled { .. })
+        ));
+        k.clear_cancel_token();
+
         let mut session = FilletSession::new(&mut k, &mut bar).unwrap();
         session
             .prepare_constant_radius_edges(&mut k, &[chamfer_top], 1.0, 1, 1, 1.0)
@@ -511,8 +609,6 @@ mod tests {
 
     #[test]
     fn oblique_end_reach_handles_large_supports_and_shallow_angles() {
-        use crate::curve::curve::Curve;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::sweep::api_brep::create_linear_sweep;
 
         let sweep_poly = |k: &mut Kernel, pts: &[Point3]| -> Brep {

@@ -18,9 +18,11 @@ use crate::ui_kit;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
     /// Update Links (`component.update_links`, off the window thread).
-    UpdateLinks,
+    UpdateLinks(Option<Vec<u64>>),
     /// Open Linked Design: open this file.
     OpenLinked(String),
+    /// Change Configuration: read the current source of this placement.
+    ChangeConfiguration { path: String, component: u64, occurrence: u64, tab: u64, document: std::sync::Arc<solidcraft_engine::doc::Document> },
     /// Reload from file: read this point cloud's file again (`pointcloud.reload`, off the window
     /// thread).
     ReloadCloud(u64),
@@ -58,12 +60,21 @@ pub(crate) fn blocked_hosts<'a>(paths: impl IntoIterator<Item = &'a str>, design
 
 /// Update Links from the toolbar: ask first when a link is on a server not allowed yet.
 pub(crate) fn update_links(app: &mut SolveApp) {
+    update_links_for(app, None);
+}
+
+/// Update only these components, or all links when no subset is given.
+pub(crate) fn update_links_for(app: &mut SolveApp, components: Option<Vec<u64>>) {
     let design = app.session.path.as_deref();
-    let hosts = blocked_hosts(app.session.doc.links.values().map(|l| l.path.as_str()), design);
+    let hosts = blocked_hosts(
+        app.session.doc.links.iter().filter(|(id, _)| components.as_ref().is_none_or(|ids| ids.contains(id))).map(|(_, l)| l.path.as_str()),
+        design,
+    );
+    let then = Then::UpdateLinks(components);
     if hosts.is_empty() {
-        run(app, Vec::new(), Then::UpdateLinks);
+        run(app, Vec::new(), then);
     } else {
-        app.network_prompt = Some(NetworkPrompt { hosts, then: Then::UpdateLinks });
+        app.network_prompt = Some(NetworkPrompt { hosts, then });
     }
 }
 
@@ -100,16 +111,43 @@ pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: u64, source: &str) {
     }
 }
 
+/// Change Configuration uses the same consent as other actions on a linked source.
+pub(crate) fn change_configuration(app: &mut SolveApp, path: String, component: u64, occurrence: u64) {
+    let then = Then::ChangeConfiguration { path: path.clone(), component, occurrence, tab: app.docs.active_tab(), document: app.session.doc.clone() };
+    if let Some(Remote::Network(host)) = design_path_refusal(&path, app.session.path.as_deref()) {
+        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then });
+    } else {
+        run(app, Vec::new(), then);
+    }
+}
+
 /// Run the action with `hosts` allowed for it alone.
 fn run(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
     match then {
-        Then::UpdateLinks => {
+        Then::UpdateLinks(components) => {
             let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
+            if let Some(components) = components {
+                request.options.insert("components".into(), serde_json::json!(components));
+            }
             request.allow_hosts = hosts;
             let _ = crate::file_load::begin_request(app, request);
         }
         // Opening a file reads only it, as File › Open does; the design it opens is checked anew.
         Then::OpenLinked(file) => app.open_path_async(&file),
+        Then::ChangeConfiguration { path, component, occurrence, tab, document } => {
+            if tab != app.docs.current_tab() || !std::sync::Arc::ptr_eq(&document, &app.session.doc) {
+                app.set_status(app.tr("insert_design.configuration_target_changed").to_string(), true);
+                return;
+            }
+            let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ChangeConfiguration);
+            request.options.insert("component".into(), serde_json::json!(component));
+            request.options.insert("occurrence".into(), serde_json::json!(occurrence));
+            request.allow_hosts = hosts;
+            request.tab = Some(tab);
+            request.configuration_document = Some(document);
+            request.choose_configuration = true;
+            let _ = crate::file_load::begin_request(app, request);
+        }
         Then::ReloadCloud(cloud) => {
             let mut request = crate::file_load::Request::new("", crate::file_load::Kind::ReloadCloud);
             request.options.insert("cloud".into(), serde_json::json!(cloud));
@@ -182,7 +220,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let part = dir.join("part.sc");
-        let mut src = Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         src.execute("file.save", &json!({"path": &part})).unwrap();
 
@@ -236,7 +274,7 @@ mod tests {
         update_links(&mut app);
         assert_eq!(link_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "update_links must not execute component.links");
         assert_eq!(file_calls(), calls_before, "update_links must make zero VFS calls");
-        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks }));
+        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None) }));
 
         // Allowing one host removes only that host, case-insensitively, and a design opened from
         // a host allows links on its own host without prompting.

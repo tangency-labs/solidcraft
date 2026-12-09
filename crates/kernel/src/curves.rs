@@ -12,7 +12,7 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
+pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -138,6 +138,19 @@ pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Cu
         Which::Solidcore => Solidcore.join_bezier_pieces(pieces, tolerance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Loose planar Bézier `pieces` sorted into the chains that run on smoothly, each joined into
+/// one spline with the joints it does not need taken out ([`Curves::join_bezier_chains`]).
+pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.join_bezier_chains(pieces, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            pieces.iter().enumerate().map(|(i, _)| BezierChain { pieces: vec![(i, false)], curve: Err(CurveRefused(NO_KERNEL.into())) }).collect()
+        }
     }
 }
 
@@ -289,7 +302,7 @@ pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>)
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reversed_metadata(knots, weights),
         #[cfg(not(feature = "solidcore"))]
-        // Until cad-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
+        // Until solidcore-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
         // does: the knots reversed and negated, the weights reversed.
         Which::Stub => (knots.iter().rev().map(|k| -k).collect(), weights.iter().rev().copied().collect()),
     }

@@ -593,7 +593,7 @@ fn measure(
         _ => None,
     };
     // The depth from the start face: as given, or to the To Object.
-    let depth = match crate::eval::hole_depth_to(before, &at, dir, &to.map(Vec3::from), depth)? {
+    let depth = match crate::eval::hole_depth_to(before, &at, dir, crate::eval::hole_to_at(doc, vals, before, f)?.as_ref(), depth)? {
         Some(d) if to.is_none() => Some(length(&crate::eval::hole_depth_shifted(vals, &d, shift, "depth")?, "depth")?),
         Some(d) => Some(length(&d, "depth")?),
         None => None,
@@ -1559,7 +1559,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.record();
+        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()

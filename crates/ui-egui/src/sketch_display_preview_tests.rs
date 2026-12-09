@@ -140,6 +140,7 @@ fn pixel_preview_fully_offscreen_circle_is_clipped_without_false_connections() {
 
 #[test]
 fn pixel_preview_rejects_degenerate_and_unbounded_input_without_changing_document() {
+    solidcraft_engine_app::install();
     assert!(preview_curve(&tool("sketch.circle.center", &[[0., 0.]]), Vec2::new(f64::NAN, 0.), None, None, None).is_none());
     assert!(preview_curve(&tool("sketch.arc.three_point", &[[0., 0.], [1., 0.]]), Vec2::new(2., 0.), None, None, None).is_none());
     let points = vec![[0., 0.]; 500];
@@ -292,6 +293,7 @@ fn typed_small_slot_width_preview_matches_the_final_click() {
 
 #[test]
 fn slot_preview_rejects_invalid_extents() {
+    solidcraft_engine_app::install();
     let cases = [
         ("sketch.slot.center_to_center", vec![[0., 0.], [0., 0.]], [0., 8.]),
         ("sketch.slot.overall", vec![[0., 0.], [10., 0.]], [5., 5.]),
