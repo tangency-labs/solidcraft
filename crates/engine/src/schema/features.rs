@@ -259,6 +259,10 @@ pub struct ExtrudeParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// The bodies taking part; overrides the default scope.
     #[serde(default)]
     pub participants: Option<StringList>,
@@ -389,6 +393,10 @@ pub struct RevolveParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -788,6 +796,10 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
     /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
     /// saved before it keep.

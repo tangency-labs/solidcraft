@@ -116,22 +116,45 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
     Some(OPS.get(operation).copied().unwrap_or("new") == "new")
 }
 
+/// Whether the window's feature cuts with an operation that can keep the material it removes
+/// (#29393): an Extrude, Revolve, Loft or Sweep set to Cut.
+pub(crate) fn keep_removed_offered(kind: &Kind) -> bool {
+    match kind {
+        Kind::Extrude { operation, .. } | Kind::Revolve { operation, .. } | Kind::Loft { operation, .. } | Kind::Sweep { operation, .. } => {
+            OPS.get(*operation) == Some(&"cut")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the window's cut keeps the material it removes as a new body: Keep Removed Material
+/// is ticked, and the operation is still Cut.
+pub(crate) fn keeps_removed(d: &Dialog) -> bool {
+    keep_removed_offered(&d.kind) && d.extra.get("keep_removed").and_then(Value::as_bool) == Some(true)
+}
+
 /// The body name typed in a dialog's Body Name row: what a New Body feature names its body. Empty
 /// is no name, so the command names the body as it always has.
 pub(crate) fn typed_body_name(d: &Dialog) -> Option<&str> {
     d.extra.get("body_name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty())
 }
 
-/// Send the typed body name as `body_name` when the operation is New Body, and no stale one
-/// (from a feature opened for editing, then switched to Join or Cut) otherwise. Every command the
-/// dialog made loses any copied name, and only the first, the one that makes the body, gets the
-/// typed one. An edit's `timeline.redefine` holds the feature's parameters under `params`.
+/// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
+/// the material it removes (#29393), and no stale one (from a feature opened for editing, then
+/// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
+/// only the first, the one that makes the body, gets the typed one. An edit's
+/// `timeline.redefine` holds the feature's parameters under `params`. Keep Removed Material is
+/// sent only with Cut: a window switched to another operation drops it.
 fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
-    let name = typed_body_name(d).filter(|_| new_body);
+    let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
+    let cuts = keep_removed_offered(&d.kind);
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
+        if !cuts {
+            map.remove("keep_removed");
+        }
         map.remove("body_name");
         if let (0, Some(name)) = (i, name) {
             map.insert("body_name".into(), json!(name));
@@ -14115,6 +14138,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         && let Some(name) = f.body_names.first().filter(|name| !name.trim().is_empty())
     {
         d.extra.insert("body_name".into(), json!(name));
+    }
+    // A cut that keeps the material it removes shows Keep Removed Material ticked (#29393).
+    if f.keep_removed {
+        d.extra.insert("keep_removed".into(), json!(true));
     }
     // Every feature with an edit dialog can be named there (#16088). Extrude's
     // existing Name row also works when creating the feature.

@@ -1414,8 +1414,24 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
+    keep_removed_row(d, host);
     enter |= body_name_row(d, host);
     enter
+}
+
+/// Keep Removed Material (#29393), shown while the operation is Cut: the cut keeps the material it
+/// removes as a new body, which the Body Name row below names. Sent as `keep_removed` once changed,
+/// so an edit that leaves it alone sends what the feature has.
+fn keep_removed_row(d: &mut Dialog, host: &mut impl ToolBody) {
+    if !crate::dialogs::keep_removed_offered(&d.kind) {
+        return;
+    }
+    let before = d.extra.get("keep_removed").and_then(Value::as_bool).unwrap_or(false);
+    let mut keep = before;
+    render(host, [Field::toggle("keep_removed", "ui.cut_keep_removed", &mut keep).with_help(tr!("ui.cut_keep_removed_tip"))]);
+    if keep != before {
+        d.extra.insert("keep_removed".into(), json!(keep));
+    }
 }
 
 // Endplate Connector shows the name under its Member Ends.
@@ -1454,13 +1470,15 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
-/// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
-/// command always has, a typed name is sent as `body_name` (#20776).
+/// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
+/// the material it removes, #29393): empty names it as the command always has, a typed name is
+/// sent as `body_name` (#20776).
 fn body_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     // Shown for every feature that can make a body, and greyed out unless the operation is New
-    // Body: a window whose operation is still being chosen keeps its size instead of jumping as
-    // the row comes and goes (only New Body sends the name, see `apply_body_name`).
-    let Some(new_body) = body_name_slot(&d.kind) else { return false };
+    // Body or a Cut that keeps what it removes: a window whose operation is still being chosen
+    // keeps its size instead of jumping as the row comes and goes (only those send the name, see
+    // `apply_body_name`).
+    let Some(new_body) = body_name_slot(&d.kind).map(|new_body| new_body || crate::dialogs::keeps_removed(d)) else { return false };
     let mut name = d.extra.get("body_name").and_then(Value::as_str).unwrap_or_default().to_string();
     let enter = render(host, [Field::text("body_name", "ui.body_name", &mut name, tr!("ui.body_name_hint")).enabled(new_body)]);
     if !new_body {
