@@ -12410,3 +12410,25 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
         );
     }
 }
+
+/// A ring move that fails once built (#27064, review of #28584) leaves the wall to the general
+/// move, which builds it from the body as it was (the ring's edit rolled back), so the ring never
+/// refuses a wall the general way would move. A cancelled call, or one out of fuel, still stops
+/// with that error rather than starting the general move.
+#[test]
+fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
+    assert_eq!(super::ring_failed(Error::Cancelled), Some(Error::Cancelled));
+    let fuel = Error::OutOfFuel {
+        op: "OffsetFaces",
+        spent: 2,
+        limit: 1,
+    };
+    assert_eq!(super::ring_failed(fuel.clone()), Some(fuel));
+    for failed in [Error::Argument, Error::Empty] {
+        assert_eq!(
+            super::ring_failed(failed.clone()),
+            None,
+            "{failed:?} moves the general way"
+        );
+    }
+}
