@@ -1979,3 +1979,47 @@ pub fn same_face_record_surface(_a: &solidcraft_kernel_api::record::brep::Face, 
 pub fn straight_direction(_faces: &[(&Body, usize)]) -> Result<solidcraft_kernel_api::op_values::Straight> {
     refused("straight direction")
 }
+
+/// The outer trim's parameter box of face `face`: `[[u0, u1], [v0, v1]]` on its surface.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_parameter_span(_body: &Body, _face: usize) -> Result<[[f64; 2]; 2]> {
+    refused("face parameter span")
+}
+
+/// The boundary loops of face `face`, each edge with the one other face it bounds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_boundaries(_body: &Body, _face: usize) -> Result<Vec<Vec<crate::BoundaryEdge>>> {
+    refused("face boundaries")
+}
+
+/// A tensor spline surface as an open sheet on a fitted chart, and the distance sampled between
+/// them. The solidcore build takes solidcraft-geom's `NurbsSurface`; the stub reads no surface, so
+/// it takes any, and the router names no spline crate.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fitted_nurbs_sheet<S: ?Sized>(_surface: &S, _tolerance: f64) -> Result<(Body, f64)> {
+    refused("fitted nurbs sheet")
+}
+
+/// [`fitted_nurbs_sheet`] for the region of the surface inside closed straight wires in its
+/// parameter plane.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fitted_nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>], _tolerance: f64) -> Result<(Body, f64)> {
+    refused("fitted nurbs region sheet")
+}
+
+/// One trimmed face of a tensor spline surface inside closed straight wires in its parameter
+/// plane, on a plane where its control hull is planar.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn nurbs_region_sheet_with_planar_support<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    refused("nurbs region sheet with planar support")
+}

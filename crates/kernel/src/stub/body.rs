@@ -14,7 +14,7 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, Planar
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
-    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
+    BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
 };
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
