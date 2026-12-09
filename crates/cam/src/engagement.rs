@@ -5,8 +5,12 @@
 //! holes as islands) and not swept by the tool's own earlier cutting, where a point is swept when
 //! it lies within the tool's radius of an earlier cutting move. Both conditions are exact for
 //! lines and arcs, so the arc is measured rather than sampled: the rim is cut where it can
-//! change, at its crossings with the area's boundary and with the edge of the swept area, and
-//! every stretch between two crossings is tested once.
+//! change, at its crossings with the area's boundary and with the edge of the swept area —
+//! a swept edge that touches the rim tangentially is a crossing too — and every stretch between
+//! two crossings is then confirmed at three points and split until those agree, down to a width
+//! of 1e-7 rad. The split stops when the samples agree, not when the predicate is proved uniform:
+//! a cusp finer than the probes can be missed, which reads low, never high. A stretch is never
+//! charged whole on the strength of a single sample.
 //!
 //! The largest arc *along* a move is found by sampling the move every `step` millimetres: on a
 //! straight pass beside a straight wall the arc does not change along the move, and at a corner
@@ -37,6 +41,22 @@ const MAX_SWEPT: usize = 200_000;
 const LEVEL_TOL: f64 = 1e-6;
 /// Crossings closer together than this are one crossing (radians).
 const ANGLE_TOL: f64 = 1e-12;
+/// How far outside `[-1, 1]` a cosine may round and still be a crossing. Two circles that touch
+/// exactly make the cosine 1, and rounding can put it a hair past; dropping it loses the crossing,
+/// which at a reflex corner is where a swept arc's outer edge stops being swept by the rim.
+const TARGET_EPS: f64 = 1e-9;
+/// A stretch of the rim taken as uniformly in or out is subdivided until it is no wider than
+/// this (radians). A crossing can fall between two of the crossings that are worked out exactly,
+/// and a stretch judged by its middle alone would then be charged whole when only part of it is
+/// engaged. Subdividing until the probes agree keeps the integral inside what the predicate says,
+/// whatever the crossing set missed.
+const STRETCH_TOL: f64 = 1e-7;
+/// Halvings allowed for one stretch before its last sample is taken as the answer. `STRETCH_TOL`
+/// ends it first for any stretch a real analysis sees; this only bounds a hostile predicate.
+const MAX_SPLITS: u32 = 40;
+/// Where a stretch is probed, besides its middle, before it is taken as uniform: both quarter
+/// points.
+const PROBES: [f64; 2] = [0.25, 0.75];
 /// A move whose path is shorter than this does not travel in XY (mm).
 const STILL: f64 = 1e-9;
 /// How far from the tool's radius a point counts as on the edge of the swept area (mm).
@@ -277,7 +297,8 @@ fn point_of(piece: &Piece, t: f64, z: f64) -> Vec3 {
 ///
 /// The rim is cut wherever it can change: at its crossings with the area's boundary, and at its
 /// crossings with the edge of the swept area (a rim point is swept when it is within the tool's
-/// radius of an earlier cutting move). Each stretch between two crossings is then tested once.
+/// radius of an earlier cutting move). Each stretch between two crossings is then confirmed
+/// uniform by [`engaged_between`], which splits it where it is not.
 fn arc_at(
     at: Vec3,
     r: f64,
@@ -321,12 +342,66 @@ fn arc_at(
         if !(a1 > a0 + ANGLE_TOL) {
             continue;
         }
-        let p = c + Vec2::from_angle(0.5 * (a0 + a1)) * r;
-        if in_material(p, shape, prefix, extra, r) {
-            arc += a1 - a0;
-        }
+        arc += engaged_between(c, r, a0, a1, shape, prefix, extra);
     }
     arc.min(TAU)
+}
+
+/// The part of the stretch `a0`–`a1` of the rim about `c` that is in material.
+///
+/// The stretch is probed at its middle and at its two quarter points. When the three agree the
+/// whole stretch is counted, or not, by their answer; when they do not, it is split in two and
+/// each half is settled the same way. A cusp finer than those probes can be missed, which reads
+/// low, never high. That is what keeps a crossing the [`swept_edges`] enumeration missed from
+/// being charged as engaged: the answer cannot exceed what [`in_material`] says at any point the
+/// predicate was consulted.
+fn engaged_between(c: Vec2, r: f64, a0: f64, a1: f64, shape: &Shape, prefix: &[Swept], extra: &Swept) -> f64 {
+    fn settle(c: Vec2, r: f64, lo: f64, hi: f64, depth: u32, shape: &Shape, prefix: &[Swept], extra: &Swept) -> f64 {
+        let width = hi - lo;
+        if !(width > 0.0) {
+            return 0.0;
+        }
+        let probe = |f: f64| in_material(c + Vec2::from_angle(lo + f * width) * r, shape, prefix, extra, r);
+        let middle = probe(0.5);
+        let settled = depth >= MAX_SPLITS || width <= STRETCH_TOL || PROBES.iter().all(|f| probe(*f) == middle);
+        if settled {
+            if middle { width } else { 0.0 }
+        } else {
+            let half = 0.5 * (lo + hi);
+            settle(c, r, lo, half, depth + 1, shape, prefix, extra) + settle(c, r, half, hi, depth + 1, shape, prefix, extra)
+        }
+    }
+    settle(c, r, a0, a1, 0, shape, prefix, extra)
+}
+
+/// The engaged arc at the end of the last of `moves`, with every move before it already cut.
+///
+/// This is the analysis at one named point instead of the largest along a move, for tests that
+/// pin an identity at a sample. The caller passes one depth level's moves, in path order.
+#[cfg(test)]
+pub(crate) fn arc_at_end(material: &[Region2], tool: &Tool, moves: &[Move]) -> Result<f64> {
+    tool.validate()?;
+    let shape = Shape::from_regions(material, TOLERANCE)?;
+    let r = tool.radius();
+    let area: Vec<Swept> = shape.loops().iter().flatten().map(|p| Swept::new(*p)).collect();
+    let mut prefix: Vec<Swept> = Vec::new();
+    let mut angles = Vec::new();
+    let mut hits = Vec::new();
+    let mut from: Option<Vec3> = None;
+    let mut value = 0.0;
+    for m in moves {
+        let Some(to) = m.target() else { continue };
+        let start = from.unwrap_or(to);
+        from = Some(to);
+        let piece = match *m {
+            Move::Feed { .. } => travel(start, to),
+            Move::Arc { center, ccw, .. } => turn(start, to, center, ccw),
+            _ => continue,
+        };
+        value = arc_at(to, r, &shape, &area, &prefix, &Swept::new(piece), &mut angles, &mut hits);
+        prefix.push(Swept::new(piece));
+    }
+    Ok(value)
 }
 
 /// Whether the rim point `p` is still in material: inside the area, and not swept yet.
@@ -377,7 +452,7 @@ fn line_angles(c: Vec2, r: f64, a: Vec2, d: Vec2, off: f64, out: &mut Vec<f64>) 
     let k = (c - a).dot(n);
     // cos(θ − φ) = (off − k) / r, with φ the normal's direction.
     let target = (off - k) / r;
-    if !(-1.0..=1.0).contains(&target) {
+    if !(-1.0 - TARGET_EPS..=1.0 + TARGET_EPS).contains(&target) {
         return;
     }
     let phi = n.angle();
@@ -387,7 +462,8 @@ fn line_angles(c: Vec2, r: f64, a: Vec2, d: Vec2, off: f64, out: &mut Vec<f64>) 
 }
 
 /// The angles of the rim about `c` of radius `r` that lie on the circle about `centre` of
-/// radius `rr`.
+/// radius `rr`. A circle that touches the rim (internally or externally) is a crossing, not a
+/// miss: the two roots coincide and the predicate changes there.
 fn circle_angles(c: Vec2, r: f64, centre: Vec2, rr: f64, out: &mut Vec<f64>) {
     let apart = c - centre;
     let distance = apart.len();
@@ -395,7 +471,7 @@ fn circle_angles(c: Vec2, r: f64, centre: Vec2, rr: f64, out: &mut Vec<f64>) {
         return;
     }
     let target = (rr * rr - r * r - distance * distance) / (2.0 * r * distance);
-    if !(-1.0..=1.0).contains(&target) {
+    if !(-1.0 - TARGET_EPS..=1.0 + TARGET_EPS).contains(&target) {
         return;
     }
     let phi = apart.angle();

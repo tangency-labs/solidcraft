@@ -16,9 +16,16 @@ the part of the rim that is still in material:
 
 The arc is measured, not sampled. Along the rim the answer can only change where the rim meets
 the area's boundary or the edge of the swept area, so those crossings are worked out exactly —
-line/circle and circle/circle intersections — the rim is cut there, and every stretch between
-two crossings is tested once at its middle. Lines and arcs stay exact; a spline boundary is
-followed within 0.01 mm.
+line/circle and circle/circle intersections, including where a swept edge touches the rim
+tangentially — the rim is cut there, and every stretch between two crossings is tested at its
+middle and at its quarter points. If those three do not agree the stretch is split and each half
+is settled the same way, down to a width of 1e-7 rad. The split stops when the samples agree, not
+when the predicate is proved uniform: a cusp finer than the probes can be missed, and that reads
+low, never high. A stretch is never charged whole on the strength of a single sample. That
+matters at a reflex corner, where a swept arc's outer edge ends inside the rim's angular range:
+the rim touches it, and the crossing has to be a crossing, or half the stretch would be charged
+as engaged when its own predicate says only part of it is.
+Lines and arcs stay exact; a spline boundary is followed within 0.01 mm.
 
 The largest arc **along** a move is found by sampling the move every `step` millimetres. On a
 straight pass beside a straight wall the arc does not vary along the move; at a corner the
