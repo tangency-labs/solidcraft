@@ -241,11 +241,11 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
             WireTrimOutcome::Deleted(deleted) => TrimOutcome::Deleted { deleted, offset_released: Vec::new() },
             WireTrimOutcome::Shortened { id: trimmed } => {
                 join_in(sk, doc, id, std::slice::from_ref(&trimmed))?;
-                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new(), follows: None }
             }
             WireTrimOutcome::Split { kept, created } => {
                 join_in(sk, doc, id, &[kept.clone(), created])?;
-                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
         doc.prune_model_params();
@@ -778,8 +778,10 @@ fn plane_target(s: &Session, id: u64, v: &Value, cmd: &str) -> Result<Option<sol
         return Ok(Some(PlaneOf::Origin(origin)));
     }
     let source = match v {
+        // Kept by the plane's own name: an id or another letter case finds it here, and the
+        // rebuild reads its exact name (#28984).
         Value::String(name) if s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. })) => {
-            (LinkSource::Plane { name: name.clone() }, None)
+            (LinkSource::Plane { name: s.doc.find_feature(name).map_or_else(|| name.clone(), |f| f.name.clone()) }, None)
         }
         Value::Object(o) if o.contains_key("face") => {
             let at = o.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be [x,y,z], a point on a planar face"))?;

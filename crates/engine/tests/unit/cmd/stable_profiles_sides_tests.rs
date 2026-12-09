@@ -49,7 +49,7 @@ fn sides(pick: &ProfileSel) -> Vec<Vec<String>> {
 /// `corner` to `far` and, when `ring` is set, a circle of radius 4 around (25, 10). The rectangle,
 /// then the circle, are extruded 5 by their own curves by the extrusion "Boss" (a new body each).
 fn boss(corner: [f64; 2], far: [f64; 2], ring: bool) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "solid.box",
@@ -146,7 +146,7 @@ fn a_design_saved_with_sides_naming_the_projected_outline_opens_again() {
         file["format"] = json!(solidcraft_doc::format::format_string(83));
         file.as_object_mut().unwrap().remove("format_pending");
         let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{tag}: {e}"));
-        let mut t = Session::new(doc);
+        let mut t = crate::session_new(doc);
         t.refresh();
         assert!(t.model.results.iter().all(|result| result.error.is_none()), "{tag}: {:?}", t.model.results);
         assert!(sides(&saved_pick(&t)).is_empty(), "{tag}: {:?}", saved_pick(&t));

@@ -396,7 +396,7 @@ fn a_corner_failure_of_a_huge_round_is_too_large_and_a_reduced_one_builds() {
     let KernelError::TooLarge(why) = &e else { panic!("{e:?}") };
     assert!(why.contains("no corner where its rounds meet could be built at this size"), "{why}");
     assert!(crate::named_fit(why).is_none(), "{why}");
-    let (radii, made) = fillet_max_each(&body, &picks, 1000.0, FilletTurn::Mitre).unwrap().unwrap_or_else(|| panic!("nothing builds"));
+    let (radii, made) = fillet_max_each(&body, &picks, 1000.0, FilletTurn::Mitre, None).unwrap().unwrap_or_else(|| panic!("nothing builds"));
     assert!(radii.iter().all(|r| *r > 2.0 && *r < 10.0), "{radii:?}");
     assert!(made.validity().is_empty(), "{:?}", made.validity());
 }

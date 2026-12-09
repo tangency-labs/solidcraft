@@ -44,7 +44,7 @@ fn check_partial_face_contact_pattern() {
 /// intersection must trim them or fail and leave the body as it was (#3244).
 #[test]
 fn intersection_never_keeps_material_outside_the_trimming_cylinder() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (a, b) = ([-0.1706475844770042, 7.63270030627277], [0.1706475844770042, 7.63270030627277]);
     for (command, params) in [
         ("solid.cylinder", json!({"radius": 16.65, "height": 5, "body_name": "Base"})),
@@ -76,7 +76,7 @@ fn intersection_never_keeps_material_outside_the_trimming_cylinder() {
 }
 
 fn replay(script: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value = serde_json::from_str(script).unwrap();
     s.run_script(&script).unwrap();
     s
@@ -93,7 +93,7 @@ fn volume(s: &Session, body: &str) -> f64 {
 /// bore's wall where it was.
 #[test]
 fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let mut run = |id: &str, p: Value| {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id} {p}: {e}");
@@ -137,7 +137,7 @@ fn a_two_sided_cut_on_a_bore_half_filled_by_a_plate_clears_the_bore() {
 /// part of the block (less than all of it: the block overlaps the wall).
 #[test]
 fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let steps = json!([
         {"command": "sketch.create", "params": {"plane": "XY"}},
         {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 50}},
@@ -239,7 +239,7 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
 /// (its section × 65).
 #[test]
 fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let steps = json!([
         {"command": "solid.box", "params": {"corner": [0, -75, 0], "length": 80, "width": 75, "height": 48, "body_name": "Body1"}},
         {"command": "sketch.create", "params": {"plane": {"origin": [0, -75, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Slot"}},
@@ -267,7 +267,7 @@ fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
 #[test]
 fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.set_validation(solidcraft_kernel::Validation::EachStep);
     s.run_script(&serde_json::from_str(include_str!("../../../../examples/regressions/near_tangent_arcs_lens_profile.json")).unwrap()).unwrap();
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
@@ -298,7 +298,7 @@ fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
 #[test]
 fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-cut.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     // The body's volume with the cut: what the 360° cut leaves of the part.
@@ -319,7 +319,7 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
 #[test]
 fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
@@ -340,7 +340,7 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
@@ -367,7 +367,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
@@ -406,7 +406,7 @@ fn booleans_on_solids_joined_where_they_touch_along_a_line() {
 
     // The pair with a gap of `gap` between them, joined as one body, then `tool` combined with it.
     let pair = |gap: f64, tool: (&str, Value), operation: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.cylinder", &json!({"radius": 1, "height": 2, "base": [0, 0, 0], "axis": "Z", "body_name": "A"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 1, "height": 2, "base": [2.0 + gap, 0, 0], "axis": "Z", "body_name": "A2"})).unwrap();
         s.execute("solid.combine", &json!({"target": "A", "tools": ["A2"], "operation": "join", "touching": "one_body"})).unwrap();
@@ -433,7 +433,7 @@ fn booleans_on_solids_joined_where_they_touch_along_a_line() {
     assert!((volume(&s, "A") - 2.0 * PI).abs() < 1e-6, "{}", volume(&s, "A"));
 
     // Two boxes touching along an edge, intersected with a box exactly on the first.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let unit = |corner: [f64; 3], name: &str| json!({"length": 1, "width": 1, "height": 2, "corner": corner, "body_name": name});
     s.execute("solid.box", &unit([0.0, 0.0, 0.0], "A")).unwrap();
     s.execute("solid.box", &unit([1.0, 1.0, 0.0], "A2")).unwrap();
@@ -454,7 +454,7 @@ fn booleans_on_solids_joined_where_they_touch_along_a_line() {
 fn revolve_cut_round_a_box_corner_does_not_panic() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY"})),
         ("sketch.rectangle.two_point", json!({"p0": [-5.4, 7.0], "p1": [15.0, -5.0]})),
@@ -495,7 +495,7 @@ fn revolve_cut_round_a_box_corner_does_not_panic() {
 #[test]
 fn circles_drawn_twice_are_cut_once() {
     let cut = |repeats: usize| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [-35, -35], "p1": [35, 35]})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -594,7 +594,7 @@ fn shallow_cuts_rebuild_after_inserting_an_earlier_pocket() {
     let rounded_plate = 40.0 * 30.0 * 10.0 - (4.0 - std::f64::consts::PI) * 40.0;
     // Half of each circle overlaps the existing 0.75 mm pocket.
     let expected = rounded_plate - 30.0 * 10.0 * 0.75 - 2.0 * std::f64::consts::PI * 25.0 * (1.5 - 0.75 / 2.0);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for session in [s, reopened] {
         assert!(session.model.results.iter().all(|r| r.error.is_none()));
         assert_eq!(session.model.state().bodies.len(), 1);
@@ -643,14 +643,14 @@ fn eighteen_tabs_join_the_ribs_of_a_chamfered_base() {
         assert!((mesh.bounds().max.z - 16.0).abs() < 1e-8);
     };
     check(&s);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened);
 }
 
 #[test]
 fn buried_join_end_ignores_bodies_in_other_components() {
     for own_body in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 8, "body_name": "Other"}));
         run(&mut s, "component.create", json!({"name": "Child"}));
@@ -708,7 +708,7 @@ fn carved_top_lofted_onto_its_slab_joins() {
     loft["params"]["operation"] = json!("new_body");
     loft["params"]["body_name"] = json!("Arch");
     loft["params"].as_object_mut().unwrap().remove("targets");
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&apart).unwrap();
     let (slab, arch) = (volume(&s, "Top"), volume(&s, "Arch"));
     assert!(slab > 0.0 && arch > 0.0, "{slab} {arch}");
@@ -723,7 +723,7 @@ fn oblique_cut_through_a_small_arc_matches_a_split() {
         include_str!("../../../../examples/regressions/oblique_cut_of_cylinder_hang.json"),
     ];
     // The same bar split by the prism's tilted top: the piece above it is the cut's result.
-    let mut split = Session::default();
+    let mut split = crate::session();
     let script: Value = serde_json::from_str(scripts[0]).unwrap();
     let steps = script.get("commands").and_then(Value::as_array).unwrap();
     split.run_script(&Value::Array(steps[..5].to_vec())).unwrap();
@@ -753,7 +753,7 @@ fn struts_ending_on_a_bore_wall_join_without_a_panic() {
             c2.fetch_add(1, Ordering::SeqCst);
         }
     }));
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/join_struts_on_bore_wall.json")).unwrap();
     let result = s.run_script(&script);
     std::panic::set_hook(prev);
@@ -769,7 +769,7 @@ fn struts_ending_on_a_bore_wall_join_without_a_panic() {
 fn blind_hole_into_a_long_d_profile_bar_stops_short_of_the_round_front() {
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/blind_hole_in_long_d_profile.json")).unwrap();
     let steps = script.get("commands").and_then(Value::as_array).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&Value::Array(steps[..5].to_vec())).unwrap();
     let bar = volume(&s, "Slat");
     s.run_script(&Value::Array(steps[5..].to_vec())).unwrap();
@@ -802,7 +802,7 @@ fn ribs_flush_with_a_window_change_nothing_away_from_them() {
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/lid_ribs_flush_with_window.json")).unwrap();
     let steps = script.get("commands").and_then(Value::as_array).unwrap();
     let (lid, ribs) = steps.split_at(steps.len() - 4);
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&Value::Array(lid.to_vec())).unwrap();
     let measure = |s: &Session| s.model.state().body("Lid").map(|b| solidcraft_kernel::measure(&b.body).unwrap()).unwrap();
     let (v0, a0) = (measure(&s).volume, measure(&s).area);
@@ -841,7 +841,7 @@ fn ribs_flush_with_a_window_change_nothing_away_from_them() {
 /// an edge and at the centre: one solid of 6 cells × 10 mm × 100 mm².
 #[test]
 fn ls_extruded_up_and_down_from_one_grid_join() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Grid"}));
     for (p0, p1) in [([-10, -10], [0, 0]), ([0, -10], [10, 0]), ([-10, 0], [0, 10]), ([0, 0], [10, 10])] {
@@ -1529,7 +1529,7 @@ fn own_process_helper_cuts_the_head_on_a_character_after_an_invalid_byte() {
 #[test]
 fn press_pull_on_the_enclosure_lid_is_prompt() {
     let Some(own) = in_own_process("unit::boolean_regression_tests::press_pull_on_the_enclosure_lid_is_prompt") else { return };
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
@@ -1619,7 +1619,7 @@ fn joined_loft_frames_plan_their_display_at_every_quality() {
 fn oblique_cuts_through_a_chamfered_ring_are_exact() {
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/oblique_cuts_through_chamfered_ring.json")).unwrap();
     let steps = script.get("commands").and_then(Value::as_array).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     // The ring after the move and after each cut, and what each cut took away (the ring before it
     // less the ring after it: a small body that measures to its own accuracy, where the difference
     // of the whole ring's volumes is lost in the integration's 1e-6 of 1149 mm³).
@@ -1678,7 +1678,7 @@ fn oblique_cuts_through_a_chamfered_ring_are_exact() {
 fn notch_into_a_ring_chamfer_is_cut_exactly() {
     let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/oblique_cuts_through_chamfered_ring.json")).unwrap();
     let steps = script.get("commands").and_then(Value::as_array).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&Value::Array(steps[..5].to_vec())).unwrap();
     let before = s.model.state().body("R").unwrap().body.clone();
     // The notch's sketch and its cut.
@@ -1725,7 +1725,7 @@ fn ring_notch() -> f64 {
 /// that radius is asked for here directly, which builds the same body without the fit's search
 /// (about a minute).
 fn raked_wedge(lean: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let top = 60.0 - 60.0 * lean;
     let profile = [[-60.0, 0.0], [60.0, 0.0], [top, 60.0], [38.0, 60.0], [-22.0, 22.0], [-60.0, 22.0]];
     let back = (60.0 + top) / 2.0;
@@ -1801,7 +1801,7 @@ fn revolve_cut_of_a_half_slot_about_its_centreline_in_the_face() {
     let pi = std::f64::consts::PI;
     let inside = (pi * 9.0 * 14.0 + 4.0 / 3.0 * pi * 27.0) / 2.0;
     for angle in ["-180 deg", "360 deg"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let steps = [
             ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"})),
             ("sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Half"})),
@@ -1845,7 +1845,7 @@ fn closed_sweep_redefines_to_a_half_turn_torus_cut() {
 #[test]
 fn many_extrusion_profiles_preserve_material_and_body_identity() {
     for operation in ["join", "cut", "new"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "Stock"})).unwrap();
         s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
         for i in 0..6 {
@@ -1882,7 +1882,7 @@ fn many_extrusion_profiles_preserve_material_and_body_identity() {
 
 #[test]
 fn many_circular_extrusion_profiles_cut_a_curved_target() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.cylinder", &json!({"radius": 20, "height": 20, "body_name": "Stock"})).unwrap();
     s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, -1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
     for x in [-9, -3, 3, 9] {
@@ -1912,7 +1912,7 @@ fn many_circular_extrusion_profiles_cut_a_curved_target() {
 
 #[test]
 fn coplanar_body_faces_extrude_together_and_replay_their_links() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":64,"width":64,"height":20,"body_name":"Plate"})).unwrap();
     s.execute("sketch.create", &json!({"plane":{"origin":[0,0,20],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
     let mut faces = Vec::new();
@@ -1946,7 +1946,7 @@ fn coplanar_body_faces_extrude_together_and_replay_their_links() {
 
 #[test]
 fn unsupported_face_groups_are_atomic() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     let before = serde_json::to_value(s.doc.as_ref()).unwrap();
     let (revision, undo) = (s.revision, s.undo.len());
@@ -1963,7 +1963,7 @@ fn unsupported_face_groups_are_atomic() {
 /// a block, a later face is not the one the earlier extrusion grew.
 #[test]
 fn faces_in_different_planes_extrude_each_from_the_picked_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":40,"width":25,"height":3,"body_name":"Block"})).unwrap();
     let before = s.undo.len();
     s.execute("solid.extrude", &json!({"faces":[[20,12,3],[20,0,1.5]],"face_body":"Block","distance":10,"operation":"join"})).unwrap();
@@ -1976,7 +1976,7 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     use cad_values::Vec3;
-    let mut source = Session::default();
+    let mut source = crate::session();
     source.execute("solid.box", &json!({"corner":[-16,-16,-3],"length":32,"width":32,"height":1,"body_name":"Other"})).unwrap();
     source.execute("solid.cylinder", &json!({"radius":14,"height":8,"body_name":"Stock"})).unwrap();
     let mut outlines = Vec::new();
@@ -2002,7 +2002,7 @@ fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     // curved target. No vendor/user design is part of this regression.
     let path = std::env::temp_dir().join(format!("solidcraft-face-extrusion-{}.step", std::process::id()));
     source.execute("file.export", &json!({"path":path.to_string_lossy()})).unwrap();
-    let mut imported = Session::default();
+    let mut imported = crate::session();
     imported.execute("doc.open", &json!({"path":path.to_string_lossy()})).unwrap();
     std::fs::remove_file(path).unwrap();
     let original = imported.model.state();
@@ -2059,7 +2059,7 @@ fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
 #[test]
 fn multi_target_join_keeps_nearby_bodies_and_original_absorption_order() {
     for (second_x, expected_count) in [(10.0015, 2), (9., 1)] {
-        let mut session = Session::default();
+        let mut session = crate::session();
         session.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Stock"})).unwrap();
         session.execute("solid.box", &json!({"corner":[second_x,8,10],"length":1,"width":1,"height":2,"body_name":"Other"})).unwrap();
         session.execute("sketch.create", &json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
@@ -2090,7 +2090,7 @@ fn multi_target_join_keeps_nearby_bodies_and_original_absorption_order() {
 /// and its reply names the new one.
 #[test]
 fn cut_keeps_posts_joined_while_apart_in_one_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let post = |name: &str, x: f64| json!({"length": 10, "width": 10, "height": 30, "center": [x, 0, 25], "operation": "new", "body_name": name});
     s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Case"})).unwrap();
     s.execute("solid.box", &post("Posts", -20.0)).unwrap();
@@ -2137,7 +2137,7 @@ fn cut_keeps_posts_joined_while_apart_in_one_body() {
 #[test]
 fn a_target_an_earlier_combine_joined_in_is_the_body_it_is_part_of() {
     let boxes = |tools: Value, operation: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let cube =
             |name: &str, corner: [f64; 3]| json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": name});
         s.execute("solid.box", &cube("Base", [0.0, 0.0, 0.0])).unwrap();
@@ -2169,7 +2169,7 @@ fn a_target_an_earlier_combine_joined_in_is_the_body_it_is_part_of() {
 #[test]
 fn combine_of_a_piece_a_cut_used_to_split_off_takes_the_body_it_is_part_of() {
     let posts_cut = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let post = |name: &str, x: f64| json!({"length": 10, "width": 10, "height": 30, "center": [x, 0, 25], "operation": "new", "body_name": name});
         s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Case"}))
             .unwrap();
@@ -2187,7 +2187,7 @@ fn combine_of_a_piece_a_cut_used_to_split_off_takes_the_body_it_is_part_of() {
 
     let mut s = posts_cut();
     s.execute("solid.combine", &json!({"target": "Case", "tools": ["Posts", "Posts (1)"], "operation": "join"})).unwrap();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let join = reopened.model.results.last().unwrap();
     assert_eq!((join.error.as_deref(), join.warning.as_deref()), (None, piece));
     assert_eq!(reopened.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Case"]);
@@ -2223,7 +2223,7 @@ fn combine_of_a_piece_a_cut_used_to_split_off_takes_the_body_it_is_part_of() {
 #[test]
 fn combine_skips_a_missing_numbered_copy_with_a_truthful_warning() {
     let setup = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0, 0, 0], "body_name": "M"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0.4, 0, 0], "operation": "new", "body_name": "T"})).unwrap();
         s.execute("solid.pattern.circular", &json!({"bodies": ["T"], "axis": "Z", "count": 6})).unwrap();
@@ -2263,7 +2263,7 @@ fn combine_skips_a_missing_numbered_copy_with_a_truthful_warning() {
 #[test]
 fn prism_edge_in_a_round_cornered_slab_end_face_joins() {
     for r in [4.5, 4.9] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap();
         run("sketch.create", json!({"plane": {"origin": [-45.6, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
         run("sketch.line", json!({"points": [[-63, 0], [-3, 0], [-63, 60]], "closed": true}));
@@ -2321,7 +2321,7 @@ fn cut_up_to_the_plate_top_face_opens_the_hole() {
 }
 
 fn replay_value(script: &Value) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(script).unwrap();
     s
 }
@@ -2339,7 +2339,7 @@ fn cut_beside_a_sealed_void_keeps_the_body() {
     let wedge = |d: f64| r * r * (d * (d / r).acos() - (r * r - d * d).sqrt()) + (r * r - d * d).powf(1.5) / 3.0;
     let sphere = 4.0 / 3.0 * PI * 8.0;
     let combine = |z: [f64; 2], tool: &[(&str, Value)], operation: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("sketch.create", &json!({"plane": "YZ"})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [0, z[0]], "p1": [r, z[1]]})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -2493,7 +2493,7 @@ fn extrude_cut_into_a_rounded_block_top() {
 fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<()> {
     for command in ["solid.extrude", "solid.box", "solid.combine"] {
         for x in [5, 20] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
             s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"Tool","operation":"new"}))?;
             s.execute("sketch.create", &json!({"plane":"XY"}))?;
@@ -2527,7 +2527,7 @@ fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<
 
 #[test]
 fn empty_intersection_in_a_saved_design_fails_and_keeps_the_target() -> crate::Result<()> {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
     s.execute("solid.box", &json!({"length":10,"width":10,"height":40,"body_name":"Tall","operation":"new"}))?;
     s.execute("sketch.create", &json!({"plane":"XY","offset":5}))?;
@@ -2542,7 +2542,7 @@ fn empty_intersection_in_a_saved_design_fails_and_keeps_the_target() -> crate::R
     {
         extent.start_offset = Some("20 mm".into());
     }
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json())?);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json())?);
     assert!(reopened.model.result(id).and_then(|r| r.error.as_ref()).is_some_and(|e| e.contains("the intersection is empty")));
     assert_eq!(reopened.model.state().bodies.len(), 2);
     assert!((volume(&reopened, "Tall") - 4000.0).abs() < 1e-6);
@@ -2552,7 +2552,7 @@ fn empty_intersection_in_a_saved_design_fails_and_keeps_the_target() -> crate::R
 
 #[test]
 fn intersect_with_every_body_still_drops_the_ones_it_misses() -> crate::Result<()> {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Near"}))?;
     s.execute("solid.box", &json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Far","operation":"new"}))?;
     s.execute("sketch.create", &json!({"plane":"XY"}))?;
@@ -2594,7 +2594,7 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
         (8.0, 12.0, "join", shell + hollow),
         (8.0, 42.0, "join", shell + hollow + beyond),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap();
         run("solid.box", json!({"corner": [x0, -4, -4], "length": length, "width": 8, "height": 8, "body_name": "Block"}));
         run("sketch.create", json!({"plane": "XY", "name": "Ring"}));
@@ -2620,7 +2620,7 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
 fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     let apart = "`Body1` is now in 2 separate pieces";
     let two_squares = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("sketch.create", &json!({"plane": "XY", "name": "Sketch1"})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [40, 0], "p1": [60, 20]})).unwrap();
@@ -2658,7 +2658,7 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     assert!(bridge["warning"].is_null(), "{bridge}");
 
     // A lid joined on a cup closes a cavity: one piece with a void, nothing to say.
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5], "operation": "new"})).unwrap();
     s.execute("solid.box", &json!({"length": 16, "width": 16, "height": 10, "center": [0, 0, 6], "operation": "cut"})).unwrap();
     let lid = s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 2, "center": [0, 0, 11], "operation": "join"})).unwrap();
@@ -2666,7 +2666,7 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
     assert!(lid["warning"].is_null(), "{lid}");
 
     // Combine keeps the disconnected pieces in one body and reports them.
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "A"})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "center": [30, 0, 5], "operation": "new", "body_name": "B"})).unwrap();
     let combine = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
@@ -2679,7 +2679,7 @@ fn join_that_meets_no_body_keeps_the_piece_and_says_so() {
 fn combine_join_reports_disconnected_pieces_but_not_a_connected_union() {
     for keep_tools in [false, true] {
         for (x, disconnected) in [(5.0, false), (30.0, true)] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"A"})).unwrap();
             s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new","body_name":"B"})).unwrap();
             let reply = s.execute("solid.combine", &json!({"target":"A","tools":["B"],"operation":"join","keep_tools":keep_tools})).unwrap();
@@ -2694,7 +2694,7 @@ fn combine_join_reports_disconnected_pieces_but_not_a_connected_union() {
 /// component active, cuts the bodies of the cut's own component, as the cut did.
 #[test]
 fn pattern_of_an_untargeted_cut_in_a_component_works_with_root_active() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap();
     run(&mut s, "component.create", json!({"name": "Main Body"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2718,7 +2718,7 @@ fn pattern_of_an_untargeted_cut_in_a_component_works_with_root_active() {
 /// untargeted cut keep cutting it, as they did before: saved designs rebuild the same.
 #[test]
 fn pattern_of_an_untargeted_cut_still_cuts_its_own_components_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap();
     run(&mut s, "component.create", json!({"name": "Main Body"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2765,7 +2765,7 @@ fn untargeted_cut_in_main_body(s: &mut Session) {
 /// they cut it: with the cut's part moved 200 mm along x, they miss Plate2 and say so.
 #[test]
 fn pattern_of_an_untargeted_cut_from_a_moved_part_says_its_copies_miss() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     untargeted_cut_in_main_body(&mut s);
     let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap();
     run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 20, "operation": "new", "body_name": "Plate2"}));
@@ -2779,7 +2779,7 @@ fn pattern_of_an_untargeted_cut_from_a_moved_part_says_its_copies_miss() {
 /// with that part: driving a joint that turns it evaluates nothing again, as for a mirror (#14271).
 #[test]
 fn pattern_of_an_untargeted_cut_in_a_component_stays_while_a_joint_turns_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     untargeted_cut_in_main_body(&mut s);
     let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap();
     run(&mut s, "solid.pattern.circular", json!({"features": ["Extrude62"], "axis": "Z", "count": 10}));
@@ -2797,7 +2797,7 @@ fn pattern_of_an_untargeted_cut_in_a_component_stays_while_a_joint_turns_it() {
 #[test]
 fn cut_that_leaves_a_closed_cavity_says_so() {
     let plot = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.box", &json!({"corner": [-10, -20, 0], "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "Plot"}))
             .unwrap();
         s
@@ -2949,7 +2949,7 @@ fn fuzz_seed_178_fillet_builds() {
 /// the loft as it was, or it is refused and the loft stays.
 #[test]
 fn cut_never_deletes_a_target_its_tools_cannot_cover() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let ring = json!([
         [0.0, 0.0],
         [10.0, 2.679],
@@ -3028,7 +3028,7 @@ fn a_slanted_cut_across_a_loft_between_unevenly_spaced_fit_point_splines_is_made
     for (name, (low, high)) in [("a point every 30 degrees", even), ("points at 0, 20, 80, 100, 160, 180 degrees", uneven)] {
         // The loft alone, then with the Extrude cutting or keeping what lies above the plane.
         let built = |operation: Option<&str>| -> Session {
-            let mut s = Session::default();
+            let mut s = crate::session();
             s.set_validation(solidcraft_kernel::Validation::EachStep);
             for (command, params) in [
                 ("sketch.create", json!({"plane": "XY", "name": "Low"})),
@@ -3071,7 +3071,7 @@ fn a_slanted_cut_across_a_loft_between_unevenly_spaced_fit_point_splines_is_made
 /// cube that only two tools together cover, each reaching past its middle.
 #[test]
 fn cut_removes_a_target_inside_its_tools() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (command, params) in [
         ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Inner"})),
         ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-5, -5, -5], "operation": "new", "body_name": "Outer"})),
@@ -3103,7 +3103,7 @@ fn cut_removes_a_target_inside_its_tools() {
 #[test]
 fn cut_from_a_plane_a_hair_off_a_recessed_underside_keeps_the_body() {
     let cut = |tilt: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         for (command, params) in [
             ("solid.cylinder", json!({"center": [0, 0, 0], "radius": 17.3, "height": 1.5, "body_name": "Body1"})),
             ("solid.cylinder", json!({"center": [0, 0, 0], "radius": 12.3, "height": 0.5, "operation": "cut", "targets": ["Body1"]})),
@@ -3139,7 +3139,7 @@ fn cut_from_a_plane_a_hair_off_a_recessed_underside_keeps_the_body() {
 /// of it with this tool cut where it should have kept.
 #[test]
 fn a_long_thin_ellipse_extruded_from_a_flipped_plane_has_its_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (command, params) in [
         ("sketch.create", json!({"plane": "XZ", "flip": true})),
         ("sketch.ellipse", json!({"center": [0, 67.5], "major": [0, 135], "minor_radius": 5})),
@@ -3355,7 +3355,7 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
     ];
     for (case, steps, loft, (far, far_foot), (tool, params), floor) in cases {
         let lofted = || {
-            let mut s = Session::default();
+            let mut s = crate::session();
             for (command, p) in steps.iter().cloned().chain([("solid.loft", loft.clone())]) {
                 s.execute(command, &p).unwrap_or_else(|e| panic!("{case} {command}: {e}"));
             }
@@ -3427,7 +3427,7 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
 /// ([T-69](https://tickets.solidcraft.io/t/69), #14150).
 #[test]
 fn crossed_hollow_twisted_vanes_join() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY", "name": "Low"})),
         ("sketch.line", json!({"points": [[20, 0], [-20, 0]]})),
@@ -3484,7 +3484,7 @@ fn a_twisted_strip_joins_its_quarter_turned_copy() {
         }
     };
     let combined = |operation: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         strips(&mut s);
         let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
         assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{a} vs {b}");
@@ -3534,7 +3534,7 @@ fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
             }
         };
         let combined = |operation: &str| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             strips(&mut s);
             let (a, b) = (volume(&s, "Strip"), volume(&s, "Strip (2)"));
             assert!((a - 17215.0799).abs() < 1e-6 * a && (a - b).abs() < 1e-6 * a, "{angle}: {a} vs {b}");
@@ -3573,7 +3573,7 @@ fn two_sided_revolve_cut_tangent_to_a_bore_matches_the_other_order() {
         }
     };
     // The other order: the plain cube, the revolve cut, then the bore.
-    let mut reference = Session::default();
+    let mut reference = crate::session();
     sketch(&mut reference);
     reference.execute("solid.box", &json!({"length": 80, "width": 80, "height": 80, "corner": [-40, -40, 0], "body_name": "Cube"})).unwrap();
     let solid = volume(&reference, "Cube");
@@ -3582,7 +3582,7 @@ fn two_sided_revolve_cut_tangent_to_a_bore_matches_the_other_order() {
     reference.execute("solid.cylinder", &json!({"radius": 20, "height": 80, "operation": "cut", "targets": ["Cube"]})).unwrap();
     let want = volume(&reference, "Cube");
     // The cube drawn with the circle as its hole, as the sketch's outer profile makes it.
-    let mut s = Session::default();
+    let mut s = crate::session();
     sketch(&mut s);
     s.execute("solid.extrude", &json!({"sketch": "S", "profiles": [{"curves": ["l1", "l2", "l3", "l4"]}], "distance": 80, "body_name": "Cube"}))
         .unwrap();
@@ -3608,7 +3608,7 @@ fn a_boss_a_hair_inside_a_spline_outlines_rim_joins() {
         for inset in [1e-4, 1e-5, 1e-6] {
             let points: Vec<[f64; 2]> = outline.iter().map(|[x, y]| [x * scale, y * scale]).collect();
             let (height, radius) = (2.0 * scale, 0.145 * scale);
-            let mut s = Session::default();
+            let mut s = crate::session();
             for (command, params) in [
                 ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
                 ("sketch.spline.fit_point", json!({"points": points, "periodic": true})),
@@ -3645,7 +3645,7 @@ fn a_notch_beside_an_extruded_splines_closing_point_is_cut() {
     let disc = std::f64::consts::PI * 1.9 * 1.9 * 12.5;
     let mut cut = Vec::new();
     for centre in [1.90001, 1.9, 1.89999] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         for (command, params) in [
             ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
             ("sketch.spline.fit_point", json!({"points": outline, "periodic": true})),
@@ -3737,7 +3737,7 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
 #[allow(clippy::approx_constant)]
 fn rounded_profile_joints_cut_through_coincident_end_face() {
     let notch = |which: &str, inner: f64, outer: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         for (command, params) in [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
@@ -3807,7 +3807,7 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
 #[test]
 fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     let joined = volume(&s, "Body1");
@@ -3842,7 +3842,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     let filled = boxed - 50.0 * segment;
     let mut results = Vec::new();
     for operation in ["cut", "intersect"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(opened["errors"], 0, "{opened}");
         let joined = volume(&s, "Body1");
@@ -3896,7 +3896,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
     let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
     let boxed = 178.0 * 50.0 * 25.0;
     for operation in ["join", "cut", "intersect"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(opened["errors"], 0, "{opened}");
         s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": "new_body"}})).unwrap();
@@ -4300,7 +4300,7 @@ fn exec(s: &mut Session, command: &str, params: Value) -> Value {
 /// body, and as the prisms only touch along that plane, the join's volume is the sum of the two.
 #[test]
 fn two_prisms_touching_along_near_coincident_spline_edges_join() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (offset, middle, name) in [(0.0, 9.0, "A"), (10.0, 9.0001, "B")] {
         exec(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset}));
         exec(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [2, 6], [8, middle], [14, 6], [16, 0]]}));
@@ -4365,7 +4365,7 @@ fn assert_pocket_takes_its_cylinder(s: &Session, before: f64, what: &str) {
 /// which the tools do not cover".
 #[test]
 fn a_blind_cut_whose_rim_grazes_a_spline_outlines_vertex_takes_only_its_cylinder() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     spline_pad(&mut s);
     let before = volume(&s, "Body1");
     blind_cut(&mut s, "Pocket", (1124.99998, 0.0, 500.0), 75.0, 500.0);
@@ -4377,7 +4377,7 @@ fn a_blind_cut_whose_rim_grazes_a_spline_outlines_vertex_takes_only_its_cylinder
 /// body, with no error. One body stays, less the Pocket's cylinder.
 #[test]
 fn a_blind_cut_after_a_hole_pattern_keeps_the_spline_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     spline_pad(&mut s);
     blind_cut(&mut s, "Hole1", (-1072.0, -190.0, 600.0), 65.0, 400.0);
     exec(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 190}));
@@ -4413,7 +4413,7 @@ fn a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs() {
 fn a_tiny_rib_root_round_leaves_a_valid_tube_the_ring_joins() {
     let z = -40.0;
     let tr = 3.0;
-    let mut s = Session::default();
+    let mut s = crate::session();
     tube_with_diagonal_ribs(&mut s, None).unwrap_or_else(|e| panic!("{e}"));
     let sharp_faces = s.model.state().body("Tube").expect("Tube").body.face_count();
     let fillet = s.execute("solid.fillet", &json!({"body": "Tube", "radius": "0.0001 mm", "edges": [bore_root_point()]}));
@@ -4488,7 +4488,7 @@ fn bore_root_point() -> [f64; 3] {
 }
 
 fn ribbed_ring_join(z: f64, tr: f64, fillet: bool) -> Result<(), String> {
-    let mut s = Session::default();
+    let mut s = crate::session();
     tube_with_diagonal_ribs(&mut s, fillet.then_some("0.5 mm"))?;
     ring_with_diagonal_ribs(&mut s, z, tr)?;
     s.execute("solid.combine", &json!({"target": "Tube", "tools": ["Ring"], "operation": "join"}))
@@ -4611,7 +4611,7 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
 #[test]
 fn join_thickened_twisted_loft_and_rotated_copy() {
     let doc = solidcraft_doc::Document::from_json(r#"{"features":[{"id":1,"name":"Sketch1","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[25.0,0.0]},{"fixed":false,"id":"l1.end","pos":[-25.0,0.0]}]},"suppressed":false,"type":"sketch"},{"id":2,"name":"Plane1","param_names":["d1"],"plane":{"base":{"name":"XY","type":"origin"},"distance":"100","type":"offset"},"suppressed":false,"type":"construction_plane"},{"id":3,"name":"Sketch2","plane":{"feature":2,"type":"construction"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[0.0,25.0]},{"fixed":false,"id":"l1.end","pos":[0.0,-25.0]}]},"suppressed":false,"type":"sketch"},{"body_names":["Body1"],"faced":true,"id":4,"name":"SurfaceLoft1","sections":[{"curves":["l1"],"sketch":1},{"curves":["l1"],"sketch":3}],"stays_surface":true,"suppressed":false,"type":"surface_loft"},{"bodies":["Body1"],"body_names":["Body2"],"id":5,"name":"Thicken1","operation":"new_body","param_names":["d2"],"suppressed":false,"symmetric":false,"thickness":"5","type":"thicken"},{"angle":"-90 deg","bodies":["Body2"],"body_names":["Body2 (2)"],"copy":true,"copy_frames":[[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]],"id":6,"name":"Move1","origin":["0 mm","0 mm","50 mm"],"param_names":["d3","d4","d5","d6"],"rotate_axis":[0.0,0.0,1.0],"suppressed":false,"translate":["0 mm","0 mm","0 mm"],"type":"move"}],"format":"solidcraft/75","name":"Boolean_failure","next_component_color_index":0,"next_id":7,"params":[],"reserved_body_names":["Body1","Body2"],"units":"mm","visibility":{"hidden_bodies":["Body1"],"hidden_occurrences":[],"hidden_origin":[],"hidden_sketches":[],"shown_sketches":[]}}"#).unwrap();
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body2 (2)"], "operation": "join", "keep_tools": false})).unwrap();
     let state = s.model.state();
@@ -4638,14 +4638,14 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     // Baseline: extrude each region alone and sum their volumes.
     let mut sum_vol = 0.0;
     for pt in [[20.0, 12.0], [20.0, 2.0]] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         build_sketch(&mut s);
         s.execute("solid.extrude", &json!({"profiles": [{"point": pt}], "distance": 10, "operation": "new", "body_name": "Part"})).unwrap();
         sum_vol += volume(&s, "Part");
     }
 
     // Joint pick as `new` (exact #25609 repro).
-    let mut s_new = Session::default();
+    let mut s_new = crate::session();
     build_sketch(&mut s_new);
     s_new
         .execute(
@@ -4661,7 +4661,7 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     assert!((vol_new - sum_vol).abs() < 1e-4, "new volume {vol_new} vs separate sum {sum_vol}");
 
     // Joint pick as `join` onto a base plate under the sketch.
-    let mut s_join = Session::default();
+    let mut s_join = crate::session();
     s_join.execute("solid.box", &json!({"length": 80, "width": 40, "height": 5, "corner": [-20, -10, -5], "body_name": "Base"})).unwrap();
     let base_vol = 80.0 * 40.0 * 5.0;
     build_sketch(&mut s_join);
@@ -4684,7 +4684,7 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
 /// join them, including the first extrusion's rebuilt operand, as one closed body.
 #[test]
 fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let d = 2e-5;
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY", "name": "Top sketch"})),
@@ -4789,4 +4789,64 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
     let pocket = area / R * (R * R - (R - DEPTH).powi(2)) / 2.0;
     let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * length + std::f64::consts::PI * width);
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+}
+
+/// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer
+/// meets the outer rim (depth == chamfer distance == 0.2 mm). During intersection-loop closing,
+/// `IIREdgeBrep` split the rim B-spline edge while both classifications still pointed to the
+/// edge's live curve, which `MakeVertexSplitEdge` trimmed in place to one half so the other half
+/// clamped to the split vertex and failed with `EdgeMergeOverreaches`. When libm rounding splits
+/// the torus wall on `Sleeve` just past the arc apex (`0.2 - 1e-12 mm` on macOS, `0.2 mm` on
+/// Linux x86_64), cutting `Band` also isolates a two-edge sliver between coincident edges at the
+/// apex, which `collapse_proved_coincident_two_edge_faces` collapses cleanly.
+#[test]
+fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
+    for chamfer in [0.2_f64, 0.2_f64 - 1e-12] {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.cylinder", json!({"radius": 22.0, "height": 20, "body_name": "Sleeve"})),
+            ("sketch.create", json!({"plane": {"origin": [0, 22.0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Badge"})),
+            ("sketch.line", json!({"points": [[-0.5, 6], [-0.5, 8]]})),
+            ("sketch.arc.three_point", json!({"start": [-0.5, 8], "end": [0.5, 8], "through": [0, 8.5]})),
+            ("sketch.line", json!({"points": [[0.5, 8], [0.5, 6]]})),
+            ("sketch.arc.three_point", json!({"start": [0.5, 6], "end": [-0.5, 6], "through": [0, 5.5]})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.emboss",
+                json!({"sketch": "Badge", "profiles": "all", "face": [0, 22.0, 7.0], "depth": 0.2, "mode": "deboss", "targets": ["Sleeve"]}),
+            ),
+            (
+                "solid.chamfer",
+                json!({"body": "Sleeve", "edges": [[-0.4954118937887585, 21.79437007705184, 7.0]], "distance": format!("{chamfer:.17} mm"), "tangent_chain": true}),
+            ),
+            ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+            ("sketch.line", json!({"points": [[21.0, -10], [22.0, -10], [22.0, -4], [21.0, -4]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Ring", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [21.5, -7]}]}),
+            ),
+            ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+        ] {
+            let result = s.execute(command, &params);
+            assert!(result.is_ok(), "chamfer={chamfer} {command}: {result:?}");
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "chamfer={chamfer} {errors:?}");
+
+        let state = s.model.state();
+        let band = &state.body("Band").unwrap().body;
+        let validity = band.validity();
+        assert!(validity.is_empty(), "chamfer={chamfer} {validity:?}");
+        assert_eq!(band.shell_count(), 1, "chamfer={chamfer}");
+
+        let m = solidcraft_kernel::measure(band).unwrap();
+        assert!((11..=12).contains(&m.merged.faces), "chamfer={chamfer} unexpected face count: {:?}", m.merged);
+        // Planar frustum of the chamfered 2 mm × 1 mm rounded slot (depth = chamfer = 0.2 mm):
+        // ∫_0^0.2 (2*(0.6 + 2s) + π*(0.3 + s)²) ds = 0.32 + π*(0.5³ - 0.3³)/3 ≈ 0.4226 mm³,
+        // slightly reduced by cylindrical curvature at R = 22 mm (≈ 0.4219 mm³).
+        assert!(m.volume > 0.42 && m.volume < 0.425, "chamfer={chamfer} unexpected Band volume: {}", m.volume);
+        assert!(m.centroid.x.abs() < 1e-6, "chamfer={chamfer} Band centroid not symmetric in X: {:?}", m.centroid);
+        assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
+    }
 }

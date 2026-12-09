@@ -35,7 +35,9 @@ pub mod build;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
-pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+pub use blend::{
+    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback,
+};
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};

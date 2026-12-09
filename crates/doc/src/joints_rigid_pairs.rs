@@ -18,11 +18,12 @@
 //! [`Collapsed::fold`] reports what the solve says of a rigid joint on the pair's own joints.
 
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Analysis, Assembly, CONFLICT_MM, CONFLICT_RAD, ConflictDetail, Held, Joint, JointFrames, JointKind, JointOrigin, MAX_EXPR_VALUE, Params, Snap,
-    Solution, Tree, Values, Vec3, close_loops, expressed, expressed_limits, frame, frame_snap, joint_values, loop_dof, mismatch, resolve_origin_with,
+    Solution, Tree, Values, Vec3, bodies_by_component, close_loops, expressed, expressed_limits, frame, frame_snap, joint_values, loop_dof, mismatch,
+    resolve_origin_with,
 };
 use crate::{Document, IDENTITY, Mat, ModelState, mat_inverse, mat_mul};
 
@@ -62,13 +63,7 @@ pub(super) fn collapse(doc: &Document, asm: &Assembly, st: &ModelState, held: &H
     let params = Params::new(doc);
     let base = joint_values(asm);
     // As `build` does: a component's bodies grouped once, only when a geometry side needs them.
-    let by_component = LazyCell::new(|| {
-        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
-        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
-            groups.entry(owner).or_default().push(body);
-        }
-        groups
-    });
+    let by_component = LazyCell::new(|| bodies_by_component(doc, st));
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let mut taken: BTreeSet<u64> = asm.joints.iter().chain(also_taken).map(|j| j.id).collect();
     let mut next = u64::MAX;

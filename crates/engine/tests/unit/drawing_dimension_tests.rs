@@ -47,7 +47,7 @@ struct Fixture {
 }
 
 fn boxed() -> Fixture {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     let feature = s.doc.features.last().unwrap().id;
     let mut ids = IdSource::seeded(4896);
@@ -1093,7 +1093,7 @@ fn auto_mark_candidate_scan_rejects_invalid_paths_and_view_basis() {
 
 #[test]
 fn auto_mark_rule_commands_preserve_exclusions_and_undo() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"}));
     run(&mut s, "solid.cylinder", json!({"radius":6,"height":52,"base":[40,-1,10],"axis":"Y","operation":"cut","targets":["Block"],"name":"Hole"}));
     let drawing = run(&mut s, "drawing.create", json!({}));
@@ -1159,7 +1159,7 @@ fn auto_mark_candidates_group_a_real_counterbore_by_connected_faces() {
 
 #[test]
 fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let pin_reply = run(&mut s, "component.create", json!({"name": "Pin"}));
     let comp = pin_reply["component"].as_u64().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": "Y", "operation": "new"}));
@@ -1173,7 +1173,7 @@ fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
         )
         .unwrap();
     }
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     let drawing = run(&mut s, "drawing.create", json!({}));
     let sheet = drawing["sheets"][0]["id"].clone();
     let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();

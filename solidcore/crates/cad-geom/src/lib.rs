@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod arc_fit;
 pub mod bezier;
 pub mod box2;
 pub mod chain;

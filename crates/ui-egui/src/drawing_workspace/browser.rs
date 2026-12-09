@@ -308,15 +308,14 @@ pub(crate) fn name_of(app: &SolveApp, id: u64) -> Option<String> {
 }
 
 pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
-    // A view with a label is called what its label says: its name, else its words and letter
-    // (`DETAIL A`), never nothing.
+    // A view with a label is called what its label says: its name, else what the sheet label
+    // calls it (`DETAIL A`, a section `A-A`), never nothing.
     if let Some(label) = &view.label {
         if !label.name.is_empty() {
             return label.name.clone();
         }
-        let called = format!("{} {}", label.words, label.letter);
-        if !called.trim().is_empty() {
-            return called.trim().to_string();
+        if let Some(called) = view.called().map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
+            return called;
         }
     }
     if matches!(view.kind, ViewKind::Base { .. } | ViewKind::Projected { .. })

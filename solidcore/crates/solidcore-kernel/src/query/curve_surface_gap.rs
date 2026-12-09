@@ -383,6 +383,78 @@ pub(crate) struct NetSurface {
     memo: Box<MiddleMemo>,
 }
 
+/// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, without its memo (which
+/// is the caller's thread's alone). Taken on the caller's thread before the workers start
+/// ([`NetCopies::prime`]); each worker builds its own net from it once, its memo empty: an
+/// enclosure through a memo is the one worked out afresh, bit for bit ([`NetSurface`]).
+struct NetCopies {
+    seed: std::sync::OnceLock<NetSeed>,
+}
+
+/// [`NetCopies`]'s data, with a number no other seed has (a worker's net is kept by it).
+struct NetSeed {
+    id: u64,
+    net: Nurbs,
+    ends: EndContinuation,
+    offset: Option<Ivl>,
+    far_from_origin: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    /// The net a worker built last ([`NetCopies::with`]), by its seed's number.
+    static WORKER_NET: Cell<Option<(u64, NetSurface)>> =
+        const { Cell::new(None) };
+}
+
+impl NetCopies {
+    fn new() -> Self {
+        Self {
+            seed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Takes `net`'s data for the workers.
+    fn prime(&self, net: &NetSurface) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _ = self.seed.get_or_init(|| NetSeed {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            net: net.net.clone(),
+            ends: net.ends,
+            offset: net.offset,
+            far_from_origin: net.far_from_origin,
+        });
+    }
+
+    /// `f` on this worker's net; `None` before [`NetCopies::prime`] (and in the browser
+    /// build, which has no workers).
+    fn with<T>(&self, f: impl FnOnce(&NetSurface) -> T) -> Option<T> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = f;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let seed = self.seed.get()?;
+            let net = match WORKER_NET.with(Cell::take) {
+                Some((id, net)) if id == seed.id => net,
+                _ => NetSurface {
+                    net: seed.net.clone(),
+                    ends: seed.ends,
+                    offset: seed.offset,
+                    far_from_origin: seed.far_from_origin,
+                    memo: Box::default(),
+                },
+            };
+            let answer = f(&net);
+            WORKER_NET.with(|w| w.set(Some((seed.id, net))));
+            Some(answer)
+        }
+    }
+}
+
 impl NetSurface {
     /// The net of `surface`, or `None` when it has none (an offset, a step surface, a surface
     /// in a volume, a curve-bounded one) or its net's parameters are not the surface's: the
@@ -2274,7 +2346,41 @@ fn bisect_with_ends(
 /// the ones the bisection would reach, so their end values are the same numbers; the bound,
 /// the largest over other pieces, is a bound all the same but not the same number: only for a
 /// caller that takes every bound at most `enough` alike.
+#[allow(clippy::too_many_arguments)]
 fn bisect_core(
+    range: [f64; 2],
+    first_pieces: usize,
+    corners: &[f64],
+    relative: f64,
+    floor: f64,
+    limits: [f64; 2],
+    budget: Option<usize>,
+    collapse_unproved: bool,
+    leap: bool,
+    piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+) -> Result<(BisectOutcome, u64)> {
+    bisect_core_with(
+        range,
+        first_pieces,
+        corners,
+        relative,
+        floor,
+        limits,
+        budget,
+        collapse_unproved,
+        leap,
+        piece,
+        ends,
+        None,
+    )
+}
+
+/// [`bisect_core`], with `ahead` (where given) working pieces out on worker threads before
+/// the bisection reaches them ([`Ahead`]): the bisection takes each piece's bound from there
+/// where it was worked out, and is otherwise [`bisect_core`]'s, step for step.
+#[allow(clippy::too_many_arguments)]
+fn bisect_core_with(
     [lo, hi]: [f64; 2],
     first_pieces: usize,
     corners: &[f64],
@@ -2286,6 +2392,7 @@ fn bisect_core(
     leap: bool,
     mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
+    mut ahead: Option<&mut Ahead<'_>>,
 ) -> Result<(BisectOutcome, u64)> {
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
         return Ok((BisectOutcome::Unproved, 0));
@@ -2336,7 +2443,11 @@ fn bisect_core(
             };
             let mut slack = f64::INFINITY;
             let mut levels = 1_u32;
-            match piece(a, b) {
+            let got = match ahead.as_deref_mut() {
+                Some(ahead) => ahead.take(a, b, depth, &stack, &mut piece),
+                None => piece(a, b),
+            };
+            match got {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
                     if p.ends > over {
@@ -2459,6 +2570,162 @@ fn bisect_core(
         BisectOutcome::Unproved
     };
     Ok((outcome, evaluated))
+}
+
+/// Not upstream: the pieces [`bisect_core_with`] reaches next, worked out ahead on worker
+/// threads beside each other ([`crate::beside::work_beside`]). A piece's bound is a function
+/// of its two ends alone (its end values and its second term, from the pair's data), so the
+/// bound a worker works out is the one the bisection would work out itself, bit for bit: the
+/// bisection takes it in its own order, decides every cut, close, park and stop as before,
+/// and counts the piece as before. Pieces worked out ahead that the bisection never reaches
+/// (it stops early, or a piece closes whose halves were worked out) are dropped.
+///
+/// The pieces worked out together are the one the bisection needs now, those next on its
+/// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
+/// those (the pieces it reaches next where they do not close). Halves are only a guess: they
+/// are added while at least a third of those worked out so far were taken, as a bisection
+/// that closes most of its pieces would only wait for halves it throws away. The first
+/// [`AHEAD_AFTER`] pieces are worked out one after another: most bisections end within them,
+/// and there handing pieces to the workers costs more than it saves.
+pub(crate) struct Ahead<'a> {
+    k: &'a Kernel,
+    /// A piece's bound on a worker's kernel (the cancel poll included); `None` where the
+    /// worker could not work it out (the bisection then works it out itself).
+    piece: &'a AheadPiece<'a>,
+    /// Made ready before the workers start (their copies of the net).
+    prime: &'a dyn Fn(),
+    /// Bounds worked out ahead, by the piece's ends' bits, with the work each counted.
+    #[allow(clippy::type_complexity)]
+    ready: std::collections::HashMap<
+        (u64, u64),
+        (Option<Result<Option<PieceBound>>>, crate::kernel::Counted),
+    >,
+    /// Whether pieces are worked out ahead: `None` while the first pieces are worked out
+    /// one after another ([`Ahead::serial`] of them so far).
+    on: Option<bool>,
+    /// The pieces worked out one after another before `on` is decided.
+    serial: usize,
+    /// The halves worked out ahead (by their ends' bits) that the bisection has not taken
+    /// yet, and how many halves were worked out ahead and taken so far.
+    guessed: std::collections::HashSet<(u64, u64)>,
+    guesses: usize,
+    guessed_taken: usize,
+}
+
+/// [`Ahead`]'s bound of a piece on a worker's kernel.
+type AheadPiece<'p> = dyn Fn(&Kernel, f64, f64) -> Option<Result<Option<PieceBound>>> + Sync + 'p;
+
+/// The fewest pieces [`Ahead`] works out together where the stack holds fewer (halves added):
+/// one piece for each of the side-by-side workers, so a batch is one round of them.
+const AHEAD_LEAST: usize = 8;
+
+/// The most pieces [`Ahead`] works out together.
+const AHEAD_MOST: usize = 64;
+
+/// The pieces a bisection works out one after another before [`Ahead`] works pieces out
+/// beside it.
+const AHEAD_AFTER: usize = 32;
+
+impl<'a> Ahead<'a> {
+    fn new(k: &'a Kernel, piece: &'a AheadPiece<'a>, prime: &'a dyn Fn()) -> Self {
+        Self {
+            k,
+            piece,
+            prime,
+            ready: std::collections::HashMap::new(),
+            // (nothing is worked out beside each other here: no net copies, no lists)
+            on: crate::beside::declines(k).then_some(false),
+            serial: 0,
+            guessed: std::collections::HashSet::new(),
+            guesses: 0,
+            guessed_taken: 0,
+        }
+    }
+
+    /// The bound of the piece `[a, b]` at `depth`: worked out ahead, or by `piece` itself
+    /// (which polls the cancel token, as the kernel's poll here does for a piece worked out
+    /// ahead).
+    fn take(
+        &mut self,
+        a: f64,
+        b: f64,
+        depth: u32,
+        stack: &[(f64, f64, u32, f64)],
+        piece: &mut impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+    ) -> Result<Option<PieceBound>> {
+        if let Some(found) = self.taken(a, b) {
+            return found;
+        }
+        match self.on {
+            Some(true) => {}
+            Some(false) => return piece(a, b),
+            None if self.serial < AHEAD_AFTER => {
+                self.serial += 1;
+                return piece(a, b);
+            }
+            None => self.on = Some(true),
+        }
+        let key = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        let mut batch = vec![(a, b, depth)];
+        for &(x, y, d, _) in stack.iter().rev() {
+            if batch.len() >= AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&key(x, y)) {
+                batch.push((x, y, d));
+            }
+        }
+        let needed = batch.len();
+        let mut next = 0;
+        // (halves only while at least a third of the halves worked out ahead were taken:
+        // where the bisection closes most pieces, their halves are work thrown away that it
+        // waits for)
+        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
+        while guess && batch.len() < AHEAD_LEAST {
+            let Some(&(x, y, d)) = batch.get(next) else {
+                break;
+            };
+            next += 1;
+            let m = 0.5 * (x + y);
+            if d < MAX_DEPTH && x < m && m < y {
+                batch.push((x, m, d + 1));
+                batch.push((m, y, d + 1));
+            }
+        }
+        (self.prime)();
+        let piece_on = self.piece;
+        let made = crate::beside::work_beside(self.k, batch.len(), |wk, j| {
+            let &(x, y, _) = batch.get(j)?;
+            piece_on(wk, x, y)
+        });
+        let Some(made) = made else {
+            self.on = Some(false);
+            return piece(a, b);
+        };
+        for (j, (&(x, y, _), answer)) in batch.iter().zip(made).enumerate() {
+            if j >= needed {
+                self.guesses += 1;
+                self.guessed.insert(key(x, y));
+            }
+            self.ready.insert(key(x, y), answer);
+        }
+        self.taken(a, b).unwrap_or_else(|| piece(a, b))
+    }
+
+    /// The bound of `[a, b]` worked out ahead, its work added to the kernel's counts, after
+    /// the kernel's cancel poll.
+    fn taken(&mut self, a: f64, b: f64) -> Option<Result<Option<PieceBound>>> {
+        let (bound, counted) = self.ready.remove(&(a.to_bits(), b.to_bits()))?;
+        if self.guessed.remove(&(a.to_bits(), b.to_bits())) {
+            self.guessed_taken += 1;
+        }
+        let bound = bound?;
+        if let Err(e) = self.k.check_cancelled(OP) {
+            return Some(Err(e));
+        }
+        self.k.work_counters.add_counted(&counted);
+        Some(bound)
+    }
 }
 
 /// The most levels of halves [`bisect_core`] cuts a piece into at once with `leap` (16
@@ -7975,9 +8242,24 @@ fn bound_trim_pair(
             let mut cache = cache.borrow_mut();
             cached_trim_endpoint(&mut cache, t, || reparametrised_endpoint(&sides, net, t))
         };
+        // (the workers' pieces read copies of the net, its memo a cache of their own: an
+        // enclosure through the memo is the one worked out afresh, [`NetSurface`])
+        let copies = NetCopies::new();
+        let prime = || copies.prime(net);
+        let beside_piece = |wk: &Kernel, a: f64, b: f64| {
+            if let Err(e) = wk.check_cancelled(OP) {
+                return Some(Err(e));
+            }
+            copies.with(|net| {
+                piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, |t| {
+                    reparametrised_endpoint(&sides, net, t)
+                })
+            })
+        };
+        let mut ahead = Ahead::new(k, &beside_piece, &prime);
         let bisect_result = {
             let mut look = polled_end(k, end);
-            bisect_core(
+            bisect_core_with(
                 range,
                 FIRST_PIECES,
                 cuts,
@@ -7992,6 +8274,7 @@ fn bound_trim_pair(
                     piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, end)
                 },
                 Some(&mut look),
+                Some(&mut ahead),
             )
         };
         *endpoints = cache.into_inner();
