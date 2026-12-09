@@ -15,7 +15,6 @@ workspace = true
 cad-geom = { workspace = true }
 solidcraft-math = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }
 thiserror = { workspace = true }

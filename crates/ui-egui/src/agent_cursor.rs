@@ -673,10 +673,9 @@ mod tests {
     use super::*;
     use crate::Services;
     use cad_geom::det::DetMath;
-    use solidcraft_engine::Session;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut a = SolveApp::new(s, Services::default());
         a.viewport.rect = Some(egui::Rect::from_min_size(pos2(250.0, 120.0), vec2(1100.0, 760.0)));

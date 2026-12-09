@@ -3,7 +3,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 use serde_json::Value;

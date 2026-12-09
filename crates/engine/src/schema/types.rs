@@ -1298,15 +1298,23 @@ impl JsonSchema for ThinSideParam {
 }
 
 /// Which sketch profiles a feature uses. Accepted exactly when `features::profiles` accepts
-/// it; kept as the raw value for the handler.
+/// it or `features::mixed_picks` reads it as a mixed list; kept as the raw value for the handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfilesParam(pub Value);
 
 impl<'de> Deserialize<'de> for ProfilesParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles") {
-            Ok(_) => Ok(ProfilesParam(v)),
+        // A list that mixes forms is read with the feature's sketch (`features::sketch_profiles`).
+        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles").map(drop).or_else(|e| {
+            match crate::cmd::mixed_profile_picks(&v, "profiles") {
+                Ok(Some(_)) => Ok(()),
+                // A list that mixes forms but names one wrongly says so, as a list of one form does.
+                Err(mixed) => Err(mixed),
+                Ok(None) => Err(e),
+            }
+        }) {
+            Ok(()) => Ok(ProfilesParam(v)),
             // The helper's messages as they are, apart from two terse ones, which get the
             // contract's `must be` wording.
             Err(crate::EngineError::BadParams { msg, .. }) => Err(D::Error::custom(match msg.as_str() {
@@ -1348,17 +1356,30 @@ impl JsonSchema for ProfilesParam {
             "type": "object", "properties": {"loops": loops}, "required": ["loops"], "not": {"required": ["curves"]}
         });
         let curve_list = json!({
-            "type": "array", "minItems": 1, "maxItems": 10000, "items": {"anyOf": [curves, curve_object, loops_object]},
+            "type": "array", "minItems": 1, "maxItems": 10000, "items": {"anyOf": [curves.clone(), curve_object.clone(), loops_object.clone()]},
+            "not": {"items": {"type": "object", "required": ["point"]}}
+        });
+        // A list that mixes forms is read with the feature's sketch: each item an index, a point
+        // object (one with `curves` or `loops` is a curve selection) or a curve selection. A list
+        // whose items all have `point` is points, as above.
+        let point_object = json!({
+            "type": "object", "properties": {"point": point}, "required": ["point"],
+            "not": {"anyOf": [{"required": ["curves"]}, {"required": ["loops"]}]}
+        });
+        let mixed_list = json!({
+            "type": "array", "minItems": 1, "maxItems": 10000,
+            "items": {"anyOf": [index.clone(), point_object, curves, curve_object, loops_object]},
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}). Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
                 list(index),
                 list(json!({"type": "object", "properties": {"point": point}, "required": ["point"]})),
                 curve_list,
+                mixed_list,
                 {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
@@ -1941,6 +1962,49 @@ impl JsonSchema for PlaneOrFace {
                     "anyOf": [{"required": ["body", "index"]}, {"not": {"anyOf": [{"required": ["body"]}, {"required": ["index"]}]}}]
                 },
                 {"anyOf": [plane], "not": {"type": "object", "required": ["face"]}}
+            ]
+        })
+    }
+}
+
+/// Offset Plane's `base`, as `features::plane_offset` reads it: a sketch `{sketch: id or name}`,
+/// whose plane it is parallel to, else a [`PlaneOrFace`]. Kept as given, for the handler, which
+/// checks that the sketch exists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetBase(pub Value);
+
+impl<'de> Deserialize<'de> for OffsetBase {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match v.get("sketch") {
+            Some(Value::Number(n)) if n.as_u64().is_some() => {}
+            Some(Value::String(name)) if !name.trim().is_empty() => {}
+            Some(_) => return Err(D::Error::custom(whole("`base.sketch` must be a sketch id or name"))),
+            None => return PlaneOrFace::deserialize(v).map(|base| OffsetBase(base.0)).map_err(D::Error::custom),
+        }
+        match v.as_object().map(|o| o.len()) {
+            Some(1) => Ok(OffsetBase(v)),
+            _ => Err(D::Error::custom(whole("a sketch base is {\"sketch\": id or name} alone"))),
+        }
+    }
+}
+
+impl JsonSchema for OffsetBase {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetBase".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let plane_or_face = generator.subschema_for::<PlaneOrFace>();
+        json_schema!({
+            "description": "A plane or planar face, as PlaneOrFace (a face gives the plane its origin at the face's middle), or a sketch {\"sketch\": id or name}: the plane the sketch lies on, with its origin at the middle of the sketch's geometry, which it follows as the sketch changes.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"sketch": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": u64::MAX}, {"type": "string", "minLength": 1}]}},
+                    "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {"anyOf": [plane_or_face], "not": {"type": "object", "required": ["sketch"]}}
             ]
         })
     }

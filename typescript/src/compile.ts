@@ -78,6 +78,25 @@ export class Compiler {
     return out;
   }
 
+  /**
+   * A unitless number for a field that is a ratio: only a count parameter becomes an
+   * expression. A length or angle parameter is a different quantity there, so its number
+   * is kept and reported instead of being scaled to millimetres.
+   */
+  private unitless(x: unknown, what: string): number | string {
+    const l = lin(x, what);
+    for (const [name, k] of Object.entries(l.k)) {
+      if (Math.abs(k) < 1e-12) continue;
+      const spec = this.schema[name];
+      const pk = spec ? paramKind(spec) : undefined;
+      if (pk && pk !== "count") {
+        this.report.fixed.push(`${what}: ${tidy(l.v)} (follows ${name}, a ${pk}, in a count field)`);
+        return tidy(l.v);
+      }
+    }
+    return this.ex(x, "count", what);
+  }
+
   paramValues: Record<string, unknown> = {};
   private paramValue(name: string): unknown {
     return this.paramValues[name];
@@ -430,7 +449,10 @@ export class Compiler {
     const cs = p.countersink as Record<string, unknown> | undefined;
     if (cb) Object.assign(params, { type: "counterbore", cb_diameter: L(cb.d ?? cb.diameter, "counterbore.d"), cb_depth: L(cb.depth, "counterbore.depth") });
     if (cs) Object.assign(params, { type: "countersink", cs_diameter: L(cs.d ?? cs.diameter, "countersink.d"), cs_angle: this.ex(cs.angle ?? 90, "angle", "countersink.angle") });
-    if (p.direction !== undefined) params.direction = p.direction;
+    // A direction is a ratio, so its components stay unitless: a parameter with a
+    // unit keeps its numeric value there and is reported, rather than being
+    // converted to millimetres, which would change the direction's slope.
+    if (p.direction !== undefined) params.direction = this.v3(p.direction, "hole.direction").map((c, i) => this.unitless(c, `hole.direction[${i}]`));
     params.name = this.featureName(n, cb ? "Counterbore hole" : cs ? "Countersink hole" : "Hole");
     await this.run("solid.hole", params, n);
     return params.name as string;

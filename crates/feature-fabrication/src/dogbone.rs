@@ -28,7 +28,7 @@
 
 use crate::{Refused, Result};
 use cad_geom::det::DetMath;
-use solidcore_record::brep::Surface;
+use solidcraft_kernel::api::record::brep::Surface;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{UNIT_ZERO_SQ, Vec3};
 

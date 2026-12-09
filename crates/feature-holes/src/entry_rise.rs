@@ -8,7 +8,7 @@
 
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::{MAX_SPLINE_DEGREE, Surface};
+use solidcraft_kernel::api::record::brep::{MAX_SPLINE_DEGREE, Surface};
 use solidcraft_kernel::probe::{self, BodyProbe, SurfaceEval};
 use solidcraft_math::prelude::*;
 
