@@ -278,6 +278,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
+use crate::offset::curve_on_surfaces::ChecksAhead;
 use crate::query::brep::BrepFaceServices;
 use crate::query::edge::ClosestPoint;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -4125,7 +4126,30 @@ impl OffsetGeometryCreation {
         edgeuse: O,
         curve_3d: O,
         surfaces: [&Surface; 2],
+        ahead: Option<(&mut ChecksAhead, usize)>,
     ) -> Result<bool> {
+        let Some((old, edge_ivl, edge_tol)) = Self::old_edge_to_check(k, brep, edgeuse, curve_3d)?
+        else {
+            return Ok(false);
+        };
+        let old = curve_of(brep, old)?;
+        match ahead {
+            Some((ahead, i)) => ahead.curve_on_surfaces(k, i, old, edge_ivl, surfaces, edge_tol),
+            None => crate::offset::curve_on_surfaces::curve_on_surfaces(
+                k, old, edge_ivl, surfaces, edge_tol,
+            ),
+        }
+    }
+
+    /// The curve, interval and tolerance of `edgeuse`'s edge that [`Self::keeps_old_edge`]
+    /// checks against the candidate `curve_3d`, where the ends match (`None` where they do
+    /// not: the edge is not kept).
+    fn old_edge_to_check<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        edgeuse: O,
+        curve_3d: O,
+    ) -> Result<Option<(O, Extent1d, f64)>> {
         let edge = brep
             .edgeuse_edge(edgeuse)?
             .ok_or(dangling("edge use without edge"))?;
@@ -4147,10 +4171,28 @@ impl OffsetGeometryCreation {
         );
         let ends = (distance(s, cs) < edge_tol && distance(e, ce) < edge_tol)
             || (distance(s, ce) < edge_tol && distance(e, cs) < edge_tol);
-        Ok(ends
-            && crate::offset::curve_on_surfaces::curve_on_surfaces(
-                k, old, edge_ivl, surfaces, edge_tol,
-            )?)
+        Ok(ends.then_some((eu_curve, edge_ivl, edge_tol)))
+    }
+
+    /// Not upstream: the checks of [`Self::keeps_old_edge`] for both offset edges of a mated
+    /// pair (`edgeuses`, against `curves`), worked out side by side before the first edge is
+    /// edited ([`ChecksAhead`]); `None` unless both ends match. The second check is taken
+    /// from them only where its edge's curve, interval and tolerance are still those it was
+    /// made with, so the answers are those of the checks made one after the other.
+    fn keeps_old_edges_ahead<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        edgeuses: [O; 2],
+        curves: [O; 2],
+        surfaces: [&Surface; 2],
+    ) -> Option<ChecksAhead> {
+        // (a failure here is left to the checks made in turn, so it comes where it came)
+        let mut checks = Vec::new();
+        for (edgeuse, curve_3d) in edgeuses.into_iter().zip(curves) {
+            let (old, ivl, tol) = Self::old_edge_to_check(k, brep, edgeuse, curve_3d).ok()??;
+            checks.push((curve_of(brep, old).ok()?, ivl, tol));
+        }
+        ChecksAhead::start(k, &checks, surfaces)
     }
 
     /// [`Self::replace_edge_curves`], with `keep` choosing when a curve whose ends match the
@@ -8014,8 +8056,28 @@ impl OffsetGeometryCreation {
         // edge whose ends match is kept only when proved on both extended surfaces, see
         // `replace_edge_curves_in`; an inverted edge never keeps its curve, so it is not
         // checked)
+        // (not upstream) both offset edges' checks worked out side by side
+        let mut ahead = if inverted {
+            None
+        } else {
+            Self::keeps_old_edges_ahead(
+                k,
+                brep,
+                [offset_edgeuse, other_offset_edgeuse],
+                [curve_3d_found, copy_3d_h],
+                [&s1, &s2],
+            )
+        };
         let keep = KeepOld::Decided(
-            !inverted && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
+            !inverted
+                && Self::keeps_old_edge(
+                    k,
+                    brep,
+                    offset_edgeuse,
+                    curve_3d_found,
+                    [&s1, &s2],
+                    ahead.as_mut().map(|a| (a, 0)),
+                )?,
         );
         Self::replace_edge_curves_in(
             k,
@@ -8033,7 +8095,14 @@ impl OffsetGeometryCreation {
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
         let keep = KeepOld::Decided(
             !inverted
-                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
+                && Self::keeps_old_edge(
+                    k,
+                    brep,
+                    other_offset_edgeuse,
+                    copy_3d_h,
+                    [&s1, &s2],
+                    ahead.as_mut().map(|a| (a, 1)),
+                )?,
         );
         Self::replace_edge_curves_in(
             k,

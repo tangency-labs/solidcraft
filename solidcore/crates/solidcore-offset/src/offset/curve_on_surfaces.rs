@@ -192,6 +192,19 @@ pub fn curve_on_surfaces(
     surfaces: [&Surface; 2],
     tol: f64,
 ) -> Result<bool> {
+    curve_on_surfaces_made(k, curve, interval, surfaces, tol, None)
+}
+
+/// [`curve_on_surfaces`], its seeded check's two surfaces taken from `made` where given
+/// (worked out ahead with the whole budget, [`ChecksAhead`]).
+fn curve_on_surfaces_made(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    made: Option<Made>,
+) -> Result<bool> {
     // seeded feet first; where that is not proved and a seeded foot was used, the check
     // again with every foot solved globally, so the result is never short of theirs
     let mut seeded = false;
@@ -203,6 +216,7 @@ pub fn curve_on_surfaces(
         tol,
         Solve::Seeded,
         &mut seeded,
+        made,
     )?;
     if proved || !seeded {
         return Ok(proved);
@@ -215,7 +229,110 @@ pub fn curve_on_surfaces(
         tol,
         Solve::Global,
         &mut seeded,
+        None,
     )
+}
+
+/// A surface's check worked out beside the caller with the whole budget: whether it proved
+/// the curve, whether a foot came from a local solve, and the segments it used.
+type MadeCheck = solidcore_kernel::Beside<Result<(bool, bool, usize)>>;
+
+/// The two surfaces' checks of one curve, in the surfaces' order.
+type Made = Vec<MadeCheck>;
+
+/// Checks of several curves on the same two surfaces worked out ahead, side by side, each
+/// with its inputs as they were: a caller that then asks [`Self::curve_on_surfaces`] for one
+/// of them with the same inputs gets the serial answer from the checks already made (as
+/// [`check`] takes them), and one whose inputs changed in between gets it worked out anew.
+/// `MateEdges` asks it for its two offset edges, whose checks it makes one after the other
+/// with an edit of the first edge in between.
+pub struct ChecksAhead {
+    /// The two surfaces, by address: the checks hold only for them.
+    surfaces: [usize; 2],
+    /// Each check's inputs (the curve's definition, the interval and the distance, as
+    /// written by `Debug`, which writes each `f64` exactly) and its surfaces' checks, taken
+    /// at most once.
+    checks: Vec<(String, Option<Made>)>,
+}
+
+impl ChecksAhead {
+    /// The seeded checks of each `(curve, interval, tol)` on `surfaces`, side by side.
+    /// `None` where they are not worked out ahead: fewer than two, a surface that is not a
+    /// net (`check` checks those one after the other), or the kernel works alone.
+    #[must_use]
+    pub fn start(
+        k: &Kernel,
+        checks: &[(&Curve, Extent1d, f64)],
+        surfaces: [&Surface; 2],
+    ) -> Option<Self> {
+        if checks.len() < 2
+            || solidcore_kernel::works_alone(k)
+            || surfaces
+                .iter()
+                .any(|s| Analytic::of(s).is_some() || Checked::of(k, s).is_none())
+        {
+            return None;
+        }
+        let mut paths = Vec::new();
+        for &(curve, interval, tol) in checks {
+            if !(tol > 0.0 && interval.min().is_finite() && interval.max().is_finite()) {
+                return None;
+            }
+            paths.push((CheckedPath::of(curve, interval)?, tol));
+        }
+        let made = solidcore_kernel::work_out_beside(k, 2 * paths.len(), |wk, i| {
+            let ((path, tol), s) = paths.get(i / 2).zip(surfaces.get(i % 2)).ok_or_else(|| {
+                crate::error::SolidError::port_invariant(OP, "a check past those listed")
+            })?;
+            let mut budget = MAX_SEGMENTS;
+            let (proved, seeded) = path.on(wk, s, *tol, Solve::Seeded, &mut budget)?;
+            Ok((proved, seeded, MAX_SEGMENTS.saturating_sub(budget)))
+        })?;
+        let mut made = made.into_iter();
+        let mut out = Vec::new();
+        for &(curve, interval, tol) in checks {
+            let pair: Made = made.by_ref().take(2).collect();
+            out.push((Self::key(curve, interval, tol), Some(pair)));
+        }
+        Some(Self {
+            surfaces: surfaces.map(Self::address),
+            checks: out,
+        })
+    }
+
+    /// [`curve_on_surfaces`] of check `i`: from the checks made ahead where its inputs and
+    /// surfaces are those it was made with (and it was not asked for before), else worked
+    /// out anew. The answer is [`curve_on_surfaces`]'s either way.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`curve_on_surfaces`].
+    pub fn curve_on_surfaces(
+        &mut self,
+        k: &Kernel,
+        i: usize,
+        curve: &Curve,
+        interval: Extent1d,
+        surfaces: [&Surface; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        let same_surfaces = surfaces.map(Self::address) == self.surfaces;
+        let made = match self.checks.get_mut(i) {
+            Some((key, made)) if same_surfaces && *key == Self::key(curve, interval, tol) => {
+                made.take()
+            }
+            _ => None,
+        };
+        curve_on_surfaces_made(k, curve, interval, surfaces, tol, made)
+    }
+
+    fn key(curve: &Curve, interval: Extent1d, tol: f64) -> String {
+        format!("{:?} {:?} {:?}", curve.kind(), interval, tol)
+    }
+
+    fn address(s: &Surface) -> usize {
+        std::ptr::from_ref(s) as usize
+    }
 }
 
 /// [`curve_on_surfaces`] with its feet found by `solve`; `seeded` is set when a foot came
@@ -233,6 +350,7 @@ pub fn curve_on_surfaces(
 /// # Errors
 ///
 /// Those of [`curve_on_surfaces`].
+#[allow(clippy::too_many_arguments)] // the check's inputs, its flag and its made checks
 fn check(
     k: &Kernel,
     curve: &Curve,
@@ -241,6 +359,7 @@ fn check(
     tol: f64,
     solve: Solve,
     seeded: &mut bool,
+    made: Option<Made>,
 ) -> Result<bool> {
     if !(tol > 0.0 && interval.min().is_finite() && interval.max().is_finite()) {
         return Ok(false);
@@ -249,7 +368,11 @@ fn check(
         return Ok(false);
     };
     let mut budget = MAX_SEGMENTS;
-    if let Some(beside) = surfaces_beside(k, &path, surfaces, tol, solve) {
+    let beside = match made {
+        Some(made) if made.len() == surfaces.len() => Some(made),
+        _ => surfaces_beside(k, &path, surfaces, tol, solve),
+    };
+    if let Some(beside) = beside {
         for (s, made) in surfaces.into_iter().zip(beside) {
             // (an error is taken only from a check that had the whole budget: with less, the
             // serial check may have stopped short of it)
@@ -286,14 +409,13 @@ fn check(
 /// used. `None` where they are worked out one after the other: either surface is not a net
 /// (an analytic surface's check is closed form and quick, a bound a share of a
 /// millisecond), or the kernel works alone.
-#[allow(clippy::type_complexity)] // each check's answer as `check` takes it
 fn surfaces_beside(
     k: &Kernel,
     path: &CheckedPath,
     surfaces: [&Surface; 2],
     tol: f64,
     solve: Solve,
-) -> Option<Vec<solidcore_kernel::Beside<Result<(bool, bool, usize)>>>> {
+) -> Option<Made> {
     if solidcore_kernel::works_alone(k)
         || surfaces
             .iter()
@@ -1216,6 +1338,44 @@ mod tests {
         }
     }
 
+    /// Checks made ahead answer as the checks made in turn, for the inputs they were made
+    /// with and for changed ones (an edited curve, another distance, other surfaces).
+    #[test]
+    fn checks_made_ahead_answer_as_the_checks_made_in_turn() {
+        let k = Kernel::default();
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let (a, c) = (plane(0.0), plane(1e-3));
+        let (on, off) = (arc(0.0), arc(5e-4));
+        for tol in [1e-6, 9e-4, 2e-3] {
+            let checks = [(&on, ivl, tol), (&off, ivl, tol)];
+            let Some(mut ahead) = ChecksAhead::start(&k, &checks, [&a, &c]) else {
+                // (the kernel works alone, or another test holds the workers)
+                continue;
+            };
+            for (i, (curve, _, _)) in checks.iter().enumerate() {
+                let want = curve_on_surfaces(&k, curve, ivl, [&a, &c], tol).expect("in turn");
+                let got = ahead
+                    .curve_on_surfaces(&k, i, curve, ivl, [&a, &c], tol)
+                    .expect("ahead");
+                assert_eq!(got, want, "check {i}, tol {tol}");
+            }
+            // asked again, or with other inputs: worked out anew
+            let mut ahead = ChecksAhead::start(&k, &checks, [&a, &c]);
+            if let Some(ahead) = ahead.as_mut() {
+                let want = curve_on_surfaces(&k, &off, ivl, [&a, &c], 2e-3).expect("in turn");
+                let got = ahead
+                    .curve_on_surfaces(&k, 0, &off, ivl, [&a, &c], 2e-3)
+                    .expect("ahead");
+                assert_eq!(got, want, "changed inputs, tol {tol}");
+                let want = curve_on_surfaces(&k, &on, ivl, [&c, &a], tol).expect("in turn");
+                let got = ahead
+                    .curve_on_surfaces(&k, 1, &on, ivl, [&c, &a], tol)
+                    .expect("ahead");
+                assert_eq!(got, want, "other surfaces, tol {tol}");
+            }
+        }
+    }
+
     /// A line on a net is checked by its rounded segment.
     #[test]
     fn a_line_on_a_net_is_proved_and_one_off_it_is_not() {
@@ -1707,7 +1867,8 @@ mod tests {
             let mut results = Vec::new();
             for solve in [Solve::Global, Solve::Seeded] {
                 let mut seeded = false;
-                let r = check(&k, &c, ivl, [&s, other], tol, solve, &mut seeded).expect("check");
+                let r =
+                    check(&k, &c, ivl, [&s, other], tol, solve, &mut seeded, None).expect("check");
                 assert_eq!(seeded, solve == Solve::Seeded, "{tol:e}");
                 results.push(r);
             }
