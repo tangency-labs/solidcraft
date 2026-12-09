@@ -2290,7 +2290,7 @@ mod tests {
         assert_eq!(conflict, Some(("sketch.constraint.fix", "P")), "{:?}", h.app.keymap.message);
         // The search shows why, and the choice, above the shortcuts it found.
         let message = h.app.keymap.message.clone().unwrap_or_default();
-        let label = |id: &str| solidcraft_engine::find_command(id).map(|c| c.label).unwrap_or_default();
+        let label = |id: &str| solidcraft_engine_app::find_command(id).map(|c| c.label).unwrap_or_default();
         let holders: Vec<&str> = commands_for(&h.app, "P").into_iter().filter(|o| clash(o, "sketch.constraint.fix")).map(label).collect();
         let button = format!("Move P from {} to {}", holders.join(", "), label("sketch.constraint.fix"));
         assert!(h.widget(&message).is_some() && h.widget(&button).is_some(), "{message} / {button}");
@@ -2646,6 +2646,11 @@ mod tests {
         let (message, _, error) = h.app.status.clone().expect("Repeat says why");
         assert!(!error && message.contains("no sketch is being edited"), "{message} {error}");
         assert!(h.app.tool.is_none() && h.app.dialog.is_none());
+        // On the ANNOTATE tab Dimension works without a sketch, so it still repeats.
+        let tab = std::mem::replace(&mut h.app.ui.tab, "ANNOTATE".into());
+        h.app.last_command = Some(("sketch.dimension".into(), "Dimension".into()));
+        assert_eq!(h.app.repeat_refusal(), None);
+        h.app.ui.tab = tab;
         // A 3D sketch tool is refused the same way, and a face's menu keeps Repeat, greyed.
         h.app.last_command = Some(("sketch.line3d".into(), "3D Line".into()));
         assert!(h.app.repeat_refusal().is_some());
@@ -2888,13 +2893,14 @@ mod tests {
 
     #[test]
     fn every_keyboard_profile_reads_names_real_commands_and_shares_no_key() {
+        solidcraft_engine_app::install();
         use crate::keyboard_profiles::{self, BUILTIN};
         assert_eq!(keyboard_profiles::all().len(), BUILTIN.len(), "every shipped profile reads");
         for (id, text) in BUILTIN {
             let file: Value = serde_json::from_str(text).unwrap();
             let profile = keyboard_profiles::find(id).unwrap();
             for (command, keys) in file["keys"].as_object().unwrap() {
-                assert!(solidcraft_engine::find_command(command).is_some(), "{id}: `{command}` is a command");
+                assert!(solidcraft_engine_app::find_command(command).is_some(), "{id}: `{command}` is a command");
                 let names: Vec<&str> =
                     keys.as_str().map(|k| vec![k]).unwrap_or_else(|| keys.as_array().unwrap().iter().filter_map(Value::as_str).collect());
                 for name in names {
@@ -2916,7 +2922,7 @@ mod tests {
                 }
                 if let Some(first) = keys.first() {
                     assert_eq!(
-                        keys_for_spec(&a, solidcraft_engine::find_command(command).unwrap()).first(),
+                        keys_for_spec(&a, solidcraft_engine_app::find_command(command).unwrap()).first(),
                         Some(&first.as_str()),
                         "{id}: {command}"
                     );
@@ -3060,6 +3066,7 @@ mod tests {
 
     #[test]
     fn a_hostile_profile_file_never_applies_a_reserved_or_unknown_key() {
+        solidcraft_engine_app::install();
         let many: Vec<&str> = vec!["X"; 20];
         let file = json!({"label": " Test ", "provenance": "test", "keys": {
             "view.fit": ["Ctrl+S", "Escape", "Shift+F9", "Shift+F9", "Hyper+Q", ""],
@@ -3566,7 +3573,7 @@ mod card_tests {
         h.call("ui.prefs", json!({"open":"Shortcuts"}));
         let requested = crate::icon_svg::audit::take();
         crate::icon_svg::audit::stop();
-        let command = solidcraft_engine::find_command("solid.extrude").unwrap();
+        let command = solidcraft_engine_app::find_command("solid.extrude").unwrap();
         let icon = command.info(&h.app.session).icon;
         assert!(!icon.is_empty());
         assert!(requested.iter().any(|r| r.name == icon && !r.placeholder));

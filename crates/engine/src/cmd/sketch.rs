@@ -506,7 +506,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Edit a sketch: clone it, apply `f`, solve with the document's dimension values and store
 /// it. With `strict`, an edit that makes the constraints unsolvable is rejected.
-pub(super) fn edit<T>(
+pub fn edit<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
@@ -958,7 +958,8 @@ pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> 
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
 }
 
-/// Copies of the whole design [`edit_solved`] made on this thread (#27954).
+/// Copies of the whole design [`edit_solved`] made on this thread (#27954), and the one an
+/// insert's texts are linked into (#28869).
 #[cfg(test)]
 pub(super) mod design_copies {
     use std::cell::Cell;
@@ -1851,8 +1852,10 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
     // boundary in that history, while Finish still compares against the model before the edit.
+    // An entry that follows a step has no place in an empty history either, whatever its length
+    // says: the undo limit can have counted it down to nothing.
     let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
-    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len() || (entry.undo_top.is_some() && s.undo.is_empty())) {
         let restore_marker = match (requested, continuing) {
             (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
             (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
@@ -1922,15 +1925,21 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let entry = s.sketch_entry.clone().filter(|entry| entry.sketch == id);
     let current = entry.filter(|entry| {
-        let top = entry.undo_len.checked_sub(1).and_then(|i| s.undo.get(i)).map(|snap| &snap.doc);
-        let same_before = s.undo.len() >= entry.undo_len
-            && match (top, &entry.undo_top) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
+        // The step that was newest when the sketch was opened is at its place, or below it: the
+        // undo limit drops the oldest steps, which moves the rest down (#28318). When the limit
+        // has dropped that step too, a full history made only of this sketch's steps still leads
+        // back. A shorter one without that step is not this entry's: a worker's begins empty.
+        let before = s.undo.get(..entry.undo_len.min(s.undo.len())).unwrap_or_default();
+        let start = match &entry.undo_top {
+            Some(top) => match before.iter().rposition(|snap| std::sync::Arc::ptr_eq(&snap.doc, top)) {
+                Some(i) => Some(i + 1),
+                None => (s.undo.len() >= crate::MAX_UNDO).then_some(0),
+            },
+            None => (entry.undo_len == 0).then_some(0),
+        };
+        let same_before = start.is_some();
         // The step that created the sketch was taken before it was open: its state is the entry's.
-        let since = s.undo.get(entry.undo_len..).unwrap_or_default();
+        let since = start.and_then(|start| s.undo.get(start..)).unwrap_or_default();
         // Drawing commands can run while this model sketch remains active. Restoring
         // the whole entry design would discard their work. Immutable drawing Arcs
         // prove both membership and contents stayed unchanged, without walking their
@@ -2073,10 +2082,12 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         || entry.pending_move_records != s.pending_move_records
         || entry.visibility != s.visibility
         || section.is_some();
+    let folded_steps = s.undo.get(start..).unwrap_or_default().iter().map(|snap| snap.steps).sum::<usize>().max(1);
     s.undo.truncate(start);
     if changed {
         s.undo.push(Snapshot {
             label: "Edit Sketch".into(),
+            steps: folded_steps,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -6117,7 +6128,7 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
-fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
     if ids.is_empty() {
@@ -6132,9 +6143,28 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
         return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
     }
+    // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
+    // and the link stays for its other edges, as when Trim takes a whole projected edge.
+    let mut ids = ids;
+    let mut sources_gone = false;
+    if let Ok(target) = sketch_store::target(s, p, cmd)
+        && let Ok(sk) = sketch_store::read(&s.doc, target)
+    {
+        let cut = sk.cut_sources();
+        let sources: Vec<String> = sk
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| cut.get(*i).copied().unwrap_or(false) && !ids.contains(&c.id))
+            .filter(|(_, c)| sk.curves.iter().filter(|q| q.cut_from.as_deref() == Some(c.id.as_str())).all(|q| ids.contains(&q.id)))
+            .map(|(_, c)| c.id.clone())
+            .collect();
+        sources_gone = !sources.is_empty();
+        ids.extend(sources);
+    }
     // Explicit preservation records removed source edges; the default breaks the remaining link.
     let preserve = match p.get("preserve_projection_link") {
-        None => false,
+        None => sources_gone,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`preserve_projection_link` must be a boolean")),
     };
@@ -6978,52 +7008,12 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "sketch_flip_tests.rs"]
-mod flip_tests;
-
-#[cfg(test)]
-#[path = "sketch_rect_tests.rs"]
-mod rect_tests;
-
-#[cfg(test)]
-#[path = "sketch_rounded_rect_tests.rs"]
-mod rounded_rect_tests;
-
-#[cfg(test)]
 #[path = "sketch_ux_tests.rs"]
 mod ux_tests;
 
 #[cfg(test)]
-#[path = "sketch_axis_ref_tests.rs"]
-mod axis_ref_tests;
-#[cfg(test)]
-#[path = "sketch_centre_align_tests.rs"]
-mod centre_align_tests;
-#[cfg(test)]
-#[path = "sketch_circle_edge_tests.rs"]
-mod circle_edge_tests;
-#[cfg(test)]
 #[path = "sketch_drag_live_tests.rs"]
 mod drag_live_tests;
 #[cfg(test)]
-#[path = "sketch_ids_tests.rs"]
-mod ids_tests;
-#[cfg(test)]
 #[path = "sketch_infinite_tests.rs"]
 mod infinite_tests;
-#[cfg(test)]
-#[path = "sketch_line_circle_tests.rs"]
-mod line_circle_tests;
-#[cfg(test)]
-#[path = "sketch_point_expr_tests.rs"]
-mod point_expr_tests;
-#[cfg(test)]
-#[path = "sketch_redundant_tests.rs"]
-mod redundant_tests;
-#[cfg(test)]
-#[path = "sketch_symmetry_point_tests.rs"]
-mod symmetry_point_tests;
-
-#[cfg(test)]
-#[path = "sketch_pierce_tests.rs"]
-mod pierce_tests;

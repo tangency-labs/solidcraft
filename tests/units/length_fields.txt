@@ -192,12 +192,12 @@ construct.plane.midplane .b<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
 construct.plane.midplane .b<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane.midplane .b<GeoRef>.point Point3
 construct.plane.midplane .b<GeoRef>.vertex Point3
-construct.plane.offset .base<PlaneOrFace>.face Point3
-construct.plane.offset .base<PlaneOrFace><Plane>.origin PointExpr3
-construct.plane.offset .base<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
-construct.plane.offset .base<PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
-construct.plane.offset .base<PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
-construct.plane.offset .base<PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
+construct.plane.offset .base<OffsetBase><PlaneOrFace>.face Point3
+construct.plane.offset .base<OffsetBase><PlaneOrFace><Plane>.origin PointExpr3
+construct.plane.offset .base<OffsetBase><PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
+construct.plane.offset .base<OffsetBase><PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
+construct.plane.offset .base<OffsetBase><PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
+construct.plane.offset .base<OffsetBase><PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane.offset .offset LengthExpr
 construct.plane.offset .through<GeoRef>.edge Point3
 construct.plane.offset .through<GeoRef>.face Point3
@@ -580,6 +580,7 @@ occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>[] LengthExpr
 occurrence.copy .translate Move3
 occurrence.drag .at Point3
 occurrence.drag .point Point3
+occurrence.drag .rotate<DragRotate>.origin Point3
 occurrence.move .matrix<MoveMatrixExprs> LengthExpr
 occurrence.move .origin PointExpr3
 occurrence.move .origin<PointExpr3>.x LengthExpr

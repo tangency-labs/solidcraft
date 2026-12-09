@@ -1,5 +1,5 @@
-//! Dragging a free part puts it somewhere else (#2804): with the design (or the assembly holding
-//! it) active, a left-button drag on a part moves its placement in that assembly, the one on the
+//! Dragging a free part puts it somewhere else (#2804), in Assemble mode (#28099): with the design
+//! (or the assembly holding it) active, a left-button drag on a part moves its placement in that assembly, the one on the
 //! picked body's exact path just inside the active placement. The point grabbed follows the
 //! pointer in the plane through it that faces the view. Each frame runs `occurrence.drag`; the
 //! whole drag is one undo step, and Escape puts everything back as it was.
@@ -35,6 +35,10 @@ pub struct Drag {
     /// The drag's undo step is on top of the history (it went in with the first frame that
     /// moved); the design it holds tells it from a step that replaced it.
     step: Option<Arc<Document>>,
+    /// In Assemble mode: the points the drag snaps with, read when it began.
+    snap: Option<Arc<crate::assemble_snap::Points>>,
+    /// The point the part snapped to in the last frame, drawn while the drag lasts.
+    pub(crate) snapped: Option<crate::assemble_snap::Snapped>,
 }
 
 /// The placement a drag on `body` moves: the one on its path just inside the active placement.
@@ -60,9 +64,14 @@ pub(crate) fn placement_of(app: &SolveApp, body: &str) -> Option<Vec<u64>> {
 /// front of it). When the selection holds a part under the pointer, its nearest face instead,
 /// even where another part is in front (#15648): one of two copies placed on top of each other.
 pub(crate) fn grabbed_face(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, Vec3)> {
+    grabbed(app, proj, p).map(|(body, _, point)| (body, point))
+}
+
+/// [`grabbed_face`] with the face's index on its body.
+fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)> {
     let faces = |hits: Vec<Hit>| {
         hits.into_iter().take_while(|h| matches!(h, Hit::Face { .. } | Hit::Edge { .. } | Hit::Vertex { .. })).filter_map(|h| match h {
-            Hit::Face { body, point, .. } => Some((body, point)),
+            Hit::Face { body, index, point } => Some((body, index, point)),
             _ => None,
         })
     };
@@ -73,22 +82,27 @@ pub(crate) fn grabbed_face(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(Stri
     }
     // Every body's nearest face along the ray, nearest first: only when a selected part may be
     // behind the front one, so a plain drag picks once.
-    faces(crate::viewport::pick_all(app, proj, p)).find(|(body, _)| crate::selection::holds_body(s, body)).or(Some(front))
+    faces(crate::viewport::pick_all(app, proj, p)).find(|(body, ..)| crate::selection::holds_body(s, body)).or(Some(front))
 }
 
-/// Begin a drag on the part under `p` when nothing holds it in place. True when one began.
+/// Begin a drag on the part under `p` when nothing holds it in place. True when the press is on
+/// such a part. Parts move loosely only in Assemble mode (#28099): outside it the press starts no
+/// drag, and the part stays where it is (Move, Align and Joints still place it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
-    let Some((body, at)) = grabbed_face(app, proj, p) else { return false };
+    let Some((body, face, at)) = grabbed(app, proj, p) else { return false };
     let Some(path) = placement_of(app, &body) else { return false };
     let s = &app.session;
-    if s.drag_group(&path).is_err() {
-        return false;
-    }
+    let Ok(group) = s.drag_group(&path) else { return false };
     let Some(local) = s.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
+    if !s.assembling() {
+        return true;
+    }
+    // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
+    let snap = app.session.assembling().then(|| Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
-    app.viewport.occurrence_drag = Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None });
+    app.viewport.occurrence_drag = Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None });
     true
 }
 
@@ -111,34 +125,47 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     if facing.abs() < 1e-9 {
         return;
     }
-    let target = o + dir * ((d.origin - o).dot(d.normal) / facing);
+    let mut target = o + dir * ((d.origin - o).dot(d.normal) / facing);
     let Ok(placement) = app.session.occurrence_placement(&d.path) else {
         end(app);
         return;
     };
     let at = apply_point(&placement.world, d.local);
+    let snapped =
+        d.snap.as_ref().and_then(|points| crate::assemble_snap::snap(points, app.viewport.assemble_snap, proj, dir, &placement.world, target - at));
+    if let Some(snapped) = snapped {
+        target = at + snapped.delta;
+    }
+    if let Some(d) = app.viewport.occurrence_drag.as_mut() {
+        d.snapped = snapped;
+    }
     if !target.is_finite() || !at.is_finite() || target.dist(at) < 1e-9 {
         return;
     }
     let params = json!({"path": d.path, "at": [at.x, at.y, at.z], "point": [target.x, target.y, target.z], "continuous": true});
-    // One undo step for the whole drag: the first frame's, kept on top while the others run.
-    let own = if d.step.is_some() { app.session.undo.pop() } else { None };
+    let step = run_frame(app, params, d.step);
+    if let Some(d) = app.viewport.occurrence_drag.as_mut() {
+        d.step = step;
+    }
+}
+
+/// One frame of a drag: `occurrence.drag` with `params`, keeping the whole drag to one undo
+/// step, the first frame's, kept on top while the others run. `step` is the drag's step so far
+/// (none before the first frame that moved anything); the step after this frame is returned.
+pub(crate) fn run_frame(app: &mut SolveApp, params: serde_json::Value, step: Option<Arc<Document>>) -> Option<Arc<Document>> {
+    let own = if step.is_some() { app.session.undo.pop() } else { None };
     let before = app.session.doc.clone();
     let pushed = app.run("occurrence.drag", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     match own {
-        Some(step) => {
+        Some(own) => {
             if pushed {
                 app.session.undo.pop();
             }
-            app.session.undo.push(step);
+            app.session.undo.push(own);
+            step
         }
-        None if pushed => {
-            let step = app.session.undo.last().map(|step| step.doc.clone());
-            if let Some(d) = app.viewport.occurrence_drag.as_mut() {
-                d.step = step;
-            }
-        }
-        None => {}
+        None if pushed => app.session.undo.last().map(|step| step.doc.clone()),
+        None => None,
     }
 }
 

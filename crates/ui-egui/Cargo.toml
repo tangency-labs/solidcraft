@@ -16,7 +16,7 @@ workspace = true
 default = ["usage-stats", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-kernel/solidcore"]
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-engine-app/solidcore"]
 bench-allocs = ["bench-support"]
 bench-support = []
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
@@ -41,10 +41,13 @@ solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
-solidcore-record = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
+# Record value types (Vec3, ...) come through kernel-api (docs/design/kernel-layer.md §3).
+solidcraft-kernel-api = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-control-egui = { workspace = true }
 # The UI kit and its components (ribbon, app bar, history bar, navigation bar, view compass,
@@ -104,6 +107,9 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = "0.3.3"
 solidcraft-io = { workspace = true }

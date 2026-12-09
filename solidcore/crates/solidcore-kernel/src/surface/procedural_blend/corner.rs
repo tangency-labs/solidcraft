@@ -351,7 +351,7 @@ fn form_of(k: &Kernel, s: &Surface) -> Result<BSplineSurface> {
 }
 
 /// Whether two NURBS forms are the same numbers: degrees, knots, points and weights.
-fn same_form(a: &BSplineSurface, b: &BSplineSurface) -> bool {
+pub(crate) fn same_form(a: &BSplineSurface, b: &BSplineSurface) -> bool {
     match (a.gw_nurb(), b.gw_nurb()) {
         (Some(a), Some(b)) => {
             a.p() == b.p()
@@ -709,6 +709,39 @@ impl SetbackFill {
             return Err(refuse("a setback's fill stands past a face it meets"));
         }
         Ok(fill)
+    }
+
+    /// Whether the definition holds `faces` and `rounds` number for number as the rule
+    /// ([`fill_hole_counted`]) reads them: the faces as they are, and each round's rails'
+    /// direction, end and side and its NURBS form (`same_surface`: the blend layer's
+    /// `same_nurb_form`, all the rule takes of its surface). The rule is a function of
+    /// those, so where they are the same numbers the refill is the same call and makes the
+    /// same fill.
+    ///
+    /// # Errors
+    ///
+    /// Those of `same_surface`.
+    pub fn holds(
+        &self,
+        faces: &[Face],
+        rounds: &[Round<'_>],
+        mut same_surface: impl FnMut(&Surface, &Surface) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.faces.as_slice() != faces || self.rounds.len() != rounds.len() {
+            return Ok(false);
+        }
+        for (own, round) in self.rounds.iter().zip(rounds) {
+            if own.along != round.along
+                || own.end.to_bits() != round.end.to_bits()
+                || own.corner_above != round.corner_above
+            {
+                return Ok(false);
+            }
+            if !same_surface(&own.surface, round.surface)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `fill` is this definition's patches, number for number.

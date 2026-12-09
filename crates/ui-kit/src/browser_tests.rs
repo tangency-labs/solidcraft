@@ -15,8 +15,6 @@ fn group_menu() -> Vec<Item> {
     vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
 }
 
-/// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
-/// settings row that is no item.
 /// #27402: Right on an open row goes to its first item and Left on an item goes back to the row
 /// holding it; on a row that can fold they still open and close it first.
 #[test]
@@ -39,6 +37,40 @@ fn right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item() {
     assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
 }
 
+/// Left and Right arriving together on an open row close it and go nowhere: its items are about
+/// to be hidden.
+#[test]
+fn left_and_right_in_one_frame_do_not_go_into_the_closing_row() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    let press = |key| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let events = rig.frame(vec![press(egui::Key::ArrowLeft), press(egui::Key::ArrowRight)]);
+    assert_eq!(events, vec![Event::Fold { id: GROUP, open: false }]);
+}
+
+/// The keys move over the rows on screen: a query typed this frame is not drawn yet, so its
+/// matches are not reachable until it is.
+#[test]
+fn the_keys_do_not_reach_a_match_that_is_not_drawn_yet() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.search.set(true);
+    rig.frame(Vec::new());
+    rig.state.borrow_mut().set_query("c");
+    rig.frame(Vec::new());
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:C"));
+    rig.state.borrow_mut().set_query("a");
+    rig.frame(Vec::new());
+    // C is the last row drawn, so Down stays on it rather than reaching A.
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
+}
+
+/// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
+/// settings row that is no item.
 struct Host {
     selected: Vec<NodeId>,
     hidden: Vec<NodeId>,
