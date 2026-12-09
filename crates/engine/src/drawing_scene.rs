@@ -1611,13 +1611,20 @@ fn draw(
             }
             // A detail view's lines are cut to its window, each line on its own, so each part keeps
             // the line's owner.
-            let (group, drew) = match view.detail {
-                Some(region) => match cut_to_window(&group, &drew, &crate::drawing_view::detail_window(&region, &frame)) {
+            let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+            let (mut group, mut drew) = match &window {
+                Some(window) => match cut_to_window(&group, &drew, window) {
                     Ok(cut) => cut,
                     Err(e) => return none(Status::Failed(e)),
                 },
                 None => (group, drew),
             };
+            // With its border, it draws its window's outline round itself, thin, as its parent draws it.
+            if let Some(window) = window.filter(|_| view.border) {
+                let width_mm = LineKind::Thin.width_mm(view.line_group.value);
+                group.items.push(Item::Stroke { path: window.path(), closed: true, width_mm, pattern: None });
+                drew.push(None);
+            }
             let mut unbroken = None;
             let (mut group, drew, boundary) = if let Some(definition) = &view.breaks {
                 let map = match definition.map(view.scale.value) {
@@ -2518,7 +2525,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
 /// that text waits for a font: none for any other view, or one whose letter isn't shown.
 fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
-    let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
+    let ViewKind::Detail { parent, boundary, .. } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
     let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
@@ -2852,7 +2859,13 @@ impl Assembly {
         let out = Vec2::from_angle(MARK_DIRECTION);
         items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
-        let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+        if self.add(&group, &mark.fonts, centre, DrawnFor::View).is_ok() {
+            // The outline is the detail's object too, its box its boundary: a click on it picks the
+            // detail, and the handles that reshape the region sit on it.
+            let b = detail.outline_shape().bounds();
+            let outline = Aabb2 { min: b.min + centre, max: b.max + centre };
+            self.objects.extend(SheetObject::on_paper(view, ObjectKind::ViewLabel, outline, Some(outline)).map(banded(DrawnFor::View)));
+        }
     }
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line

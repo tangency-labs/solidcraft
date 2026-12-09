@@ -610,6 +610,9 @@ pub fn draft_for(app: &SolveApp, dialog: Option<&dialogs::Dialog>, error: Option
 /// A draft from a crash report (`solidcraft_engine::crash`): what happened, where, the command
 /// and how to replay it. The design stays on this computer; the draft says how to share it.
 pub fn crash_draft(report: &serde_json::Value) -> Draft {
+    use serde::Deserialize as _;
+    use solidcraft_engine::crash::ProcessExit;
+
     let s = |k: &str| report.get(k).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let kind = report.get("kind").and_then(serde_json::Value::as_str);
     let what = match kind {
@@ -677,8 +680,15 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let title = ticket::readable(&format!("Crash: {headline}"), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
-    draft.description =
-        limited(&format!("{what}{}.", command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default()), MAX_ANSWER);
+    let while_running = command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default();
+    let mut description = format!("{what}{while_running}");
+    if kind == Some("unclean_exit")
+        && let Some(exit) = report.get("exit_status").and_then(|v| ProcessExit::deserialize(v).ok())
+    {
+        let _ = write!(description, " ({exit})");
+    }
+    description.push('.');
+    draft.description = limited(&description, MAX_ANSWER);
     draft.opened_with.description.clone_from(&draft.description);
     draft
 }
@@ -1785,6 +1795,24 @@ mod tests {
             assert!(draft.body.contains("Recorded 1 time(s), first recorded 2026-10-12T16:23:41Z"), "{kind}: {}", draft.body);
             assert!(!draft.body.contains("Detected on a later launch"), "{kind}: {}", draft.body);
             assert!(!draft.body.contains("exact exit time was not recorded"), "{kind}: {}", draft.body);
+        }
+    }
+
+    #[test]
+    fn the_filed_crash_description_keeps_the_exit_status_when_the_title_is_cut_short() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        for (status, suffix) in [(Some(json!({"signal": 9})), " (signal 9)"), (Some(json!({"code": 42})), " (exit code 42)"), (None, "")] {
+            let mut report = json!({"id":"c1", "kind":"unclean_exit", "message": format!("{}{}", "long command name ".repeat(16), suffix)});
+            if let Some(status) = status {
+                report["exit_status"] = status;
+            }
+            begin_crash(&mut app, &ctx, &report);
+            let draft = app.issue_report.draft.take().unwrap();
+            let ticket = ticket::new_ticket(&mut app, &draft, None);
+            let out = ticket::outgoing(&draft, &ticket);
+            assert!(ticket.form.title.ends_with('…'));
+            assert_eq!(out.ticket["body"], format!("An earlier SolidCraft session ended without recording a clean exit{suffix}."));
         }
     }
 

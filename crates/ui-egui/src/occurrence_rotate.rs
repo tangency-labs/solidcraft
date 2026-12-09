@@ -173,11 +173,9 @@ fn free(app: &SolveApp) -> bool {
 fn begin(app: &mut SolveApp, rect: Rect, a: Pos2) {
     let proj = crate::viewport::projection(app, rect);
     let Some((body, _)) = crate::occurrence_drag::grabbed_face(app, &proj, a) else { return };
-    let Some(path) = crate::occurrence_drag::placement_of(app, &body) else { return };
+    // The part a left drag there moves in Assemble mode, the only mode that turns parts.
+    let Ok((path, _)) = crate::occurrence_drag::assemble_placement_of(app, &body) else { return };
     let s = &app.session;
-    if s.drag_group(&path).is_err() {
-        return;
-    }
     let Some(world) = centre_of(app, &path) else { return };
     let Some(centre) = s.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, world)) else {
         return;
