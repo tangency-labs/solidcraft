@@ -60,7 +60,7 @@ command deadline ceiling. The app retains the 600000 ms default importer ceiling
 Callers must check requested budgets against their ceilings before execution. Fuel,
 host calls and deadline milliseconds are positive `u64` values; memory is 1..4096 MiB.
 Larger declarations require raised host ceilings and renewed content approval.
-Manifests are capped at 64 KiB.
+Manifests are capped at 128 KiB.
 
 Commands are exact ids, intersected with the app catalog. A catalog command may carry a
 sensitive `group`; the guest calls it only when `permissions.command_groups` requests the

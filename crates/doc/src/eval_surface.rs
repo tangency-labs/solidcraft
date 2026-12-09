@@ -60,7 +60,7 @@ pub(super) fn eval_refined_weld(
     history: &[FeatureResult],
 ) -> Result<()> {
     let invalid = |why: &str| DocError::Invalid(why.into());
-    let FeatureKind::Stitch { bodies, tolerance, form_seam: Some(seam) } = &feature.kind else {
+    let FeatureKind::Stitch { bodies, tolerance, form_seam: Some(seam), .. } = &feature.kind else {
         return Err(invalid("expected a qualified refined Weld"));
     };
     let [first_name, second_name] = bodies.as_slice() else {
@@ -163,7 +163,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, tolerance, form_seam: None } => {
+        FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let idx: Vec<usize> = bodies
                 .iter()
@@ -201,7 +201,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => (mb.name, mb.feature),
             };
             let open = sewn.open_edge_count()?;
-            if open > 0 {
+            if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
             let mut out = ModelBody::new(name, sewn, creator);

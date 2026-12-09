@@ -127,6 +127,10 @@ impl Placement {
         let [a, b, c] = self.rotation;
         a * p.x + b * p.y + c * p.z + self.translation
     }
+    fn world_dir(&self, v: Vec3) -> Vec3 {
+        let [a, b, c] = self.rotation;
+        a * v.x + b * v.y + c * v.z
+    }
     fn local_dir(&self, v: Vec3) -> Vec3 {
         let [a, b, c] = self.rotation;
         Vec3::new(a.dot(v), b.dot(v), c.dot(v))
@@ -497,6 +501,16 @@ fn prepare_until(
             };
             if let Some(chart) = S3::from_analytic(&analytic, h, toward) {
                 surface = chart;
+            }
+        }
+        // A free-form patch that is a revolution (a revolved spline) is charted as one: its
+        // silhouettes are then traced along its profile, not on a grid (#27331). It stays
+        // free-form: drawn only when the options ask for free-form faces.
+        if matches!(analytic, Analytic::Other) {
+            if let S3::Nurbs(n) = &surface {
+                if let Some(rev) = n.revolution(1e-9) {
+                    surface = S3::Rev(Box::new(rev));
+                }
             }
         }
         *report
@@ -1479,6 +1493,23 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact spline it is, where it is one (a revolution's profile turned
+    /// onto its outline, seen square to the axis): in space, placed, `geometry` its image
+    /// between the parameters `range`. `None` otherwise.
+    pub spline: Option<SilhouetteSpline>,
+}
+
+/// An exact spline silhouette in space ([`Silhouette::spline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilhouetteSpline {
+    /// Its knots (clamped; the degree is their count less the points' less one).
+    pub knots: Vec<f64>,
+    /// Its homogeneous control points `[x w, y w, z w, w]`.
+    pub homogeneous: Vec<[f64; 4]>,
+    /// The parameters of the silhouette's ends on it.
+    pub range: [f64; 2],
+    /// The silhouette's ends, at `range`.
+    pub ends: [[f64; 3]; 2],
 }
 
 /// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, every one whole and
@@ -1582,7 +1613,43 @@ pub fn silhouettes_on(
         };
         let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
         let accuracy = widened(accuracy, track.bound);
+        // An exact spline on an exact surface, placed in the scene: the local placement, then
+        // back from the body's centre.
+        let spline = match track.c3() {
+            // Clamped, as `SilhouetteSpline::knots` promises; another stays the curve it is
+            // traced as.
+            C3::Spline { knots, points, .. }
+                if track.acc == CurveAccuracy::Analytic
+                    && !(track.bound > 0.)
+                    && clamped(knots, points.len()) =>
+            {
+                points
+                    .iter()
+                    .map(|h| {
+                        let w = h[3];
+                        (w > 0.).then(|| {
+                            let q = placed.apply(Vec3::new(h[0] / w, h[1] / w, h[2] / w)) + origin;
+                            [q.x * w, q.y * w, q.z * w, w]
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|homogeneous| {
+                        let end = |t: f64| {
+                            let q = placed.apply(track.c3().at(t)) + origin;
+                            [q.x, q.y, q.z]
+                        };
+                        SilhouetteSpline {
+                            knots: knots.clone(),
+                            homogeneous,
+                            range: track.range,
+                            ends: [end(track.range[0]), end(track.range[1])],
+                        }
+                    })
+            }
+            _ => None,
+        };
         out.push(Silhouette {
+            spline,
             face,
             geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
             accuracy,
@@ -2636,6 +2703,73 @@ fn piece_geometry(
                 }
                 (a0, a0 + dir * turn)
             };
+            // A circle or ellipse seen edge-on projects to an exact straight line on the
+            // orthographic screen (`u2` and `v2` collinear). Emit the exact interval `[s_min, s_max]`
+            // covered along that line (bounded by `a0`, `a1`, and any interior extrema `phi + kπ`)
+            // as one analytic segment instead of folded overlapping pieces or degenerate collinear
+            // conics (which downstream would chord and downgrade from `CurveAccuracy::Analytic`).
+            let o2 = s(o);
+            let u2 = Vec2::from(view.screen(p.world_dir(u)));
+            let v2 = Vec2::from(view.screen(p.world_dir(v)));
+            let u2_len2 = u2.x * u2.x + u2.y * u2.y;
+            let v2_len2 = v2.x * v2.x + v2.y * v2.y;
+            let scale2 = u2_len2 + v2_len2;
+            let cross = (u2.x * v2.y - u2.y * v2.x).abs();
+            if scale2 > 0. && cross <= 1e-12 * scale2 {
+                let basis = if u2_len2 >= v2_len2 { u2 } else { v2 };
+                let basis_len = det::hypot(basis.x, basis.y);
+                if basis_len > 0. {
+                    if !(a0.is_finite() && a1.is_finite()) {
+                        return chords();
+                    }
+                    let dir = Vec2::new(basis.x / basis_len, basis.y / basis_len);
+                    let cu = u2.x * dir.x + u2.y * dir.y;
+                    let cv = v2.x * dir.x + v2.y * dir.y;
+                    let amp = det::hypot(cu, cv);
+                    let phi = det::atan2(cv, cu);
+                    let along = |a: f64| cu * det::cos(a) + cv * det::sin(a);
+                    let at = |t: f64| Vec2::new(o2.x + dir.x * t, o2.y + dir.y * t);
+                    let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+                    let s0 = along(a0);
+                    let s1 = along(a1);
+                    let (mut s_min, mut s_max) = if s0 <= s1 { (s0, s1) } else { (s1, s0) };
+                    if hi - lo >= std::f64::consts::TAU {
+                        // A span of one full turn or more (e.g. `[0, 20π]`) covers the entire
+                        // projected diameter `[-amp, +amp]`.
+                        s_min = -amp;
+                        s_max = amp;
+                    } else if hi - lo > 2e-12 {
+                        let pi = std::f64::consts::PI;
+                        let lo_k = ((lo - phi) / pi).floor();
+                        let hi_k = ((hi - phi) / pi).ceil();
+                        if !(lo_k.is_finite()
+                            && hi_k.is_finite()
+                            && hi_k >= lo_k
+                            && hi_k - lo_k <= 4.)
+                        {
+                            return chords();
+                        }
+                        let count = (hi_k - lo_k) as u32;
+                        for step in 0..=count {
+                            let e = phi + (lo_k + f64::from(step)) * pi;
+                            if e > lo && e < hi {
+                                let se = along(e);
+                                s_min = s_min.min(se);
+                                s_max = s_max.max(se);
+                            }
+                        }
+                    }
+                    let (a, b) = if s0 <= s1 {
+                        (at(s_min), at(s_max))
+                    } else {
+                        (at(s_max), at(s_min))
+                    };
+                    if s_max - s_min <= 1e-12 * amp {
+                        return (vec![Seg2::Line { a, b: a }], CurveAccuracy::Analytic);
+                    }
+                    return (vec![Seg2::Line { a, b }], CurveAccuracy::Analytic);
+                }
+            }
             let pieces = ((a1 - a0).abs() / std::f64::consts::FRAC_PI_2)
                 .ceil()
                 .max(1.) as usize;
@@ -4140,6 +4274,16 @@ fn slab(p: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<[f64; 2]> {
         }
     }
     (t1 >= t0.max(0.)).then_some([t0.max(0.), t1])
+}
+
+/// Whether `knots` for `count` control points are clamped: the first and the last degree + 1
+/// knots each equal.
+fn clamped(knots: &[f64], count: usize) -> bool {
+    let Some(order) = knots.len().checked_sub(count).filter(|order| *order >= 2) else {
+        return false;
+    };
+    let equal = |k: Option<&[f64]>| k.is_some_and(|k| k.iter().all(|x| Some(x) == k.first()));
+    equal(knots.get(..order)) && equal(knots.get(knots.len() - order..))
 }
 
 #[cfg(test)]

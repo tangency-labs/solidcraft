@@ -1,0 +1,1 @@
+blend: booleans inside a blend snapshot an edge's curve before splitting it, collapse proved coincident two-edge slivers, and a carried-on round falls back to the blend within its faces when the union fails (#28719)

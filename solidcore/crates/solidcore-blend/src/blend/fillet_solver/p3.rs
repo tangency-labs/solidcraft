@@ -23,7 +23,12 @@
 //!   `StepSolve` branches on [`FilletSolverOps::solver_type`] and reads a
 //!   constant-distance solver's distance through [`FilletSolverOps::constant_distance`]
 //!   (both added to the trait for this unit). The variable-radius branch casts to
-//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`) and is a stub.
+//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`).
+//! - **A clipped step's radius past the edge** (not upstream, tangency-labs/solidcore#3486).
+//!   The variable-radius branch drops the boundary point on the original edge curve, as
+//!   upstream, and reads the law at [`law_station`]: a foot on or past the curve's end runs on
+//!   along the tangent there, as upstream's `SmVariableRadiusFS::LoadInitialValues` takes the
+//!   trace's first point. Upstream keeps the foot where the solve stops, a B-spline's end.
 //! - **Offset surface copies.** As in `blend.fillet_solver_p1`, the iso curve and its
 //!   `LocalCurveIntersect` run on copies of the solver's offset surfaces;
 //!   `LoadInitialValues` receives a copy of the first one (upstream passes
@@ -74,6 +79,7 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, Site, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue, LocalSolve1d};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd};
@@ -538,8 +544,10 @@ impl FilletSolver {
                             },
                         ));
                     };
+                    // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
+                    let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
                     // Parameter gets stored in here:
-                    next.user_doubles[0] = foot.start.param(0)?;
+                    next.user_doubles[0] = station;
                     // Status ignored upstream; reported as for the call above (UB-252).
                     ops.setup_offset_values(next, Some(&mut radius))?;
                 }
@@ -1850,6 +1858,33 @@ impl FilletSolver {
     }
 }
 
+/// The station along an edge `curve` at which a variable round's law is read for the point
+/// `pnt`, given the foot `t` that a point solve on the curve found for it.
+///
+/// Not upstream (tangency-labs/solidcore#3486). `FilletSolver::step_solve` reads the radius of a
+/// step clipped at a face's boundary from the foot of the point on the edge's curve. Past the
+/// curve's end, a B-spline's point solve stops at the end (a line's runs on), so the point got
+/// the radius at the end, not the continued law's radius where the round has run on to; on a
+/// drafted boss's edge, a B-spline, the trace then crept up to the boundary in ever smaller
+/// steps. Upstream's `SmVariableRadiusFS::LoadInitialValues` takes the station of such a point
+/// on the tangent at its foot, and so does this: a foot inside the curve's interval stands, one
+/// on or past an end moves along the tangent at the foot (the end's, where the solve stopped
+/// there) to the point's foot on it. A curve that cannot be evaluated there (a composite) is
+/// the evaluation's error, as in `LoadInitialValues`. `VariableRadiusFs::load_initial_values`
+/// (unit `blend.fillet_standard_solver_p2`) calls this for that step, so the two read the law
+/// the same way.
+pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
+    // Negative tolerance: a foot on an end is past it too.
+    if curve.natural_interval().contains_value(t, -EFF_ZERO) {
+        return Ok(t);
+    }
+    let pv = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&at), Some(&along)) = (pv.first(), pv.get(1)) else {
+        return Err(invalid("an edge curve evaluation without its tangent"));
+    };
+    Ok(t + line_closest_point(at, along, pnt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2484,5 +2519,36 @@ mod tests {
         let mut target = Brep::new();
         let r = fs.process_full_roll_over(&k, &mut target, &mut fb, g, 0, &mut NoOwnership);
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })), "{r:?}");
+    }
+
+    /// tangency-labs/solidcore#3486: the law's station of a point past an edge's end runs on
+    /// along the end's tangent, as upstream's `LoadInitialValues` takes it, instead of stopping
+    /// at the end with the foot a B-spline's point solve finds there. A foot inside the edge
+    /// stands. The edge is the segment from the origin to (0, 0, 10) as a B-spline, so the
+    /// station of a point at height z is where z lies along the segment's parameter interval.
+    #[test]
+    fn law_station_runs_on_along_the_end_tangent_past_a_b_spline_edge() {
+        let k = Kernel::default();
+        let edge = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let ivl = edge.natural_interval();
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let at_height = |z: f64| lo + z / 10.0 * (hi - lo);
+        // a point past each end, given the foot at that end, and a point beside the edge,
+        // given its own foot
+        for (z, foot) in [(15.0, hi), (-5.0, lo), (5.0, at_height(5.0))] {
+            let station = law_station(&k, &edge, foot, Point3::new(1.0, 0.0, z)).unwrap();
+            assert!(
+                (station - at_height(z)).abs() < 1e-9,
+                "z {z}: station {station}, not {}",
+                at_height(z)
+            );
+        }
     }
 }

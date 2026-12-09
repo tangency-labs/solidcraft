@@ -34,7 +34,7 @@ fn strict_keeps_todays_errors() {
 /// A 40 × 30 × 10 box and a sketch on its top face's plane with the face projected, in Warn.
 /// Returns the session and the link.
 fn projected() -> (Session, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
