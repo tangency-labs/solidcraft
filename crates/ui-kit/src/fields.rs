@@ -2050,9 +2050,10 @@ pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
     if frame.saturating_add(1) < ctx.cumulative_frame_nr() || !ctx.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)) {
         return false;
     }
+    let now = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         d.insert_temp(id.with("expanded"), false);
-        d.insert_temp(id.with("compact"), true);
+        d.insert_temp(id.with("compact"), now);
     });
     ctx.memory_mut(|m| {
         m.move_focus(egui::FocusDirection::None);
@@ -2065,7 +2066,7 @@ pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
 /// (#9358): over the cells to its right up to `right`, wrapping onto as many lines as the text
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
 /// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
-/// the focus leaves the cell), it is [`cell_editor`]. Enter does not break the
+/// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
 /// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
     let t = Tokens::get();
@@ -2077,10 +2078,18 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let font = egui::FontId::monospace(t.font_label);
     let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
     let fits = text_width + 2.0 * inset <= cell.width();
+    // Closed by `close_larger_cell_editor`, it stays in its cell for the rest of that edit only:
+    // the mark is the frame it was last drawn compact in, and it holds while the editor is
+    // drawn in every frame and keeps the focus. The cell's next edit opens wide again.
     let compact_id = id.with("compact");
-    let compact = ui.data(|d| d.get_temp::<bool>(compact_id).unwrap_or(false));
-    if compact && !focused {
-        ui.data_mut(|d| d.remove::<bool>(compact_id));
+    let now = ui.ctx().cumulative_frame_nr();
+    let marked = ui.data(|d| d.get_temp::<u64>(compact_id));
+    let kept_focus = ui.memory(|m| m.had_focus_last_frame(id));
+    let compact = focused && marked.is_some_and(|at| at == now || (at.saturating_add(1) >= now && kept_focus));
+    if compact {
+        ui.data_mut(|d| d.insert_temp(compact_id, now));
+    } else if marked.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(compact_id));
     }
     if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
         return cell_editor(ui, id, value, hint, invalid);

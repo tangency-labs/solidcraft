@@ -4595,6 +4595,36 @@ mod tests {
         escape_closed(&mut h, &before, "10 mm");
     }
 
+    /// #28413 review: an Escape puts the wide field back in its column for that edit only. Once
+    /// the edit ends, the next edit of the same cell opens wide again.
+    #[test]
+    fn a_wide_expression_closed_by_escape_opens_wide_again_in_the_next_edit() {
+        let long = "10 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm";
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"width","expression":long})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(3);
+        let cell = crate::scenario::rect_of("param:width").unwrap();
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        h.frames(2);
+        let wide = crate::scenario::rect_of("param:width").unwrap();
+        assert!(wide.width() > cell.width() * 1.5, "the edited formula opens wide: {wide:?} vs {cell:?}");
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        let compact = crate::scenario::rect_of("param:width").unwrap();
+        assert!(h.app.params.is_some() && compact.width() <= cell.width() + 0.5, "Escape puts the field back in its column: {compact:?}");
+        // Enter ends the edit; nothing was typed, so nothing is applied.
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, long);
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        h.frames(2);
+        let again = crate::scenario::rect_of("param:width").unwrap();
+        assert!(again.width() > cell.width() * 1.5, "the next edit opens wide again: {again:?} vs {cell:?}");
+    }
+
     #[test]
     fn expanded_comment_scrolls_long_text_and_reopens_after_tab() {
         let mut h = escape_dialog();
