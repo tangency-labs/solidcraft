@@ -287,6 +287,7 @@
     "ui.weld.where.tack_points": "Hautatu puntuketa bakoitza non doan. Hautatutako puntu guztiek luzera bera erabiltzen dute.",
     "ui.weld.whole_edge": "Ertz osoa",
     "ui.weld.size.edge_width": "Hutsik: estalkiak pila osoa hartzen du.",
-    "ui.weld.wrap_corners": "Inguratu izkinak"
+    "ui.weld.wrap_corners": "Inguratu izkinak",
+    "prefs.pen.wheel_slot": "{number}. arteka"
   }
 }
