@@ -16407,3 +16407,30 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
     assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }
+
+/// #29636: an Import feature's warning names every refused solid first and never cuts one off;
+/// the other warnings follow, three of them and how many more.
+#[test]
+fn an_import_warning_names_every_refused_solid_first() {
+    let warnings = [
+        "property `material property` has no text value; skipped",
+        "solid 'Witness': 8 control points moved",
+        "solid 'Witness': imported as surfaces: the outer shell is not closed",
+        "a note",
+        "another note",
+        "solid 'Body143': not imported: the outer shell is not closed",
+        "solid 'Body7': not imported: pcurves failed on 1 of 241 faces",
+    ];
+    assert_eq!(
+        crate::eval::import_warning(&warnings).as_deref(),
+        Some(concat!(
+            "solid 'Body143': not imported: the outer shell is not closed; ",
+            "solid 'Body7': not imported: pcurves failed on 1 of 241 faces; ",
+            "property `material property` has no text value; skipped; solid 'Witness': 8 control points moved; ",
+            "solid 'Witness': imported as surfaces: the outer shell is not closed (+2 more)"
+        ))
+    );
+    // nothing refused: the first three as before
+    assert_eq!(crate::eval::import_warning(&["a", "b", "c", "d"]).as_deref(), Some("a; b; c (+1 more)"));
+    assert_eq!(crate::eval::import_warning::<&str>(&[]), None);
+}

@@ -30598,14 +30598,20 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
     ((!left.is_empty()).then(|| left.join("; ")), issue)
 }
 
-/// An import's warning on its feature: its first three warnings, and how many more.
+/// An import's warning on its feature: every solid it refused first (`solid '…': not imported:
+/// …`), never cut, so the reason a body is missing is always there (#29636); then the first three
+/// of its other warnings, and how many more.
 pub(crate) fn import_warning<S: AsRef<str>>(warnings: &[S]) -> Option<String> {
-    let n = warnings.len();
-    if n == 0 {
+    /// Other warnings named; the rest are counted.
+    const SHOWN: usize = 3;
+    if warnings.is_empty() {
         return None;
     }
-    let shown: Vec<&str> = warnings.iter().take(3).map(AsRef::as_ref).collect();
-    let more = if n > 3 { format!(" (+{} more)", n - 3) } else { String::new() };
+    let refused = |w: &&str| w.contains(": not imported:");
+    let all: Vec<&str> = warnings.iter().map(AsRef::as_ref).collect();
+    let others: Vec<&str> = all.iter().copied().filter(|w| !refused(w)).collect();
+    let shown: Vec<&str> = all.iter().copied().filter(refused).chain(others.iter().copied().take(SHOWN)).collect();
+    let more = if others.len() > SHOWN { format!(" (+{} more)", others.len() - SHOWN) } else { String::new() };
     Some(format!("{}{more}", shown.join("; ")))
 }
 
