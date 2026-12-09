@@ -769,6 +769,10 @@ pub struct OffsetParams {
     #[serde(default)]
     #[schemars(schema_with = "instances_schema")]
     pub instances: Option<Value>,
+    /// Make the offset curves construction geometry, which is not part of a profile. Default:
+    /// false.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -823,8 +827,9 @@ impl OffsetParams {
         };
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
+        let construction = flag(p, "construction")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a

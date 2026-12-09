@@ -57,7 +57,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
     assert_keys(
         input_schema_for::<OffsetParams>(),
-        &["chain", "curves", "direction", "distance", "distance2", "flip", "instances", "side", "sketch", "symmetric"],
+        &["chain", "construction", "curves", "direction", "distance", "distance2", "flip", "instances", "side", "sketch", "symmetric"],
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
