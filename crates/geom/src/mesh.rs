@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 #[cfg(test)]
 thread_local! {
@@ -18,98 +18,13 @@ thread_local! {
 /// edges is a different question with its own, tighter angle (`smooth_edges::ANGLE`, half a degree).
 pub const TANGENT_CHAIN: f64 = 2.0 * std::f64::consts::PI / 180.0;
 
-/// Axis-aligned bounding box.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Aabb3 {
-    pub min: Vec3,
-    pub max: Vec3,
-}
-
-impl Default for Aabb3 {
-    fn default() -> Self {
-        Aabb3::EMPTY
-    }
-}
-
-impl Aabb3 {
-    pub const EMPTY: Aabb3 = Aabb3 {
-        min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-        max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-    };
-    pub fn is_empty(&self) -> bool {
-        !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
-    }
-    pub fn add(&mut self, p: Vec3) {
-        if p.is_finite() {
-            self.min = self.min.min(p);
-            self.max = self.max.max(p);
-        }
-    }
-    pub fn union(&self, o: &Aabb3) -> Aabb3 {
-        if self.is_empty() {
-            return *o;
-        }
-        if o.is_empty() {
-            return *self;
-        }
-        Aabb3 { min: self.min.min(o.min), max: self.max.max(o.max) }
-    }
-    pub fn center(&self) -> Vec3 {
-        if self.is_empty() { Vec3::ZERO } else { (self.min + self.max) * 0.5 }
-    }
-    pub fn size(&self) -> Vec3 {
-        if self.is_empty() { Vec3::ZERO } else { self.max - self.min }
-    }
-    pub fn diagonal(&self) -> f64 {
-        self.size().len()
-    }
-    /// The box grown by `by` on every side; an empty box stays empty.
-    pub fn inflated(&self, by: f64) -> Aabb3 {
-        if self.is_empty() {
-            return *self;
-        }
-        let d = Vec3::new(by, by, by);
-        Aabb3 { min: self.min - d, max: self.max + d }
-    }
-    /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
-    pub fn contains(&self, p: Vec3) -> bool {
-        p.x >= self.min.x && p.y >= self.min.y && p.z >= self.min.z && p.x <= self.max.x && p.y <= self.max.y && p.z <= self.max.z
-    }
-    /// The box both hold: empty when they do not meet.
-    pub fn intersection(&self, o: &Aabb3) -> Aabb3 {
-        Aabb3 { min: self.min.max(o.min), max: self.max.min(o.max) }
-    }
-    /// Whether the two boxes share a point (never when either is empty).
-    pub fn meets(&self, o: &Aabb3) -> bool {
-        self.min.x <= o.max.x
-            && o.min.x <= self.max.x
-            && self.min.y <= o.max.y
-            && o.min.y <= self.max.y
-            && self.min.z <= o.max.z
-            && o.min.z <= self.max.z
-    }
-}
-
-/// The box around the finite points (non-finite ones are skipped, as [`Aabb3::add`] does).
-impl FromIterator<Vec3> for Aabb3 {
-    fn from_iter<I: IntoIterator<Item = Vec3>>(points: I) -> Aabb3 {
-        let mut b = Aabb3::EMPTY;
-        b.extend(points);
-        b
-    }
-}
-
-impl Extend<Vec3> for Aabb3 {
-    fn extend<I: IntoIterator<Item = Vec3>>(&mut self, points: I) {
-        for p in points {
-            self.add(p);
-        }
-    }
-}
+/// Axis-aligned bounding box: the neutral placement maths' (`cad-geom`), so a kernel's interface
+/// names the same type.
+pub use cad_geom::Aabb3;
 
 /// The display mesh is solidcore-tess's: one type from the kernel's tessellation to the viewport,
 /// with nothing converted on the way. Its geometry here is [`MeshGeom`].
-pub use solidcore_tess::{Mesh, MeshBufferLimits};
+pub use cad_mesh::{Mesh, MeshBufferLimits};
 
 /// A triangle with its bounding box, as [`find_close_pair`] takes them.
 pub type BoxedTriangle = ([Vec3; 3], Aabb3);
@@ -320,7 +235,7 @@ pub trait MeshGeom {
     /// `groups == None` is an explicitly requested crease policy for unannotated meshes.
     fn crease_corner_normals(&self, angle: f64, groups: Option<&[u32]>) -> Result<Vec<[Vec3; 3]>, String>;
     /// [`MassProperties`] of a closed mesh, by the divergence theorem over the tetrahedra its
-    /// triangles make with the origin. `None` unless every edge (by vertex index: weld first) is
+    /// triangles make with one mesh vertex. `None` unless every edge (by vertex index: weld first) is
     /// shared by exactly two triangles that cross it in opposite directions (closed, consistently
     /// oriented), or for a mesh without volume or with non-finite values.
     fn mass_properties(&self) -> Option<MassProperties>;
@@ -497,78 +412,16 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        // Closed and consistently oriented: each edge is crossed once in each direction.
-        let mut edges: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
-        for t in &self.triangles {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                *edges.entry((a, b)).or_insert(0) += 1;
-            }
-        }
-        if edges.is_empty() || edges.iter().any(|(&(a, b), n)| *n != 1 || edges.get(&(b, a)) != Some(&1)) {
-            return None;
-        }
-        let xyz = |v: Vec3| [v.x, v.y, v.z];
-        let (mut v6, mut first, mut second) = (0.0, Vec3::ZERO, [[0.0f64; 3]; 3]);
-        for t in &self.triangles {
-            let [a, b, c] = self.tri(t)?;
-            let det = a.dot(b.cross(c));
-            v6 += det;
-            first += (a + b + c) * det;
-            // ∫ x xᵀ over the tetrahedron (0, a, b, c) = det/120 · (Σ p pᵀ + s sᵀ), s = a + b + c.
-            let (p, s) = ([xyz(a), xyz(b), xyz(c)], xyz(a + b + c));
-            for (i, row) in second.iter_mut().enumerate() {
-                for (j, cell) in row.iter_mut().enumerate() {
-                    *cell += det / 120.0 * (p.iter().map(|q| q[i] * q[j]).sum::<f64>() + s[i] * s[j]);
-                }
-            }
-        }
-        if !(v6.abs() / 6.0 > 1e-12) {
-            return None;
-        }
-        // Inward-facing: every sum changes sign together.
-        let sign = v6.signum();
-        let volume = v6.abs() / 6.0;
-        let centroid = first / (4.0 * v6);
-        let c = xyz(centroid);
-        let mut about = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                about[i][j] = sign * second[i][j] - volume * c[i] * c[j];
-            }
-        }
-        let trace = about[0][0] + about[1][1] + about[2][2];
-        let mut inertia = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                inertia[i][j] = if i == j { trace } else { 0.0 } - about[i][j];
-            }
-        }
-        let finite = volume.is_finite() && c.iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
-        finite.then_some(MassProperties { volume, centroid, inertia })
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 
     fn surface_patch(&self, face: usize) -> Vec<usize> {
-        let mut patch = vec![face];
-        let mut todo = vec![face];
-        while let Some(f) = todo.pop() {
-            for (ei, fs) in self.edge_faces.iter().enumerate() {
-                if !self.seams.get(ei).copied().unwrap_or(false)
-                    || self.sharp_edges.get(ei).copied().unwrap_or(false)
-                    || !fs.iter().any(|x| *x as usize == f)
-                {
-                    continue;
-                }
-                for &next in fs {
-                    let next = next as usize;
-                    if !patch.contains(&next) {
-                        patch.push(next);
-                        todo.push(next);
-                    }
-                }
-            }
+        if self.seams.is_empty() || self.edge_faces.is_empty() {
+            return vec![face];
         }
-        patch.sort_unstable();
-        patch
+        let adj = seam_face_adj(self);
+        surface_patch_from_adj(&adj, face)
     }
 
     fn circular_rim(&self, edge: usize) -> Vec<usize> {
@@ -589,17 +442,42 @@ impl MeshGeom for Mesh {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
-        let sides = |i: usize| {
-            self.edge_faces.get(i).map(|fs| {
-                let mut s: Vec<Vec<usize>> = fs.iter().map(|&f| self.surface_patch(f as usize)).collect();
-                s.sort_unstable();
-                s
-            })
+        // Seam-connected patches partition faces into disjoint components, so two faces belong to
+        // the same patch iff their component's canonical representative (minimum face id) matches.
+        let mut seam_adj: Option<std::collections::HashMap<usize, Vec<usize>>> = None;
+        let mut patch_rep: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut sides = |i: usize| -> Option<Vec<usize>> {
+            let fs = self.edge_faces.get(i)?;
+            let mut s: Vec<usize> = if self.seams.is_empty() {
+                fs.iter().map(|&f| f as usize).collect()
+            } else {
+                let adj = seam_adj.get_or_insert_with(|| seam_face_adj(self));
+                fs.iter()
+                    .map(|&f| {
+                        let f = f as usize;
+                        if let Some(&rep) = patch_rep.get(&f) {
+                            return rep;
+                        }
+                        if !adj.contains_key(&f) {
+                            return f;
+                        }
+                        let patch = surface_patch_from_adj(adj, f);
+                        let rep = patch.first().copied().unwrap_or(f);
+                        for member in patch {
+                            patch_rep.insert(member, rep);
+                        }
+                        rep
+                    })
+                    .collect()
+            };
+            s.sort_unstable();
+            Some(s)
         };
         let first = sides(edge);
         // All samples must lie on this circle, every end must join exactly one other piece,
         // and every piece must separate the same two surfaces. Open arcs, ellipses, branching
         // tangent chains, and a circle shared by two different face pairs stay separate.
+        let mut rim_ends: Vec<(usize, Vec3)> = Vec::with_capacity(rim.len().saturating_mul(2));
         for &i in &rim {
             if sides(i) != first {
                 return single;
@@ -609,17 +487,32 @@ impl MeshGeom for Mesh {
                 return single;
             }
             for end in [points.first(), points.last()].into_iter().flatten() {
-                let joins = rim
-                    .iter()
-                    .filter(|&&j| j != i)
-                    .filter_map(|&j| self.edges.get(j))
-                    .flat_map(|q| [q.first(), q.last()])
-                    .flatten()
-                    .filter(|q| q.dist(*end) < tol)
-                    .count();
-                if joins != 1 {
-                    return single;
+                rim_ends.push((i, *end));
+            }
+        }
+        let mut grid = EndpointGrid::try_new(tol, rim.len());
+        if let Some(g) = &mut grid {
+            for &(i, end) in &rim_ends {
+                if !g.insert(end, (i, end)) {
+                    grid = None;
+                    break;
                 }
+            }
+        }
+        for &(i, end) in &rim_ends {
+            let mut joins = 0usize;
+            let queried = grid.as_ref().is_some_and(|g| {
+                g.for_each_near(end, |&(j, q)| {
+                    if j != i && q.dist(end) < tol {
+                        joins += 1;
+                    }
+                })
+            });
+            if !queried {
+                joins = rim_ends.iter().filter(|&&(j, q)| j != i && q.dist(end) < tol).count();
+            }
+            if joins != 1 {
+                return single;
             }
         }
         rim.sort_unstable();
@@ -662,14 +555,14 @@ impl MeshGeom for Mesh {
         // near it (#3745: scanning every edge for every edge of a long helical chain held a hover
         // for seconds). Cells are twice the join tolerance: two ends within it share a cell or
         // touch neighbouring ones.
-        let cell = tol * 2.0;
-        let key = |p: Vec3| [(p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64];
-        let mut at_end: std::collections::HashMap<[i64; 3], Vec<usize>> = std::collections::HashMap::new();
-        for (i, p) in self.edges.iter().enumerate() {
-            for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
-                let slot = at_end.entry(key(*q)).or_default();
-                if slot.last() != Some(&i) {
-                    slot.push(i);
+        let mut at_end = EndpointGrid::try_new(tol, self.edges.len());
+        if let Some(grid) = &mut at_end {
+            'index: for (i, p) in self.edges.iter().enumerate() {
+                for q in [p.first(), p.last()].into_iter().flatten().filter(|q| q.is_finite()) {
+                    if !grid.insert_dedup(*q, i) {
+                        at_end = None;
+                        break 'index;
+                    }
                 }
             }
         }
@@ -681,18 +574,14 @@ impl MeshGeom for Mesh {
             // The edges with an end near one of `cur`'s, in edge order (as a scan of every edge
             // meets them).
             let mut near: Vec<usize> = Vec::new();
-            for (p, _) in &ce {
-                let [x, y, z] = key(*p);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            near.extend(at_end.get(&[x + dx, y + dy, z + dz]).into_iter().flatten());
-                        }
-                    }
-                }
+            let indexed = at_end.as_ref().is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
+            if indexed {
+                near.sort_unstable();
+                near.dedup();
+            } else {
+                near.clear();
+                near.extend(0..self.edges.len());
             }
-            near.sort_unstable();
-            near.dedup();
             for i in near {
                 #[cfg(test)]
                 CHAIN_CANDIDATES.with(|n| n.set(n.get() + 1));
@@ -853,6 +742,115 @@ impl MeshGeom for Mesh {
     }
 }
 
+/// Face-to-face adjacency across hidden (non-sharp) seam edges.
+///
+/// Connecting each qualifying seam's first face to every other face on that edge induces the same
+/// connected components as linking every pair, in `O(sum |edge_faces|)` time and space.
+fn seam_face_adj(mesh: &Mesh) -> std::collections::HashMap<usize, Vec<usize>> {
+    let mut adj: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (ei, (fs, &is_seam)) in mesh.edge_faces.iter().zip(&mesh.seams).enumerate() {
+        if !is_seam || mesh.sharp_edges.get(ei).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some((&first, rest)) = fs.split_first() else { continue };
+        let first = first as usize;
+        for &other in rest {
+            let other = other as usize;
+            if other != first {
+                adj.entry(first).or_default().push(other);
+                adj.entry(other).or_default().push(first);
+            }
+        }
+    }
+    adj
+}
+
+fn surface_patch_from_adj(adj: &std::collections::HashMap<usize, Vec<usize>>, face: usize) -> Vec<usize> {
+    if !adj.contains_key(&face) {
+        return vec![face];
+    }
+    let mut patch = vec![face];
+    let mut seen = std::collections::HashSet::from([face]);
+    let mut todo = vec![face];
+    while let Some(f) = todo.pop() {
+        if let Some(neighbors) = adj.get(&f) {
+            for &next in neighbors {
+                if seen.insert(next) {
+                    patch.push(next);
+                    todo.push(next);
+                }
+            }
+        }
+    }
+    patch.sort_unstable();
+    patch
+}
+
+/// 3D spatial hash grid with cell width `2 * tol`, so any two points within `tol` share a cell or
+/// lie in adjacent cells of the 3×3×3 neighborhood. Returns `None` / `false` when `tol` or a
+/// coordinate cannot be quantized safely (`!(tol > 0.0 && tol.is_finite())`, non-finite point, or
+/// `|coord| >= 1e11 * tol`), allowing callers to fall back to an exact linear scan.
+struct EndpointGrid<T> {
+    cell: f64,
+    max_coord: f64,
+    cells: std::collections::HashMap<[i64; 3], Vec<T>>,
+}
+
+impl<T> EndpointGrid<T> {
+    fn try_new(tol: f64, capacity: usize) -> Option<Self> {
+        let cell = tol * 2.0;
+        if !(tol > 0.0 && tol.is_finite() && cell > 0.0 && cell.is_finite()) {
+            return None;
+        }
+        Some(Self { cell, max_coord: 1e11 * tol, cells: std::collections::HashMap::with_capacity(capacity) })
+    }
+
+    fn key(&self, p: Vec3) -> Option<[i64; 3]> {
+        if !p.is_finite() || p.x.abs() >= self.max_coord || p.y.abs() >= self.max_coord || p.z.abs() >= self.max_coord {
+            return None;
+        }
+        let (gx, gy, gz) = ((p.x / self.cell).floor(), (p.y / self.cell).floor(), (p.z / self.cell).floor());
+        if !(gx.is_finite() && gy.is_finite() && gz.is_finite()) {
+            return None;
+        }
+        Some([gx as i64, gy as i64, gz as i64])
+    }
+
+    fn insert(&mut self, p: Vec3, value: T) -> bool {
+        let Some(k) = self.key(p) else { return false };
+        self.cells.entry(k).or_default().push(value);
+        true
+    }
+
+    fn insert_dedup(&mut self, p: Vec3, value: T) -> bool
+    where
+        T: PartialEq,
+    {
+        let Some(k) = self.key(p) else { return false };
+        let slot = self.cells.entry(k).or_default();
+        if slot.last() != Some(&value) {
+            slot.push(value);
+        }
+        true
+    }
+
+    fn for_each_near(&self, p: Vec3, mut f: impl FnMut(&T)) -> bool {
+        let Some([x, y, z]) = self.key(p) else { return false };
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = self.cells.get(&[x + dx, y + dy, z + dz]) {
+                        for item in bucket {
+                            f(item);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Per-face triangle index built lazily on the first unflagged `smooth_seam` fallback in
 /// [`MeshGeom::tangent_chain`]. Preserves ascending triangle index order so closest-vertex
 /// tie-breaking matches a linear scan of the mesh triangles.
@@ -956,7 +954,7 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
 }
 
-pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+pub(crate) use cad_geom::ray_frame::RayFrame;
 
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
@@ -1037,5 +1035,5 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
 /// the half-open edge ownership above still decides shared-edge and shared-vertex crossings.
 fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
-    solidcraft_kernel_services::ray_tensor::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
+    cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }

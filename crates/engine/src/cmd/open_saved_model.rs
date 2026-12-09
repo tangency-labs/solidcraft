@@ -6,20 +6,23 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
-//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts,
-//! every vertex's place, the volume and the area (cheap early signs of a change), then every
-//! edge and face. One held the same way in the same place is the same; any other is sampled
-//! (points along the edge, points inside the face) and each point must lie on the other body's
-//! edges or faces by the kernel's exact closest-point solve, both ways round, so a face or edge
-//! held another way (a plane by another of its points) still matches while a moved hole, a
-//! mirrored feature or a body turned in place does not. Rounding that differs between builds and
-//! operating systems stays far inside it.
+//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
+//! and every vertex's place first, then every edge and face. One held the same way in the same
+//! place is the same. Any other must be one of the other body's held the same way nearby, or lie
+//! on one nearby: its points (along the edge, spread over the face) on that member by the kernel's
+//! exact queries (on its surface and inside its loops). A point no nearby member holds is put to
+//! the exact closest-point solve against all of them. Both ways round, so a face or edge held
+//! another way (a plane by another of its points) still matches while a moved hole, a mirrored
+//! feature or a body turned in place does not. Members are found near a point through a grid of
+//! their sample points, so the comparison stays near linear in the number of faces. Rounding that
+//! differs between builds and operating systems stays far inside the tolerances.
 
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
 const LABEL: &str = "Keep Saved Model";
@@ -54,10 +57,6 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     if let Some(moved) = moved_vertex(a, b) {
         return Some(with_volume(moved, saved, rebuilt));
     }
-    // A changed volume or area says so at once.
-    if !same_measure(a, b) {
-        return Some(with_volume("its volume or area changed".into(), saved, rebuilt));
-    }
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
@@ -65,14 +64,6 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         return Some(with_volume(what, saved, rebuilt));
     }
     None
-}
-
-/// The same volume and area, to a ten-millionth of their size (what integrating the same
-/// faces again gives). A body that cannot be measured cannot tell: the same.
-fn same_measure(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let (Ok(x), Ok(y)) = (solidcraft_kernel::measure(a), solidcraft_kernel::measure(b)) else { return true };
-    let close = |p: f64, q: f64| (p - q).abs() <= 1e-7 * p.abs().max(q.abs()).max(1.0);
-    close(x.volume, y.volume) && close(x.area, y.area)
 }
 
 /// Points of edge `edge` of `body`, exactly: at a quarter, half and three quarters of it.
@@ -89,15 +80,27 @@ fn edge_points(body: &solidcraft_kernel::Body, edge: usize) -> Vec<[f64; 3]> {
 /// many members it has, and the answer is always the exact solve's.
 struct Target<'a> {
     body: &'a solidcraft_kernel::Body,
+    /// The body made ready for exact queries, once.
+    query: solidcraft_kernel::query::Query<'a>,
     faces: bool,
     members: usize,
     cell: f64,
     grid: std::collections::HashMap<[i64; 3], Vec<(usize, [f64; 3])>>,
+    /// Each member's sample points (for a face, its edges' points and their centre, last).
+    samples: Vec<Vec<[f64; 3]>>,
 }
 
 impl<'a> Target<'a> {
     fn faces(body: &'a solidcraft_kernel::Body, edges_of: &[Vec<usize>]) -> Target<'a> {
-        let samples = (0..body.face_count()).map(|f| (f, face_marks(body, f, edges_of))).collect();
+        let samples = (0..body.face_count())
+            .map(|f| {
+                let mut marks: Vec<[f64; 3]> = edges_of.get(f).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
+                if let Some(centre) = centre_of(&marks) {
+                    marks.push(centre);
+                }
+                (f, marks)
+            })
+            .collect();
         Target::with(body, true, body.face_count(), samples)
     }
 
@@ -107,6 +110,12 @@ impl<'a> Target<'a> {
     }
 
     fn with(body: &'a solidcraft_kernel::Body, faces: bool, members: usize, samples: Vec<(usize, Vec<[f64; 3]>)>) -> Target<'a> {
+        let mut kept = vec![Vec::new(); members];
+        for (m, ps) in &samples {
+            if let Some(slot) = kept.get_mut(*m) {
+                slot.clone_from(ps);
+            }
+        }
         let points: Vec<(usize, [f64; 3])> = samples.into_iter().flat_map(|(m, ps)| ps.into_iter().map(move |p| (m, p))).collect();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for (_, p) in &points {
@@ -122,7 +131,7 @@ impl<'a> Target<'a> {
         for (m, p) in points {
             grid.entry(key(p, cell)).or_default().push((m, p));
         }
-        Target { body, faces, members, cell, grid }
+        Target { body, query: solidcraft_kernel::query::Query::of(body), faces, members, cell, grid, samples: kept }
     }
 
     /// The members with samples nearest `p`, nearest first: those in the cells around it, a
@@ -193,26 +202,6 @@ fn key(p: [f64; 3], cell: f64) -> [i64; 3] {
     [k(p[0]), k(p[1]), k(p[2])]
 }
 
-/// Where face `face` of `body` is, for finding it near a point: its edges' points and its
-/// centre put on its surface (not checked on the face: this only orders the exact solves).
-fn face_marks(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>]) -> Vec<[f64; 3]> {
-    let mut marks: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
-    if marks.is_empty() {
-        return marks;
-    }
-    let k = marks.len() as f64;
-    let sum = marks.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
-    let centre = [sum[0] / k, sum[1] / k, sum[2] / k];
-    let query = solidcraft_kernel::query::Query::of(body);
-    if let Ok(surface) = solidcraft_kernel::query::FaceSurface::of(query.record(), face) {
-        let [[u0, u1], [v0, v1]] = surface.domain();
-        if let Ok(on) = surface.closest_point(centre, [0.5 * (u0 + u1), 0.5 * (v0 + v1)]) {
-            marks.push(on.point);
-        }
-    }
-    marks
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many exact closest-point solves the comparison asked for (tests count them).
@@ -236,7 +225,19 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
         }
         let (on_a, on_b) = targets.get_or_insert_with(|| (Target::edges(a), Target::edges(b)));
         for (from, to) in [(a, &*on_b), (b, &*on_a)] {
-            if let Some(p) = edge_points(from, i).into_iter().find(|p| !to.holds(*p, tol)) {
+            let points = edge_points(from, i);
+            // The same edge in another place in the order: a nearby edge with the same points.
+            let elsewhere = points.get(1).is_some_and(|mid| {
+                to.near(*mid).into_iter().any(|m| {
+                    to.samples.get(m).is_some_and(|theirs| {
+                        theirs.len() == points.len() && points.iter().all(|p| theirs.iter().any(|q| dist(*p, *q) <= tol + BASE_TOL))
+                    })
+                })
+            });
+            if elsewhere {
+                continue;
+            }
+            if let Some(p) = points.into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
@@ -249,6 +250,20 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
 /// kept when they lie on the face itself; its edges' points when none does.
 fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
     let rim: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
+    let inside: Vec<[f64; 3]> = on_surface(body, face, edges_of, true)
+        .into_iter()
+        .filter_map(|p| body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).ok().flatten())
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    if inside.is_empty() { rim } else { inside }
+}
+
+/// Points spread over face `face`'s surface, exactly: the centre of its edges' points and points
+/// on the way from it to edge points spread around the face (`dense`: a third and two thirds of
+/// the way, and points between edge points across it, up to 1 + 2 x 4 + 4; else half way, up to
+/// 1 + 4), each put on the face's surface (not checked against its trim).
+fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], dense: bool) -> Vec<[f64; 3]> {
+    let rim: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().flat_map(|e| edge_points(body, *e)).collect();
     if rim.is_empty() {
         return Vec::new();
     }
@@ -257,11 +272,15 @@ fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usiz
     let sum = rim.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
     let centre = [sum[0] / k, sum[1] / k, sum[2] / k];
     let between = |p: [f64; 3], q: [f64; 3], t: f64| [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2])];
-    // The centre, points a third and two thirds of the way from it to rim points spread around
-    // the face, and points between rim points across it: up to 1 + 2 x 4 + 4 guesses.
     let mut guesses = vec![centre];
     let spread: Vec<usize> = (0..n.min(MAX_SPREAD)).map(|i| i * n / n.min(MAX_SPREAD)).collect();
     for &i in &spread {
+        if !dense {
+            if let Some(p) = rim.get(i) {
+                guesses.push(between(centre, *p, 0.5));
+            }
+            continue;
+        }
         if let Some(p) = rim.get(i) {
             guesses.push(between(centre, *p, 1.0 / 3.0));
             guesses.push(between(centre, *p, 2.0 / 3.0));
@@ -270,25 +289,36 @@ fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usiz
             guesses.push(between(*p, *q, 0.5));
         }
     }
-    let query = solidcraft_kernel::query::Query::of(body);
-    let inside: Vec<[f64; 3]> = solidcraft_kernel::query::FaceSurface::of(query.record(), face)
-        .ok()
-        .map(|surface| {
-            let [[u0, u1], [v0, v1]] = surface.domain();
-            let centre = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
-            guesses
-                .iter()
-                .filter_map(|g| surface.closest_point(*g, centre).ok())
-                .filter_map(|on| {
-                    body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(on.point[0], on.point[1], on.point[2]), tol)
-                        .ok()
-                        .flatten()
-                })
-                .map(|p| [p.x, p.y, p.z])
-                .collect()
-        })
-        .unwrap_or_default();
-    if inside.is_empty() { rim } else { inside }
+    let Ok(surface) = solidcraft_kernel::query::FaceSurface::of(body.record(), face) else { return Vec::new() };
+    let [[u0, u1], [v0, v1]] = surface.domain();
+    let mid = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+    guesses.iter().filter_map(|g| surface.closest_point(*g, mid).ok()).map(|on| on.point).collect()
+}
+
+/// Whether face `face` of `body` is a plane, cylinder, cone, sphere or torus: one that agrees with
+/// another of its kind at points spread over it is the same surface, and cannot bulge between them.
+fn analytic(body: &solidcraft_kernel::Body, face: usize) -> bool {
+    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(_))
+}
+
+/// Whether face `i` of `a` and face `m` of `b` have the same area by the kernel's exact boundary
+/// integral (kept once measured), to a hundred-thousandth: what catches a face that bulges
+/// another way between the points sampled on it. A face that cannot be measured is not the same.
+fn same_area(a: &solidcraft_kernel::Body, i: usize, b: &solidcraft_kernel::Body, m: usize) -> bool {
+    match (a.face_area(i), b.face_area(m)) {
+        (Ok(Some(x)), Ok(Some(y))) => (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1e-9),
+        _ => false,
+    }
+}
+
+/// The mean of `points`; `None` for none.
+fn centre_of(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    if points.is_empty() {
+        return None;
+    }
+    let k = points.len() as f64;
+    let sum = points.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+    Some([sum[0] / k, sum[1] / k, sum[2] / k])
 }
 
 /// For each face of `body`, its edges.
@@ -384,7 +414,26 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         }
         let (edges_a, edges_b) = targets.get_or_insert_with(|| (face_edges(a), face_edges(b)));
         let (on_a, on_b) = on.get_or_insert_with(|| (Target::faces(a, edges_a), Target::faces(b, edges_b)));
-        for (from, from_edges, to) in [(a, &*edges_a, &*on_b), (b, &*edges_b, &*on_a)] {
+        for (from, from_edges, from_on, to) in [(a, &*edges_a, &*on_a, &*on_b), (b, &*edges_b, &*on_b, &*on_a)] {
+            // The same face in another place in the order, or held another way: a nearby face that
+            // holds this face's points spread over it, on its surface and inside its loops, by the
+            // kernel's exact query (its edges are already known to be the other body's).
+            let mine = from.face_exact(i);
+            let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+            let spread: Vec<[f64; 3]> =
+                on_surface(from, i, from_edges, false).into_iter().filter(|p| from_on.query.face_contains(i, v(*p), tol)).collect();
+            let mark = from_on.samples.get(i).and_then(|ps| ps.last().copied());
+            let elsewhere = mark.is_some_and(|mark| {
+                to.near(mark).into_iter().any(|m| {
+                    mine.as_ref().zip(to.body.face_exact(m)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(x, &y, surface_tol))
+                        || (!spread.is_empty()
+                            && spread.iter().all(|p| to.query.face_contains(m, v(*p), tol + BASE_TOL))
+                            && (analytic(from, i) || same_area(from, i, to.body, m)))
+                })
+            });
+            if elsewhere {
+                continue;
+            }
             if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !to.holds(*p, tol)) {
                 return Some(format!("its face through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
@@ -404,6 +453,15 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
             difference(body, now).map(|why| (body, Some(why), now.is_some()))
         })
         .collect()
+}
+
+/// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
+/// evaluate again.
+fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
+    let Some(records) = kept.records.get("features").and_then(serde_json::Value::as_array) else {
+        return true;
+    };
+    doc.features.iter().zip(records).any(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && r.get("state").is_none())
 }
 
 /// Keep the saved model `saved` of the design `s` just opened and rebuilt, where a body of the
@@ -504,6 +562,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     s.set_doc(doc);
     s.refresh();
     s.undo.push(before);
+    s.trim_undo_history();
     for k in kept {
         warnings.push(format!(
             "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",
@@ -571,12 +630,381 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
 }
 
+/// The rebuild of a design that opened as another build's saved model ([`Session::recheck`]):
+/// the design is the user's to look at and edit at once, while this build evaluates it on a
+/// thread of its own and compares it there, body by body, with what the design shows (the exact
+/// comparison takes seconds on a large design). When it ends the window takes it
+/// ([`Session::settle_recheck`]): the design's model becomes this build's, and a body that came
+/// out differently is kept as it was saved, as an open that rebuilt first keeps it
+/// ([`keep_saved_model`]), saying which. Shared with the session's copies, so a save on a copy
+/// waits for it and saves this build's model.
+pub struct Recheck {
+    /// The design the rebuild evaluates.
+    doc: Arc<Document>,
+    progress: Arc<solidcraft_doc::progress::Progress>,
+    /// The rebuild once it ended (`Some(None)` when it was cut short), with the bodies of it that
+    /// differ from what the design showed (name, feature, how), and its end's signal.
+    done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)>,
+    /// Called once, on the rebuild's thread, when it ends: the window asks for a frame.
+    on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
+    /// is idle, so it never competes with what the user does first.
+    waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
+/// (which a save gives it) differs.
+fn edited(rebuilt: &Document, now: &Document) -> bool {
+    if rebuilt.name == now.name {
+        return rebuilt != now;
+    }
+    let mut renamed = rebuilt.clone();
+    renamed.name.clone_from(&now.name);
+    renamed != *now
+}
+
+/// A rebuild and the bodies of it that differ from what the design showed: name, the feature
+/// that made it, and how. Against a saved model, the design with the bodies that differ kept as
+/// saved ([`keep_saved_model`]), worked out on the rebuild's thread: the design, its model and
+/// what to say.
+#[derive(Clone)]
+struct Rebuilt {
+    model: solidcraft_doc::Model,
+    /// The design as rebuilt, when its imports' stored body names were brought in line with this
+    /// version's reader of their files first ([`super::realign_imports`], #13382): what an open
+    /// that rebuilt first would have opened.
+    realigned: Option<Arc<Document>>,
+    differs: Vec<(String, u64, String)>,
+    kept: Option<(Document, solidcraft_doc::Model, Vec<String>)>,
+}
+
+impl Drop for Recheck {
+    /// A rebuild nobody takes any more stops at its next feature.
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+impl Recheck {
+    /// A rebuild of `doc` under `validation`, compared with `shown`, what the design shows: for a
+    /// design whose model is `saved` (another build's), or `None` for one edited since it opened
+    /// or a model this machine kept. It starts when [`Session::begin_recheck`] says (a save that
+    /// waits for it starts it too).
+    pub(crate) fn start(
+        doc: Arc<Document>,
+        saved: Option<SavedModel>,
+        shown: Arc<ModelState>,
+        validation: solidcraft_kernel::Validation,
+    ) -> Option<Arc<Recheck>> {
+        let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+        let done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)> = Default::default();
+        let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
+        let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved);
+        let rebuild = move || {
+            // Evaluated as an open that rebuilds first evaluates it ([`Session::opened_validating`]),
+            // which first brings the stored body names of its imports in line with this version's
+            // reader of their files (#13382). That build's results are kept up to the first
+            // feature this build may make otherwise (its kernel families' numbers differ,
+            // `SavedModel::up_to_first_changed`): only that feature and those after it are
+            // evaluated. Else the design is evaluated whole.
+            // An import evaluated again would take its stored body names by this reader's
+            // numbering without the realign (#13382): a design whose kept model leaves one out is
+            // evaluated whole, which realigns it first.
+            let kept = against.as_ref().and_then(SavedModel::up_to_first_changed).filter(|kept| !evaluates_an_import_again(&design, kept));
+            let opened =
+                solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
+            let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
+            let design = opened.doc;
+            let model = opened.model;
+            // A cancelled rebuild may have been cut short: it is never taken.
+            let rebuilt = (!watched.is_cancelled()).then(|| {
+                let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
+                    .into_iter()
+                    .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
+                    .collect();
+                // The bodies that differ are kept as saved here, not on the window's thread: the
+                // comparison, freezing each body and evaluating the features that keep it take
+                // seconds on a large design.
+                let kept = against.as_ref().filter(|_| !differs.is_empty()).map(|saved| {
+                    let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
+                    let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
+                    ((*on.doc).clone(), on.model, said)
+                });
+                Rebuilt { model, realigned, differs, kept }
+            });
+            let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
+            if let Ok(mut done) = slot.0.lock() {
+                *done = Some(rebuilt);
+            }
+            slot.1.notify_all();
+            if let Some(wake) = ended.lock().ok().and_then(|f| f.clone()) {
+                wake();
+            }
+        };
+        let failed = done.clone();
+        let spawn = move || {
+            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
+                log::info!("the design is not rebuilt beside the window: {e}");
+                // Nothing to wait for: the design keeps the model it shows.
+                if let Ok(mut done) = failed.0.lock() {
+                    *done = Some(None);
+                }
+                failed.1.notify_all();
+            }
+        };
+        let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
+        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+    }
+
+    /// Start the rebuild, once.
+    fn begin(&self) {
+        if let Some(spawn) = self.waiting.lock().ok().and_then(|mut w| w.take()) {
+            spawn();
+        }
+    }
+
+    /// Whether the rebuild has started.
+    fn begun(&self) -> bool {
+        self.waiting.lock().map(|w| w.is_none()).unwrap_or(true)
+    }
+
+    /// The rebuild: `None` while it runs (with `wait`, waiting for it to end first), `Some(None)`
+    /// when it was cut short.
+    fn rebuilt(&self, wait: bool) -> Option<Option<Rebuilt>> {
+        let (slot, ended) = &*self.done;
+        let mut done = slot.lock().ok()?;
+        while wait && done.is_none() {
+            done = ended.wait(done).ok()?;
+        }
+        done.as_ref().map(Clone::clone)
+    }
+}
+
+impl Session {
+    /// Whether this design opened as another build's saved model and is being rebuilt beside
+    /// the window ([`Session::settle_recheck`]).
+    pub fn rechecking(&self) -> bool {
+        self.recheck.is_some()
+    }
+
+    /// Start the rebuild beside the window ([`Session::settle_recheck`]), if it has not started:
+    /// for the window once it is idle.
+    pub fn begin_recheck(&self) {
+        if let Some(recheck) = &self.recheck {
+            recheck.begin();
+        }
+    }
+
+    /// Whether a rebuild is waiting for the window to be idle before it starts.
+    pub fn recheck_waiting(&self) -> bool {
+        self.recheck.as_ref().is_some_and(|r| !r.begun())
+    }
+
+    /// Call `wake` when the rebuild ends, so the window takes it. Set before
+    /// [`Session::settle_recheck`] looks: a rebuild that ends between the two still wakes it.
+    pub fn on_recheck_end(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let Some(recheck) = &self.recheck else { return };
+        if let Ok(mut slot) = recheck.on_end.lock() {
+            *slot = Some(wake);
+        }
+    }
+
+    /// Make `realigned`, the design with its imports' body names as this version's reader numbers
+    /// them, the design: nothing unsaved when the design had nothing unsaved, as when an open
+    /// realigns them before it evaluates ([`Session::opened`]). Edits made since are kept as
+    /// they were (the rebuild is of the design as it is now).
+    fn take_realigned(&mut self, realigned: Arc<Document>) {
+        let clean = !self.document_differs();
+        // The undo and redo steps taken before now hold the imports as they were read: each one
+        // that still holds an import exactly so takes it realigned, so taking the step never
+        // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
+        let moved: Vec<(&solidcraft_doc::Feature, &solidcraft_doc::Feature)> = realigned
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
+            .filter_map(|new| self.doc.feature(new.id).filter(|old| *old != new).map(|old| (old, new)))
+            .collect();
+        let moved_none = moved.is_empty();
+        if !moved_none {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if !step.doc.features.iter().any(|f| moved.iter().any(|(old, _)| f == *old)) {
+                    continue;
+                }
+                let mut doc = (*step.doc).clone();
+                for feature in &mut doc.features {
+                    if let Some((_, new)) = moved.iter().find(|(old, _)| feature == *old) {
+                        feature.clone_from(new);
+                    }
+                }
+                step.doc = Arc::new(doc);
+                // Its results were the import's as it was read.
+                step.evaluated = None;
+            }
+        }
+        let mut doc = Arc::unwrap_or_clone(realigned);
+        // Named after the file a save gave it meanwhile, as the design is now.
+        doc.name.clone_from(&self.doc.name);
+        self.set_doc(doc);
+        // A step that now holds the design as it is shares it, as a step taken of it does:
+        // taking it then changes only what it changed (a Show or Hide evaluates nothing).
+        if !moved_none {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if !Arc::ptr_eq(&step.doc, &self.doc) && *step.doc == *self.doc {
+                    step.doc = self.doc.clone();
+                }
+            }
+        }
+        self.commit_design_token();
+        if clean {
+            self.saved = self.doc.clone();
+        }
+    }
+
+    /// Take the rebuild of a design that opened as another build's saved model, once it has
+    /// ended (with `wait`, waiting for it): the design's model becomes this build's, and what
+    /// came out differently is said, per body and the feature that made it. Against the saved
+    /// model, a body that differs is kept as it was saved, as an open that rebuilt first keeps it
+    /// ([`keep_saved_model`]). A design edited meanwhile is rebuilt again as it is now, beside
+    /// the window, and compared with what it shows then. Nothing during a live edit or an open
+    /// sketch, which a refresh would end (a later call does it). Returns what to say: empty when
+    /// nothing differed or nothing was taken. Taking a rebuild that matches costs the window
+    /// only a refresh that reuses every result.
+    pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        let Some(recheck) = self.recheck.take() else { return Vec::new() };
+        if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
+            self.recheck = Some(recheck);
+            return Vec::new();
+        }
+        if wait {
+            recheck.begin();
+        }
+        let Rebuilt { model: mut rebuilt, realigned, differs, kept } = match recheck.rebuilt(wait) {
+            None => {
+                self.recheck = Some(recheck);
+                return Vec::new();
+            }
+            Some(None) => return Vec::new(),
+            Some(Some(rebuilt)) => rebuilt,
+        };
+        // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
+        // can change what it builds, and the design the bodies were kept in is the one rebuilt.
+        if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
+            // Edited meanwhile: rebuilt again as it is now, compared with what it shows then.
+            self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+            return if wait { self.settle_recheck(true) } else { Vec::new() };
+        }
+        if let Some(realigned) = realigned {
+            // Its imports' body names as this version's reader numbers them: the design as an
+            // open that rebuilt first opens it, so nothing unsaved is made of it.
+            self.take_realigned(realigned);
+        }
+        // The undo and redo steps taken until now keep the other build's results
+        // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
+        // that build's bodies back as this build's model. They are evaluated again instead.
+        self.forget_step_evaluations();
+        if let Some((mut doc, mut model, said)) = kept {
+            // Named after the file a save gave it meanwhile, as the design is now.
+            doc.name.clone_from(&self.doc.name);
+            // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
+            // gives the rebuilt bodies back, and a design that is another one for plugins.
+            let changed = doc != *self.doc;
+            let before = Snapshot::of(self, LABEL);
+            if changed {
+                self.set_doc(doc);
+                self.commit_design_token();
+            }
+            model.set_validation(self.validation());
+            model.evaluate_shared(&self.doc);
+            self.model = model;
+            self.refresh();
+            if changed {
+                self.undo.push(before);
+                self.trim_undo_history();
+            }
+            return said;
+        }
+        // The rebuild's results become the model's (on the design as it is now: every result is
+        // reused).
+        rebuilt.set_validation(self.validation());
+        rebuilt.evaluate_shared(&self.doc);
+        self.model = rebuilt;
+        self.refresh();
+        differs
+            .into_iter()
+            .map(|(body, feature, why)| {
+                let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
+                format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::{PROBES, SOLVES, difference};
     use crate::Session;
+    use std::sync::Arc;
+
+    /// The rebuild beside the window of a design with an imported STEP file brings the import's
+    /// stored body names in line with this version's reader first (#13382), as an open that
+    /// rebuilds first does, and the design takes them with nothing unsaved. Here the reader that
+    /// inserted the file left its first body out, so every stored name and tree index after it
+    /// is one lower; the design shows this version's bodies meanwhile.
+    #[test]
+    fn the_rebuild_beside_the_window_realigns_an_import_with_nothing_unsaved() {
+        use solidcraft_doc::FeatureKind;
+        use solidcraft_doc::kernel::StepNode;
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("parts.step");
+        let mut src = Session::default();
+        for (k, (name, size)) in [("Small", [10, 10, 10]), ("Long", [40, 6, 6]), ("Tall", [8, 8, 30])].into_iter().enumerate() {
+            let made = src.execute("component.create", &json!({"name": name})).unwrap();
+            src.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "body_name": name})).unwrap();
+            src.execute("component.activate", &json!({"component": 0})).unwrap();
+            if k > 0 {
+                src.execute("occurrence.move", &json!({"occurrence": made["occurrence"], "translate": [100 * k, 0, 0], "space": "world"})).unwrap();
+            }
+        }
+        src.execute("file.export", &json!({"path": step})).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut older = (*s.doc).clone();
+        let f = older.features.iter_mut().find(|f| matches!(f.kind, FeatureKind::Import { .. })).unwrap();
+        f.body_names.remove(0);
+        fn renumber(nodes: &mut [StepNode]) {
+            for n in nodes {
+                n.bodies = n.bodies.iter().filter(|b| **b != 0).map(|b| b - 1).collect();
+                renumber(&mut n.children);
+            }
+        }
+        if let FeatureKind::Import { components, .. } = &mut f.kind {
+            renumber(components);
+        }
+        let first = Session::opened(older.clone(), None);
+        let mut shown = Session::with_model(Arc::new(older), solidcraft_doc::Visibility::default(), s.model.clone());
+        shown.mark_saved();
+        // Steps taken before the rebuild lands (a Show or Hide) hold the import as it was read.
+        shown.undo.push(crate::Snapshot::of(&shown, "Hide"));
+        shown.redo.push(crate::Snapshot::of(&shown, "Show"));
+        shown.recheck = super::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "each body kept its name: {said:?}");
+        assert!(!shown.rechecking() && !shown.is_dirty(), "realigned as an open realigns it: nothing unsaved");
+        assert_eq!(shown.doc.features, first.doc.features, "the design an open that rebuilt first gives");
+        for step in shown.undo.iter().chain(&shown.redo) {
+            assert_eq!(step.doc.features, first.doc.features, "{}: the step takes the import realigned", step.label);
+            assert!(step.evaluated.is_none());
+        }
+        shown.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown.doc.features, first.doc.features, "undo keeps the realigned import");
+        assert!(!shown.is_dirty(), "nothing unsaved");
+        let volumes = |s: &Session| -> Vec<(String, f64)> {
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+        };
+        assert_eq!(volumes(&shown), volumes(&first));
+    }
 
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
     /// shape with its faces numbered in another order.
@@ -606,7 +1034,10 @@ mod tests {
         PROBES.with(|n| n.set(0));
         assert_eq!(difference(pa, Some(pb)), None);
         let (solves, probes) = (SOLVES.with(std::cell::Cell::get), PROBES.with(std::cell::Cell::get));
-        assert!(probes > 0, "the faces come back in another order: points are compared");
+        let moved = (0..pa.body.face_count())
+            .filter(|i| !pa.body.face_exact(*i).zip(pb.body.face_exact(*i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, 1e-6)))
+            .count();
+        assert!(moved > 100, "the faces come back in another order: {moved}");
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
     }
 
@@ -615,17 +1046,40 @@ mod tests {
     #[test]
     #[ignore = "manual timing of the comparison on a large reordered body"]
     fn reordered_faces_timing() {
-        for n in [8, 16, 32, 44] {
+        let sizes: Vec<usize> = std::env::var("PLATE_SIZES")
+            .ok()
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![8, 16, 32, 44]);
+        for n in sizes {
+            let built = std::time::Instant::now();
             let (a, b) = (plate(n, false), plate(n, true));
+            let build_ms = built.elapsed().as_secs_f64() * 1000.0;
             let (sa, sb) = (a.model.state(), b.model.state());
             let (pa, pb) = (sa.body("Plate").unwrap(), sb.body("Plate").unwrap());
+            let (x, y) = (&pa.body, &pb.body);
+            let tol = super::body_tolerance(x).max(super::body_tolerance(y));
+            let step = |f: &dyn Fn()| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed().as_secs_f64() * 1000.0
+            };
+            let vertices = step(&|| {
+                let _ = super::moved_vertex(x, y);
+            });
+            let edges = step(&|| {
+                let _ = super::moved_edge(x, y, tol);
+            });
+            let faces = step(&|| {
+                let _ = super::changed_face(x, y, tol);
+            });
             SOLVES.with(|c| c.set(0));
             PROBES.with(|c| c.set(0));
             let t = std::time::Instant::now();
             let same = difference(pa, Some(pb));
             let ms = t.elapsed().as_secs_f64() * 1000.0;
+            println!("  vertices_ms={vertices:.1} edges_ms={edges:.1} faces_ms={faces:.1}");
             println!(
-                "faces={} ms={ms:.1} probes={} solves={} same={}",
+                "faces={} compare_ms={ms:.1} build_ms={build_ms:.0} probes={} solves={} same={}",
                 pa.body.face_count(),
                 PROBES.with(std::cell::Cell::get),
                 SOLVES.with(std::cell::Cell::get),

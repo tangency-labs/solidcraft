@@ -13,9 +13,10 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
+use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
@@ -289,6 +290,130 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
     Layout { pvar, rvar, n, points, slide, heavy }
 }
 
+/// Spline shapes (pieces, polylines, rational records) built within one evaluation of a system:
+/// its residuals, or its Jacobian's central differences. They are looked up by the sketch, the
+/// curve and the exact bits of the point values the shape reads, and the same values build the
+/// same shape, so a shape taken again is the one building it would give. A difference step on a
+/// variable that is not one of a spline's leaves its shape as it was, and the blocks on one
+/// spline step its variables alike, so most of those shapes repeat (#28655).
+mod spline_memo {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use cad_values::{Seg2, Vec2};
+
+    /// The sketch (its address), the curve, and the bits of its points' values.
+    pub(super) type Key = (usize, usize, Vec<u64>);
+
+    /// Values held at most, the keys' and the shapes' (a few MB); past that, new shapes are not
+    /// kept.
+    const MAX_VALUES: usize = 1 << 17;
+
+    #[derive(Default)]
+    pub(super) struct Memo {
+        pub(super) segs: HashMap<Key, Vec<Seg2>>,
+        pub(super) poly: HashMap<Key, Vec<Vec2>>,
+        pub(super) records: HashMap<Key, Option<Record>>,
+        held: usize,
+    }
+
+    type Record = solidcraft_kernel::api::record::brep::Curve;
+
+    /// What a rational record holds, its knots and homogeneous coordinates, counted against the
+    /// memo's room as a shape's pieces or points are.
+    pub(super) fn record_size(record: &Option<Record>) -> usize {
+        match record {
+            Some(Record::RationalSpline { knots, homogeneous }) => knots.len().saturating_add(homogeneous.len().saturating_mul(4)),
+            _ => 0,
+        }
+    }
+
+    thread_local! {
+        static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
+    }
+
+    /// The memo is open until this is dropped (also on a panic), when this opened it: an
+    /// evaluation inside another shares the outer one's.
+    pub(super) struct Open(bool);
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            if self.0 {
+                MEMO.with(|m| *m.borrow_mut() = None);
+            }
+        }
+    }
+
+    pub(super) fn open() -> Open {
+        #[cfg(test)]
+        if tests::UNMEMOIZED.with(std::cell::Cell::get) {
+            return Open(false);
+        }
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return Open(false);
+            }
+            *m = Some(Memo::default());
+            Open(true)
+        })
+    }
+
+    pub(super) fn active() -> bool {
+        MEMO.with(|m| m.borrow().is_some())
+    }
+
+    /// The shape under `key` in `map`, else the one `build` makes, kept while there is room.
+    pub(super) fn shape<T: Clone>(
+        key: Key,
+        map: impl Fn(&mut Memo) -> &mut HashMap<Key, T>,
+        size: impl FnOnce(&T) -> usize,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        if let Some(hit) = MEMO.with(|m| m.borrow_mut().as_mut().and_then(|memo| map(memo).get(&key).cloned())) {
+            return hit;
+        }
+        let shape = build();
+        MEMO.with(|m| {
+            if let Some(memo) = m.borrow_mut().as_mut() {
+                let held = memo.held.saturating_add(key.2.len()).saturating_add(size(&shape));
+                if held <= MAX_VALUES {
+                    memo.held = held;
+                    map(memo).insert(key, shape.clone());
+                }
+            }
+        });
+        shape
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use std::cell::Cell;
+
+        thread_local! {
+            pub(super) static UNMEMOIZED: Cell<bool> = const { Cell::new(false) };
+            static BUILT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub(in super::super) fn built() {
+            BUILT.with(|b| b.set(b.get() + 1));
+        }
+
+        /// The spline shapes built since the last call.
+        pub(in super::super) fn take() -> usize {
+            BUILT.with(|b| b.replace(0))
+        }
+
+        /// Run `f` building every spline shape afresh, as before the memo.
+        pub(in super::super) fn unmemoized<R>(f: impl FnOnce() -> R) -> R {
+            UNMEMOIZED.with(|u| u.set(true));
+            let r = f();
+            UNMEMOIZED.with(|u| u.set(false));
+            r
+        }
+    }
+}
+
 /// Read-only view of the sketch with variable values substituted.
 struct State<'a> {
     sk: &'a Sketch,
@@ -339,8 +464,39 @@ impl State<'_> {
     fn is_freeform(&self, c: usize) -> bool {
         self.sk.curves.get(c).is_some_and(|c| c.kind.is_freeform())
     }
+    /// What `build` makes of curve `c` with trial values: for a spline, through [`spline_memo`]
+    /// while one is open.
+    fn memoized<T: Clone>(
+        &self,
+        c: usize,
+        map: impl Fn(&mut spline_memo::Memo) -> &mut std::collections::HashMap<spline_memo::Key, T>,
+        size: impl FnOnce(&T) -> usize,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        let Some(CurveKind::Spline { pts, handles, .. }) = self.sk.curves.get(c).map(|c| &c.kind) else { return build() };
+        #[cfg(test)]
+        let build = || {
+            spline_memo::tests::built();
+            build()
+        };
+        if !spline_memo::active() {
+            return build();
+        }
+        let bits = pts
+            .iter()
+            .chain(handles)
+            .flat_map(|i| {
+                let q = self.p(*i);
+                [q.x.to_bits(), q.y.to_bits()]
+            })
+            .collect();
+        spline_memo::shape((std::ptr::from_ref(self.sk).addr(), c, bits), map, size, build)
+    }
     /// Polyline of a free-form curve with trial values.
     fn poly(&self, c: usize) -> Vec<Vec2> {
+        self.memoized(c, |m| &mut m.poly, Vec::len, || self.built_poly(c))
+    }
+    fn built_poly(&self, c: usize) -> Vec<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind) {
             Some(CurveKind::Ellipse { c: ci, m, r }) => {
                 let r = match self.lay.rvar.get(c).copied().flatten() {
@@ -398,11 +554,15 @@ impl State<'_> {
                 }
                 // A general weighted spline has no Seg2 form. Its display chords pull an
                 // on-curve point off the spline, including points used as Break/Trim boundaries.
-                if let Some(record) = nurbs.as_ref().and_then(|n| n.rational_record(&p, *degree)) {
+                if let Some(record) =
+                    nurbs.as_ref().and_then(|n| self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)))
+                {
                     let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
-                    let Some((_, tangent)) = solidcraft_geom::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter)) else {
+                    let Some(CurveAt::Velocity { first: tangent, .. }) =
+                        solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                    else {
                         return f64::INFINITY;
                     };
                     let delta = q - Vec2::new(hit.point[0], hit.point[1]);
@@ -458,6 +618,9 @@ impl State<'_> {
     /// and an ellipse from its major-axis end, both counter-clockwise, an ellipse as four exact
     /// conic quarters.
     fn segs(&self, c: usize) -> Vec<Seg2> {
+        self.memoized(c, |m| &mut m.segs, Vec::len, || self.built_segs(c))
+    }
+    fn built_segs(&self, c: usize) -> Vec<Seg2> {
         match self.sk.curves.get(c).map(|c| &c.kind) {
             Some(CurveKind::Line { a, b }) => vec![Seg2::Line { a: self.p(*a), b: self.p(*b) }],
             Some(CurveKind::Circle { .. }) => {
@@ -497,7 +660,7 @@ impl State<'_> {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
                     pieces.iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if *control {
-                    let k = (*degree as usize).min(solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
+                    let k = (*degree as usize).min(cad_values::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
                     crate::curves::bspline_beziers(&p, k).iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if !handles.is_empty() {
                     let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
@@ -734,8 +897,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             out.extend([delta.x, delta.y]);
         }
         PatternRadius { a, b } => out.push(s.radius_of(a) - s.radius_of(b)),
-        // Offset distances drive derived geometry in refresh_offsets, never source DOFs.
-        OffsetDistance { .. } => {}
+        // Offset distances drive derived geometry in refresh_offsets, never source DOFs. A
+        // pattern's spacing drives its relations, or, driven, its block.
+        OffsetDistance { .. } | PatternSpacing { .. } => {}
         Coincident { p, q } => {
             let d = s.p(p) - s.p(q);
             out.extend([d.x, d.y]);
@@ -1012,6 +1176,12 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             2.0 * line_dist(s.p(p), a, b).abs()
         }
+        OffsetDistance { ref output, reverse, .. } => {
+            let index = s.sk.offsets.iter().position(|o| o.owns_output(output))?;
+            let d = s.sk.driven_offset(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
+            if reverse { -d } else { d }
+        }
+        PatternSpacing { ref pattern, second, .. } => s.sk.measured_spacing(pattern, second, &|i| s.p(i), &|l| s.line(l))?,
         _ => return None,
     })
 }
@@ -1077,6 +1247,11 @@ enum Block<'a> {
     /// The members of a sketch group that the solve leaves out (see [`carried`]): no rows, and
     /// moving the group's axis from `o` to `x` costs LM's damping what moving them would.
     Carried(carried::Moments),
+    /// An offset whose dimension is driven: its curves stay one offset of their sources, at a
+    /// distance the solve finds.
+    Offset(std::rc::Rc<crate::offset::DrivenOffset>),
+    /// A rectangular pattern with a driven spacing: its copies, at a spacing the solve finds.
+    Pattern(std::rc::Rc<crate::pattern::DrivenPattern>),
     User(usize, &'a ConstraintKind),
     TangentAt(usize, &'a ConstraintKind, usize),
 }
@@ -1089,6 +1264,8 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::FrameLength { o, x, l0 } => Block::FrameLength { o: *o, x: *x, l0: *l0 },
         Block::FrameRadius { r, o, x, k, l0, f } => Block::FrameRadius { r: *r, o: *o, x: *x, k: *k, l0: *l0, f: *f },
         Block::Carried(m) => Block::Carried(*m),
+        Block::Offset(o) => Block::Offset(o.clone()),
+        Block::Pattern(p) => Block::Pattern(p.clone()),
         Block::User(i, k) => Block::User(*i, k),
         Block::TangentAt(i, k, p) => Block::TangentAt(*i, k, *p),
     }
@@ -1118,6 +1295,8 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
             out.push(s.radius_of(*r) - k * l);
         }
         Block::Carried(_) => {}
+        Block::Offset(o) => o.rows(&|p| s.p(p), &|c| s.round(c), out),
+        Block::Pattern(p) => p.rows(&|i| s.p(i), &|l| s.line(l), out),
         Block::User(_, k) => residuals(s, k, out),
         Block::TangentAt(_, k, p) => {
             let ConstraintKind::Tangent { a, b } = **k else { return };
@@ -1373,6 +1552,14 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
         Block::FrameRadius { r, l0: Some(_), .. } => vec![C(*r)],
         Block::FrameRadius { r, o, x, l0: None, .. } => vec![C(*r), P(*o), P(*x)],
         Block::Carried(m) => vec![P(m.o), P(m.x)],
+        Block::Offset(o) => {
+            let (points, curves) = o.reads();
+            points.into_iter().map(P).chain(curves.into_iter().map(C)).collect()
+        }
+        Block::Pattern(p) => {
+            let (points, lines) = p.reads();
+            points.into_iter().map(P).chain(lines.into_iter().map(L)).collect()
+        }
         Block::User(_, k) => match **k {
             PatternPoint { p, q, center, directions, .. } => {
                 vec![P(p), P(q)].into_iter().chain(center.map(P)).chain(directions.into_iter().flatten().map(|(l, _)| L(l))).collect()
@@ -1403,7 +1590,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             Smooth { a, b } => vec![C(a), C(b)],
             Symmetric { p, q, l } => vec![P(p), P(q), L(l)],
             SymmetricLines { a, b, l } => vec![L(a), L(b), L(l)],
-            Fix { .. } | OffsetDistance { .. } | Pierce { .. } => vec![],
+            Fix { .. } | OffsetDistance { .. } | PatternSpacing { .. } | Pierce { .. } => vec![],
         },
         Block::TangentAt(_, k, p) => match **k {
             ConstraintKind::Tangent { a, b } if freeform(a) || freeform(b) => vec![P(*p), C(a), C(b)],
@@ -1521,6 +1708,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
             c.jacobian_evaluations = c.jacobian_evaluations.saturating_add(1);
         }
     });
+    let _memo = spline_memo::open();
     let mut r = Vec::new();
     let mut owner = Vec::new();
     for (bi, (b, _)) in blocks.iter().enumerate() {
@@ -1592,6 +1780,7 @@ fn local_system(
     let _timer = profiling::timer(Phase::Jacobian);
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.jacobian_evaluations = c.jacobian_evaluations.saturating_add(1));
+    let _memo = spline_memo::open();
     let (r, _, owner) = system(sk, lay, blocks, x, false);
     let mut j = Mat::zeros(r.len(), ncols);
     let mut row = 0;
@@ -1687,6 +1876,7 @@ impl SparseSystem {
     /// as there. False when an entry falls outside the structure (never, for the blocks it was
     /// made for): the caller builds the matrix densely instead.
     fn fill(&mut self, sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f64], r: &[f64], g: &mut [f64]) -> bool {
+        let _memo = spline_memo::open();
         self.normal.clear();
         let mut plus = Vec::new();
         let mut minus = Vec::new();
@@ -2486,6 +2676,7 @@ fn pinned(
 /// `gram` (their AᵀA: [a00, a01, a11]), with the same differences as [`local_system`]; returns
 /// the block's largest residual.
 fn accumulate(sk: &Sketch, lay: &Layout, b: &Block, unit: &[usize], x: &mut [f64], gram: &mut [f64; 3]) -> f64 {
+    let _memo = spline_memo::open();
     if let Some((res, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
         let at = |v: usize| grad.iter().find(|(gv, _)| *gv == v).map_or(0.0, |(_, d)| *d);
         let a = unit.first().copied().map_or(0.0, at);
@@ -3172,6 +3363,9 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
             raw.push(Block::Arc { c, a, b });
         }
     }
+    for (_, offset) in sk.driven_offsets() {
+        raw.push(Block::Offset(std::rc::Rc::new(offset)));
+    }
     for (fi, f) in sk.frame_rows().into_iter().enumerate() {
         let (o, x) = (f.o, f.x);
         for (p, [u, v]) in f.points {
@@ -3185,11 +3379,17 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
             raw.push(Block::FrameRadius { r, o, x, k, l0, f: fi });
         }
     }
+    let mut copied = std::collections::HashSet::new();
+    for (pattern, relations) in sk.driven_patterns() {
+        copied.extend(relations);
+        raw.push(Block::Pattern(std::rc::Rc::new(pattern)));
+    }
     let held = sk.held_mask();
     let mut touch_index = None;
     for (i, c) in sk.constraints.iter().enumerate() {
         if c.driven
-            || matches!(c.kind, ConstraintKind::OffsetDistance { .. })
+            || copied.contains(&i)
+            || matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
             || sk.follows_its_source(&c.kind)
             || held.as_ref().is_some_and(|h| h.get(i).copied().unwrap_or(false))
         {
@@ -5210,6 +5410,18 @@ fn refresh_driven_dimensions(sk: &mut Sketch) {
             c.kind.set_value(v);
         }
     }
+    // A driven offset's next refresh starts from the distance it was solved for.
+    for c in &sk.constraints {
+        if let ConstraintKind::OffsetDistance { output, value, reverse } = &c.kind
+            && c.driven
+            && value.is_finite()
+            && value.abs() > 1e-9
+            && let Some(offset) = sk.offsets.iter_mut().find(|o| o.owns_output(output))
+        {
+            offset.distance = if *reverse { -*value } else { *value };
+        }
+    }
+    sk.keep_driven_spacings();
 }
 
 #[cfg(test)]
@@ -5317,6 +5529,9 @@ mod typed_dimension_tests {
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
         let rep = solve(&mut sk);
         assert!(rep.ok(), "{rep:?}");
@@ -5955,5 +6170,185 @@ mod touch_index_tests {
             elapsed_ms / iters as f64,
             checksum
         );
+    }
+}
+
+#[cfg(test)]
+mod spline_memo_tests {
+    use super::*;
+
+    /// From `seed`: a fit spline through 8 points with 12 points held on it and one at a share of
+    /// its length, and a weighted control spline (a rational record) with 3 points held on it.
+    fn splines(seed: u64) -> Sketch {
+        let mut state = seed;
+        let mut jitter = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.02
+        };
+        let mut sk = Sketch::new();
+        let fit = (0..8).map(|i| sk.add_point(Vec2::new(10.0 * f64::from(i), 6.0 * (0.6 * f64::from(i)).sin() + jitter()), None).unwrap()).collect();
+        let s =
+            sk.add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        for k in 0..12 {
+            let at = point_along(&sk, s, (f64::from(k) + 0.5) / 12.0).unwrap();
+            let p = sk.add_point(at + Vec2::new(jitter(), jitter()), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p, c: s }, None).unwrap();
+        }
+        let p = sk.add_point(point_along(&sk, s, 0.3).unwrap(), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointAlong { p, c: s, at: 0.3 }, None).unwrap();
+        let ctrl: Vec<Vec2> = (0..6).map(|i| Vec2::new(10.0 * f64::from(i), 30.0 + 5.0 * f64::from(i % 2) + jitter())).collect();
+        let nurbs = crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], weights: vec![1.0, 2.0, 0.5, 1.5, 1.0, 1.0] };
+        let on: Vec<Vec2> = [0.2, 0.5, 0.8].iter().map(|t| nurbs.point(&ctrl, 3, *t).unwrap()).collect();
+        let pts = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let w = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        for q in on {
+            let p = sk.add_point(q + Vec2::new(jitter(), jitter()), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p, c: w }, None).unwrap();
+        }
+        sk
+    }
+
+    fn bits(v: impl IntoIterator<Item = f64>) -> Vec<u64> {
+        v.into_iter().map(f64::to_bits).collect()
+    }
+
+    /// #28655: every Jacobian (dense, local, sparse normal equations, a unit's gram) is the same
+    /// bits as building every spline shape afresh, the code before the memo, on random poses and
+    /// on one with a NaN, and the dense one builds far fewer shapes.
+    #[test]
+    fn jacobians_are_the_same_bits_building_far_fewer_spline_shapes() {
+        for seed in 1..=3 {
+            let mut sk = splines(seed);
+            // A line tangent to the fit spline with no point shared reads the spline's polyline;
+            // another to a control spline on the same points reads that one's, from the same values.
+            let l = sk.add_line(Vec2::new(5.0, 7.0), Vec2::new(25.0, 7.0), None, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l, b: 0 }, None).unwrap();
+            let pts = sk.curves[0].kind.point_ids();
+            let c =
+                sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let l = sk.add_line(Vec2::new(5.0, -7.0), Vec2::new(25.0, -7.0), None, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l, b: c }, None).unwrap();
+            let lay = layout(&sk, &Hold::default());
+            let (blocks, _) = build_blocks(&sk, &lay, &points_on_curves(&sk));
+            let col: Vec<usize> = (0..lay.n).collect();
+            let assemble = |x: &[f64]| {
+                let mut x = x.to_vec();
+                spline_memo::tests::take();
+                let (r, j, _) = system(&sk, &lay, &blocks, &mut x, true);
+                let built = spline_memo::tests::take();
+                let (lr, lj, _) = local_system(&sk, &lay, &blocks, &mut x, &col, lay.n);
+                let mut sparse = SparseSystem::new(&blocks, &col, lay.n);
+                let mut g = vec![0.0; lay.n];
+                let whole = sparse.fill(&sk, &lay, &blocks, &mut x, &r, &mut g);
+                let mut out = bits(r.iter().chain(&j.map(|j| j.data).unwrap_or_default()).chain(&lr).chain(&lj.data).copied());
+                out.extend(bits(sparse.normal.vals.iter().chain(&g).copied()));
+                out.push(u64::from(whole));
+                for (b, vars) in &blocks {
+                    for v in vars {
+                        let mut gram = [0.0; 3];
+                        let largest = accumulate(&sk, &lay, b, &[*v], &mut x, &mut gram);
+                        out.extend(bits([largest, gram[0], gram[1], gram[2]]));
+                    }
+                }
+                (out, built)
+            };
+            let start = initial_x(&sk, &lay);
+            let mut nan = start.clone();
+            nan[3] = f64::NAN;
+            for x in [start, nan] {
+                let (before, built_before) = spline_memo::tests::unmemoized(|| assemble(x.as_slice()));
+                let (after, built_after) = assemble(x.as_slice());
+                assert_eq!(before, after, "seed {seed}");
+                println!("seed {seed}: a dense Jacobian built {built_after} spline shapes, {built_before} before");
+                assert!(built_after * 4 <= built_before, "seed {seed}: {built_after} spline shapes built, {built_before} before");
+            }
+        }
+    }
+
+    /// #28655: a solve takes the same steps with the memo: the same points, bit for bit, and the
+    /// same report.
+    #[test]
+    fn a_solve_on_splines_is_the_same_bits_with_the_memo() {
+        for seed in 1..=3 {
+            let base = splines(seed);
+            let solved = || {
+                let mut sk = base.clone();
+                let report = solve(&mut sk);
+                (bits(sk.points.iter().flat_map(|p| [p.pos.x, p.pos.y])), format!("{report:?}"))
+            };
+            spline_memo::tests::take();
+            let before = spline_memo::tests::unmemoized(solved);
+            let built_before = spline_memo::tests::take();
+            let after = solved();
+            let built_after = spline_memo::tests::take();
+            assert_eq!(before, after, "seed {seed}");
+            println!("seed {seed}: a solve built {built_after} spline shapes, {built_before} before");
+            assert!(built_after < built_before, "seed {seed}: {built_after} spline shapes built, {built_before} before");
+        }
+    }
+
+    /// Past its room the memo keeps no new shape (it is built each time) and still gives back the
+    /// ones it kept.
+    #[test]
+    fn a_full_memo_builds_again_what_it_could_not_keep() {
+        let _open = spline_memo::open();
+        let builds = std::cell::Cell::new(0);
+        let get = |i: u64| {
+            spline_memo::shape(
+                (0, 0, vec![i; 1 << 16]),
+                |m| &mut m.poly,
+                Vec::len,
+                || {
+                    builds.set(builds.get() + 1);
+                    vec![Vec2::new(i as f64, 0.0)]
+                },
+            )
+        };
+        // Each key takes half the room: the first is kept, the second is not.
+        for (i, built) in [(1, 1), (1, 1), (2, 2), (2, 3), (1, 3)] {
+            assert_eq!(get(i), vec![Vec2::new(i as f64, 0.0)]);
+            assert_eq!(builds.get(), built, "shape {i}");
+        }
+    }
+
+    /// #28952 review: a rational record's knots and coordinates count against the memo's room,
+    /// not only its key. On a weighted cubic of 100 controls, the keys of the 401 records one
+    /// Jacobian builds fit in it and their payloads do not: with two points on the spline, the
+    /// second point's block builds again the records the memo had no room for, with the same bits.
+    #[test]
+    fn rational_records_count_their_payload_against_the_room() {
+        let n = 100;
+        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).sin())).collect();
+        let knots = (0..n + 4).map(|i| f64::from(i.clamp(3, n) - 3)).collect();
+        let weights = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 1.5 }).collect();
+        let nurbs = crate::Nurbs { knots, weights };
+        let on: Vec<Vec2> = [0.3, 0.7].iter().map(|t| nurbs.point(&ctrl, 3, *t).unwrap()).collect();
+        let mut sk = Sketch::new();
+        let pts = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let c = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        for q in on {
+            let p = sk.add_point(q, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        }
+        let lay = layout(&sk, &Hold::default());
+        let (blocks, _) = build_blocks(&sk, &lay, &points_on_curves(&sk));
+        let x = initial_x(&sk, &lay);
+        let assemble = || {
+            let (r, j, _) = system(&sk, &lay, &blocks, &mut x.clone(), true);
+            bits(r.into_iter().chain(j.map(|j| j.data).unwrap_or_default()))
+        };
+        spline_memo::tests::take();
+        let before = spline_memo::tests::unmemoized(assemble);
+        let built_before = spline_memo::tests::take();
+        let after = assemble();
+        let built_after = spline_memo::tests::take();
+        assert_eq!(before, after);
+        // One record at the pose and two per control coordinate; the memo keeps only some.
+        let records = 1 + 4 * 100;
+        assert!(records < built_after && built_after < built_before, "{built_after} records built, {built_before} before, {records} distinct");
     }
 }

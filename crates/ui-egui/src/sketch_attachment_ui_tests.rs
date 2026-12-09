@@ -251,9 +251,9 @@ fn actual_nested_second_placement_face_pick_keeps_target_and_author_paths() {
 
 #[test]
 fn nested_anchor_saved_fixed_conversion_preserves_rotated_second_author_plane() {
+    use cad_values::Plane;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{EmbossFace, apply_point, apply_vector};
-    use solidcraft_kernel::api::record::Plane;
-    use solidcraft_kernel::api::record::Vec3;
     let mut h = Harness::new();
     h.app.session.auto_project = false;
     let created = h.app.run("component.create", json!({"name":"Author"})).unwrap();
@@ -750,4 +750,27 @@ fn redefine_panel_takes_repeated_explicit_plane_picks() {
     crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Plane { name: "YZ".into() }), false, false);
     h.frames(2);
     assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap()[0].1["plane"], "YZ", "a repeated pick replaces the panel button's candidate");
+}
+
+#[test]
+fn plane_redefinition_takes_an_offset_from_the_chosen_plane() {
+    use crate::scenario;
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(5);
+    assert!(scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = " 10 mm ".into();
+    h.frames(3);
+    assert_eq!(
+        crate::sketch_attachment_ui::commands(&h.app).unwrap(),
+        vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"XZ","offset":"10 mm"}))]
+    );
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    assert!(h.app.tree.redefine.is_none());
+    let on = h.app.session.doc.feature(sketch).map(|feature| format!("{:?}", feature.kind)).unwrap();
+    assert!(on.contains("Offset"), "{on}");
 }

@@ -49,8 +49,9 @@ pub(crate) struct DragLayer {
 
 /// A whole model scene was built from the world shown now: a drag starting next draws from it.
 pub(super) fn whole_scene_built(app: &mut SolveApp) {
-    app.viewport.scene_world =
-        Some(SceneWorld { world: crate::open_meshing::shown_world(app), doc: app.session.doc.clone(), base: super::base_scene_key(app) });
+    let world = crate::open_meshing::shown_world(app);
+    let base = super::base_scene_key(app, &world);
+    app.viewport.scene_world = Some(SceneWorld { world, doc: app.session.doc.clone(), base });
 }
 
 /// Follow a component's drag: whether this frame draws it as a layer.
@@ -84,10 +85,14 @@ fn drawable(app: &SolveApp) -> bool {
     app.viewport.gpu.is_some() && !app.session.pending_moves.is_empty() && plain(app)
 }
 
-/// No section, analysis or isocurve is shown (their outlines, colours and curves follow the
-/// bodies' places, which a layer moves on the GPU alone).
+/// No section, analysis, isocurve or control net is shown (their outlines, colours and curves
+/// follow the bodies' places, which a layer moves on the GPU alone).
 fn plain(app: &SolveApp) -> bool {
-    app.session.analysis.is_none() && app.session.continuity.is_empty() && app.session.isocurves.is_empty() && super::section_planes(app).is_empty()
+    app.session.analysis.is_none()
+        && app.session.continuity.is_empty()
+        && app.session.isocurves.is_empty()
+        && app.session.control_nets.is_empty()
+        && super::section_planes(app).is_empty()
 }
 
 /// Whether a preview may have the renderer's one moving layer for the bodies it moves: the
@@ -103,8 +108,8 @@ pub(super) fn free_for_preview(app: &SolveApp) -> bool {
 /// world's body boxes are those of the layer's world, the dragged ones moved, so no step works out
 /// a box from a mesh.
 fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
-    let base = super::base_scene_key(app);
     let now = crate::open_meshing::shown_world(app);
+    let base = super::base_scene_key(app, &now);
     let valid = |w: &SceneWorld| w.base == base && Arc::ptr_eq(&w.doc, &app.session.doc) && !Arc::ptr_eq(&w.world, &now);
     // The same step of the drag (a frame without a move) draws as it did.
     let layer = match layer {
@@ -418,7 +423,7 @@ mod tests {
         let base = app.session.doc.occurrences.iter().find(|o| o.id == dragged).map(|o| o.transform).unwrap();
         app.run("occurrence.move", json!({"occurrence": dragged, "base_transform": base, "translate": [4, 0, 0], "capture": false})).unwrap();
         assert!(drawable(&app), "a plain drag is drawn as a layer");
-        let at = solidcraft_kernel::api::record::Vec3::new(2.5, 2.5, 5.0);
+        let at = cad_values::Vec3::new(2.5, 2.5, 5.0);
         app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Stays".into(), at, count: 3 });
         assert!(!drawable(&app), "with isocurves shown the model is drawn whole");
     }

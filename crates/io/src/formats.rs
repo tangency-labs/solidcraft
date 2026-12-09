@@ -158,10 +158,13 @@ const SPLIT_FOLDER: OptionSpec = OptionSpec {
     kind: OptionKind::Text { default: "", hint: "Same folder as the STEP file" },
 };
 
+/// With [`SPLIT_TO_FILES`]: keep each linked assembly's components (Insert Design's Keep its components).
+const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Keep its components", kind: OptionKind::Bool { default: true } };
+
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
 
 /// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
-const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER];
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
