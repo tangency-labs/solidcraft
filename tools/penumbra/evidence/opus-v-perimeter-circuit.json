@@ -27,6 +27,7 @@
     "whole_scene_check": {
       "admitted": true,
       "error": "None",
+      "run_reference": "validation (private compatibility setup, not the checked-in tiled Final host)",
       "status": "Completed",
       "whole_render_started": true
     }
@@ -72,6 +73,7 @@
     "schema": "opus-v-vehicle-v3"
   },
   "validation": {
+    "admission_configuration": "Separate private compatibility run allowed the 799032-triangle perimeter derivative; production tiled Final in this slice rejects more than 750000 geometry triangles.",
     "authored_lights": 11,
     "linear_exr_verified": true,
     "png_verified": true,

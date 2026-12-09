@@ -80,7 +80,8 @@ impl Family {
             | OpKind::Tessellate
             | OpKind::Runtime
             | OpKind::Profiles
-            | OpKind::ControlNets => None,
+            | OpKind::ControlNets
+            | OpKind::MeshFit => None,
         }
     }
 
@@ -98,7 +99,7 @@ impl Family {
 /// Each family's result number. Raise a family's number in the change that makes its operations
 /// give another result for the same input; never lower or reuse one.
 pub const RESULT_VERSIONS: &[(Family, u32)] =
-    &[(Family::Make, 2), (Family::Boolean, 2), (Family::Blend, 2), (Family::Offset, 1), (Family::Split, 2), (Family::Exchange, 2)];
+    &[(Family::Make, 2), (Family::Boolean, 3), (Family::Blend, 2), (Family::Offset, 2), (Family::Split, 2), (Family::Exchange, 2)];
 
 /// This build's number for `family`.
 #[must_use]
