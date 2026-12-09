@@ -22,6 +22,7 @@ pub mod cylinder;
 pub mod det;
 pub mod drawing_break;
 pub mod eigen;
+pub mod emboss_patch;
 pub mod exact;
 pub mod forms;
 pub mod frame;
