@@ -115,7 +115,7 @@ fn analytic_samples(body: &ProductMesh, request: &ImageRequest, seed: u32, sampl
                 if hits.is_empty() {
                     continue;
                 }
-                let distance: f64 = hits.chunks_exact(2).map(|p| p[1] - p[0]).sum();
+                let distance: f64 = hits.as_chunks::<2>().0.iter().map(|p| p[1] - p[0]).sum();
                 for k in 0..3 {
                     plain[k] += env[k] / f64::from(samples);
                     beer[k] += env[k] * (-absorption[k] * distance).exp() / f64::from(samples);
@@ -150,6 +150,7 @@ fn capture(
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {
         return Err("usage: probe recovered-design master-setup output".into());

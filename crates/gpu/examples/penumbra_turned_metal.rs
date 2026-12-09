@@ -1,5 +1,5 @@
 //! Native material qualification from a portable SolidCraft saved surface frame.
-use serde_json::{Value, json};
+use serde_json::json;
 use solidcraft_engine::{Session, product_scene};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
@@ -89,6 +89,7 @@ fn look(dx: f64, dy: f64, quick: bool) -> R<(ImageRequest, JobOptions)> {
     Ok((camera, opts))
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: turned NEW_OUT all|quick".into());

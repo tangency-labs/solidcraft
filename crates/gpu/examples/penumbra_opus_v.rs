@@ -312,9 +312,6 @@ fn without_new_looks(base: &Value, next: &Value, p: &BTreeSet<String>) -> R<bool
     Ok(*base == after)
 }
 type BoundsPair = ([f64; 3], [f64; 3]);
-fn bound_point([x, y, z]: [f64; 3]) -> R<Vec3> {
-    if [x, y, z].into_iter().all(f64::is_finite) { Ok(Vec3::new(x, y, z)) } else { Err("nonfinite perimeter clearance point".into()) }
-}
 fn bounds_from_points(positions: impl IntoIterator<Item = Vec3>) -> BoundsPair {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -372,15 +369,7 @@ fn check_perimeter(v: &Value, input: &Value, additions: &[(String, ProductScene)
     let mut limiting = (0, 0);
     let frames = v["frames"].as_array().ok_or("missing vehicle timeline")?;
     let shift = race_translation(v, floor);
-    let swept_frame = |f: &Value| -> R<[Vec3; 8]> {
-        let at = bound_point(serde_json::from_value(f["position_mm"].clone())?)? + shift;
-        let x = bound_point(serde_json::from_value(f["forward"].clone())?)?;
-        let z = bound_point(serde_json::from_value(f["up"].clone())?)?;
-        let y = z.cross(x);
-        Ok(std::array::from_fn(|i| {
-            at + x * if i & 1 != 0 { 46. } else { -46. } + y * if i & 2 != 0 { 30. } else { -30. } + z * if i & 4 != 0 { 27. } else { -22. }
-        }))
-    };
+    let swept_frame = |f: &Value| -> R<[Vec3; 8]> { Ok(vehicle::audit_pose_corners(v, f)?.map(|corner| corner + shift)) };
     for (frame, (a, b)) in frames.iter().zip(frames.iter().cycle().skip(1)).enumerate() {
         let (x, y) = (swept_frame(a)?, swept_frame(b)?);
         let (mut lo, mut hi) = bounds_from_points(x.into_iter().chain(y));
@@ -565,6 +554,7 @@ fn check_whole_scene(session: &mut Session, out: &Path, host: R<ImageHost>) -> (
 }
 
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if !(a.len() == 4 || a.len() == 5) {
         return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc".into());

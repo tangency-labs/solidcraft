@@ -6,7 +6,7 @@
 use solidcraft_doc::point_cloud::PointCloud;
 use solidcraft_geom::PointCloudIndex;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::SectionPlane;
 
@@ -219,3 +219,58 @@ pub fn pick_cloud_screen(
 
     Some((CloudPickHit { cloud: cloud.id, cloud_name: cloud.name.clone(), index: best.0, point: best.1, depth: best.2, ray_dist: best.3 }, best.4))
 }
+
+/// A point-cloud sample seen from a sketch plane (#14352): where it lands when projected straight
+/// onto the plane, and how far it lies off the plane. Tracing a scan places a sketch point at
+/// `local`; `off_plane` tells the user how far the measured sample really is from that point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SketchProjection {
+    /// The sample in the design (mm).
+    pub sample: Vec3,
+    /// The sample projected orthogonally onto the plane, in sketch coordinates (mm).
+    pub local: Vec2,
+    /// The sample's signed distance from the plane along its normal (mm): positive on the side
+    /// the normal points to.
+    pub off_plane: f64,
+}
+
+/// Project the design-space point `sample` orthogonally onto `plane`. `None` when the point or the
+/// result is not finite.
+pub fn project_onto_sketch(sample: Vec3, plane: &Plane) -> Option<SketchProjection> {
+    let local = plane.to_local(sample);
+    let off_plane = plane.height(sample);
+    (local.x.is_finite() && local.y.is_finite() && off_plane.is_finite()).then_some(SketchProjection { sample, local, off_plane })
+}
+
+/// Project point `index` of `cloud`, where the cloud is placed now (its origin, units and
+/// placement applied), onto `plane`. `None` for an index the cloud does not have.
+pub fn project_cloud_point(cloud: &PointCloud, index: usize, plane: &Plane) -> Option<SketchProjection> {
+    project_onto_sketch(cloud.world_point(index)?, plane)
+}
+
+/// `view.pick`'s `sketch` (#14352): the plane of that sketch where `st` solved it, so each
+/// point-cloud hit can say where it projects onto the sketch. Absent or `null`: none. A value that
+/// is not a sketch of the design is refused. Read the same way headless and by the running app.
+pub fn requested_sketch_plane(st: &solidcraft_doc::ModelState, p: &serde_json::Value) -> std::result::Result<Option<Plane>, String> {
+    match p.get("sketch") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let id = v.as_u64().ok_or_else(|| "view.pick: `sketch` must be a sketch id".to_string())?;
+            st.sketch(id).map(|ss| Some(ss.plane)).ok_or_else(|| format!("view.pick: the design has no sketch {id}"))
+        }
+    }
+}
+
+/// Give a point-cloud hit of `view.pick` (#14352) `sketch_point`, where `point` projects straight
+/// onto `plane` in sketch coordinates (mm), and `off_plane`, its signed distance from the plane
+/// along the plane's normal (mm): what the sketch snap would place, without the UI.
+pub fn add_sketch_projection(hit: &mut serde_json::Value, point: Vec3, plane: Option<&Plane>) {
+    if let Some(projection) = plane.and_then(|plane| project_onto_sketch(point, plane)) {
+        hit["sketch_point"] = serde_json::json!([projection.local.x, projection.local.y]);
+        hit["off_plane"] = serde_json::json!(projection.off_plane);
+    }
+}
+
+#[cfg(test)]
+#[path = "point_cloud_pick_tests.rs"]
+mod tests;
