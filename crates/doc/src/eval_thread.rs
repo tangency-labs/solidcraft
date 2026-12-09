@@ -1446,10 +1446,15 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
     Ok(Some(next))
 }
 
-/// Cut a modelled thread with its historical half-turn faces and groove-before-chamfer
-/// order. Existing hole features use this layout; Thread features keep their saved choice.
-pub(super) fn cut(st: &mut ModelState, on: ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<Option<String>> {
-    cut_with_flanks(st, on, (tip, angle, depth), false)
+/// Cut a modelled thread: with its flank faces in one piece (`continuous_flanks`), or with the
+/// historical half-turn faces and groove-before-chamfer order a feature saved with them keeps.
+pub(super) fn cut(
+    st: &mut ModelState,
+    on: ThreadOn,
+    (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
+    continuous_flanks: bool,
+) -> Result<Option<String>> {
+    cut_with_flanks(st, on, (tip, angle, depth), continuous_flanks)
 }
 
 /// The groove a modelled thread is cut with, the thread service's: [`thread_on`] refuses a

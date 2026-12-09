@@ -1789,6 +1789,13 @@ pub enum FeatureKind {
         /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
+        /// The modelled tapped thread of a design saved before tapped holes were cut with
+        /// continuous flanks keeps its flank faces split at every half turn, as it was made, so
+        /// the faces later features named stay. Only the format note sets it
+        /// (`format/pending/tapped-continuous-flanks.rs`); an edit of the hole keeps it, and a
+        /// hole made now never has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        half_turn_flanks: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<FacePick>,
