@@ -533,7 +533,7 @@ fn a_loop_of_meshes_holds_every_drawn_distance_or_is_refused() {
 /// Three concentric circles (all on one shaft) sit on three layers.
 #[test]
 fn three_gears_on_one_shaft_get_three_layers() {
-    let circles = vec![circle(0.0, 0.0, 20.0), circle(0.0, 0.0, 30.0), circle(0.0, 0.0, 40.0), circle(80.0, 0.0, 40.0)];
+    let circles = [circle(0.0, 0.0, 20.0), circle(0.0, 0.0, 30.0), circle(0.0, 0.0, 40.0), circle(80.0, 0.0, 40.0)];
     let sized = size_train(&circles.iter().map(|c| TrainCircle::of(*c)).collect::<Vec<_>>(), Kind::Spur, &Simple::default(), &Spec::default());
     let spec = sized.spec.unwrap_or_else(|| panic!("{:?}", sized.error));
     let z: Vec<f64> = spec.train.as_ref().unwrap().gears.iter().map(|g| g.z).collect();
