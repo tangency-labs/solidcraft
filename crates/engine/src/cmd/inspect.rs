@@ -204,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(crate::schema::output_schema_for::<AppearanceListResult>)
         .params(
-            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); with body, its resolved look and its faces' (face index, look)",
+            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); in_design: every look the design shows, with sources (assigned|material|imported), the bodies, faces and components it is given to, material_bodies, imported_bodies and imported_faces [{body, face}]; with body, its resolved look and its faces' (face index, look)",
         ),
     CommandSpec::new("material.list", "List Materials", crate::checked!("material.list", material_list))
         .icon("list")
@@ -708,7 +708,7 @@ fn revision(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("document.revision", RevisionResult { document_id: s.document_id.clone(), revision, param_warnings: Vec::new() })
 }
 
-/// What imports found wrong with the bodies and components they made
+/// What imports and partial repairs found wrong with the bodies and components they made
 /// (`solidcraft_doc::import_defects`): each body's notes, then each component's parts that were
 /// not imported.
 fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
@@ -719,7 +719,7 @@ fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
         .bodies
         .iter()
         .flat_map(|b| {
-            import_defects::body_import_issues(&s.model, b).into_iter().map(|i| GeometryDefect {
+            import_defects::body_issues(&s.model, b).into_iter().map(|i| GeometryDefect {
                 body: Some(b.name.clone()),
                 component: None,
                 kind: kind(i.kind),
@@ -740,7 +740,8 @@ fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
 
 impl Session {
     /// What `doc.info` says of this session's own design (a scratch copy names its source's file).
-    pub(crate) fn doc_info(&self) -> DocInfoResult {
+    #[doc(hidden)]
+    pub fn doc_info(&self) -> DocInfoResult {
         DocInfoResult {
             path: self.path.clone().or_else(|| self.source_path.clone()),
             read_only: self.read_only,
@@ -1167,7 +1168,8 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
-pub(crate) fn color_param(v: &Value) -> Option<[u8; 3]> {
+#[doc(hidden)]
+pub fn color_param(v: &Value) -> Option<[u8; 3]> {
     if let Some(t) = v.as_str() {
         let h = t.trim().trim_start_matches('#');
         if h.len() != 6 || !h.is_ascii() {
@@ -1185,7 +1187,7 @@ use crate::schema::appearance::{
     AppearanceAssignParams, AppearanceAssignResult, AppearanceChainParams, AppearanceChainResult, AppearanceCopyParams, AppearanceCopyResult,
     AppearanceFavoriteParams, AppearanceFavoriteResult, AppearanceLibraryParams, AppearanceLibraryResult, AppearanceListParams, AppearanceListResult,
     AppearancePasteParams, AppearanceReplaceParams, AppearanceReplaceResult, BodyLooks, ComponentLookReply, FaceIndexLook, FaceLookReply, FaceSpot,
-    LibraryAppearance, LookInDesign, LookReply, PbrReply, PlainAppearance, StarterAppearance,
+    ImportedFace, LibraryAppearance, LookInDesign, LookReply, LookSourceReply, PbrReply, PlainAppearance, StarterAppearance,
 };
 
 const ASSIGN_CONTRACT: TypedContract<AppearanceAssignParams> = TypedContract::new();
@@ -1213,6 +1215,8 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces: a point on each, on the named body or the nearest one, or a face's name (#22984).
     let mut faces: Vec<(String, cad_values::Vec3)> = Vec::new();
+    // Each body's pick reach, worked out once for the call when a point names no body.
+    let mut reach: Option<Vec<Option<solidcraft_geom::Aabb3>>> = None;
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
@@ -1227,10 +1231,9 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let pt = crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3)).ok_or_else(wrong)?;
-            let on = |b: &solidcraft_doc::ModelBody| solidcraft_doc::appearance::face_index_at(b, pt).is_some();
             let body = match v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body")) {
-                Some(n) => st.body(n).filter(|b| on(b)).map(|b| b.name.clone()),
-                None => st.bodies.iter().filter(|b| on(b)).min_by(|a, b| dist_to(a, pt).total_cmp(&dist_to(b, pt))).map(|b| b.name.clone()),
+                Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
+                None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
             };
             faces.push((body.ok_or_else(|| bad(cmd, format!("no face at {pt}")))?, pt));
         }
@@ -1421,6 +1424,44 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     Ok(look)
 }
 
+// Bodies `appearance.assign` tests for a face at a picked point, to prove its cost in tests.
+#[cfg(test)]
+thread_local!(static FACE_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Whether `b` has a face at `p`, as a pick takes it.
+fn face_at(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> bool {
+    #[cfg(test)]
+    FACE_TESTS.with(|n| n.set(n.get() + 1));
+    solidcraft_doc::appearance::face_index_at(b, p).is_some()
+}
+
+/// Each body's exact box grown by twice its pick tolerance; `None` when the box is not known. The
+/// reference mesh a pick reads lies on the body's faces, inside that box, so a point outside the
+/// grown box is farther than the tolerance from every triangle (the second tolerance is margin).
+fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geom::Aabb3>> {
+    bodies
+        .iter()
+        .map(|b| {
+            let by = 2.0 * solidcraft_doc::appearance::pick_tolerance(b);
+            let bb = b.body.exact_bounds().ok().filter(|bb| !bb.is_empty() && bb.min.is_finite() && bb.max.is_finite() && by.is_finite())?;
+            Some(bb.inflated(by))
+        })
+        .collect()
+}
+
+/// The body with a face at `p` nearest to it, the first of them on a tie. Only a body whose
+/// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested.
+fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
+    let near = |i: usize| !p.is_finite() || reach.get(i).copied().flatten().is_none_or(|bb| bb.contains(p));
+    bodies
+        .iter()
+        .enumerate()
+        .filter(|&(i, b)| near(i) && face_at(b, p))
+        .map(|(_, b)| b)
+        .min_by(|a, b| dist_to(a, p).total_cmp(&dist_to(b, p)))
+        .map(|b| b.name.clone())
+}
+
 fn dist_to(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> f64 {
     let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let c = cad_values::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
@@ -1434,10 +1475,6 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     }
     value
 }
-
-#[cfg(test)]
-#[path = "pbr_appearance_tests.rs"]
-mod pbr_tests;
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
     if let Some(value) = params.get("pbr") {
@@ -1524,38 +1561,74 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
     let include_component = |id: u64| !active_only || live_components.contains(&id);
-    // "In this design": each look used, with where.
-    type Used = Vec<(solidcraft_doc::appearance::Look, Vec<String>, Vec<FaceSpot>, Vec<u64>)>;
-    let mut used: Used = Vec::new();
-    fn slot(used: &mut Used, l: &solidcraft_doc::appearance::Look) -> usize {
-        match used.iter().position(|(u, ..)| u == l) {
-            Some(i) => i,
-            None => {
-                used.push((l.clone(), Vec::new(), Vec::new(), Vec::new()));
-                used.len() - 1
+    // "In this design": each look the design shows, with where and from what (#14856). One entry
+    // per whole look (name, colour, opacity, PBR), found through its colour: the dialog asks
+    // for this list as it draws.
+    #[derive(Default)]
+    struct Used {
+        looks: Vec<solidcraft_doc::appearance::Look>,
+        entries: Vec<LookInDesign>,
+        by_color: std::collections::HashMap<[u8; 3], Vec<usize>>,
+    }
+    impl Used {
+        fn slot(&mut self, l: &solidcraft_doc::appearance::Look, source: LookSourceReply) -> Option<&mut LookInDesign> {
+            let same = self.by_color.entry(l.color).or_default();
+            let i = match same.iter().copied().find(|&i| self.looks.get(i) == Some(l)) {
+                Some(i) => i,
+                None => {
+                    same.push(self.looks.len());
+                    self.looks.push(l.clone());
+                    self.entries.push(LookInDesign {
+                        look: LookReply::from(l),
+                        sources: Vec::new(),
+                        bodies: Vec::new(),
+                        faces: Vec::new(),
+                        components: Vec::new(),
+                        material_bodies: Vec::new(),
+                        imported_bodies: Vec::new(),
+                        imported_faces: Vec::new(),
+                    });
+                    self.entries.len() - 1
+                }
+            };
+            let entry = self.entries.get_mut(i)?;
+            if !entry.sources.contains(&source) {
+                entry.sources.push(source);
+                entry.sources.sort_by_key(|s| *s as u8);
             }
+            Some(entry)
         }
     }
+    let mut used = Used::default();
     for (b, l) in a.bodies.iter().filter(|&(b, _)| include_body(b)) {
-        let i = slot(&mut used, l);
-        if let Some(u) = used.get_mut(i) {
-            u.1.push(b.clone());
+        if let Some(u) = used.slot(l, LookSourceReply::Assigned) {
+            u.bodies.push(b.clone());
         }
     }
     for f in a.faces.iter().filter(|f| include_body(&f.body)) {
-        let i = slot(&mut used, &f.look);
-        if let Some(u) = used.get_mut(i) {
-            u.2.push(FaceSpot { body: f.body.clone(), point: [f.point.x, f.point.y, f.point.z] });
+        if let Some(u) = used.slot(&f.look, LookSourceReply::Assigned) {
+            u.faces.push(FaceSpot { body: f.body.clone(), point: [f.point.x, f.point.y, f.point.z] });
         }
     }
     for (c, l) in a.components.iter().filter(|&(c, _)| include_component(*c)) {
-        let i = slot(&mut used, l);
-        if let Some(u) = used.get_mut(i) {
-            u.3.push(*c);
+        if let Some(u) = used.slot(l, LookSourceReply::Assigned) {
+            u.components.push(*c);
         }
     }
-    let in_design =
-        used.into_iter().map(|(l, bodies, faces, components)| LookInDesign { look: LookReply::from(&l), bodies, faces, components }).collect();
+    for shown in s.doc.shown_unassigned_looks(&st) {
+        use solidcraft_doc::appearance::LookSource;
+        let source = match shown.source {
+            LookSource::Material => LookSourceReply::Material,
+            LookSource::Imported => LookSourceReply::Imported,
+        };
+        let Some(u) = used.slot(&shown.look, source) else { continue };
+        match (shown.source, shown.face) {
+            (LookSource::Material, _) => u.material_bodies.push(shown.body),
+            (LookSource::Imported, None) => u.imported_bodies.push(shown.body),
+            (LookSource::Imported, Some(face)) => u.imported_faces.push(ImportedFace { body: shown.body, face }),
+        }
+    }
+    let in_design = used.entries;
     let mut out = AppearanceListResult {
         in_design,
         bodies: a.bodies.iter().filter(|&(b, _)| include_body(b)).map(|(b, l)| (b.clone(), LookReply::from(l))).collect(),
@@ -1649,5 +1722,91 @@ mod unmeasured_tests {
     fn nothing_is_reported_when_every_body_measured() {
         let (unmeasured, warnings) = unmeasured_report(&[]);
         assert!(unmeasured.is_empty() && warnings.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod appearance_pick_tests {
+    use super::*;
+
+    fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap()
+    }
+
+    /// The search before #29370: every body is tested for a face at the point.
+    fn every_body(bodies: &[solidcraft_doc::ModelBody], p: Vec3) -> Option<String> {
+        bodies
+            .iter()
+            .filter(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some())
+            .min_by(|a, b| dist_to(a, p).total_cmp(&dist_to(b, p)))
+            .map(|b| b.name.clone())
+    }
+
+    fn face_tests() -> u64 {
+        FACE_TESTS.with(std::cell::Cell::get)
+    }
+
+    /// One picked point in a grid of 25 separate cubes tests the cube under it, not all 25.
+    #[test]
+    fn a_picked_point_tests_only_the_bodies_within_reach() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 20, "dir2": [0, 1, 0], "count2": 5, "spacing2": 20}),
+        );
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 25);
+        let expected = every_body(&st.bodies, Vec3::new(45.0, 25.0, 10.0)).unwrap();
+        let before = face_tests();
+        let reply = run(&mut s, "appearance.assign", json!({"faces": [[45, 25, 10]], "color": "#d04040"}));
+        assert_eq!(face_tests() - before, 1, "only the cube under the point is tested");
+        assert_eq!(reply["faces"][0]["body"], json!(expected));
+    }
+
+    /// Same body as the old search for points on, near, between and away from touching cubes,
+    /// cubes 1 mm apart and a cylinder, ties on shared faces included, and for points that are
+    /// not finite; with far fewer face tests.
+    #[test]
+    fn the_picked_body_is_the_one_every_body_finds() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "dir2": [0, 1, 0], "count2": 3, "spacing2": 10}),
+        );
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 31, 0], "body_name": "Gap"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [45, 15, 0], "body_name": "Pin"}));
+        let st = s.model.state();
+        let reach = pick_reach(&st.bodies);
+        let mut points = vec![
+            Vec3::new(10.0, 5.0, 5.0),
+            Vec3::new(10.0, 10.0, 10.0),
+            Vec3::new(5.0, 30.5, 5.0),
+            Vec3::new(5.0, 5.0, 10.5),
+            Vec3::new(50.0, 15.0, 5.0),
+            Vec3::new(45.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0),
+            Vec3::new(200.0, 0.0, 0.0),
+            Vec3::new(f64::NAN, 5.0, 5.0),
+            Vec3::new(f64::INFINITY, 5.0, 5.0),
+        ];
+        let mut seed: u64 = 29370;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..400 {
+            let snap = |v: f64| if v < 0.5 { (v * 12.0).round() * 5.0 } else { v * 60.0 - 5.0 };
+            points.push(Vec3::new(snap(next()), snap(next()), next() * 12.0 - 1.0));
+        }
+        let before = face_tests();
+        for p in &points {
+            assert_eq!(body_at(&st.bodies, &reach, *p), every_body(&st.bodies, *p), "at {p:?}");
+        }
+        let tested = face_tests() - before;
+        let every = (points.len() * st.bodies.len()) as u64;
+        assert!(tested * 3 < every, "{tested} face tests against {every} for every body");
     }
 }

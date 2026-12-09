@@ -34,6 +34,15 @@ const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", 
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
 
+/// The id of the Jog window's "Measure" row (how the offset is measured). Its own id (#28027):
+/// the bare label "Measure" is the Measure command's. A language that has no text for the row
+/// yet shows its word for Measure, as it did before, not the English one.
+pub(crate) fn jog_measure_label() -> &'static str {
+    const OWN: &str = "ui.sheet_jog.measure";
+    let untranslated = solidcraft_ui_text::tr_by_id(OWN) == solidcraft_ui_text::Locale::for_language("en").text(OWN);
+    if untranslated && solidcraft_ui_text::language() != "en" { "ui.measure" } else { OWN }
+}
+
 const FOLD_POSITIONS: [&str; 4] = ["centerline", "start", "end", "mould"];
 const FOLD_POSITION_LABELS: [&str; 4] = ["Centerline", "Start of Bend", "End of Bend", "Outside Mould Line"];
 const JOG_MEASURES: [&str; 3] = ["outside", "inside", "faces"];
@@ -480,6 +489,16 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// by the point of the edge each belongs to: one stretch of that edge each, with
                 /// its own fractions, angle, height and side; an edge with none is the whole edge.
                 segments: Vec<(Vec3, Vec<SegmentRow>)>,
+                /// Edge flanges: Profile Sketch (#3516). A new flange draws its profile sketch and is
+                /// made from it (the command's `profile_sketch`); an edited one keeps the sketch it
+                /// has while this stays ticked, and becomes a plain flange when it is cleared.
+                profile_sketch: bool,
+                /// The dialog edits a flange already made. An edit is rebuilt in a scratch copy of the
+                /// design, where a sketch drawn for it would land after the flange it shapes, so an
+                /// edit never draws one: Profile Sketch only keeps or clears the sketch in `profile`.
+                editing: bool,
+                /// The profile sketch of the flange being edited, if it has one.
+                profile: Option<u64>,
                 /// Edge flanges: corner choices saved by the two source rims.
                 corners: Vec<FlangeCorner>,
                 /// Last discovered pairs for these picks, retained while a value is refused.
@@ -633,7 +652,36 @@ fn new_flange(app: &SolveApp, ty: usize) -> Sm {
         corner_pairs: Vec::new(),
         corner_picks: Vec::new(),
         corner_query: None,
+        // As the last Flange window left it (`remember_profile_sketch`); off until then, so a
+        // new flange is a plain rectangle, as before.
+        profile_sketch: app.flange_profile_sketch.unwrap_or(false),
+        editing: false,
+        profile: None,
         references: Box::default(),
+    }
+}
+
+/// A new edge flange's Profile Sketch starts as the last Flange window left it, across sessions:
+/// the choice is kept in egui's persisted memory, like the Parameters window's sort order, not in
+/// Preferences (review of #18498). Before the body draws (`after` false), the first window since
+/// the app started takes the kept choice; after it, a changed tick is kept for the next one. An
+/// edit keeps its own flange's choice.
+pub(crate) fn remember_profile_sketch(app: &mut SolveApp, ctx: &egui::Context, k: &mut Sm, after: bool) {
+    let Sm::Flange { ty, profile_sketch, editing: false, .. } = k else {
+        return;
+    };
+    let id = egui::Id::unique("sc_flange_profile_sketch");
+    match app.flange_profile_sketch {
+        None if !after => {
+            let kept = ctx.data_mut(|m| m.get_persisted::<bool>(id)).unwrap_or(false);
+            app.flange_profile_sketch = Some(kept);
+            *profile_sketch = kept;
+        }
+        Some(last) if after && *ty == 1 && last != *profile_sketch => {
+            app.flange_profile_sketch = Some(*profile_sketch);
+            ctx.data_mut(|m| m.insert_persisted(id, *profile_sketch));
+        }
+        _ => {}
     }
 }
 
@@ -1306,6 +1354,9 @@ pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput],
         bend_relief,
         then,
         segments,
+        profile_sketch,
+        editing,
+        profile,
         corners,
         corner_pairs,
         references,
@@ -1393,7 +1444,13 @@ pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput],
     if !joins.is_empty() {
         fields.push(corner_section(&mut joins, corners.len() < 2000));
     }
-    fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+    let mut options = vec![Field::toggle("sm_flange_flip", "Flip", flip)];
+    // An edit of a plain flange has no Profile Sketch to offer: it can't draw one (see
+    // `editing`), and a flange with a profile can only keep it or drop it.
+    if !*editing || profile.is_some() {
+        options.push(Field::toggle("sm_flange_profile_sketch", "Profile Sketch", profile_sketch));
+    }
+    fields.push(Field::section("sheet_options", "Options", true, options));
     body.fields(fields);
 
     for (entry, row) in then.iter_mut().zip(&bends) {
@@ -1507,7 +1564,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 host,
                 [
                     Field::expr("sm_jog_offset", "Offset", offset, ""),
-                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    Field::choice("sm_jog_measure", jog_measure_label(), measure, &JOG_MEASURE_LABELS),
                     Field::expr("sm_jog_angle", "Angle", angle, ""),
                     Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
                     Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
@@ -2064,6 +2121,32 @@ fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], s
     Ok(out)
 }
 
+/// Profile Sketch with more or fewer edges than one.
+const PROFILE_ONE_EDGE: &str = "Profile Sketch takes one edge: pick just one, or clear Profile Sketch";
+/// Profile Sketch on an edge with segments, or an angle or height of its own.
+const PROFILE_PLAIN_EDGE: &str = "Profile Sketch takes the whole edge at the flange's own angle and height: remove its segments and its own angle and height, or clear Profile Sketch";
+/// Profile Sketch with further bends.
+const PROFILE_NO_BENDS: &str = "Profile Sketch takes no further bends: bend the flange's far edge in its own feature, or clear Profile Sketch";
+/// Profile Sketch with the height from anywhere but the outer sharp.
+const PROFILE_HEIGHT_FROM: &str = "a flange from a profile sketch is as high as its profile: set Height From to Outer Sharp, or clear Profile Sketch";
+/// Profile Sketch ticked while editing a flange that has none (see `Sm::Flange::editing`).
+const PROFILE_ONLY_NEW: &str = "Profile Sketch draws its sketch for a new flange only: make this flange again with Profile Sketch ticked";
+
+/// Why Profile Sketch can't make the flange the dialog sends, or None when it can. `edges` are
+/// the edges as the command gets them ([`flange_edges_segmented`]): the command takes a profile
+/// on one edge given as a plain point, so an edge sent as an object (with segments, or an angle
+/// or height of its own, even one left over from an edge since removed) is refused like a second
+/// edge. Further bends and a height from anywhere but the outer sharp are refused too.
+fn profile_refusal(edges: &[Value], bends: usize, height_from: usize) -> Option<&'static str> {
+    match edges {
+        [edge] if !edge.is_array() => Some(PROFILE_PLAIN_EDGE),
+        [_] if bends > 0 => Some(PROFILE_NO_BENDS),
+        [_] if height_from > 0 => Some(PROFILE_HEIGHT_FROM),
+        [_] => None,
+        _ => Some(PROFILE_ONE_EDGE),
+    }
+}
+
 /// Where the segments of the edge picked at `p` are kept (an empty entry on first use).
 fn segments_slot(segments: &mut Vec<(Vec3, Vec<SegmentRow>)>, p: Vec3) -> usize {
     segments.iter().position(|s| s.0.dist(p) < 1e-9).unwrap_or_else(|| {
@@ -2307,6 +2390,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             bend_relief,
             then,
             segments,
+            profile_sketch,
+            editing,
+            profile,
             corners,
             ..
         } => {
@@ -2375,6 +2461,24 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                             bends.push(b);
                         }
                         p["then"] = json!(bends);
+                    }
+                    if *profile_sketch {
+                        // A ticked Profile Sketch is never dropped for a plain flange: what the
+                        // command would refuse is refused here, saying what to change.
+                        let edges = p["edges"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        if let Some(why) = profile_refusal(edges, then.len(), *height_from) {
+                            return Err(why.into());
+                        }
+                        match (*editing, *profile) {
+                            // An edited flange keeps the sketch it has; it draws no other.
+                            (true, Some(sketch)) => p["profile"] = json!(sketch),
+                            (true, None) => return Err(PROFILE_ONLY_NEW.into()),
+                            (false, _) => p["profile_sketch"] = json!(true),
+                        }
+                    } else if *editing && profile.is_some() {
+                        // Cleared on a flange that has a profile: an explicit null, so the flange
+                        // becomes a plain one and nothing kept from the feature brings it back.
+                        p["profile"] = Value::Null;
                     }
                     p
                 }
@@ -2665,6 +2769,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             corner_relief,
             height_from,
             bend_relief_shape,
+            profile,
             corners,
             offset,
             start_setback,
@@ -2745,6 +2850,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                     .map_or(0, |i| i + 1),
                 then: Vec::new(),
                 segments,
+                // A flange from a profile sketch reopens with it ticked and keeps that sketch,
+                // which is where its outline is edited.
+                profile_sketch: profile.is_some(),
+                editing: true,
+                profile: profile.map(|sketch| sketch.0),
                 corners: corners
                     .iter()
                     .map(|corner| FlangeCorner {

@@ -2,9 +2,9 @@
 //! record edges. A record's lines and circles are read as they are; a spline is read span by
 //! span (its Bézier pieces): samples propose a circle, and only positive rational Bernstein
 //! bounds accept it.
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
 
@@ -65,14 +65,10 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64, work: &mut usi
     }
     // Charge decomposition before its knot insertion allocations.
     charge(work, ctrl.len().checked_mul(knots.len())?.checked_mul(degree + 1)?)?;
-    let (mut k, mut c) = bspline::segment(degree, knots, ctrl, t0, t1).ok()?;
+    let (k, c) = bspline::segment(degree, knots, ctrl, t0, t1).ok()?;
     let mut interior: Vec<f64> = k.iter().copied().filter(|t| *t > t0 && *t < t1).collect();
     interior.dedup();
-    for u in interior {
-        while k.iter().filter(|t| **t == u).count() < degree {
-            (k, c) = bspline::insert_knot(degree, &k, &c, u).ok()?;
-        }
-    }
+    let (k, c) = bspline::insert_to_multiplicity(degree, &k, &c, &interior, degree).ok()?;
     let n = c.len();
     let mut spans = Vec::new();
     for i in degree..n {
@@ -323,7 +319,7 @@ fn read(run: &Run, plane: &Plane, tol: f64, work: &mut usize, each_span: bool, w
     if !ts.is_finite() || !te.is_finite() || run.interval[1] <= run.interval[0] {
         return None;
     }
-    let eval = CurveEval::new(run.curve).ok()?;
+    let eval = ExactCurve::read(run.curve).ok()?;
     let (a3, b3) = (eval.point(ts)?, eval.point(te)?);
     let (a, b) = (plane.to_local(a3), plane.to_local(b3));
     if !a3.is_finite()
@@ -523,7 +519,7 @@ fn free_form(spans: &[Vec<H>], a: Vec2, b: Vec2, tol: f64, bend_tol: f64) -> Opt
 /// `b`) as a circular arc, when whole-span proofs show it is one.
 #[allow(clippy::too_many_arguments)]
 fn arc(
-    eval: &CurveEval,
+    eval: &ExactCurve,
     (ts, te): (f64, f64),
     spans: &[Vec<H>],
     plane: &Plane,
@@ -642,7 +638,7 @@ mod tests {
         Curve::RationalSpline { knots: bezier_knots(degree), homogeneous }
     }
     fn at(c: &Curve, t: f64) -> Vec3 {
-        CurveEval::new(c).unwrap().point(t).unwrap()
+        ExactCurve::read(c).unwrap().point(t).unwrap()
     }
     /// `c` over its whole domain, run forward (or back).
     fn run(c: &Curve, forward: bool) -> Run<'_> {

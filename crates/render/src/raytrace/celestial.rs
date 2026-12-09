@@ -1,8 +1,8 @@
 //! Bounded finite-disk Sun proposals. Shared material evaluation/PDFs stay unchanged.
 use super::{Result, TraceError};
 use crate::job::Sun;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::unit_direction;
 use std::f64::consts::{PI, TAU};
 

@@ -363,18 +363,28 @@ pub type PanelLists = Vec<(&'static str, Vec<&'static CommandSpec>, usize)>;
 /// runs, so each tab's lists are worked out once: the toolbar asks for them every frame, and
 /// working them out matches every command against every section (about a millisecond a frame).
 pub fn panel_lists(tab: &str) -> PanelLists {
-    static LISTS: std::sync::Mutex<BTreeMap<String, PanelLists>> = std::sync::Mutex::new(BTreeMap::new());
-    let Ok(mut lists) = LISTS.lock() else { return panel_lists_of(tab) };
-    lists.entry(tab.to_string()).or_insert_with(|| panel_lists_of(tab)).clone()
+    shared_panel_lists(tab, false).as_ref().clone()
+}
+
+pub(crate) fn shared_panel_lists(tab: &str, legacy_surface: bool) -> std::sync::Arc<PanelLists> {
+    use std::sync::{Arc, LazyLock, Mutex};
+    if tab == "SURFACE" && legacy_surface {
+        static LEGACY: LazyLock<Arc<PanelLists>> = LazyLock::new(|| Arc::new(panel_lists_of_layout("SURFACE", true)));
+        return LEGACY.clone();
+    }
+    static LISTS: Mutex<BTreeMap<String, Arc<PanelLists>>> = Mutex::new(BTreeMap::new());
+    let Ok(mut lists) = LISTS.lock() else { return Arc::new(panel_lists_of(tab)) };
+    if let Some(panels) = lists.get(tab) {
+        return panels.clone();
+    }
+    let panels = Arc::new(panel_lists_of(tab));
+    lists.insert(tab.into(), panels.clone());
+    panels
 }
 
 /// The Surface layout is selectable without invalidating the other tabs' cached lists.
 pub(crate) fn panel_lists_for(app: &SolveApp, tab: &str) -> PanelLists {
-    if tab == "SURFACE" && app.preferences.legacy_surface_toolbar {
-        static LEGACY: std::sync::LazyLock<PanelLists> = std::sync::LazyLock::new(|| panel_lists_of_layout("SURFACE", true));
-        return LEGACY.clone();
-    }
-    panel_lists(tab)
+    shared_panel_lists(tab, app.preferences.legacy_surface_toolbar).as_ref().clone()
 }
 
 /// [`panel_lists`] worked out from the registry.
@@ -891,7 +901,7 @@ mod row_icon_tests {
             h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
         }
         h.app.run("timeline.roll_to", json!({"position": 0})).unwrap();
-        let command = solidcraft_engine::find_command("timeline.play").unwrap();
+        let command = solidcraft_engine_app::find_command("timeline.play").unwrap();
         assert_eq!(row_icon(&h.app, command), "timeline_play");
         h.app.start(command.id);
         assert!(h.app.timeline_playback.is_some(), "History plays");
@@ -939,6 +949,7 @@ mod migration_tests {
 
     #[test]
     fn app_bar_migrates_old_quick_access_and_preserves_future_toolbar_keys() {
+        solidcraft_engine_app::install();
         let mut legacy = ToolbarCustom::default();
         legacy.load(&json!({"DESIGN/future/panel":["future.command"],"future_setting":{"keep":true}}));
         assert_eq!(legacy.prefs()["future_setting"], json!({"keep":true}));
@@ -993,6 +1004,7 @@ mod migration_tests {
     /// for every tab the ribbon has (and an unknown one).
     #[test]
     fn panel_lists_are_kept_and_match_the_registry() {
+        solidcraft_engine_app::install();
         let tabs: std::collections::BTreeSet<&str> = crate::workspace::SECTIONS.iter().map(|s| s.tab).chain(["NO SUCH TAB"]).collect();
         let ids = |l: &PanelLists| l.iter().map(|(p, cmds, n)| (*p, cmds.iter().map(|c| c.id).collect::<Vec<_>>(), *n)).collect::<Vec<_>>();
         for tab in tabs {
@@ -1004,6 +1016,7 @@ mod migration_tests {
 
     #[test]
     fn legacy_pins_split_merge_and_preserve_removals_and_unknown_keys() {
+        solidcraft_engine_app::install();
         let mut custom = ToolbarCustom::default();
         custom.load(&json!({
             "DESIGN/SOLID/CREATE":["solid.hole","solid.revolve","solid.move"],
@@ -1030,6 +1043,7 @@ mod migration_tests {
 
     #[test]
     fn empty_old_panels_keep_default_button_removals() {
+        solidcraft_engine_app::install();
         let mut custom = ToolbarCustom::default();
         custom.load(&json!({"DESIGN/SOLID/CREATE":[],"DESIGN/SKETCH/CONSTRAINTS":[],"DESIGN/PLASTIC/SETUP":[]}));
         assert!(!custom.panels["DESIGN/MODEL/SKETCH"].contains(&"sketch.create".into()));

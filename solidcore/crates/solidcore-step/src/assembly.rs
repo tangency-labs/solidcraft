@@ -1553,9 +1553,11 @@ impl<'t> Assembly<'t> {
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 // A solid without voids already has consistent sides. Checking whether it
-                // faces outward is optional, so cap the enclosure even for small nets.
+                // faces outward is optional: an estimate that agrees with the file keeps its
+                // sides, and only a certified negative sign, within a capped enclosure even for
+                // small nets, turns it (#24948).
                 let sign = if kind == Kind::Solid {
-                    crate::kernel::shell_volume_positive_within_budget(&brep, shell)
+                    crate::kernel::solid_faces_out(&brep, shell)
                 } else {
                     crate::kernel::shell_volume_positive(&brep, shell)
                 };

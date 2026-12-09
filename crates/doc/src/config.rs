@@ -56,13 +56,14 @@ pub struct ConfigRow {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigTable {
     pub columns: Vec<Column>,
-    pub rows: Vec<ConfigRow>,
+    /// Rows share their cell storage across document history; detach only the edited row.
+    pub rows: Vec<std::sync::Arc<ConfigRow>>,
     /// Creation identities for rows made by this version, seeded from the row id and the name the
     /// row is made with. A row made again on the same id under the same name, after undo or by
     /// building the design again, gets the same identity; under another name it gets another.
     /// Legacy rows have no entry and keep that absence.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub row_identities: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "identities_empty")]
+    pub row_identities: std::sync::Arc<BTreeMap<u64, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,6 +130,10 @@ impl std::fmt::Display for RowKey<'_> {
     }
 }
 
+fn identities_empty(map: &std::sync::Arc<BTreeMap<u64, u64>>) -> bool {
+    map.is_empty()
+}
+
 impl ConfigTable {
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty() && self.rows.is_empty() && self.rules.is_empty()
@@ -136,10 +141,13 @@ impl ConfigTable {
 
     /// The row `key` names: the one with that id, or with that name.
     pub fn row(&self, key: RowKey<'_>) -> Option<&ConfigRow> {
-        self.rows.iter().find(|r| match key {
-            RowKey::Id(id) => r.id == id,
-            RowKey::Name(name) => r.name == name,
-        })
+        self.rows
+            .iter()
+            .find(|r| match key {
+                RowKey::Id(id) => r.id == id,
+                RowKey::Name(name) => r.name == name,
+            })
+            .map(AsRef::as_ref)
     }
 
     /// A row's persistent creation identity, absent for a legacy row.
@@ -197,6 +205,7 @@ impl Document {
         let mut mask = keep.iter();
         self.configs.columns.retain(|_| mask.next().copied().unwrap_or(true));
         for row in &mut self.configs.rows {
+            let row = std::sync::Arc::make_mut(row);
             let mut mask = keep.iter();
             row.cells.retain(|_| mask.next().copied().unwrap_or(true));
         }
@@ -260,6 +269,7 @@ impl Document {
             let mut k = keep.iter();
             self.configs.columns.retain(|_| k.next().copied().unwrap_or(true));
             for r in &mut self.configs.rows {
+                let r = std::sync::Arc::make_mut(r);
                 let mut k = keep.iter();
                 r.cells.retain(|_| k.next().copied().unwrap_or(true));
             }
@@ -311,6 +321,7 @@ impl Document {
             .collect();
         let lengths: std::collections::BTreeSet<String> = feature_lengths.into_iter().chain(kept_parameters.iter().cloned()).collect();
         for row in &mut self.configs.rows {
+            let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
                 if matches!(column,Column::Param(name) if lengths.contains(name)) && cell.trim().parse::<f64>().is_ok() {
                     *cell = format!("{} {previous_unit}", cell.trim());
@@ -391,8 +402,8 @@ impl Document {
         let in_use: BTreeSet<_> = self.configs.row_identities.values().copied().collect();
         let id = self.allocate_id()?;
         let identity = crate::ids::IdSource::seeded(row_identity_seed(id, &name)).next(&in_use)?;
-        self.configs.rows.push(ConfigRow { id, name, cells });
-        self.configs.row_identities.insert(id, identity);
+        self.configs.rows.push(std::sync::Arc::new(ConfigRow { id, name, cells }));
+        std::sync::Arc::make_mut(&mut self.configs.row_identities).insert(id, identity);
         Ok(id)
     }
 
@@ -671,16 +682,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_snapshot_cell_storage_is_linear() {
+        let mut doc = Document::new("Sharing");
+        doc.configs.columns = (0..50).map(|i| Column::Param(format!("p{i}"))).collect();
+        let mut snapshots = vec![doc.clone()];
+        let mut allocated = 0;
+        for i in 0..400 {
+            doc.add_configuration_row(format!("row{i}"), vec!["1234567890".into(); 50]).unwrap();
+            let previous = snapshots.last().unwrap();
+            for (index, row) in doc.configs.rows.iter().enumerate() {
+                let shared = previous.configs.rows.get(index).is_some_and(|old| std::sync::Arc::ptr_eq(old, row));
+                if !shared {
+                    allocated += row.cells.iter().map(String::len).sum::<usize>();
+                }
+            }
+            snapshots.push(doc.clone());
+        }
+        assert_eq!(allocated, 400 * 50 * 10, "only newly added cells allocate storage");
+        assert_eq!(snapshots[1].configs.rows.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&snapshots[399].configs.rows[0], &doc.configs.rows[0]));
+        let saved = serde_json::to_string(&doc.configs).unwrap();
+        let reopened: ConfigTable = serde_json::from_str(&saved).unwrap();
+        assert_eq!(serde_json::to_string(&reopened).unwrap(), saved);
+        let old_identity = doc.configs.row_identity(doc.configs.rows[0].id);
+        std::sync::Arc::make_mut(&mut doc.configs.rows[0]).cells[0] = "changed".into();
+        std::sync::Arc::make_mut(&mut doc.configs.row_identities).clear();
+        assert_eq!(snapshots[400].configs.rows[0].cells[0], "1234567890");
+        assert_eq!(snapshots[400].configs.row_identity(doc.configs.rows[0].id), old_identity);
+        assert!(std::sync::Arc::ptr_eq(&snapshots[400].configs.rows[1], &doc.configs.rows[1]));
+    }
+
+    #[test]
     fn rows_use_final_graph_and_missing_targets_never_reappear() {
         let mut d = Document::new("A");
         d.set_param("a", "1 mm", None, None).unwrap();
         d.set_param("b", "a", None, None).unwrap();
         d.configs.columns = vec![Column::Param("a".into()), Column::Param("b".into())];
-        d.configs.rows.push(ConfigRow { id: 1, name: "Reordered".into(), cells: vec!["b".into(), "2 mm".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 1, name: "Reordered".into(), cells: vec!["b".into(), "2 mm".into()] }));
         d.apply_configuration("Reordered").unwrap();
         assert!(d.configuration_matches());
         assert_eq!(d.param_values().0["a"].v, 2.0);
-        d.configs.rows.push(ConfigRow { id: 2, name: "Cycle".into(), cells: vec!["b".into(), "a".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 2, name: "Cycle".into(), cells: vec!["b".into(), "a".into()] }));
         let before = d.clone();
         assert!(d.apply_configuration("Cycle").is_err());
         assert_eq!(d, before);
@@ -708,10 +750,10 @@ mod tests {
         d.set_param("width", "10 mm", None, None).unwrap();
         d.params[0].expr = "1/".into();
         d.configs.columns = vec![Column::Param("width".into())];
-        d.configs.rows.push(ConfigRow { id: 3, name: "Default".into(), cells: vec!["1/".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 3, name: "Default".into(), cells: vec!["1/".into()] }));
         d.apply_configuration("Default").unwrap();
         assert!(d.configuration_matches());
-        d.configs.rows.push(ConfigRow { id: 4, name: "Different error".into(), cells: vec!["missing + 1".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 4, name: "Different error".into(), cells: vec!["missing + 1".into()] }));
         let before = d.clone();
         assert!(d.apply_configuration("Different error").is_err());
         assert_eq!(d, before);
@@ -725,8 +767,8 @@ mod tests {
         d.set_param("w", "10 mm", None, None).unwrap();
         d.configs.columns.push(Column::Param("w".into()));
         let (small, large) = (d.allocate_id().unwrap(), d.allocate_id().unwrap());
-        d.configs.rows.push(ConfigRow { id: small, name: "Small".into(), cells: vec!["10 mm".into()] });
-        d.configs.rows.push(ConfigRow { id: large, name: "Large".into(), cells: vec!["40 mm".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: small, name: "Small".into(), cells: vec!["10 mm".into()] }));
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: large, name: "Large".into(), cells: vec!["40 mm".into()] }));
         assert_eq!(d.configs.row(RowKey::Id(large)).map(|r| r.name.as_str()), Some("Large"));
         assert_eq!(d.configs.row("Small".into()).map(|r| r.id), Some(small));
         d.apply_configuration(large).unwrap();
@@ -789,14 +831,14 @@ mod tests {
         let mut d = Document::new("A");
         d.set_param("w", "10 mm", None, None).unwrap();
         d.configs.columns.push(Column::Param("w".into()));
-        d.configs.rows.push(ConfigRow { id: 5, name: "Small".into(), cells: vec!["10 mm".into()] });
-        d.configs.rows.push(ConfigRow { id: 6, name: "Large".into(), cells: vec!["40 mm".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 5, name: "Small".into(), cells: vec!["10 mm".into()] }));
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 6, name: "Large".into(), cells: vec!["40 mm".into()] }));
         d.apply_configuration("Large").unwrap();
         assert_eq!(d.config_current(&Column::Param("w".into())).as_deref(), Some("40 mm"));
         assert!(d.configuration_matches());
         d.set_param("w", "12 mm", None, None).unwrap();
         assert!(!d.configuration_matches());
-        d.configs.rows.push(ConfigRow { id: 7, name: "Bad".into(), cells: vec!["1/".into()] });
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 7, name: "Bad".into(), cells: vec!["1/".into()] }));
         let before = d.clone();
         assert!(d.apply_configuration("Bad").is_err());
         assert_eq!(d, before, "all or nothing");
@@ -807,11 +849,11 @@ mod tests {
         let mut d = Document::new("A");
         d.set_param("width", "10 mm", None, None).unwrap();
         d.configs.columns = vec![Column::Param("width".into()), Column::Material("Body".into()), Column::Appearance("Body".into())];
-        d.configs.rows.push(ConfigRow {
+        d.configs.rows.push(std::sync::Arc::new(ConfigRow {
             id: 8,
             name: "Broken".into(),
             cells: vec!["20 mm".into(), "Steel".into(), r#"{"name":"Invalid","color":[1,2,3],"opacity":2}"#.into()],
-        });
+        }));
         let before = d.clone();
         assert!(d.apply_configuration("Broken").is_err());
         assert_eq!(d, before);
@@ -858,8 +900,8 @@ mod tests {
 
         d.configs.columns = vec![Column::SuppressJoint(10), Column::SuppressJoint(11)];
         d.configs.rows = vec![
-            ConfigRow { id: 1, name: "Fixed".into(), cells: vec!["false".into(), "false".into()] },
-            ConfigRow { id: 2, name: "Free".into(), cells: vec!["true".into(), "false".into()] },
+            std::sync::Arc::new(ConfigRow { id: 1, name: "Fixed".into(), cells: vec!["false".into(), "false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: 2, name: "Free".into(), cells: vec!["true".into(), "false".into()] }),
         ];
         d.apply_configuration("Free").unwrap();
         assert!(d.joint(10).unwrap().suppressed);
@@ -983,14 +1025,14 @@ mod tests {
 
         // [Suppress(F), SuppressFolder(G)] with [false, true]: folder wins cleanly and configuration_matches stays true.
         d.configs.columns = vec![Column::Suppress(f_inner), Column::SuppressFolder(g_dup1)];
-        d.configs.rows = vec![ConfigRow { id: 1, name: "FolderWins".into(), cells: vec!["false".into(), "true".into()] }];
+        d.configs.rows = vec![std::sync::Arc::new(ConfigRow { id: 1, name: "FolderWins".into(), cells: vec!["false".into(), "true".into()] })];
         d.apply_configuration("FolderWins").unwrap();
         assert!(d.feature(f_inner).unwrap().suppressed);
         assert!(d.configuration_matches());
 
         // [SuppressFolder(G), Suppress(F)] with [true, false]: feature wins cleanly and configuration_matches stays true.
         d.configs.columns = vec![Column::SuppressFolder(g_dup1), Column::Suppress(f_inner)];
-        d.configs.rows = vec![ConfigRow { id: 2, name: "FeatureWins".into(), cells: vec!["true".into(), "false".into()] }];
+        d.configs.rows = vec![std::sync::Arc::new(ConfigRow { id: 2, name: "FeatureWins".into(), cells: vec!["true".into(), "false".into()] })];
         d.apply_configuration("FeatureWins").unwrap();
         assert!(!d.feature(f_inner).unwrap().suppressed);
         assert!(d.configuration_matches());

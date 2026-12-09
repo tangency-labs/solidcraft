@@ -344,12 +344,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`.
         let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n));
-        let id = doc.add_feature(kind, Some(&name))?;
+        let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
-            nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            nf.plate_face_history = f.plate_face_history;
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);

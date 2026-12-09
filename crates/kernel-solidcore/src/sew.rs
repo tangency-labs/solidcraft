@@ -17,11 +17,11 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use crate::face_flux::face_flux;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::Ring;
-use solidcraft_geom::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
@@ -478,7 +478,7 @@ fn revolved(a: Vec3, b: Vec3, origin: Vec3, axis: Vec3) -> std::result::Result<b
 /// direction (true without a probe, or where the point cannot be found on the surface).
 fn outward(surface: &b::Surface, probe: Option<(Vec3, Vec3)>) -> bool {
     let Some((p, out)) = probe else { return true };
-    let Ok(s) = SurfaceEval::new(surface) else { return true };
+    let Ok(s) = ExactSurface::new(surface) else { return true };
     let Some((_, su, sv)) = s.project(p, None, f64::INFINITY).and_then(|uv| s.derivs(uv[0], uv[1])) else { return true };
     su.cross(sv).dot(out) >= 0.0
 }
@@ -1032,7 +1032,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
             }
         }
         let made = assemble(Parts { vertices, edges, faces: out, tolerance: tol }, true)?;
-        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("sew: SMLib", e))?;
+        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| crate::smlib_error("sew: SMLib", e))?;
         let (body, order) = crate::native::body_from_smlib_ordered(&smlib)?;
         // The face of `faces` each face of the body was built from: record face `c` is SMLib's
         // face `c`, which the order places in the body.
@@ -1471,7 +1471,7 @@ pub(crate) struct Assembled {
 /// group within four quarters.
 fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
     let nf = faces.len();
-    let face_frames: Vec<Option<b::Frame>> = faces.iter().map(|f| solidcraft_geom::brep::form::frame_of(&f.surface)).collect();
+    let face_frames: Vec<Option<b::Frame>> = faces.iter().map(|f| solidcraft_kernel_services::brep::form::frame_of(&f.surface)).collect();
     let mut given_on = vec![false; edges.len()];
     for u in faces.iter().flat_map(|f| f.loops.iter().flatten()).filter(|u| u.given.is_some()) {
         if let Some(slot) = given_on.get_mut(u.edge as usize) {
@@ -1506,7 +1506,9 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
         let coaxial: Vec<usize> = users
             .iter()
             .copied()
-            .filter(|&fi| face_frames[fi].as_ref().is_some_and(|fr| solidcraft_geom::brep::form::on_frame(&e.curve, e.interval, fr, tol).is_some()))
+            .filter(|&fi| {
+                face_frames[fi].as_ref().is_some_and(|fr| solidcraft_kernel_services::brep::form::on_frame(&e.curve, e.interval, fr, tol).is_some())
+            })
             .collect();
         if let Some(&first) = coaxial.first() {
             for &other in coaxial.iter().skip(1) {
@@ -1531,7 +1533,7 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
                     return true;
                 }
                 let f = &faces[fj];
-                let Some(aligned) = solidcraft_geom::brep::form::aligned_to_frame(&f.surface, ref_frame, tol) else {
+                let Some(aligned) = solidcraft_kernel_services::brep::form::aligned_to_frame(&f.surface, ref_frame, tol) else {
                     return false;
                 };
                 let boundary: Vec<Vec<(&b::Curve, [f64; 2], bool)>> = f
@@ -1546,8 +1548,10 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
                         }
                     })
                     .collect();
-                solidcraft_geom::brep::form::extent(&aligned, &boundary)
-                    .and_then(|ex| solidcraft_geom::brep::form::turn_quarters(&aligned, ex, 0.0))
+                solidcore_ops::eval_surface::extent(&aligned, &boundary, tol)
+                    .ok()
+                    .flatten()
+                    .and_then(|ex| solidcraft_kernel_services::brep::form::turn_quarters(&aligned, ex, 0.0))
                     .is_some_and(|q| q <= 4)
             })
         };
@@ -1561,7 +1565,7 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
         let Some(ref_frame) = anchor else { continue };
         for &fj in g {
             if turnable[fj]
-                && let Some(aligned) = solidcraft_geom::brep::form::aligned_to_frame(&faces[fj].surface, ref_frame, tol)
+                && let Some(aligned) = solidcraft_kernel_services::brep::form::aligned_to_frame(&faces[fj].surface, ref_frame, tol)
             {
                 faces[fj].surface = aligned;
             }
@@ -1618,7 +1622,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     // keeps it, and an edge the caller gave a pcurve for keeps the parameter that pcurve is on.
     let mut frames_of: Vec<Vec<b::Frame>> = vec![Vec::new(); edges.len()];
     for f in &faces {
-        let Some(frame) = solidcraft_geom::brep::form::frame_of(&f.surface) else { continue };
+        let Some(frame) = solidcraft_kernel_services::brep::form::frame_of(&f.surface) else { continue };
         for u in f.loops.iter().flatten() {
             if let Some(slot) = frames_of.get_mut(u.edge as usize) {
                 slot.push(frame.clone());
@@ -1640,8 +1644,8 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
             forms.push(None);
             continue;
         }
-        let (label, interval, form) =
-            solidcraft_geom::brep::form::edge(&e.curve, e.interval, frames.iter(), tol).ok_or_else(|| fail("an arc of more than one turn".into()))?;
+        let (label, interval, form) = solidcraft_kernel_services::brep::form::edge(&e.curve, e.interval, frames.iter(), tol)
+            .ok_or_else(|| fail("an arc of more than one turn".into()))?;
         labels.push((label, interval));
         forms.push(form);
     }
@@ -1671,9 +1675,13 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
                     .iter()
                     .map(|l| l.iter().filter_map(|&(e, forward, _)| labels.get(e as usize).map(|(c, i)| (c, *i, forward))).collect())
                     .collect();
-                let extent = solidcraft_geom::brep::form::extent(&f.surface, &boundary)
+                let extent = solidcore_ops::eval_surface::extent(&f.surface, &boundary, tol)
+                    .map_err(|e| fail(format!("face {fi}: {e}")))?
                     .ok_or_else(|| fail(format!("face {fi}: its boundary is not on its surface")))?;
-                Some(solidcraft_geom::brep::form::surface(&f.surface, extent).ok_or_else(|| fail(format!("face {fi}: more than one turn")))?)
+                Some(
+                    solidcraft_kernel_services::brep::form::surface(&f.surface, extent)
+                        .ok_or_else(|| fail(format!("face {fi}: more than one turn")))?,
+                )
             }
             _ => None,
         };
@@ -1710,7 +1718,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         for &f in g {
             let (Some(face), Some(pc), Some(ls), Some(dom)) = (faces.get(f), pcs.get(f), loops.get(f), domains.get(f)) else { continue };
             let on = face_forms.get(f).and_then(Option::as_ref).unwrap_or(&face.surface);
-            let s = SurfaceEval::new(on).map_err(|e| KernelError::Failed(format!("sew: face {f}: {e}")))?;
+            let s = ExactSurface::new(on).map_err(|e| KernelError::Failed(format!("sew: face {f}: {e}")))?;
             let uses: Vec<Vec<(&Curve2, bool)>> = pc.iter().zip(ls).map(|(c, l)| c.iter().zip(l).map(|(c, u)| (c, u.1)).collect()).collect();
             let flux = face_flux(&s, dom[1][0], &uses, field).ok_or_else(|| KernelError::Failed(format!("sew: face {f} cannot be evaluated")))?;
             sum += if face.forward { flux } else { -flux };

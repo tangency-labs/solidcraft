@@ -5,7 +5,7 @@
 //! kernel-stub` once they have that feature ([`STUB_FEATURE`]); until then their default build is
 //! read. The check asks `cargo tree` for each root's normal and build dependency graph and finds
 //! every edge from a crate outside solidcore into solidcore's side ([`is_solidcore_side`]): a
-//! crate under `solidcore/` but the neutral ones ([`NEUTRAL`]), or solidcore's adapter crates
+//! crate under `solidcore/` but the neutral ones ([`is_neutral`]), or solidcore's adapter crates
 //! ([`ADAPTERS`]). Each such edge is one thing a stub build cannot have, so the report lists them,
 //! each with the shortest chain from the root, and the command fails while any is left. With none
 //! left it runs `cargo check` of the root's stub build, which is then the acceptance test.
@@ -21,11 +21,17 @@ pub const ROOTS: &[&str] = &["solidcraft", "solidcraft-cli"];
 /// The root feature that builds the app with the stub kernel and without solidcore.
 pub const STUB_FEATURE: &str = "kernel-stub";
 
-/// Crates in the solidcore subtree that belong to no kernel, which a stub build keeps.
-/// `cad-values` is the neutral value crate (§3, "The neutral crate"). `solidcore-record` is the
-/// exchange record, kept only until its schema moves to the neutral crate (§3, the neutral
-/// crate's steps 4 and 5); then it leaves this list.
-pub const NEUTRAL: &[&str] = &["cad-values", "solidcore-record"];
+/// Crates in the solidcore subtree that a stub build keeps beyond the open ones any crate may name
+/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals` and the open maths
+/// crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
+/// `solidcore-record` is the exchange record, kept only until its schema moves to the neutral crate
+/// (§3, the neutral crate's steps 4 and 5); then it leaves this list.
+pub const KEPT: &[&str] = &["solidcore-record"];
+
+/// Whether a stub build keeps this solidcore-subtree crate: an open crate or one of [`KEPT`].
+pub fn is_neutral(name: &str) -> bool {
+    crate::layers::NEUTRAL_CRATES.contains(&name) || KEPT.contains(&name)
+}
 
 /// SolidCraft crates on solidcore's side of the seam: its adapter and the crates that only wrap
 /// solidcore (§1, "End state: the crates"). The router reaches them behind its solidcore build.
@@ -56,10 +62,7 @@ pub fn parse_tree(text: &str) -> Graph {
         let Ok(depth) = line[..digits].parse::<usize>() else { continue };
         let rest = &line[digits..];
         let Some(name) = rest.split_whitespace().next() else { continue };
-        let path = rest.find(" (/").or_else(|| rest.find(" (\\")).or_else(|| rest.find(" (C:")).and_then(|i| {
-            let tail = &rest[i + 2..];
-            tail.find(')').map(|j| tail[..j].replace('\\', "/"))
-        });
+        let path = package_path(rest);
         let name = name.to_owned();
         g.packages.entry(name.clone()).or_insert_with(|| Package { name: name.clone(), path });
         stack.truncate(depth);
@@ -73,10 +76,37 @@ pub fn parse_tree(text: &str) -> Graph {
     g
 }
 
+/// The directory of a path package in a `{p}` line (`name v1.0 (/w/crates/x)`, with `(*)` or
+/// `(proc-macro)` after it), `None` for a registry package. The path runs from its opening
+/// parenthesis to the matching closing one, so a folder named with parentheses stays whole; a
+/// Windows path (`D:\\w`) reads with forward slashes.
+fn package_path(rest: &str) -> Option<String> {
+    let bytes = rest.as_bytes();
+    let start = (0..bytes.len().saturating_sub(2)).find(|&i| {
+        bytes[i] == b' '
+            && bytes[i + 1] == b'('
+            && (bytes[i + 2] == b'/' || bytes[i + 2] == b'\\' || (bytes[i + 2].is_ascii_alphabetic() && bytes.get(i + 3) == Some(&b':')))
+    })? + 2;
+    let mut depth = 1usize;
+    for (j, ch) in rest[start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[start..start + j].replace('\\', "/"));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether a package is on solidcore's side of the seam: a crate of the solidcore subtree (but
 /// the neutral ones) or one of solidcore's adapter crates.
 pub fn is_solidcore_side(p: &Package, repo: &str) -> bool {
-    if NEUTRAL.contains(&p.name.as_str()) {
+    if is_neutral(&p.name) {
         return false;
     }
     if ADAPTERS.contains(&p.name.as_str()) {
@@ -176,7 +206,8 @@ pub fn run(root: &Path) -> Result<(), String> {
             failures.push(format!("{package}: no `{STUB_FEATURE}` feature (the router's stub build is not there yet)"));
         }
         if found.is_empty() {
-            println!("  reaches no solidcore crate but {}", NEUTRAL.join(" and "));
+            let kept: Vec<&str> = crate::layers::NEUTRAL_CRATES.iter().chain(KEPT).copied().collect();
+            println!("  reaches no solidcore crate but {}", kept.join(", "));
         } else {
             let edges: BTreeSet<(&str, &str)> = found.iter().map(|b| (b.from.as_str(), b.to.as_str())).collect();
             println!("  {} edges into solidcore's side, each a step of the stub build:", edges.len());
@@ -246,8 +277,24 @@ mod tests {
     }
 
     #[test]
+    fn paths_with_parentheses_and_any_drive_letter_stay_whole() {
+        assert_eq!(package_path(" v1 (/w/solidcraft (copy)/crates/geom) (*)").as_deref(), Some("/w/solidcraft (copy)/crates/geom"));
+        assert_eq!(package_path(" v1 (D:\\w\\crates\\geom)").as_deref(), Some("D:/w/crates/geom"));
+        assert_eq!(package_path(" v1.0.228"), None);
+        assert_eq!(package_path(" v1 (/w/crates/derive) (proc-macro)").as_deref(), Some("/w/crates/derive"));
+    }
+
+    #[test]
     fn a_graph_with_only_neutral_crates_has_no_blockers() {
         let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcraft-kernel-api v1 (/w/crates/kernel-api)\n2cad-values v1 (/w/solidcore/crates/cad-values)\n";
+        assert!(blockers(&parse_tree(tree), "/w").is_empty());
+    }
+
+    #[test]
+    fn the_open_maths_crates_are_kept_like_any_neutral_crate() {
+        // solidcore-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
+        // name the open maths crates, so a stub build keeps them (kernel-layer.md §3)
+        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcore-nurbs v1 (/w/solidcore/crates/solidcore-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
         assert!(blockers(&parse_tree(tree), "/w").is_empty());
     }
 }

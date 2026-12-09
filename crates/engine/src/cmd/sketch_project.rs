@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::{resolve, resolve_at};
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch};
+use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?: projected along the active sketch's normal onto the face, as linked 3D curves", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -202,6 +202,14 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
 
 /// Parse one reference.
 pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
+    source_into(s, v, cmd, sketch_store::active(s))
+}
+
+/// [`source`] for a link into sketch `target` (the sketch being edited, an annotation plane, or
+/// none): a sketch's geometry can't be brought into that same sketch, or into one before it in the
+/// timeline. An annotation plane is evaluated after the timeline, so any sketch's geometry may go
+/// onto one, even while another sketch is open.
+fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result<LinkSource> {
     match ref_form(v).map_err(|why| bad(cmd, why))? {
         RefForm::Name(name) => match name.to_ascii_lowercase().as_str() {
             "origin" => Ok(LinkSource::Origin),
@@ -217,10 +225,10 @@ pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
             if !matches!(f.kind, FeatureKind::Sketch { .. }) {
                 return Err(bad(cmd, format!("`{key}` is not a sketch")));
             }
-            if Some(f.id) == s.active_sketch {
+            if Some(f.id) == target {
                 return Err(bad(cmd, "a sketch cannot project its own geometry"));
             }
-            if let Some(target) = sketch_store::active(s)
+            if let Some(target) = target
                 && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
                 && source_index > target_index
             {
@@ -244,15 +252,27 @@ pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: p.to_string() }),
+        RefForm::Plane(p) => plane_source(s, p, cmd),
         RefForm::Origin => Ok(LinkSource::Origin),
     }
 }
 
-/// A construction point by its name (#12075).
+/// A projected plane: an origin plane by its name, a construction plane by its id, which its id
+/// or its name finds here once (#28953). Anything else as given, for the projection to refuse.
+fn plane_source(s: &Session, p: &str, cmd: &str) -> Result<LinkSource> {
+    if cad_values::Plane::named(p).is_some() {
+        return Ok(LinkSource::Plane { name: p.to_string() });
+    }
+    match super::construct::construction_feature(s, p, "construction plane", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(LinkSource::ConstructionPlane { feature: f.id }),
+        _ => Ok(LinkSource::Plane { name: p.to_string() }),
+    }
+}
+
+/// A construction point by its id or name (#12075), kept by its id (#28953).
 fn point_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { name: f.name.clone() }),
+    match super::construct::construction_feature(s, name, "construction point", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { feature: f.id }),
         _ => Err(bad(cmd, format!("unknown point `{name}`: the name of a construction point"))),
     }
 }
@@ -266,8 +286,8 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     if s.origin_axis(name).is_some() {
         return Ok(LinkSource::Axis { name: name.to_string() });
     }
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::Axis { name: f.name.clone() }),
+    match super::construct::construction_feature(s, name, "construction axis", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::ConstructionAxis { feature: f.id }),
         _ => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
     }
 }
@@ -417,7 +437,7 @@ pub(super) fn pick(
     strict: bool,
 ) -> Result<(LinkSource, Option<LinkPlacement>)> {
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
-    let mut src = source(s, v, cmd)?;
+    let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
     let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
@@ -650,29 +670,70 @@ pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_do
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
-    let renames: std::collections::HashMap<String, String> = {
-        let names = solidcraft_doc::WorldNames::new(doc, st);
-        before
-            .iter()
-            .filter(|(world, own, ..)| world != own)
-            .filter_map(|(world, own, component, path, _)| {
-                let source = match renamed {
-                    Some((old, new)) if own == old => new,
-                    _ => own.as_str(),
-                };
-                let now = names.name(source, *component, path);
-                (now != *world).then(|| (world.clone(), now))
-            })
-            .collect()
-    };
-    if renames.is_empty() {
-        return;
+    apply_placed_renames(doc, st, before, |own| match renamed {
+        Some((old, new)) if own == old => Some(new),
+        _ => None,
+    });
+}
+
+/// Batch variant of [`follow_placed_renames`] operating on a [`Session`] after model refresh so
+/// `WorldNames` sees the post-batch body set. Only mutates `s.doc` and returns `true` when at
+/// least one placed reference changed.
+pub(super) fn follow_placed_renames_batch_session(
+    s: &mut Session,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    renamed: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if renamed.is_empty() {
+        return false;
     }
+    let renames = collect_placed_renames(&s.doc, st, before, |own| renamed.get(own).map(String::as_str));
+    if renames.is_empty() {
+        return false;
+    }
+    apply_placed_rename_map(s.doc_mut(), &renames)
+}
+
+fn collect_placed_renames<'r>(
+    doc: &Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) -> std::collections::HashMap<String, String> {
+    let names = solidcraft_doc::WorldNames::new(doc, st);
+    before
+        .iter()
+        .filter(|(world, own, ..)| world != own)
+        .filter_map(|(world, own, component, path, _)| {
+            let source = resolve_source(own.as_str()).unwrap_or(own.as_str());
+            let now = names.name(source, *component, path);
+            (now != *world).then(|| (world.clone(), now))
+        })
+        .collect()
+}
+
+fn apply_placed_renames<'r>(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) {
+    let renames = collect_placed_renames(doc, st, before, resolve_source);
+    if !renames.is_empty() {
+        apply_placed_rename_map(doc, &renames);
+    }
+}
+
+fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
     for f in &mut doc.features {
         match &mut f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 for link in &mut sketch.links {
-                    rename_link_body(&mut link.source, &renames);
+                    if rename_link_body(&mut link.source, renames) {
+                        changed = true;
+                    }
                 }
             }
             // So do a combine's tools (#20040).
@@ -680,15 +741,17 @@ pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::Mod
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
+                        changed = true;
                     }
                 }
             }
             _ => {}
         }
     }
+    changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) {
+fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -699,19 +762,21 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                true
+            } else {
+                false
             }
         }
-        LinkSource::Intersection { a, b } => {
-            rename_link_body(a, renames);
-            rename_link_body(b, renames);
-        }
+        LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
         LinkSource::FaceOffset { body, from, .. } => {
+            let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                changed = true;
             }
-            rename_link_body(from, renames);
+            changed | rename_link_body(from, renames)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1112,7 +1177,8 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`construction` must be a boolean")),
     };
-    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    // `sketch` names the sketch (an annotation plane's too, RFC 0025); else the one being edited.
+    let id = sketch_store::target(s, p, cmd)?;
     let (out, present) = sketch_store::update(s, id, |s, doc, sk| {
         let picks: Vec<(LinkSource, Option<LinkPlacement>)> = refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict)).collect::<Result<_>>()?;
         refresh(s, doc, id, sk);
@@ -1215,7 +1281,7 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         }
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(out)
 }
 
@@ -1296,7 +1362,7 @@ pub(super) fn project_operand_array(s: &mut Session, p: &Value, cmd: &str, key: 
         o.insert(key.into(), Value::Array(out));
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(params)
 }
 
@@ -1324,6 +1390,12 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
+    let direction = match p.get("direction") {
+        None => SurfaceDirection::Sketch,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
+        Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
+    };
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
@@ -1333,7 +1405,7 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         let LinkSource::SketchCurve { sketch, curve } = source(s, &v, cmd)? else {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
-        out.push(one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve, body: body.clone(), at })?);
+        out.push(one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve, body: body.clone(), at, direction })?);
     }
     reply(cmd, ProjectToSurfaceResult { links: out, created: None, param_warnings: Vec::new() })
 }
@@ -1596,7 +1668,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
     if let Some((mut d, sk)) = doc {
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
         sketch_store::write(&mut d, id, sk)?;
-        *s.doc_mut() = d;
+        s.set_doc(d);
     }
     Ok(out)
 }
@@ -1622,7 +1694,8 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     let mut sk = sketch_store::read(&doc, id)?.clone();
     let mut links = Vec::with_capacity(indices.len());
     for &index in indices {
-        let resolved = solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None)?;
+        let resolved =
+            solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
@@ -1631,7 +1704,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
         links.push(link);
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(links)
 }
 
@@ -1661,22 +1734,10 @@ pub(super) fn auto_project_face(s: &mut Session, id: u64, _at: Vec3) -> Result<O
         link.auto_face = true;
     }
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(Some(link))
 }
 
 #[cfg(test)]
 #[path = "sketch_project_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_project_side_tests.rs"]
-mod side_tests;
-
-#[cfg(test)]
-#[path = "sketch_project_edge_tests.rs"]
-mod edge_tests;
-
-#[cfg(test)]
-#[path = "sketch_model_plane_tests.rs"]
-mod model_plane_tests;

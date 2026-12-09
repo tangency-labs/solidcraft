@@ -11,6 +11,7 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod breaks;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
@@ -38,6 +39,8 @@ pub struct State {
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
+    detail_edit: Option<detail::DetailEdit>,
+    breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
@@ -50,7 +53,8 @@ pub struct State {
     drawing_settings: Option<drawing_settings::Settings>,
     rename_sheet: Option<u64>,
     sheet_menu: Option<SheetMenu>,
-    delete_sheet: Option<(u64, u64, u64)>,
+    /// The sheet or drawing waiting on its delete Confirm: (document, drawing, row).
+    delete: Option<(u64, u64, MenuRow)>,
     first_sheet: Option<first_sheet::BlankSheet>,
     /// The drawing that was open when New drawing… was chosen: its setup page's Back opens it
     /// again, and so does entering Drawing again with no drawing made.
@@ -107,6 +111,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
+        app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
@@ -116,7 +121,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.drawing_settings = None;
         app.drawing_workspace.rename_sheet = None;
         app.drawing_workspace.sheet_menu = None;
-        app.drawing_workspace.delete_sheet = None;
+        app.drawing_workspace.delete = None;
         app.drawing_workspace.first_sheet = None;
         app.drawing_workspace.strip = None;
         app.drawing_workspace.settings = None;
@@ -139,7 +144,8 @@ fn open_a_drawing(app: &mut SolveApp) {
 }
 
 /// Opens the design's drawing `id` on its first sheet, fitted, in place of the one open: the
-/// drawing picker's choice. The panels and picks of the drawing left go with it.
+/// drawing picker's choice, and the drawing beside a deleted one. The panels and picks of the
+/// drawing left go with it.
 pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
     if app.session.open_drawing == Some(id) {
         app.drawing_workspace.return_to = None;
@@ -155,6 +161,14 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
         }
         Err(error) => app.set_status(error, true),
     }
+}
+
+/// The drawing the picker lists after `id`, or before it when `id` is the last: the one that
+/// opens in its place when `id` is deleted. The picker lists the design's drawings in order.
+fn beside_in_picker(app: &SolveApp, id: u64) -> Option<u64> {
+    let drawings = &app.session.doc.drawings;
+    let at = drawings.iter().position(|drawing| drawing.id == id)?;
+    drawings.get(at + 1).or_else(|| drawings.get(at.checked_sub(1)?)).map(|drawing| drawing.id)
 }
 
 /// A drawing file just opened (`doc.open` of a `.scdwg`): Drawing shows it, fitted on its first
@@ -325,8 +339,12 @@ pub(crate) fn placing_view(app: &SolveApp) -> bool {
     app.drawing_workspace.placement.is_some()
 }
 
+pub(crate) fn placing_break(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Break)
+}
+
 pub(crate) fn placing_detail(app: &SolveApp) -> bool {
-    app.drawing_workspace.options == Some(Tool::Detail)
+    app.drawing_workspace.options == Some(Tool::Detail(None))
 }
 
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
@@ -376,6 +394,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.note = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.detail_edit = None;
+    app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
@@ -392,6 +412,9 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
 /// Esc closes the Drawing Settings window.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
+    if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
+        return true;
+    }
     let state = &app.drawing_workspace;
     if state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for {
         return false;
@@ -503,6 +526,10 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.view.base" | "drawing.view.base.planned" => {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
+        }
+        "drawing.view.break" => {
+            breaks::start(app);
+            app.drawing_workspace.options = Some(Tool::Break);
         }
         "drawing.gdt" => {
             gdt::start(app, gdt::Kind::Frame, None);
@@ -685,6 +712,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         return;
     }
     let tool = match kind {
+        // A detail view has its own card (#25423); its other settings are a button away there.
+        "view" if detail::is_detail(app, object) => Tool::Detail(Some(object)),
         "view" => Tool::Edit(Some(object)),
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
@@ -925,7 +954,7 @@ fn sheet_card(
         if open {
             app.drawing_workspace.sheet_menu = None;
         } else {
-            open_sheet_menu(app, drawing.id, row, menu);
+            open_sheet_menu(app, drawing.id, row, ui_kit::MenuAnchor::Rect(menu));
         }
     }
 }
@@ -941,11 +970,12 @@ pub(super) enum MenuRow {
 struct SheetMenu {
     owner: (u64, u64),
     row: MenuRow,
-    anchor: Rect,
+    /// The button the menu hangs from, or the point of the right-click that opened it.
+    anchor: ui_kit::MenuAnchor,
     first: bool,
 }
 
-fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: Rect) {
+fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: ui_kit::MenuAnchor) {
     app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
@@ -961,7 +991,16 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
     }
     use ui_kit::Item;
     let items = match menu.row {
-        MenuRow::Drawing => vec![Item::heading(&drawing.name), Item::action(drawing_settings::COMMAND, tr!(app, "cmd.drawing_set"), "settings")],
+        MenuRow::Drawing => {
+            // Off with the engine's own refusal (a sheet sketch open).
+            let refusal = solidcraft_engine::find_command("drawing.delete").and_then(|spec| spec.allowed(&app.session).err());
+            vec![
+                Item::heading(&drawing.name),
+                Item::action(drawing_settings::COMMAND, tr!(app, "cmd.drawing_set"), "settings"),
+                Item::sep(),
+                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal.map(|why| crate::i18n::tr_diagnostic(&why))),
+            ]
+        }
         MenuRow::Sheet(sheet_id) => {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id) else { return };
             vec![
@@ -979,9 +1018,13 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let id = egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row));
-    let output = ui_kit::Menu::popup(ctx, id, ui_kit::MenuAnchor::Rect(menu.anchor), &items, menu.first);
+    let output = ui_kit::Menu::popup(ctx, id, menu.anchor, &items, menu.first);
     menu.first = false;
     if let Some(action) = output.picked {
+        if action.id == "delete" {
+            app.drawing_workspace.delete = Some((document, drawing_id, menu.row));
+            return;
+        }
         let MenuRow::Sheet(sheet_id) = menu.row else {
             if action.id == drawing_settings::COMMAND {
                 start(app, drawing_settings::COMMAND);
@@ -1007,7 +1050,6 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
                     app.drawing_workspace.add_sheet = Some(form);
                 }
             }
-            "delete" => app.drawing_workspace.delete_sheet = Some((document, drawing_id, sheet_id)),
             _ => {}
         }
         return;
@@ -1237,6 +1279,13 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
+/// Detail View's card, while the tool is in hand or a detail view is being edited.
+pub(crate) fn detail_card(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(Tool::Detail(view)) = app.drawing_workspace.options.filter(|_| active(app)) {
+        detail::card(app, ctx, view);
+    }
+}
+
 pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
@@ -1263,38 +1312,74 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// The Confirm before a sheet or the whole drawing is deleted: one pending delete for either row.
 fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(pending @ (document, drawing_id, sheet_id)) = app.drawing_workspace.delete_sheet.take() else { return };
+    let Some(pending @ (document, drawing_id, row)) = app.drawing_workspace.delete.take() else { return };
     if !active(app) || app.session.uid != document {
         return;
     }
-    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
-    if drawing.id != drawing_id || drawing.sheets.len() <= 1 {
+    let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
+    if drawing.id != drawing_id {
         return;
     }
-    let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id) else { return };
-    let label = tr!(app, "cmd.drawing_sheet_delete");
-    let message = tr!("ui.drawing_sheets.delete_confirm", name = &sheet.name);
-    let (closed, answer) = ui_kit::Confirm::new(egui::Id::unique(("drawing_delete_sheet", pending)), "delete", label)
+    let encode = solidcraft_engine::doc::ids::encode;
+    let (label, message, command, params) = match row {
+        MenuRow::Drawing => (
+            tr!(app, "cmd.drawing_delete"),
+            tr!("ui.drawing_browser.delete_confirm", name = &drawing.name),
+            "drawing.delete",
+            serde_json::json!({"drawing": encode(drawing_id)}),
+        ),
+        MenuRow::Sheet(sheet_id) => {
+            let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id).filter(|_| drawing.sheets.len() > 1) else { return };
+            (
+                tr!(app, "cmd.drawing_sheet_delete"),
+                tr!("ui.drawing_sheets.delete_confirm", name = &sheet.name),
+                "drawing.sheet.delete",
+                serde_json::json!({"sheet": encode(sheet_id), "contents": "delete"}),
+            )
+        }
+    };
+    let (closed, answer) = ui_kit::Confirm::new(egui::Id::unique(("drawing_delete", pending)), "delete", label)
         .tone(ui_kit::Tone::Danger)
         .actions(label, tr!(app, "ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui.label(message);
         });
     if answer == ui_kit::Action::Ok {
-        if let Err(error) =
-            app.run("drawing.sheet.delete", serde_json::json!({"sheet":solidcraft_engine::doc::ids::encode(sheet_id),"contents":"delete"}))
-        {
-            app.set_status(error, true);
+        // The drawing beside it in the picker opens in its place, so deleting one of several does
+        // not look like starting over; with none left, the page that makes one shows. Design's
+        // undo brings the drawing back. `drawing.delete` itself only closes it.
+        let beside = beside_in_picker(app, drawing_id);
+        match app.run(command, params) {
+            // The drawing's panels and drafts go with it once it is gone. A delete the engine
+            // refuses (a sheet sketch started meanwhile) leaves them as they were.
+            Ok(_) if row == MenuRow::Drawing => {
+                // The delete has already closed the drawing's Sheet view (`sheet_views::drop_deleted`),
+                // and the focus moved on: to another drawing's Sheet view, which opens that drawing,
+                // or with none left to a Model view, which leaves Drawing. So the panels close here
+                // whatever opened, and with no drawing left Drawing comes back on the page that makes one.
+                close_panel(app);
+                match beside {
+                    Some(id) => open_drawing(app, id),
+                    None => {
+                        if let Err(error) = crate::workspace::enter(app, "drawing") {
+                            app.set_status(error, true);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => app.set_status(error, true),
         }
     } else if !closed && answer != ui_kit::Action::Cancel {
-        app.drawing_workspace.delete_sheet = Some(pending);
+        app.drawing_workspace.delete = Some(pending);
     }
 }
 
 pub fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.drawing_workspace.settings = None;
-    if !active(app) || (!app.drawing_workspace.settings_open && app.drawing_workspace.options.is_none()) {
+    if !active(app) || !docked(app) {
         return;
     }
     let left = app.preferences.drawing_panel_side == "left";
@@ -1374,9 +1459,13 @@ fn panel_title(app: &SolveApp) -> &'static str {
 }
 
 pub(crate) fn inspector_visible(app: &SolveApp) -> bool {
-    active(app)
-        && app.preferences.drawing_sheets_visibility != "legacy"
-        && (app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some())
+    active(app) && app.preferences.drawing_sheets_visibility != "legacy" && docked(app)
+}
+
+/// Whether the drawing's docked panel has something to show: the sheet's settings, or a tool's
+/// options. A tool drawn as its own card ([`Tool::carded`]) is not shown there too.
+fn docked(app: &SolveApp) -> bool {
+    app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some_and(|tool| !tool.carded())
 }
 
 pub(crate) fn inspector_title(app: &SolveApp) -> &str {
@@ -1437,8 +1526,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if panels::view_editor(app, ui, view) {
             close_panel(app);
         }
-    } else if app.drawing_workspace.options == Some(Tool::Detail) {
-        if detail::panel(app, ui) {
+    } else if app.drawing_workspace.options == Some(Tool::Break) {
+        if breaks::panel(app, ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
@@ -1910,10 +1999,9 @@ mod tests {
         assert!(h.app.session.drawing("drawing.inspect").unwrap().view(id).is_some(), "and Ctrl+Z brings it back");
     }
 
-    /// A view's panel offers every visual style, the shaded ones too: picking Shaded with visible
-    /// edges and OK saves the view in it.
+    /// The view editor saves both ways of drawing faces under visible edges.
     #[test]
-    fn a_views_panel_shades_it() {
+    fn a_views_panel_saves_shaded_and_unlit_styles_with_edges() {
         use serde_json::json;
         use solidcraft_engine::render::VisualStyle;
         let mut h = Harness::new();
@@ -1925,18 +2013,108 @@ mod tests {
         let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
         let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
         h.frames(4);
-        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        let styles = [("Shaded with visible edges", VisualStyle::ShadedVisible), ("Unlit with visible edges", VisualStyle::UnlitVisible)];
+        for (label, expected) in styles {
+            edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))));
+            h.step(&json!({"click": {"handle": "drawing:edit:style"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": label})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            let style = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().visual_style.value;
+            assert_eq!(style, expected);
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
+    }
+
+    /// A detail view's card (#25423). Editing a detail view opens it, and editing a base view still
+    /// opens Edit View. Shape switches the region keeping its centre and size (a circle of radius r
+    /// becomes a square of side 2r), Width sets its size about its centre, the centre's X box moves
+    /// it, and Border draws its outline round the detail. Each Apply or OK is one undo step; Cancel
+    /// and Esc save nothing; View settings… opens Edit View for the same view.
+    #[test]
+    fn a_detail_views_card_reshapes_its_region_and_sets_its_border() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{DetailBoundary, ViewKind};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
         h.frames(4);
-        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))));
-        h.step(&json!({"click": {"handle": "drawing:edit:style"}})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let boundary = json!({"circle": {"centre": [5, 2], "radius": 4}});
+        let made = h.app.run("drawing.view.detail", json!({"parent": base["view"], "boundary": boundary, "place": {"at": [300, 100]}})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(base["view"].as_str().unwrap()).unwrap();
+        let detail = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().kind {
+            ViewKind::Detail { boundary, border, .. } => (boundary, border),
+            _ => panic!("not a detail"),
+        };
+        h.frames(4);
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
         h.frames(2);
-        h.step(&json!({"widget": "Shaded with visible edges"})).unwrap();
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(base))), "a base view opens Edit View");
+        close_panel(&mut h.app);
+        let steps = h.app.session.undo.len();
+        let open = |h: &mut Harness| {
+            edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "a detail view opens its card");
+            assert!(!inspector_visible(&h.app), "and not the drawing's panel too");
+        };
+        open(&mut h);
+        h.step(&json!({"widget": "Rectangle"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "8", "near": "Width"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "10"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h), (DetailBoundary::Rectangle { min: [0.0, -2.0], max: [10.0, 6.0] }, false));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "Apply is one undo step");
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(Some(view))), "and the card stays");
+        h.step(&json!({"widget": "5", "near": "X"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "7"})).unwrap();
         h.frames(2);
         h.step(&json!({"widget": "OK"})).unwrap();
         h.frames(2);
-        let style = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().visual_style.value;
-        assert_eq!(style, VisualStyle::ShadedVisible);
-        assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        assert_eq!(detail(&h).0, DetailBoundary::Rectangle { min: [2.0, -2.0], max: [12.0, 6.0] }, "X moves the centre");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        assert_eq!(h.app.drawing_workspace.options, None, "OK closes the card");
+
+        // Cancel and Esc save nothing.
+        for close in [json!({"widget": "Cancel"}), json!({"key": "Escape"})] {
+            open(&mut h);
+            h.step(&json!({"widget": "Border"})).unwrap();
+            h.frames(2);
+            h.step(&close).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.drawing_workspace.options, None, "{close} closes the card");
+            assert!(!detail(&h).1, "{close} saves nothing");
+            assert_eq!(h.app.session.undo.len(), steps + 2);
+        }
+
+        open(&mut h);
+        h.step(&json!({"widget": "Border"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(detail(&h).1, "the border is on");
+        assert_eq!(h.app.session.undo.len(), steps + 3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!detail(&h).1, "and undone in one step");
+
+        open(&mut h);
+        h.step(&json!({"widget": "View settings…"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "View settings… opens Edit View");
+        assert!(inspector_visible(&h.app));
     }
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
@@ -2088,6 +2266,216 @@ mod tests {
         h.step(&json!({"key":"Z", "cmd": true})).unwrap();
         h.settle();
         assert_eq!(notes(&h), 0, "one undo step takes it away");
+    }
+
+    fn native_break_fixture(width: u32, height: u32) -> (Harness, u64, u64) {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids::decode;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.drawing_sheets_visibility = "multiple".into();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("solid.box", json!({"length":240,"width":70,"height":20})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1","position_mm":[160,160]})).unwrap();
+        let view = decode(made["view"].as_str().unwrap()).unwrap();
+        let sheet = active_sheet(&h.app).unwrap();
+        h.app.ui.tab = "DRAWING LAYOUT".into();
+        native_break_ready(&mut h, sheet);
+        (h, view, sheet)
+    }
+
+    fn native_break_ready(h: &mut Harness, sheet: u64) {
+        use solidcraft_engine::drawing_scene;
+        drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        for _ in 0..32 {
+            if !drawing_scene::step(&mut h.app.session) {
+                break;
+            }
+        }
+        h.frames(6);
+    }
+
+    fn native_break_start(h: &mut Harness) {
+        h.step(&serde_json::json!({"click":{"handle":"button:drawing.view.break"}})).unwrap();
+        h.frames(3);
+        assert!(placing_break(&h.app));
+        assert!(inspector_visible(&h.app));
+        assert_eq!(inspector_title(&h.app), "Break View");
+    }
+
+    fn native_sheet_click(h: &mut Harness, x_mm: f64, y_mm: f64) {
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let x = paper.left() + paper.width() * (x_mm as f32 / 420.0);
+        let y = paper.bottom() - paper.height() * (y_mm as f32 / 297.0);
+        h.step(&serde_json::json!({"click":[x,y]})).unwrap();
+        h.frames(3);
+    }
+
+    fn native_break_count(h: &Harness, view: u64) -> usize {
+        h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().map_or(0, |breaks| breaks.bands.len())
+    }
+
+    /// The ribbon starts the native tool on the real sheet. Each pair commits one break; the tool
+    /// stays in hand, Escape drops it, and Undo removes only the last pair. Both panel sizes work.
+    #[test]
+    fn native_break_tool_repeats_on_the_sheet_at_both_window_sizes() {
+        for (width, height) in [(1280, 720), (960, 640)] {
+            let (mut h, view, sheet) = native_break_fixture(width, height);
+            native_break_start(&mut h);
+            native_sheet_click(&mut h, 110.0, 160.0);
+            assert!(h.app.drawing_workspace.breaks.as_ref().unwrap().first.is_some());
+            native_sheet_click(&mut h, 160.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 1);
+            assert!(placing_break(&h.app), "another pair can follow");
+            native_break_ready(&mut h, sheet);
+            native_sheet_click(&mut h, 180.0, 160.0);
+            native_sheet_click(&mut h, 195.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 2);
+            assert!(h.app.drawing_workspace.breaks.as_ref().unwrap().first.is_none());
+            h.step(&serde_json::json!({"key":"Escape"})).unwrap();
+            h.frames(2);
+            assert!(!placing_break(&h.app));
+            assert!(h.app.drawing_workspace.breaks.is_none());
+            h.app.run("edit.undo", serde_json::json!({})).unwrap();
+            assert_eq!(native_break_count(&h, view), 1, "one undo removes the last pair");
+        }
+    }
+
+    /// Pointer drags on the real angle and gap tracks work at both panel sizes. Saving the
+    /// oblique angle cannot introduce a redraw requirement through its presentation round trip:
+    /// another pair is accepted with the same angle and paper gap.
+    #[test]
+    fn native_break_oblique_angle_allows_a_second_pair() {
+        use serde_json::json;
+        for (width, height) in [(1280, 720), (960, 640)] {
+            let (mut h, view, sheet) = native_break_fixture(width, height);
+            native_break_start(&mut h);
+            for (label, fraction) in [("Cut line angle for all breaks", 1.0 / 3.0), ("Gap on paper", 0.5)] {
+                let track = crate::scenario::rect_of(&format!("dialog:slider_track:{label}")).unwrap();
+                let range = track.x_range().shrink(track.height() / 2.5);
+                assert!(range.span() > 0.0, "{width}×{height}: usable {label} track {track:?}");
+                let start = track.center();
+                let end = egui::pos2(egui::lerp(range, fraction), track.center().y);
+                h.step(&json!({"drag":[[start.x,start.y],[end.x,end.y]],"steps":8})).unwrap();
+                h.frames(3);
+            }
+            let degrees = h.app.drawing_workspace.breaks.as_ref().unwrap().angle_degrees;
+            assert!((-80.0..=-40.0).contains(&degrees), "{width}×{height}: pointer chose an oblique angle: {degrees}");
+            native_sheet_click(&mut h, 110.0, 160.0);
+            native_sheet_click(&mut h, 160.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 1);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            let (angle, gap) = (saved.line_angle, saved.bands[0].gap_mm);
+            assert!((angle - degrees.to_radians()).abs() < 1e-12, "the picked angle is saved");
+            assert!((9.0..=12.0).contains(&gap), "{width}×{height}: pointer changed the default 5 mm gap: {gap}");
+            native_break_ready(&mut h, sheet);
+            native_sheet_click(&mut h, 180.0, 160.0);
+            native_sheet_click(&mut h, 195.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
+    }
+
+    /// Opening a file or command-created break must not round its angle or gap to the
+    /// interactive slider's steps or range. The next pair uses precisely the saved values.
+    #[test]
+    fn native_break_preserves_saved_angle_and_gap_when_the_controls_only_paint() {
+        use serde_json::json;
+        for (degrees, gap) in [(-42.5_f64, 1.25), (270.0, 0.125)] {
+            let (mut h, view, sheet) = native_break_fixture(1280, 720);
+            let angle = degrees.to_radians();
+            h.app
+                .run(
+                    "drawing.view.break",
+                    json!({
+                        "view": solidcraft_engine::doc::ids::encode(view), "angle_rad": angle,
+                        "breaks":[{"start":40,"end":60,"gap_mm":gap}]
+                    }),
+                )
+                .unwrap();
+            native_break_ready(&mut h, sheet);
+            h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing: h.app.session.open_drawing.unwrap(), object: view }];
+            native_break_start(&mut h);
+            h.frames(5);
+            let shown = h.app.drawing_workspace.breaks.as_ref().unwrap();
+            assert_eq!(shown.angle_degrees, angle.to_degrees());
+            native_sheet_click(&mut h, 170.0, 160.0);
+            native_sheet_click(&mut h, 190.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
+    }
+
+    /// A pending pick never joins a line in another view. Escape discards that pair while keeping
+    /// the tool in hand; a further Escape leaves it.
+    #[test]
+    fn native_break_tool_switches_views_and_cancels_pending_picks() {
+        use serde_json::json;
+        let (mut h, first, sheet) = native_break_fixture(1280, 720);
+        let other = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:2","position_mm":[170,80]})).unwrap();
+        let other = solidcraft_engine::doc::ids::decode(other["view"].as_str().unwrap()).unwrap();
+        native_break_ready(&mut h, sheet);
+        native_break_start(&mut h);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().view, Some(first));
+        let pending = h.app.drawing_workspace.breaks.as_ref().unwrap().first;
+        native_sheet_click(&mut h, 400.0, 270.0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().first, pending, "empty paper cannot finish a pair");
+        assert_eq!(native_break_count(&h, first), 0);
+        native_sheet_click(&mut h, 140.0, 80.0);
+        let draft = h.app.drawing_workspace.breaks.as_ref().unwrap();
+        assert_eq!(draft.view, Some(other));
+        assert!(draft.first.is_some());
+        assert_eq!(native_break_count(&h, first), 0);
+        assert_eq!(native_break_count(&h, other), 0);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(placing_break(&h.app), "Escape first cancels only the unfinished pair");
+        let draft = h.app.drawing_workspace.breaks.as_ref().unwrap();
+        assert_eq!(draft.view, Some(other));
+        assert!(draft.first.is_none());
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_workspace.breaks.is_none(), "Escape without a pending pair leaves the tool");
+    }
+
+    /// Rotating cuts never silently reuses offsets measured along their old normal. The explicit
+    /// redraw action removes them in one command, retaining the chosen angle for the new pair.
+    #[test]
+    fn native_break_angle_change_requires_deliberate_redraw() {
+        use serde_json::json;
+        let (mut h, view, sheet) = native_break_fixture(1280, 720);
+        native_break_start(&mut h);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        native_sheet_click(&mut h, 160.0, 160.0);
+        native_break_ready(&mut h, sheet);
+        h.app.drawing_workspace.breaks.as_mut().unwrap().angle_degrees = -42.0;
+        h.frames(2);
+        assert_eq!(native_break_count(&h, view), 1);
+        let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+        assert_eq!(saved.line_angle, -std::f64::consts::FRAC_PI_2, "existing cuts keep their original normal");
+        assert!(inspector_visible(&h.app));
+        assert!(h.widget("Redraw all breaks").is_some(), "the inspector exposes its redraw button to accessibility");
+        assert_eq!(
+            crate::scenario::handle_at("drawing:break:clear"),
+            crate::scenario::rect_of("drawing:break:clear").map(|rect| rect.center()),
+            "the visible redraw button is also an interaction target"
+        );
+        h.step(&json!({"click":{"handle":"drawing:break:clear"}})).unwrap();
+        h.frames(2);
+        assert_eq!(native_break_count(&h, view), 0);
+        assert_eq!(h.app.drawing_workspace.breaks.as_ref().unwrap().angle_degrees, -42.0);
+        native_break_ready(&mut h, sheet);
+        native_sheet_click(&mut h, 110.0, 160.0);
+        native_sheet_click(&mut h, 160.0, 160.0);
+        let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+        assert!((saved.line_angle - (-42_f64).to_radians()).abs() < 1e-12);
     }
 
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
@@ -2368,6 +2756,51 @@ mod tests {
         assert_eq!(drawing.view_centre(base.id).unwrap().y, drawing.view_centre(projected.id).unwrap().y);
     }
 
+    /// A sheet added from the Add Sheet window documents what the sheet it follows does, so its
+    /// title block shows the same design (#19009); after a sheet that documents nothing or a linked
+    /// design, nothing.
+    #[test]
+    fn an_added_sheet_documents_what_the_sheet_it_follows_does() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let add = |h: &mut Harness| {
+            h.frames(4);
+            assert!(start(&mut h.app, "drawing.sheet.add"));
+            h.frames(4);
+            h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(4);
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.sheets.first().unwrap().documents, drawing.sheets.last().unwrap().documents, drawing.sheets.len())
+        };
+        let (first, added, count) = add(&mut h);
+        assert_eq!(count, 2);
+        assert!(first.is_some(), "a new drawing's sheet documents the design");
+        assert_eq!(added, first);
+        h.app.run("drawing.sheet.set", serde_json::json!({"sheet": "Sheet 2", "documents": null})).unwrap();
+        let (_, added, count) = add(&mut h);
+        assert_eq!((added, count), (None, 3), "after a sheet that documents nothing");
+        // A sheet a file made may document a linked design, whose file can't be read yet: the sheet
+        // added after it documents nothing, as a new drawing of that design does, and is still added.
+        let dir = std::env::temp_dir().join(format!("solidcraft-add-sheet-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path("plate.solidcraft")})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": path("case.solidcraft")})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path("plate.solidcraft")})).unwrap();
+        let mut linked = (**h.app.session.drawing("test").unwrap()).clone();
+        let source = linked.sources[0].id;
+        std::sync::Arc::make_mut(&mut linked.sheets[0]).documents = Some(solidcraft_engine::doc::drawing::SheetComponent { source, component: 0 });
+        h.app.session.doc_mut().put_drawing(std::sync::Arc::new(linked));
+        let (first, added, count) = add(&mut h);
+        assert!(first.is_some(), "the sheet a file made documents the linked design");
+        assert_eq!((added, count), (None, 2), "after a sheet that documents a linked design");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The preview beside a view, on a diagonal, looks the way the pictorial view a click there
     /// makes looks: isometric, as `drawing.view.projected` makes it by default (#13044).
     #[test]
@@ -2459,6 +2892,44 @@ mod tests {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         assert_eq!(drawing.sheets.len(), 1);
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
+    #[test]
+    fn gost_paper_stays_standard_when_adding_a_sheet_and_can_be_changed_to_a5() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:paper-size:A0x2"}})).unwrap();
+        h.step(&json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let extended = SheetSize::Standard(PaperSize::A0x2);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.add"));
+        h.frames(3);
+        assert!(h.widget("A0 × 2 · 1682 × 1189 mm").is_some());
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[1].sheet.size, extended);
+
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"drawing:settings:paper:A5"}})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.sheets[0].sheet.size, extended);
+        assert_eq!(drawing.sheets[1].sheet.size, SheetSize::Standard(PaperSize::A5));
     }
 
     #[test]
@@ -2567,10 +3038,15 @@ mod tests {
         let (drawing, sheet) = (h.app.session.open_drawing.unwrap(), first.unwrap());
         crate::sheet_views::open_in(&mut h.app, drawing, sheet, false).unwrap();
         h.frames(8);
-        h.step(&serde_json::json!({"click":{"handle":format!("drawing:browser:sheet:{second}")},"button":"right"})).unwrap();
+        let row = serde_json::json!({"handle":format!("drawing:browser:sheet:{second}")});
+        let at = h.at(&row).unwrap();
+        h.step(&serde_json::json!({"click":row,"button":"right"})).unwrap();
         h.frames(3);
 
         assert_eq!(active_sheet(&h.app), first);
+        // The menu opens at the pointer, not in the middle of the drawing (#28755).
+        let item = h.widget("Delete Sheet").expect("the sheet's menu is open");
+        assert!((item[0] - at[0]).abs() < 200.0 && (item[1] - at[1]).abs() < 300.0, "menu item at {item:?}, right-click at {at:?}");
         h.step(&serde_json::json!({"widget":"Delete Sheet"})).unwrap();
         h.frames(3);
         h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -3032,6 +3508,228 @@ mod tests {
         assert!(offered(&h), "in Drawing with a drawing open");
         enter(&mut h.app, false).unwrap();
         assert!(!offered(&h), "not once Drawing is left");
+    }
+
+    /// Right-clicks the Browser's drawing row and picks Delete Drawing, so its Confirm shows.
+    fn ask_to_delete_the_drawing(h: &mut Harness, drawing: u64) {
+        let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(drawing));
+        h.step(&serde_json::json!({"click":{"handle":row},"button":"right"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Delete Drawing"})).unwrap();
+        h.frames(3);
+    }
+
+    /// Delete Drawing on the Browser's drawing row asks first, then deletes the whole drawing as one
+    /// step of the model and closes its panels. The page that starts a drawing shows. Design's
+    /// Ctrl+Z brings the same drawing back, and entering Drawing opens it with no new step.
+    #[test]
+    fn browser_drawing_menu_deletes_the_open_drawing_after_confirmation() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let drawing = the_drawing(&h);
+        let steps = h.app.session.undo.len();
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(2);
+        ask_to_delete_the_drawing(&mut h, drawing.id);
+        assert!(h.widget("Delete Bracket and all its sheets?").is_some(), "the Confirm names the drawing");
+        assert!(std::sync::Arc::ptr_eq(&the_drawing(&h), &drawing), "nothing is deleted before the Confirm");
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.drawings.is_empty());
+        assert_eq!(h.app.session.open_drawing, None);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one step of the model");
+        assert!(!h.app.drawing_workspace.settings_open, "the drawing's panels close with it");
+        assert!(crate::scenario::handle_at("drawing:first:standard").is_some(), "the page that starts a drawing shows");
+
+        // With no drawing open, Drawing's own undo does nothing; the model's is Design's, entered
+        // as the workspace menu does.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Z","cmd":true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.drawings.len(), 1, "Design's Ctrl+Z undoes the delete");
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(3);
+        assert!(std::sync::Arc::ptr_eq(&the_drawing(&h), &drawing), "the same drawing is back, and open");
+        assert_eq!(h.app.session.undo.len(), steps, "the undo took its one step and opening the drawing added none");
+        assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
+    /// Cancel in Delete Drawing's Confirm leaves the design, its steps and the open drawing as
+    /// they were.
+    #[test]
+    fn cancelling_delete_drawing_changes_nothing() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let (doc, steps, open) = (h.app.session.doc.clone(), h.app.session.undo.len(), h.app.session.open_drawing);
+        let drawing = the_drawing(&h).id;
+        ask_to_delete_the_drawing(&mut h, drawing);
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc));
+        assert_eq!((h.app.session.undo.len(), h.app.session.open_drawing), (steps, open));
+    }
+
+    /// A Delete Drawing the engine refuses (a sheet sketch started while the Confirm is up, as over
+    /// the control channel) keeps the drawing and its open panels, and the status line says why.
+    /// Both kinds are open: the Drawing Settings window, and the sheet's settings in the right
+    /// panel, which a delete that goes through closes (`close_panel`).
+    #[test]
+    fn a_refused_delete_drawing_keeps_the_drawing_and_its_panels() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let drawing = the_drawing(&h);
+        assert!(start(&mut h.app, "drawing.set"));
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(2);
+        ask_to_delete_the_drawing(&mut h, drawing.id);
+        let sheet = solidcraft_engine::doc::ids::encode(drawing.sheets[0].id);
+        h.app.run("drawing.sketch.create", json!({"owner": sheet})).unwrap();
+        let open = Some((h.app.session.uid, drawing.id));
+        assert_eq!(open_drawing_settings(&h), open, "Drawing Settings is open when the delete is confirmed");
+        assert!(h.app.drawing_workspace.settings_open, "and so is the sheet's settings panel");
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.drawings.len(), 1, "the engine refused the delete");
+        assert_eq!(h.app.session.open_drawing, Some(drawing.id));
+        assert_eq!(open_drawing_settings(&h), open, "a refused delete closes none of the drawing's panels");
+        assert!(h.app.drawing_workspace.settings_open, "the sheet's settings panel stays open too");
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(error && text.contains("sheet sketch"), "{text}");
+    }
+
+    /// Delete Drawing with other drawings left opens the one after it in the picker, on its first
+    /// sheet, not the page that starts a drawing, also when that drawing has no Sheet view open. The
+    /// deleted drawing's panels close with it, and opening the next adds no step.
+    #[test]
+    fn delete_drawing_opens_the_next_drawing_in_the_picker() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+        h.app.run("drawing.create", json!({"name":"Cover"})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        h.app.run("drawing.open", json!({"drawing": solidcraft_engine::doc::ids::encode(ids[1])})).unwrap();
+        h.frames(3);
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        ask_to_delete_the_drawing(&mut h, ids[1]);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        let left: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!(left, [ids[0], ids[2]]);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]), "the drawing after it in the picker opens");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one step of the model, and none for opening the next");
+        assert!(!h.app.drawing_workspace.settings_open, "the deleted drawing's panels close with it");
+        assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id), "on its first sheet");
+        assert!(crate::scenario::handle_at("drawing:first:standard").is_none(), "not the page that starts a drawing");
+
+        // The next drawing with no Sheet view open: the focus leaving the deleted drawing's view
+        // doesn't reach it, so Delete Drawing opens it.
+        h.app.run("drawing.open", json!({"drawing": solidcraft_engine::doc::ids::encode(ids[0])})).unwrap();
+        h.frames(3);
+        let covers: Vec<u64> = h
+            .app
+            .docs
+            .views
+            .views()
+            .iter()
+            .filter(|view| view.kind == solidcraft_views::ViewKind::Sheet)
+            .filter(|view| {
+                crate::sheet_views::resolve_for_session(&h.app.session, view.subject.as_deref()).is_some_and(|(drawing, _)| drawing == ids[2])
+            })
+            .map(|view| view.id)
+            .collect();
+        assert!(!covers.is_empty(), "Cover has a Sheet view to close");
+        for view in covers {
+            assert!(crate::documents::view_close(&mut h.app, view));
+        }
+        h.frames(2);
+        ask_to_delete_the_drawing(&mut h, ids[0]);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.drawings.iter().map(|d| d.id).collect::<Vec<_>>(), [ids[2]]);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]), "the next drawing opens with no Sheet view of its own");
+        assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id), "on its first sheet");
+    }
+
+    /// Delete Drawing on the last drawing in the picker opens the one before it. Deleting the only
+    /// drawing left shows the page that starts a drawing.
+    #[test]
+    fn delete_drawing_of_the_last_in_the_picker_opens_the_one_before() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let first = the_drawing(&h);
+        h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+        h.frames(3);
+        let last = the_drawing(&h).id;
+        assert_eq!(h.app.session.doc.drawings.last().map(|d| d.id), Some(last), "Plate is last in the picker");
+        ask_to_delete_the_drawing(&mut h, last);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.open_drawing, Some(first.id), "the drawing before it opens");
+        assert_eq!(active_sheet(&h.app), Some(first.sheets[0].id), "on its first sheet");
+        assert!(crate::scenario::handle_at("drawing:first:standard").is_none(), "not the page that starts a drawing");
+
+        ask_to_delete_the_drawing(&mut h, first.id);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.drawings.is_empty());
+        assert_eq!(h.app.session.open_drawing, None);
+        assert!(crate::scenario::handle_at("drawing:first:standard").is_some(), "with none left, the page that starts a drawing shows");
+    }
+
+    /// Undo after Delete Drawing opened the next one: the delete is a step of the model, so
+    /// Drawing's undo, which goes through the open drawing's own steps, leaves it alone. Design's
+    /// undo brings the deleted drawing back in its old place in the picker. Undo opens and closes
+    /// no drawing, so the one opened in its place stays open, in Design and back in Drawing.
+    #[test]
+    fn undo_after_delete_drawing_brings_it_back_and_keeps_the_neighbour_open() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({"name":"A"}));
+        h.app.run("drawing.create", json!({"name":"B"})).unwrap();
+        h.app.run("drawing.create", json!({"name":"C"})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        h.app.run("drawing.open", json!({"drawing": solidcraft_engine::doc::ids::encode(ids[1])})).unwrap();
+        h.frames(3);
+        let b = h.app.session.doc.drawings[1].clone();
+        let steps = h.app.session.undo.len();
+        ask_to_delete_the_drawing(&mut h, ids[1]);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        let left: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!((left, h.app.session.open_drawing), (vec![ids[0], ids[2]], Some(ids[2])), "C opens in B's place");
+
+        // In Drawing, undo goes through C's own steps: it has none, so the delete stays.
+        let refused = h.app.run("edit.undo", json!({})).unwrap_err();
+        assert!(refused.contains("nothing to undo in this drawing"), "{refused}");
+        let left: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!((left, h.app.session.open_drawing), (vec![ids[0], ids[2]], Some(ids[2])), "Drawing's undo leaves the delete");
+
+        // Design's undo takes back the model's step: B is back where it was, and C stays open.
+        // Design and Drawing are entered as the workspace menu does: a Sheet view left focused
+        // would keep the drawing's undo.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Z","cmd":true})).unwrap();
+        h.frames(3);
+        let back: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!(back, ids, "B is back in the picker, in its old place");
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc.drawings[1], &b), "the same drawing, as it was");
+        assert_eq!(h.app.session.undo.len(), steps, "the undo took the delete's one step");
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]), "undo opens no drawing: C stays open");
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]), "entering Drawing again keeps C open, not B");
+        assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -680,8 +680,8 @@ pub(crate) fn refuse_overlaps(
         let mean = Vec2::new(x, y);
         region_holds(region, mean).then_some(mean)
     };
-    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
-    // the flange's panel): the zone, that panel and the flange's.
+    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, the
+    // flange's panel, or where the flange starts): the zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
@@ -700,11 +700,16 @@ pub(crate) fn refuse_overlaps(
         // allowance: across the hole's edge, its middle on the panel's side, where the allowance
         // is the longer (R 0.5, T 0.8, a right angle), and wholly on that side where the setback
         // is (R 1, T 2). Its flange is laid out in the hole all the same.
+        // Or where the other panel starts, right past the bend (the middle of the zone's edge on its
+        // side): a flange laid out far past the hole (#9961), its corners' centroid past the hole's
+        // far edge and its flat cutting the hole open through the outline, still starts in it.
         let [a, b] = zone.panels;
-        let in_hole_of = |p: usize, other: usize| in_hole_at(p, m) || inner(other).is_some_and(|q| in_hole_at(p, q));
-        if in_hole_of(a, b) {
+        let start = |[p, q]: [Vec2; 2]| (p + q) * 0.5;
+        let in_hole_of =
+            |p: usize, other: usize, past: Vec2| in_hole_at(p, m) || in_hole_at(p, past) || inner(other).is_some_and(|q| in_hole_at(p, q));
+        if in_hole_of(a, b, start(zone.far)) {
             tongues.push((z, a, b));
-        } else if in_hole_of(b, a) {
+        } else if in_hole_of(b, a, start(zone.near)) {
             tongues.push((z, b, a));
         }
     }

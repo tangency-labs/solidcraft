@@ -26,18 +26,24 @@ use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib {op}: {what}"), e)
+    crate::smlib_error(format!("SMLib {op}: {what}"), e)
 }
 
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     crate::failure::translated(e, |e| match e {
-        // Offset Face has no wall: what it moves in is the picked face.
-        SmError::NoRoom if op == "offset faces" => {
-            KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
+        // Offset Face has no wall: what it moves in is the picked face. Both are the room test's
+        // answer without its sizes (solidcore-ops' `bare_room`): no cavity shown, which is not a
+        // proof that there is none, so they say "may", as `no_room_words` does.
+        SmError::NoRoom if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+        )),
+        SmError::NoRoom => {
+            KernelError::Invalid(format!("{op}: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"))
         }
-        SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
+        // How much room the wall needs and how much the kernel found (#27213).
+        SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         SmError::WallsTouch => {
             let wall = wall.map(|t| format!(" {t} mm")).unwrap_or_default();
@@ -117,6 +123,9 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why: why @ (solidcore_ops::OffsetRefusal::DraftConeCloses | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex),
             ..
         }) => KernelError::Invalid(format!("{op}: {why}")),
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {
+            KernelError::Invalid(format!("{op}: {why}"))
+        }
         // A tangent blend that cannot follow the moved faces, in solidcore's words (#18575).
         SmError::BlendsNotFollowed { exact: false, why } => KernelError::Failed(format!("not supported yet: SMLib {op}: {why}")),
         SmError::BlendsNotFollowed { exact: true, why } => {
@@ -125,6 +134,28 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
     })
+}
+
+/// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
+/// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
+/// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
+/// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
+/// which; this only words it. The heading is the same for all three: the search not showing a
+/// cavity is no proof that there is none (solidcore's own words: the room test could not certify
+/// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
+fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
+    let mm = crate::blend::trimmed_mm;
+    let found = match deepest {
+        Some(d) if unproved => format!("; a point {} mm in was found, but its distance from the faces could not be proved", mm(d)),
+        Some(d) => format!("; the deepest point the search found is {} mm in", mm(d)),
+        None => "; the search reached no point inside the body".to_string(),
+    };
+    format!(
+        "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
+         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
+        mm(wall),
+        mm(needs)
+    )
 }
 
 /// How far a selection point may be from the face it picks: the kernel's own picking reach.
@@ -267,6 +298,11 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             // rigor, left or tried, so the evaluation neither keeps nor settles that refusal
             // whatever its kind.
             let error = match failure {
+                // A fold the kernel bounds (the smallest radius the face curves at on the
+                // wall's side) is refused at once with that bound, as a fillet names the
+                // largest radius that fits: trying thinner walls instead cost a whole shell
+                // each, minutes on a dense body (T-5017: 16 minutes after a 4 s refusal).
+                Some(f) if fold_bound(&f, thickness).is_some() => first,
                 Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
                     crate::rigor::worded_by_rigor();
                     first
@@ -284,6 +320,16 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
+/// face curves at on the wall's side, where the kernel names one under the wall. `None` for
+/// any other refusal, or a fold without that bound.
+pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
+    match e {
+        SmError::WallFolds { largest: Some(l), .. } if l.is_finite() && *l >= 0.0 && *l < thickness => Some(*l),
+        _ => None,
+    }
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
@@ -366,7 +412,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
             Why::WallsMeetAcross { largest, .. } => format!(
-                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
@@ -403,7 +449,7 @@ fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]
 
 /// Retrim a single support. Resolve the pick on the original body, without healing away
 /// split faces, and carry that exact face into the tagged copy in its native order.
-pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
     const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;

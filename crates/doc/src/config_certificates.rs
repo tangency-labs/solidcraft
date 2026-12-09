@@ -788,7 +788,7 @@ impl Document {
 /// ([`crate::FaceAnchor::moved_frame`]).
 pub fn lineage_frame(body: &ModelBody, plane: &cad_values::Plane, moved: bool) -> Option<cad_values::Plane> {
     let n = plane.normal();
-    let frame = if moved { body.support_frame() } else { body.source_transform };
+    let frame = if moved { body.support_frame() } else { *body.source_transform };
     let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;

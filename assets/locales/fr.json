@@ -8906,8 +8906,6 @@
   "ui.profiles": "Profils",
   "ui.project": "Projeter",
   "ui.project_face_edges_sketch": "Projeter les arêtes de la face dans les nouvelles esquisses",
-  "ui.project_link_tools": "Affichage et sélection des projections",
-  "ui.project_link_tools_note": "Pour cette session uniquement. Regroupe les actions de projection, affiche les lignes de projection et permet de projeter la géométrie d’une autre esquisse lors de l’ajout de contraintes ou de cotes. Désactivé, les menus et la sélection existants sont conservés.",
   "ui.project_references_construction": "Projeter les références en géométrie de construction",
   "ui.project_references_construction_note": "Les commandes Projeter, Intersection, Inclure la géométrie 3D et les arêtes de face d’une nouvelle esquisse sur une face créent une géométrie de construction : des références pour le dessin, exclues des profils. Elles restent liées au modèle.",
   "ui.projection_of_new_drawings": "Projection des nouveaux plans",

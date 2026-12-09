@@ -1,6 +1,6 @@
 use super::*;
+use cad_values::Vec3;
 use solidcraft_geom::drawing_view::NamedView;
-use solidcraft_kernel::api::record::Vec3;
 
 /// A small deterministic generator for seeded test data.
 struct Lcg(u64);

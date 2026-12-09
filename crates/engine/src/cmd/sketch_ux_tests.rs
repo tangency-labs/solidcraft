@@ -2583,6 +2583,70 @@ fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design
     assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
 }
 
+/// #28318: at the undo limit every new step drops the oldest one, so the step the sketch was
+/// opened after moves down in the history. Cancel still finds it, and still works when the limit
+/// has dropped it and only the sketch's own steps are left.
+#[test]
+fn cancelling_a_sketch_at_the_undo_limit_puts_the_design_back() {
+    for lines in [2, crate::MAX_UNDO + 3] {
+        let (mut s, id) = sketch_below_a_solid();
+        for i in 0..crate::MAX_UNDO {
+            run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": i % 2 != 0}));
+        }
+        assert_eq!(s.undo.len(), crate::MAX_UNDO);
+        let before = s.doc.to_json();
+        run(&mut s, "sketch.edit", json!({"sketch": id}));
+        for i in 0..lines {
+            run(&mut s, "sketch.line", json!({"points": [[0, 20 + i], [10, 20 + i]]}));
+        }
+        assert_eq!(s.undo.len(), crate::MAX_UNDO);
+        assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], false, "{lines} lines");
+        assert_eq!(s.doc.to_json(), before, "{lines} lines");
+        assert_eq!(s.active_sketch, None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.active_sketch, Some(id), "undo goes back into the sketch");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 4 + lines);
+    }
+
+    // A worker that enters the open sketch cancels back to where it entered, also when the limit
+    // has counted the entry's place in the history down to nothing.
+    let (mut s, id) = sketch_below_a_solid();
+    for i in 0..crate::MAX_UNDO {
+        run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": i % 2 != 0}));
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    let mut worker = s.scratch();
+    for i in 0..crate::MAX_UNDO + 3 {
+        run(&mut worker, "sketch.line", json!({"points": [[0, 20 + i], [10, 20 + i]]}));
+    }
+    s.accept_computed(worker).unwrap();
+    let entry = s.sketch_entry.as_ref().unwrap();
+    assert!(entry.undo_len == 0 && entry.undo_top.is_some());
+    for reenter in [true, false] {
+        let mut worker = s.scratch();
+        if reenter {
+            run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        }
+        run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        match worker.execute("sketch.cancel", &json!({})) {
+            Ok(_) => assert!(reenter, "a worker that did not enter the sketch has no place to cancel to"),
+            Err(e) => assert!(!reenter && e.to_string().contains("no longer leads back"), "{e}"),
+        }
+        if reenter {
+            assert_eq!(worker.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the lines drawn before the worker entered");
+        }
+    }
+
+    // A history that no longer holds the step the sketch was opened after, with other steps in
+    // it, is still refused.
+    let (mut s, id) = sketch_below_a_solid();
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}));
+    s.undo.remove(s.undo.len() - 2);
+    let err = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("no longer leads back"), "{err}");
+}
+
 #[test]
 fn undoing_cancel_then_finishing_restores_the_temporary_sketch_marker() {
     let (mut s, id) = sketch_below_a_solid();
@@ -2664,10 +2728,18 @@ fn editing_a_mid_timeline_sketch_rebuilds_later_features_once_at_finish() {
     assert_eq!(s.doc.marker, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
     assert!(s.model.results.iter().all(|r| !r.stale && !r.skipped));
-    run(&mut s, "edit.undo", json!({}));
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Edit Sketch");
+    assert_eq!(undone["undone_steps"], 2);
     assert!(unchanged(&s), "the edit is one Undo step");
     assert_eq!(s.active_sketch, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone"], "Edit Sketch");
+    assert_eq!(redone["redone_steps"], 2);
+    let undone_again = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone_again["undone"], "Edit Sketch");
+    assert_eq!(undone_again["undone_steps"], 2);
 
     // Cancel puts the timeline back as well, a save during the edit included.
     run(&mut s, "sketch.edit", json!({"sketch": id}));

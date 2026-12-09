@@ -10,6 +10,7 @@
 mod checks;
 pub mod p21;
 mod parallel;
+mod pmi;
 pub mod records;
 mod store;
 mod tessellated;
@@ -28,6 +29,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use pmi::{ReadPmi, step_read_pmi};
 pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
@@ -2143,19 +2145,57 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
     step_import_selection_with_workers(text, workers, None)
 }
 
+/// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
+/// the same file, only the header date moved, so the import reports the current file's stamp
+/// rather than the one it was first read from. Clones the import only when the stamp changed
+/// (the bodies share their storage, so the clone is shallow).
+fn with_file_time_stamp(imp: Arc<StepImport>, text: &str) -> Arc<StepImport> {
+    let Some(time_stamp) = solidcraft_geom::step_text::file_name_timestamp(text.as_bytes()) else {
+        return imp;
+    };
+    if imp.time_stamp == time_stamp {
+        return imp;
+    }
+    match Arc::try_unwrap(imp) {
+        Ok(mut imp) => {
+            imp.time_stamp = time_stamp;
+            Arc::new(imp)
+        }
+        Err(shared) => {
+            let mut imp = (*shared).clone();
+            imp.time_stamp = time_stamp;
+            Arc::new(imp)
+        }
+    }
+}
+
+/// The STEP text with the header's volatile timestamps pinned to a fixed sentinel, for cache
+/// keys only: the parser always sees the original text. Borrows the input when nothing needs
+/// pinning (a header already pinned, or no header at all).
+fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
+    match solidcraft_geom::step_text::normalize_header_timestamps(text.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+        std::borrow::Cow::Owned(bytes) => match String::from_utf8(bytes) {
+            Ok(pinned) => std::borrow::Cow::Owned(pinned),
+            Err(_) => std::borrow::Cow::Borrowed(text),
+        },
+    }
+}
+
 fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
-    let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
+    let pinned = pinned_text(text);
+    let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
-        return Ok(imp);
+        return Ok(with_file_time_stamp(imp, text));
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(text, body_index, heal);
+    let stored = store::find(pinned.as_ref(), body_index, heal);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
-        let imp = Arc::new(imp);
+        let imp = with_file_time_stamp(Arc::new(imp), text);
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
@@ -2341,15 +2381,16 @@ impl StepReading {
         if crate::watch::cancelled() {
             return Err(crate::watch::cancelled_error("STEP import"));
         }
-        let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
+        let pinned = pinned_text(text);
+        let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
         if let Some(imp) = recent(key, heal) {
-            return Ok(StepReading { state: ReadingState::Cached(imp) });
+            return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
-        let stored = store::find(text, body_index, heal);
+        let stored = store::find(pinned.as_ref(), body_index, heal);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
-            let imp = Arc::new(imp);
+            let imp = with_file_time_stamp(Arc::new(imp), text);
             remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
@@ -2408,7 +2449,7 @@ impl LiveReading {
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(text, body_index);
+        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));

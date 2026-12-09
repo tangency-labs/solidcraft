@@ -156,3 +156,58 @@ fn a_small_round_on_a_large_thin_ring_is_not_refused_as_crossed() {
     let large = crate::measure(&notched_half_ring_rounded(500.0)).unwrap().volume;
     assert!((large - small - 400.0 * a).abs() < 1e-3, "{large} - {small} vs {}", 400.0 * a);
 }
+
+/// A planar face whose boundary is too long to check, even at the body's chord, counts as
+/// crossed instead of passing unchecked. A fillet is refused for such a face only when the
+/// fillet made or changed it: a face it carried over unchanged is at the same point before and
+/// after, the mean of its edges' ends.
+#[test]
+fn a_face_too_large_to_check_counts_as_crossed() {
+    use solidcraft_geom::Vec3Geom;
+    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let pick = [Vec3::new(10.0, 5.0, 10.0)];
+    let rounded = crate::fillet(&b, &pick, 1.0).unwrap();
+    assert_eq!((b.crossed_face_loops().unwrap(), rounded.crossed_face_loops().unwrap()), (0, 0));
+    // Each face of the box has four boundary segments: past a cap of three, no face can be checked.
+    crate::body::CROSSED_SEGMENT_BUDGET.with(|c| c.set(Some((3, 0))));
+    let before = b.crossed_faces().unwrap();
+    let after = rounded.crossed_faces().unwrap();
+    let refused = crate::fillet(&b, &pick, 1.0);
+    crate::body::CROSSED_SEGMENT_BUDGET.with(|c| c.set(None));
+    assert_eq!(before.len(), 6, "every face of the box counts as crossed: {before:?}");
+    let near = |p: Vec3, q: Vec3| p.dist(q) < 1e-9;
+    assert!(before.iter().any(|&p| near(p, Vec3::new(0.0, 5.0, 5.0))), "a square face is at its centre: {before:?}");
+    // The round leaves the faces at x = 0 and z = 0 as they were; the four others it trims or
+    // cuts an arc into, and the round itself is not planar.
+    assert_eq!(after.len(), 6, "{after:?}");
+    let kept: Vec<Vec3> = after.iter().copied().filter(|&p| before.iter().any(|&q| near(p, q))).collect();
+    assert_eq!(kept.len(), 2, "only the untouched faces are where they were: {kept:?}");
+    assert!(refused.is_err(), "a fillet that made faces too large to check was accepted");
+}
+
+/// A face of many small loops is followed whole, not counted as too large to check: the budget
+/// grows 64 segments an edge. Here a plate with 36 holes in its top face and the budget's least
+/// lowered to 200 stands for a grille of thousands of holes at the real least (100,000). Rounding
+/// an outer edge trims the top face: with no budget an edge, the face would be too large to check
+/// both before and after, at points the trim moves apart, and the round would be refused.
+#[test]
+fn a_face_of_many_small_holes_is_checked_in_full() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let (n, pitch) = (6usize, 4.0);
+    let side = pitch * n as f64;
+    let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(side, 0.0), Vec2::new(side, side), Vec2::new(0.0, side)]);
+    let holes = (0..n * n).map(|i| Loop2::circle(Vec2::new(pitch * (0.5 + (i % n) as f64), pitch * (0.5 + (i / n) as f64)), 1.0)).collect();
+    let plate = crate::extrude(&Plane::XY, &[Region2 { outer, holes }], 0.0, 2.0).unwrap().remove(0);
+    let pick = [Vec3::new(side, side * 0.5, 2.0)];
+    crate::body::CROSSED_SEGMENT_BUDGET.with(|c| c.set(Some((200, 0))));
+    let flat = (plate.crossed_faces().unwrap().len(), crate::fillet(&plate, &pick, 0.5).is_err());
+    crate::body::CROSSED_SEGMENT_BUDGET.with(|c| c.set(Some((200, 64))));
+    let per_edge = (plate.crossed_faces().unwrap(), crate::fillet(&plate, &pick, 0.5));
+    crate::body::CROSSED_SEGMENT_BUDGET.with(|c| c.set(None));
+    assert_eq!(flat, (2, true), "with no budget an edge, the top and bottom faces are too large and the round is refused");
+    let (before, rounded) = per_edge;
+    assert!(before.is_empty(), "{before:?}");
+    let rounded = rounded.unwrap();
+    assert_eq!(rounded.face_count(), plate.face_count() + 1);
+    assert_eq!(rounded.crossed_face_loops().unwrap(), 0);
+}

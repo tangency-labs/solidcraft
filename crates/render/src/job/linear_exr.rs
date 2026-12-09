@@ -53,7 +53,11 @@ pub(super) fn native_header(bytes: &[u8], width: u32, height: u32) -> Result<Vec
     }
     Err(invalid("master is not a retained native FLOAT32 linear-sRGB/D65 profile"))
 }
+const RAW_COMMENT:&[u8]=b"Raw scene-linear sRGB/D65; RGB coverage-premultiplied; before exposure, denoising, finishing, backdrop and tone mapping. Relative radiance, not calibrated SI units.";
 fn header_for(width: u32, height: u32, software: &[u8]) -> Result<Vec<u8>> {
+    header_for_kind(width, height, software, RAW_COMMENT)
+}
+fn header_for_kind(width: u32, height: u32, software: &[u8], comment: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(4096).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "EXR header allocation failed"))?;
     out.extend_from_slice(&20_000_630_u32.to_le_bytes());
@@ -88,9 +92,73 @@ fn header_for(width: u32, height: u32, software: &[u8]) -> Result<Vec<u8>> {
     }
     attribute(&mut out, b"chromaticities", b"chromaticities", &chromaticities)?;
     attribute(&mut out, b"software", b"string", software)?;
-    attribute(&mut out,b"comments",b"string",b"Raw scene-linear sRGB/D65; RGB coverage-premultiplied; before exposure, denoising, finishing, backdrop and tone mapping. Relative radiance, not calibrated SI units.")?;
+    attribute(&mut out, b"comments", b"string", comment)?;
     out.push(0);
     Ok(out)
+}
+
+/// Bounded-memory raw EXR encoder for producers that already emit ordered rows.
+/// The sink is not published by this type; commit it only after `finish` succeeds.
+pub struct ExrScanlineWriter<W> {
+    output: W,
+    width: usize,
+    height: u32,
+    row: u32,
+    buffer: Vec<u8>,
+    cancel: CancelToken,
+}
+impl<W: std::io::Write> ExrScanlineWriter<W> {
+    pub fn new(mut output: W, width: u32, height: u32, cancel: CancelToken) -> Result<Self> {
+        encoded_limit(width, height)?;
+        cancel.check()?;
+        let header = header(width, height)?;
+        let first = header.len() as u64 + u64::from(height) * 8;
+        let row_bytes = u64::from(width) * 16;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact((row_bytes + 8) as usize).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+        output.write_all(&header).map_err(write_error)?;
+        for row in 0..height {
+            output.write_all(&(first + u64::from(row) * (row_bytes + 8)).to_le_bytes()).map_err(write_error)?;
+        }
+        Ok(Self { output, width: width as usize, height, row: 0, buffer, cancel })
+    }
+
+    pub fn write_row(&mut self, row: u32, rgba: &[[f32; 4]]) -> Result<()> {
+        self.cancel.check()?;
+        if row != self.row || row >= self.height || rgba.len() != self.width {
+            return Err(invalid("EXR scanline is out of order or differs from its declared dimensions"));
+        }
+        self.buffer.clear();
+        append_scanline(&mut self.buffer, row, rgba)?;
+        self.output.write_all(&self.buffer).map_err(write_error)?;
+        self.row += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W> {
+        self.cancel.check()?;
+        if self.row != self.height {
+            return Err(invalid("EXR encoder is not complete"));
+        }
+        self.output.flush().map_err(write_error)?;
+        Ok(self.output)
+    }
+}
+fn write_error(error: std::io::Error) -> JobError {
+    JobError::new(ErrorCode::EncodingFailed, error.to_string())
+}
+fn append_scanline(bytes: &mut Vec<u8>, row: u32, pixels: &[[f32; 4]]) -> Result<()> {
+    if pixels.iter().any(|p| p.iter().any(|v| !v.is_finite() || *v < 0.0) || p[3] > 1.0) {
+        return Err(invalid("EXR requires finite nonnegative radiance and coverage in 0..1"));
+    }
+    bytes.extend_from_slice(&(row as i32).to_le_bytes());
+    bytes.extend_from_slice(&((pixels.len() * 16) as i32).to_le_bytes());
+    for channel in [3, 2, 1, 0] {
+        for pixel in pixels {
+            bytes.extend_from_slice(&pixel[channel].to_le_bytes());
+        }
+    }
+    Ok(())
 }
 
 /// Owns raw pixels and encodes a bounded number of rows per worker advance.
@@ -107,6 +175,12 @@ impl ExrTask {
     pub fn new(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
         encoded_limit(width, height)?;
         Self::with_header(width, height, pixels, cancel, header(width, height)?)
+    }
+    pub(super) fn new_filtered(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
+        encoded_limit(width, height)?;
+        const DERIVATIVE:&[u8]=b"Filtered derivative; scene-linear sRGB/D65; RGB coverage-premultiplied; original alpha retained; before presentation. Not the raw master.";
+        let h = header_for_kind(width, height, b"SolidCraft filtered EXR derivative", DERIVATIVE)?;
+        Self::with_header(width, height, pixels, cancel, h)
     }
     #[cfg(feature = "raytrace-cpu")]
     pub(crate) fn new_cpu(width: u32, height: u32, pixels: Vec<[f32; 4]>, cancel: CancelToken) -> Result<Self> {
@@ -141,18 +215,7 @@ impl ExrTask {
             }
             let start = self.row * self.width;
             let scanline = self.pixels.get(start..start + self.width).ok_or_else(|| invalid("missing EXR scanline"))?;
-            // Refuse invalid radiance before copying any bytes from this row.
-            if scanline.iter().any(|p| p.iter().any(|v| !v.is_finite() || *v < 0.0) || p[3] > 1.0) {
-                return Err(invalid("EXR requires finite nonnegative radiance and coverage in 0..1"));
-            }
-            self.bytes.extend_from_slice(&(self.row as i32).to_le_bytes());
-            self.bytes.extend_from_slice(&((self.width * 16) as i32).to_le_bytes());
-            // Canonical alphabetical channels, each complete scanline contiguous.
-            for channel in [3, 2, 1, 0] {
-                for pixel in scanline {
-                    self.bytes.extend_from_slice(&pixel[channel].to_le_bytes());
-                }
-            }
+            append_scanline(&mut self.bytes, self.row as u32, scanline)?;
             self.row += 1;
             self.cancel.check()?;
         }

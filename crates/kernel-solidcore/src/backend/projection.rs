@@ -15,6 +15,12 @@ fn refused(e: solidcore_ops::Error) -> ProjectionRefused {
 }
 
 impl Projections for Solidcore {
+    const NET_WORK: usize = spline::NET_WORK;
+
+    fn is_big_net(&self, curve: &Curve) -> bool {
+        spline::is_big_net(curve)
+    }
+
     fn plane_relation(&self, source: &Plane, target: &Plane) -> PlaneRelation {
         conic::plane_relation(source, target)
     }
@@ -167,5 +173,31 @@ impl Projections for Solidcore {
 
     fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
         spline::split_spline_at(spline, at, tol).map_err(refused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The adapter's projection is solidcore-ops' own, a refusal in its words.
+    #[test]
+    fn the_adapters_projection_is_solidcore_ops() {
+        let s = Solidcore;
+        let (a, b) = (Plane::XY, Plane::XZ);
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(3.0, 1.0), Vec2::new(5.0, -2.0)];
+        assert_eq!(s.plane_relation(&a, &b), conic::plane_relation(&a, &b));
+        assert_eq!(s.project_points(&a, &Plane::XY, &pts), conic::project_points(&a, &Plane::XY, &pts));
+        let fit = s.project_fit(&a, &Plane::XY, &pts, false, 100, false, 1e6).unwrap();
+        assert_eq!(fit, conic::project_fit(&a, &Plane::XY, &pts, false, 100, false, 1e6).unwrap());
+        let line = vec![OutlinePiece::Line(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)), OutlinePiece::Line(Vec2::new(1.0, 1e-9), Vec2::new(2.0, 0.0))];
+        assert_eq!(s.meet_at_shared_ends(line.clone(), 1e-6), outline::meet_at_shared_ends(line.clone(), 1e-6));
+        assert_eq!(s.tidy_silhouette(line.clone()), outline::tidy_silhouette(line.clone()));
+        assert!(s.near(&line[0], Vec2::new(0.5, 1e-9), 1e-6));
+        assert_eq!(<Solidcore as Projections>::NET_WORK, spline::NET_WORK);
+        // a refusal carries solidcore's words whole (a coordinate past the limit)
+        let far = [Vec2::new(0.0, 0.0), Vec2::new(1e9, 0.0)];
+        let direct = conic::project_control(&a, &Plane::XY, &far, 1, None, false, 1.0).map_err(|e| ProjectionRefused(e.to_string()));
+        assert_eq!(s.project_control(&a, &Plane::XY, &far, 1, None, false, 1.0), direct);
     }
 }

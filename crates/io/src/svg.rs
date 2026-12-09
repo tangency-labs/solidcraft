@@ -4,10 +4,10 @@
 //! `viewBox`; y is flipped so the drawing reads upright in the sketch. A shape the file draws
 //! through a reference (a `use` element) is read where the reference stands (#15538).
 
+use cad_values::Vec2;
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 use solidcraft_kernel::curves::CubicStanding;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -95,6 +95,14 @@ fn geom_is_finite(g: &Geom2) -> bool {
 const OUT_OF_RANGE: &str = "SVG geometry is out of range: a transform or size scales a shape past the largest number SolidCraft can store";
 
 fn numbers(s: &str) -> Vec<f64> {
+    numbers_of(s, false)
+}
+
+/// The numbers in `s`. With `arc` they are the arguments of a path's arc command, where the
+/// fourth and fifth of every seven are flags. The SVG path grammar makes a flag one character,
+/// `0` or `1`, so nothing need separate it from what follows: `a9 9 0 11-18 0` is the radii 9
+/// and 9, the rotation 0, the flags 1 and 1, then -18 and 0. Icon minifiers write arcs that way.
+fn numbers_of(s: &str, arc: bool) -> Vec<f64> {
     // Numbers separated by commas/space, also "1-2" and "1.5.5" forms.
     let mut out = Vec::new();
     let b = s.as_bytes();
@@ -102,6 +110,14 @@ fn numbers(s: &str) -> Vec<f64> {
     while i < b.len() && out.len() < 1_000_000 {
         while i < b.len() && !(b[i] == b'-' || b[i] == b'+' || b[i] == b'.' || b[i].is_ascii_digit()) {
             i += 1;
+        }
+        if arc
+            && matches!(out.len() % 7, 3 | 4)
+            && let Some(flag @ (b'0' | b'1')) = b.get(i).copied()
+        {
+            out.push(f64::from(flag - b'0'));
+            i += 1;
+            continue;
         }
         let st = i;
         let mut seen_dot = false;
@@ -160,6 +176,37 @@ fn parse_transform(s: &str) -> Tf {
     t
 }
 
+/// The character a reference in a text stands for: a character reference (`&#65;`, `&#x41;`) or
+/// one of XML's five named ones (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`). `None` for another
+/// name: only a document type could say what it stands for, and that is not read.
+fn reference_char(r: &BytesRef) -> Option<char> {
+    if let Some(ch) = r.resolve_char_ref().ok()? {
+        return Some(ch);
+    }
+    quick_xml::escape::resolve_predefined_entity(&r.decode().ok()?)?.chars().next()
+}
+
+/// The characters read so far for a `text` element.
+#[derive(Default)]
+struct TextRun {
+    /// The characters, from the first one that is not space.
+    characters: String,
+}
+
+impl TextRun {
+    /// Add a piece of the element's character data. Space before the first other character is no
+    /// part of the text and is not kept, so a run holds nothing until it has something to draw.
+    fn add(&mut self, piece: &str) {
+        if !self.characters.is_empty() || !piece.trim().is_empty() {
+            self.characters.push_str(piece);
+        }
+    }
+    /// Whether there is anything to draw yet.
+    fn has_text(&self) -> bool {
+        !self.characters.is_empty()
+    }
+}
+
 fn attrs(e: &BytesStart) -> Vec<(String, String)> {
     e.attributes()
         .flatten()
@@ -200,6 +247,8 @@ fn length_mm(s: &str, px_mm: f64) -> Option<f64> {
 struct Out {
     g: Vec<Geom2>,
     warnings: Vec<CurveWarning>,
+    /// The texts marked as fields: each one's place in `g` and its field's name.
+    fields: Vec<(usize, String)>,
 }
 
 /// A cubic of an imported drawing that is kept as drawn although SolidCraft's curve check
@@ -296,6 +345,20 @@ impl Out {
         let (a, c, b) = (t.apply(a), t.apply(c), t.apply(b));
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
+    /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
+    /// has none. A text marked as a field is recorded under the field's name.
+    fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
+        let text = characters.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let k = t.uniform().unwrap_or(1.0);
+        self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
+        if let Some(field) = field {
+            self.fields.push((self.g.len() - 1, field));
+        }
+        Ok(())
+    }
     /// Ellipse `c + rx·cos t·u + ry·sin t·v` (u at angle `phi`) from `t0` sweeping `dt`.
     fn elliptic(&mut self, t: Tf, c: Vec2, rx: f64, ry: f64, phi: f64, t0: f64, dt: f64) -> Result<()> {
         let u = Vec2::from_angle(phi);
@@ -387,7 +450,7 @@ fn path(out: &mut Out, t: Tf, d: &str) -> Result<()> {
     for ch in d.chars() {
         if ch.is_ascii_alphabetic() && ch != 'e' && ch != 'E' {
             if let Some((c, s)) = cur.take() {
-                cmds.push((c, numbers(&s)));
+                cmds.push((c, numbers_of(&s, c.eq_ignore_ascii_case(&'a'))));
             }
             cur = Some((ch, String::new()));
         } else if let Some((_, s)) = cur.as_mut() {
@@ -395,7 +458,7 @@ fn path(out: &mut Out, t: Tf, d: &str) -> Result<()> {
         }
     }
     if let Some((c, s)) = cur.take() {
-        cmds.push((c, numbers(&s)));
+        cmds.push((c, numbers_of(&s, c.eq_ignore_ascii_case(&'a'))));
     }
     let (mut p, mut start) = (Vec2::ZERO, Vec2::ZERO);
     let mut last_c: Option<Vec2> = None; // last cubic control (for S)
@@ -697,15 +760,19 @@ impl SvgReader<'_> {
     /// gives it.
     fn read_span(&mut self, span: Range<usize>, base: Tf, depth: usize, target: Option<Reference>) -> Result<()> {
         let Some(part) = self.text.get(span.clone()) else { return Ok(()) };
+        // Text is read untrimmed: a reference (`&amp;`) splits it, and the space beside one counts.
         let mut rd = Reader::from_reader(part.as_bytes());
-        rd.config_mut().trim_text(true);
         let mut buf = Vec::new();
         let mut stack: Vec<Tf> = Vec::new();
         let mut root: Option<Tf> = None;
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
         let mut containing = target.map(|r| r.containing).unwrap_or_default();
-        let mut pending_text: Option<(Tf, Vec2, f64)> = None;
+        let mut pending_text: Option<(Tf, Vec2, f64, Option<String>)> = None;
+        // The characters read so far for that `text` element, and how deep the element stands: it
+        // has ended when the reading is back at that depth.
+        let mut text_run = TextRun::default();
+        let mut text_depth = 0;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
         // Whether the element being read is the one a reference points at.
@@ -720,20 +787,40 @@ impl SvgReader<'_> {
                     if skip_from.is_some_and(|d| stack.len() <= d) {
                         skip_from = None;
                     }
-                    buf.clear();
-                    continue;
-                }
-                Event::Text(tx) => {
-                    if let Some((tf, at, h)) = pending_text.take() {
-                        let s = String::from_utf8_lossy(tx.as_ref()).trim().to_string();
-                        if !s.is_empty() {
-                            let k = tf.uniform().unwrap_or(1.0);
-                            let dir = tf.vec(Vec2::X);
-                            self.out.push(Geom2::Text { text: s, at: tf.apply(at), height: h * 0.7 * k, angle: dir.angle() })?;
-                        }
+                    // The `text` element's own end ends its text, and so does the end of an
+                    // element in it once there are characters.
+                    if (stack.len() <= text_depth || text_run.has_text())
+                        && let Some(place) = pending_text.take()
+                    {
+                        self.out.text(&text_run.characters, place)?;
+                        text_run = TextRun::default();
                     }
                     buf.clear();
                     continue;
+                }
+                // A `text` element's characters: plain text, a CDATA section, and the references
+                // between them, which the reader hands over one piece at a time. What an element
+                // that is not drawn holds is no part of them.
+                Event::Text(tx) => {
+                    if pending_text.is_some() && skip_from.is_none() {
+                        text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    }
+                    (None, false)
+                }
+                Event::CData(tx) => {
+                    if pending_text.is_some() && skip_from.is_none() {
+                        text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    }
+                    (None, false)
+                }
+                Event::GeneralRef(r) => {
+                    if pending_text.is_some()
+                        && skip_from.is_none()
+                        && let Some(ch) = reference_char(r)
+                    {
+                        text_run.add(ch.encode_utf8(&mut [0; 4]));
+                    }
+                    (None, false)
                 }
                 Event::Eof => break,
                 _ => (None, false),
@@ -742,6 +829,14 @@ impl SvgReader<'_> {
                 buf.clear();
                 continue;
             };
+            // An element in a `text` ends its text once there are characters: what follows the
+            // element is not read.
+            if text_run.has_text()
+                && let Some(place) = pending_text.take()
+            {
+                self.out.text(&text_run.characters, place)?;
+                text_run = TextRun::default();
+            }
             let a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
@@ -835,7 +930,12 @@ impl SvgReader<'_> {
                 }
                 "text" => {
                     let size = attr(&a, "font-size").map(numbers).and_then(|v| v.first().copied()).unwrap_or(16.0);
-                    pending_text = Some((tf, Vec2::new(num_attr(&a, "x"), num_attr(&a, "y")), size));
+                    let field = ["data-field", "editable", "EditableText"]
+                        .iter()
+                        .find_map(|key| attr(&a, key))
+                        .map(|name| name.trim().chars().take(MAX_FIELD_CHARS).collect::<String>())
+                        .filter(|name| !name.is_empty());
+                    pending_text = Some((tf, Vec2::new(num_attr(&a, "x"), num_attr(&a, "y")), size, field));
                 }
                 "use" => {
                     // A reference draws the element it points at, where the reference stands
@@ -858,6 +958,15 @@ impl SvgReader<'_> {
                 }
                 _ => {}
             }
+            if name == "text" {
+                // Its characters are what comes before it ends: an element with no contents has
+                // none, and is not left waiting for the text of another element.
+                text_run = TextRun::default();
+                text_depth = stack.len();
+                if empty {
+                    pending_text = None;
+                }
+            }
             if !empty {
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
@@ -865,6 +974,10 @@ impl SvgReader<'_> {
                 }
             }
             buf.clear();
+        }
+        // A `text` element the file never closes still has the characters it was given.
+        if let Some(place) = pending_text.take() {
+            self.out.text(&text_run.characters, place)?;
         }
         Ok(())
     }
@@ -910,6 +1023,23 @@ pub fn read_svg_drawing(text: &str) -> Result<SvgDrawing> {
 /// `dpi` dots per inch instead of the 96 of CSS: a file drawn at 72 dpi then comes in at the size
 /// it was drawn at (#20240). Lengths with their own unit (`mm`, `in`, `pt`…) keep it.
 pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
+    let out = read_svg_out(text, dpi)?;
+    Ok(SvgDrawing { geometry: out.g, warnings: out.warnings })
+}
+
+/// [`read_svg`], with the texts a template marks as fields that fill in: each one's place in the
+/// geometry and its field's name, from a `data-field` attribute or FreeCAD's documented
+/// `freecad:editable` (`freecad:EditableText` in older files) on the `text` element.
+pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>)> {
+    let out = read_svg_out(text, SVG_DEFAULT_DPI)?;
+    Ok((out.g, out.fields))
+}
+
+/// The most characters of a field's name a template's text keeps.
+const MAX_FIELD_CHARS: usize = 64;
+
+/// Read an SVG document at `dpi`: its geometry, the warnings about its curves and the texts marked as fields.
+fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid("the SVG file is too large".into()));
     }
@@ -918,13 +1048,13 @@ pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
         px_mm: px_mm_at(dpi),
         ids: HashMap::new(),
         indexed: false,
-        out: Out { g: Vec::new(), warnings: Vec::new() },
+        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
-    Ok(SvgDrawing { geometry: reader.out.g, warnings: reader.out.warnings })
+    Ok(reader.out)
 }
 
 /// The elements a file names with `id`, and where each one is in the file, so that a reference
@@ -1137,6 +1267,27 @@ mod tests {
         assert!(matches!(g[0], Geom2::Line(a, b) if (a.dist(b) - 25.4).abs() < 1e-9));
     }
 
+    /// An arc flag is one character, `0` or `1` (the SVG path grammar), so a writer may leave out
+    /// the separators around it. Each compact path here must read as its spaced form does.
+    #[test]
+    fn arc_flags_without_separators_read_as_flags() {
+        let read = |d: &str| read_svg(&format!(r#"<svg width="24mm" height="24mm" viewBox="0 0 24 24"><path d="{d}"/></svg>"#)).unwrap();
+        // Half a circle of radius 5 from (0, 0) to (10, 0): `0110` is the flags 0 and 1, then 10.
+        let half = read("M0 0 a5 5 0 0 1 10 0");
+        assert!(matches!(half.as_slice(), [Geom2::Arc { c, .. }] if c.dist(Vec2::new(5.0, 0.0)) < 1e-9), "{half:?}");
+        for compact in ["M0 0a5 5 0 0110 0", "M0 0a5 5 0 01 10 0", "M0 0a5 5 0 0 110 0", "M0 0a5,5,0,0,1,10,0"] {
+            assert_eq!(read(compact), half, "{compact}");
+        }
+        // `01.5` is the flags 0 and 1, then .5.
+        assert_eq!(read("M0 0a5 5 0 01.5 9"), read("M0 0 a5 5 0 0 1 0.5 9"));
+        // A circle as two half arcs, the way minified icons write it: `11-18` is the flags 1 and
+        // 1, then -18, and the second arc has no command letter of its own.
+        let circle = read("M21 12a9 9 0 11-18 0 9 9 0 0118 0z");
+        assert_eq!(circle, read("M21 12 a9 9 0 1 1 -18 0 a9 9 0 0 1 18 0 z"));
+        let centres: Vec<Vec2> = circle.iter().filter_map(|g| if let Geom2::Arc { c, .. } = g { Some(*c) } else { None }).collect();
+        assert!(matches!(centres.as_slice(), [a, b] if a.dist(Vec2::new(12.0, -12.0)) < 1e-9 && b.dist(Vec2::new(12.0, -12.0)) < 1e-9), "{circle:?}");
+    }
+
     #[test]
     fn a_cubic_within_the_zone_tolerance_of_its_chord_is_a_line() {
         let read = |path, transform| {
@@ -1181,7 +1332,7 @@ mod tests {
     /// curved cubics pass the check and stay one curve each.
     #[test]
     fn imported_cubic_outlines_extrude_to_valid_solids() {
-        use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2};
+        use cad_values::{Loop2, Plane, Region2, Seg2};
         let svg = |path: &str| format!(r#"<svg width="2480px" height="3508px" viewBox="0 0 2480 3508"><path d="{path}"/></svg>"#);
         let splines = |g: &[Geom2]| g.iter().filter(|g| matches!(g, Geom2::Spline { .. })).count();
 
@@ -1285,6 +1436,55 @@ mod tests {
         // What follows a skipped part still reads, and a shape that is merely styled still draws.
         let g = read_svg(&doc(r#"<defs><circle r="1"/></defs><g style="display:inline"><circle cx="20" cy="20" r="10"/></g>"#)).unwrap();
         assert_eq!(g.len(), 5, "{g:?}");
+    }
+
+    /// A `text` element's characters are all of its character data. XML hands a reference in it
+    /// (`&amp;`, `&#65;`) and a CDATA section over apart from the text around them, and each is
+    /// part of the text. An element with no characters draws no text, whatever another holds.
+    #[test]
+    fn a_text_keeps_the_characters_its_references_stand_for() {
+        let texts = |body: &str| -> Vec<String> {
+            read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#))
+                .unwrap()
+                .into_iter()
+                .filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None })
+                .collect()
+        };
+        assert_eq!(texts(r#"<text x="0" y="0">R&amp;D &lt;1&gt;</text>"#), ["R&D <1>"]);
+        assert_eq!(texts(r#"<text x="0" y="0">&#65;B&#x43; d &quot;e&apos;</text>"#), ["ABC d \"e'"]);
+        assert_eq!(texts(r#"<text x="0" y="0">&lt;</text>"#), ["<"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><![CDATA[x < y]]></text>"#), ["x < y"]);
+        assert_eq!(texts(r#"<text x="0" y="0">a<!-- not text -->b</text>"#), ["ab"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan>5 &#xB5;m</tspan></text>"#), ["5 \u{b5}m"]);
+        // A name only a document type could define is left out; the text around it stays.
+        assert_eq!(texts(r#"<text x="0" y="0">a&unknown;b</text>"#), ["ab"]);
+        // As before: the text is what comes before the first element in it, or else what that
+        // element holds, and the space around it is not part of it.
+        assert_eq!(texts("<text x=\"0\" y=\"0\">\n   Hi there \n</text>"), ["Hi there"]);
+        assert_eq!(texts(r#"<text x="0" y="0">a<tspan>b</tspan>c</text>"#), ["a"]);
+        assert_eq!(texts(r#"<text x="0" y="0"> <tspan>ab</tspan><tspan>cd</tspan></text>"#), ["ab"]);
+        // An element with no characters draws no text: not a description's, nor a later title's.
+        assert_eq!(texts(r#"<text x="5" y="5"></text><desc>made by hand</desc>"#), Vec::<String>::new());
+        assert_eq!(texts(r#"<text x="5" y="5"/><g><title>a group</title></g>"#), Vec::<String>::new());
+        assert_eq!(texts(r#"<text x="5" y="5"> </text><text x="9" y="9">second</text>"#), ["second"]);
+        // What a hidden element holds is no part of the text, and does not end it.
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan display="none">&amp;</tspan>shown</text>"#), ["shown"]);
+        assert_eq!(texts(r#"<text x="0" y="0"><tspan display="none">hidden</tspan>shown &amp; read</text>"#), ["shown & read"]);
+        // Space before the first character is not kept, so a long run of it is not gone through
+        // again at every element that follows.
+        let mut run = TextRun::default();
+        for piece in [" ", "\n\t ", "  "] {
+            run.add(piece);
+            assert!(!run.has_text() && run.characters.is_empty());
+        }
+        run.add(" a ");
+        run.add(" ");
+        assert!(run.has_text() && run.characters == " a  ");
+        let spaced = format!(r#"<text x="0" y="0">{}{}late</text>"#, " ".repeat(200_000), "<tspan/>".repeat(20_000));
+        assert_eq!(texts(&spaced), ["late"]);
+        // A text with a reference in it stands where its element puts it, like any other.
+        let g = read_svg(r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="2" y="3" font-size="1">&gt;</text></svg>"#).unwrap();
+        assert!(matches!(&g[..], [Geom2::Text { text, at, .. }] if text == ">" && at.dist(Vec2::new(2.0, -3.0)) < 1e-9), "{g:?}");
     }
 
     /// #15538: a file that draws its shapes through a reference (a `use` element pointing at a
@@ -1475,7 +1675,7 @@ mod tests {
                 px_mm: PX_MM,
                 ids: ids.clone(),
                 indexed: true,
-                out: Out { g: Vec::new(), warnings: Vec::new() },
+                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
                 chain: Vec::new(),
                 work: 0,
                 use_bytes: initial,

@@ -327,6 +327,31 @@ pub fn locate_points(
         .collect()
 }
 
+/// Like [`locate_points`], with each point carrying its own 3D zone tolerance (for example, a
+/// witness vertex of another operand whose vertex tolerance may be coarser than `b`'s). Each
+/// point is classified at the larger of its own tolerance and `b`'s zone tolerance, matching
+/// the intersection band between a vertex and `b`'s boundary.
+#[must_use]
+pub(crate) fn locate_points_with_tolerances(
+    k: &Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Vec<std::result::Result<Located, LocateFailure>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    points
+        .iter()
+        .map(|&(p, tol)| {
+            let tol = if tol.is_finite() && tol > body_tol {
+                tol
+            } else {
+                body_tol
+            };
+            locate(k, &mut classifier, tol, p)
+        })
+        .collect()
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
@@ -695,6 +720,23 @@ pub fn centroid_and_mean_radius(points: &[[f64; 2]]) -> Result<PointSetSummary> 
     })
 }
 
+/// The cosine of the angle between the directions `a` and `b` in a plane, held to `[-1, 1]`
+/// (`query::api_queries::direction_cosine_2d`). `None` when either has no length.
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite.
+pub fn direction_cosine_2d(a: [f64; 2], b: [f64; 2]) -> Result<Option<f64>> {
+    let finite = |v: [f64; 2]| v.iter().all(|x| x.is_finite());
+    if !finite(a) || !finite(b) {
+        return Err(Error::Argument);
+    }
+    q::direction_cosine_2d(
+        solidcore::Vec2::new(a[0], a[1]),
+        solidcore::Vec2::new(b[0], b[1]),
+    )
+    .map_err(status)
+}
+
 /// The vector from point `from` to point `to`.
 pub fn point_displacement(from: [f64; 2], to: [f64; 2]) -> Result<[f64; 2]> {
     let (from, to) = (point2(from)?, point2(to)?);
@@ -1029,6 +1071,58 @@ impl Body {
         Ok((lo, hi))
     }
 
+    /// A box around the whole body, not tight (`SmBrep::CalculateBoundingBox`): the union of its
+    /// vertices and of its edges' and faces' own enclosing boxes, each grown by the entity's
+    /// tolerance, the box the ray tracer's grid is built on. No extremum is solved for it, so it
+    /// costs far less than [`Body::bounds`]; every point of the body lies inside it.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn loose_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("loose_bounds", self, |k, b| brep_bounding_box(k, b, false))?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
+    /// Which way a closed shell faces, told by a ray: `Some(true)` where the first face a ray
+    /// from outside [`Body::loose_bounds`] meets, inside the face (not at an edge or a vertex)
+    /// and clear of grazing it (`|n . d|` above `1e-3` past the normal's bound), faces against
+    /// the ray, so out of what the shell encloses; `Some(false)` where it faces along it. Up to
+    /// three skew rays at the box's middle; `None` where none tells. For a closed shell that
+    /// its faces use each edge of once each way round (so it faces out everywhere or nowhere),
+    /// the sign of the volume it encloses.
+    ///
+    /// # Errors
+    /// Those of [`Body::loose_bounds`] and [`Body::face_normal_at_point`]; a ray the kernel
+    /// cannot fire tells nothing.
+    pub fn faces_out_by_ray(&self, order: &Order) -> Result<Option<bool>> {
+        let (lo, hi) = self.loose_bounds()?;
+        let (lo, hi) = (point(lo)?, point(hi)?);
+        for i in 0..3 {
+            let Some((origin, dir)) = solidcore::math::skew_ray_at_box(lo, hi, i) else {
+                continue;
+            };
+            let Ok(Some(hit)) = self.fire_ray(order, array(origin), array(dir)) else {
+                continue;
+            };
+            let RayEntity::Face(face) = hit.entity else {
+                continue;
+            };
+            let at = solidcore::math::ray_point(origin, dir, hit.distance);
+            let Some(n) = self.face_normal_at_point(order, face, array(at))? else {
+                continue;
+            };
+            if let Some(out) = solidcore::math::faces_against_ray(point(n.value)?, n.bound, dir) {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     /// How far the body reaches along the normal of the plane through `origin` with axes `x`
     /// and `y` (`x × y` made unit), measured from that plane: the least and the greatest level
     /// of its points, `[low, high]`. A copy of the body is moved rigidly into the plane's own
@@ -1304,8 +1398,16 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<FaceRayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("face_hit_by_ray", self, |k, b| {
-            BrepQuery::of_brep(b).first_face_hit(k, b, ray)
+        // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
+        // the face caches its solves made: made once, not once a ray, while the body is as
+        // they were made from
+        // the B-rep lent copy on write: a ray whose solve makes no lazy edit (the trims and
+        // face caches already made) copies nothing
+        let hit = with_body_rays("face_hit_by_ray", self, |k, mut b, kept| {
+            let query = BrepQuery::of_brep(&b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(kept, k, &b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, &mut b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);
@@ -1649,9 +1751,11 @@ impl Body {
     /// the body and kept with it for the next (#24499): a pick of one ray a call
     /// no longer makes it again each call. It is used again only while the body is as it was
     /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
-    /// again, and any other change of the body drops it. Each call is otherwise as before: the
-    /// body's snapshot is taken first and put back when the ray fails, and a failure is
-    /// reported as any call's is.
+    /// again, and any other change of the body drops it. The body is lent copy on write
+    /// ([`Brep::with_rollback_on_write`](solidcore::Brep::with_rollback_on_write)): its
+    /// snapshot is taken at the solve's first lazy edit and put back when the ray fails, so a
+    /// ray whose solve and sectoring write nothing (a face hit once the face's trims and caches
+    /// are made) copies nothing; a failure is reported as any call's is.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
@@ -1666,15 +1770,20 @@ impl Body {
     ) -> Result<Option<RayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
         let hit = with_body_rays("fire_ray", self, |k, b, kept| {
-            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let query = BrepQuery::of_brep(b);
+            // the B-rep lent copy on write, as `face_hit_by_ray` lends it: a ray whose solve and
+            // sectoring make no lazy edit copies nothing
+            let tol = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
             let identity = query.effective_identity();
-            let cache = RayCache::kept(kept, k, b, identity.keys)?;
-            let fired = solidcore::topology::brep::p2::ray_fire(
+            // the face caches its solves make kept with the B-rep cache, for the next ray (as
+            // `face_hit_by_ray` keeps them)
+            let (cache, faces) = RayCache::kept_with_faces(kept, k, &b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
                 k,
                 b,
                 identity.brep_id,
                 cache,
+                faces,
                 identity.keys,
                 identity.owner_of,
                 ray.origin(),
@@ -4685,6 +4794,23 @@ pub(crate) mod tests {
     /// A box's reach along a plane's normal, from the plane: away from the origin, and on a
     /// plane whose normal is not a world axis's direction (its world box would overstate it).
     /// The box itself does not move; axes that make no plane are refused.
+    /// A box faces out by a ray from outside its loose box, which holds it.
+    #[test]
+    fn a_box_faces_out_by_a_ray() {
+        all_fixes();
+        let b = make_box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+        let (lo, hi) = b.loose_bounds().unwrap();
+        assert!(
+            lo.iter().zip([1.0, 2.0, 3.0]).all(|(l, c)| *l <= c),
+            "{lo:?}"
+        );
+        assert!(
+            hi.iter().zip([11.0, 22.0, 33.0]).all(|(h, c)| *h >= c),
+            "{hi:?}"
+        );
+        assert_eq!(b.faces_out_by_ray(&b.own_order()).unwrap(), Some(true));
+    }
+
     #[test]
     fn levels_along_a_plane_are_the_bodys_own() {
         all_fixes();

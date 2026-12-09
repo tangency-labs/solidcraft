@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 
 use crate::SolveApp;
@@ -24,6 +24,9 @@ type Decoded = (u64, [u32; 2], Arc<Vec<u8>>);
 struct Cached {
     /// Retain the immutable source so its allocation cannot be reused for a different picture.
     data: Blob,
+    /// The orientation the pixels were turned by (#19112): a canvas can share its data with one turned
+    /// otherwise (another open document's, or one saved before orientations were).
+    orientation: u8,
     decoded: Option<Decoded>,
 }
 
@@ -58,15 +61,18 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     }
 }
 
+/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(cached) = m.get(&c.id)
             && std::ptr::eq(cached.data.as_bytes(), c.bytes())
+            && cached.orientation == c.orientation
         {
             return cached.decoded.clone();
         }
-        let d = decode_reference(c.bytes()).map(|i| {
+        let d = decode_reference(c.bytes()).map(|mut i| {
+            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
             let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
             let rgba = i.to_rgba8();
             let v = VERSION.with(|v| {
@@ -75,7 +81,7 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
             });
             (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
         });
-        m.insert(c.id, Cached { data: c.data.clone(), decoded: d.clone() });
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
         d
     })
 }
@@ -348,7 +354,7 @@ fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: 
     // The point of the picture at image coordinates (s, t), on the screen.
     let vertex = |s: f64, t: f64| {
         let [x, y, z] = at(s, t);
-        proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
+        proj.to_screen(Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
     };
     let mut mesh = Mesh::with_texture(texture);
     // Behind the camera: skip rather than draw a torn image.
@@ -641,8 +647,8 @@ mod codec_tests {
 
         // A region's triangles in image coordinates, their area, and whether one of them holds a
         // point, as the kernel reads them.
+        use cad_values::{Loop2, Vec2};
         use solidcraft_kernel::affine::{loop_holds, loop_signed_area};
-        use solidcraft_kernel::api::record::{Loop2, Vec2};
         let loops = |r: &[[[f32; 5]; 3]]| -> Vec<Loop2> {
             r.iter().map(|tri| Loop2::polygon(&tri.map(|[_, _, _, s, t]| Vec2::new(f64::from(s), f64::from(t))))).collect()
         };
@@ -747,6 +753,33 @@ mod codec_tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         assert!(decode_reference(png.get_ref()).is_some());
+    }
+
+    /// A canvas of a photo stored on its side with an EXIF orientation is drawn upright (#19112): its
+    /// texture is the size the photo shows at, on a quad of that shape.
+    #[test]
+    fn a_turned_photo_canvas_is_drawn_upright() {
+        use image::ImageEncoder;
+        use serde_json::json;
+
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut out);
+        // A big-endian TIFF block whose IFD0 has one entry: Orientation (0x0112) = 6.
+        encoder.set_exif_metadata([b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".as_slice(), &[0; 6]].concat()).unwrap();
+        encoder.write_image(&[128; 32 * 16 * 3], 32, 16, image::ExtendedColorType::Rgb8).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(&out), "plane": "XY", "width": 60})).unwrap();
+        let images = super::gpu_images(&h.app);
+        let [image] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(image.size, [16, 32], "the texture is upright");
+        assert_eq!(image.corners, [[-30.0, -60.0, 0.0], [30.0, -60.0, 0.0], [30.0, 60.0, 0.0], [-30.0, 60.0, 0.0]], "60 mm wide, 120 high");
+
+        // Another open document's canvas with this id and these bytes, saved before orientations were
+        // (#19112): its pixels are as stored, not the cached turned ones.
+        std::sync::Arc::make_mut(&mut h.app.session.doc).canvases[0].orientation = 1;
+        let images = super::gpu_images(&h.app);
+        let [image] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(image.size, [32, 16], "the texture as stored");
     }
 
     /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a
