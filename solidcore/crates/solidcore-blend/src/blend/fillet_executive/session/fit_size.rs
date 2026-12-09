@@ -1131,7 +1131,9 @@ pub fn bands_meet_at(
         }
         Ok(through.map_or(BIG_DOUBLE, |(through, _)| through - rho))
     };
-    // the least of g over the rail at rho
+    // the least of g over the rail at rho; T-5606: the callers ask only whether it is above
+    // zero, so a station at or below zero answers (the least is at most its value) without the
+    // stations after it or the refinement, which only lower it further
     let least_at = |target: &mut Brep,
                     this: &mut SolverObject,
                     other: &mut SolverObject,
@@ -1143,6 +1145,9 @@ pub fn bands_meet_at(
         for j in 0..STEPS {
             let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
             let value = g(target, this, other, t, rho, &mut near)?;
+            if value <= 0.0 {
+                return Ok(value);
+            }
             if value < least {
                 least = value;
                 at = t;

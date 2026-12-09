@@ -4814,11 +4814,14 @@ pub fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    let looking = crate::worker::spawn("agent discovery", move || {
         let _ = tx.send(discover::detect());
         ctx.request_repaint();
     });
-    app.agent_chat.detecting = Some(rx);
+    // No thread to look on (#26214): nothing is being looked for, so it can be asked for again.
+    if looking.is_ok() {
+        app.agent_chat.detecting = Some(rx);
+    }
 }
 
 /// Choose the model for this chat (the header's model picker): the agent switches to it, and it is

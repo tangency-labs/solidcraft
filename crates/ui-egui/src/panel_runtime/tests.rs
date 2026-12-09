@@ -14940,6 +14940,127 @@ fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user
 }
 
 #[test]
+fn plugin_panels_docked_alone_follow_a_drag_of_their_edge() {
+    // #27762: a docked plugin panel showed the resize cursor on its edge, but a drag of the edge
+    // left its height as it was. A table before other controls has the panel ask for the frame
+    // again at each step of the drag, and the host dropped the drag in the frame it discarded.
+    use solidcraft_engine::plugin::ui::DockZone;
+    for zone in [DockZone::Right, DockZone::Bottom] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        // Taller: down for a side panel's bottom edge, up for the bottom dock's top edge.
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let result = h.call("ui.drag", serde_json::json!({"x0":base.x,"y0":base.y,"x1":base.x,"y1":base.y+by,"steps":8}));
+        assert_eq!(result["ok"], true);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}: a drag of 100 makes the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+#[test]
+fn plugin_panels_keep_a_height_released_in_a_frame_drawn_again() {
+    // #27762 review: egui runs a discarded frame again without its input events. When the last
+    // move and the release of an edge drag arrive in one frame, the table's height changes, the
+    // panel asks for the frame again, and the release must still end the drag at its height.
+    use solidcraft_engine::plugin::ui::DockZone;
+    // Three and four moves: the frames a panel asks to draw again alternate with the moves.
+    for (zone, moves) in [(DockZone::Right, 3), (DockZone::Right, 4), (DockZone::Bottom, 3), (DockZone::Bottom, 4)] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let button = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame_with(vec![egui::Event::PointerMoved(base)]);
+        h.frame_with(vec![button(base, true)]);
+        for step in 1..=moves {
+            h.frame_with(vec![egui::Event::PointerMoved(base + egui::vec2(0.0, by * step as f32 / 8.0))]);
+        }
+        let end = base + egui::vec2(0.0, by);
+        h.frame_with(vec![egui::Event::PointerMoved(end), button(end, false)]);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}, {moves} moves: a release with the last move keeps the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+/// The #27762 report's plugin panel (a toolbar, a table of 15 rows, a text and a form), docked
+/// alone in `zone`: the harness, the panel's card and the centre of its edge's resize handle.
+fn lone_docked_plugin_panel(
+    zone: solidcraft_engine::plugin::ui::DockZone,
+) -> (crate::scenario::Harness, impl Fn(&crate::scenario::Harness) -> HostSection, egui::Pos2) {
+    use solidcraft_engine::plugin::ui::*;
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![zone];
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..15)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    panel.panel.layout = Layout {
+        root: 0,
+        nodes: vec![
+            Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node {
+                widget: Widget::Table(TableSpec {
+                    bind: "/tools".into(),
+                    row_id: "id".into(),
+                    columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+                    select: SelectionMode::Single,
+                    on_select: None,
+                    on_edit: None,
+                }),
+            },
+            Node { widget: Widget::Text("15 tools".into()) },
+            Node {
+                widget: Widget::Form(FormSpec {
+                    bind: "/settings".into(),
+                    fields: vec![Field { key: "name".into(), label: "Name".into(), kind: FieldKind::Text, choices: Vec::new(), on_change: None }],
+                }),
+            },
+        ],
+    };
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(4);
+    let card = move |h: &crate::scenario::Harness| {
+        let frame = h.app.universal_panel_frame().unwrap();
+        frame.layout.sections.iter().find(|card| card.instance == instance).expect("the plugin panel is presented").clone()
+    };
+    let section = card(&h).section;
+    let edge = if zone == DockZone::Bottom { HostResizeEdge::Top } else { HostResizeEdge::Bottom };
+    let target = HostControlTarget::Pointer(HostPointerTarget::Resize { section, edge });
+    let frame = h.app.universal_panel_frame().unwrap();
+    let handle = frame.controls.iter().find(|control| control.target == target).expect("the lone docked panel has a handle on its edge");
+    let base = egui_rect(handle.bounds).center();
+    (h, card, base)
+}
+
+#[test]
 fn plugin_panels_failed_open_does_not_starve_a_later_close() {
     let mut h = plugin_panel_harness();
     let closing = plugin_table_snapshot();
