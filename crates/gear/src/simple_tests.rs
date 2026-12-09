@@ -409,6 +409,11 @@ fn round_trips() {
         }
         // And the driving outputs solve to the same set.
         let again = solved(&outputs_of(&s.spec), &s.spec).spec;
+        // The hand asked for is kept, there and back.
+        if let Some(left) = x.left_hand {
+            assert_eq!(y.left_hand, Some(left), "{:?}: the hand solved", x.kind);
+            assert_eq!(measures(&again).left_hand, Some(left), "{:?}: the hand solved again", x.kind);
+        }
         assert_eq!(
             (again.module, again.teeth, again.teeth2, again.shift, again.shift2),
             (s.spec.module, s.spec.teeth, s.spec.teeth2, s.spec.shift, s.spec.shift2),

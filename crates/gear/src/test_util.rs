@@ -13,9 +13,9 @@ pub(crate) fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
 }
 
-/// `a` and `b` the same but for rounding (1e-9 of the larger, at least 1e-9).
+/// `a` and `b` the same but for rounding (1e-9 of the larger, at least 1e-9), both finite.
 pub(crate) fn close_rel(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
 pub(crate) fn g(item: usize, gear: usize) -> GearRef {
@@ -53,14 +53,21 @@ pub(crate) fn best_ms<T>(n: usize, mut f: impl FnMut() -> T) -> f64 {
 }
 
 /// The reference job's time on an idle machine (ms, the `ci` profile, this crate's own laptop:
-/// 0.64–0.71 ms a plan measured with other builds running, so a little over idle, which keeps
-/// the limits strict): planning a 60/97 helical pair 20 times, the same kind of work (outlines,
-/// splines, allocation) as the plans the timing tests time.
-const REFERENCE_IDLE_MS: f64 = 13.0;
+/// about 1.4 ms a plan, so a little over idle, which keeps the limits strict; scaled from the
+/// earlier single helical gear's 13 ms by the 2.0–2.25 times longer this pair took beside it):
+/// planning a 60/97 helical pair 20 times, the same kind of work (outlines, splines,
+/// allocation) as the plans the timing tests time.
+const REFERENCE_IDLE_MS: f64 = 28.0;
+
+/// The reference job: a 60/97 helical pair (a pair with a helix; a helical gear alone is one
+/// gear, whatever its second count).
+fn reference_spec() -> Spec {
+    Spec { teeth: 60, teeth2: 97, helix: 20.0, ..Spec::defaults_for(Kind::Pair) }
+}
 
 /// The reference job's best time now (ms).
 pub(crate) fn reference_ms() -> f64 {
-    let s = Spec { teeth: 60, teeth2: 97, ..Spec::defaults_for(Kind::Helical) };
+    let s = reference_spec();
     best_ms(5, || (0..20).filter(|_| crate::plan::plan(&s).is_ok()).count())
 }
 
@@ -83,11 +90,18 @@ pub(crate) fn assert_quick(label: &str, ms: f64, limit_ms: f64) {
     assert!(ms < limit_ms * slowdown, "{label}: {ms:.1} ms, over {limit_ms} ms × {slowdown:.2} (how much slower than idle this machine runs now)");
 }
 
-/// The reference job's time here (`cargo test --profile ci -p solidcore --lib gear::test_util::reference_job_time
-/// -- --ignored --nocapture` on an idle machine sets [`REFERENCE_IDLE_MS`]).
+/// The reference job's time here (`cargo test --profile ci -p solidcraft-gear --lib test_util::reference_job_time
+/// -- --ignored --nocapture` from the workspace root on an idle machine sets [`REFERENCE_IDLE_MS`]).
 #[test]
 #[ignore = "a timing to read on an idle machine, not a check"]
 fn reference_job_time() {
     let ms: Vec<f64> = (0..5).map(|_| reference_ms()).collect();
     eprintln!("reference job: {ms:.3?} ms (best of 5 runs each)");
+}
+
+/// The reference job plans what it says: both gears of a helical pair.
+#[test]
+fn the_reference_job_is_a_helical_pair() {
+    let p = crate::plan::plan(&reference_spec()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(p.bodies.len(), 2, "the reference job plans both gears of the pair");
 }

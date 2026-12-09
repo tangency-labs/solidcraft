@@ -127,8 +127,10 @@ fn coaxial_gears_of_different_items_are_suggested_a_shaft_link_and_used_with_no_
     // A Shaft item suggests a link to the gear on its line (not to one off its ends).
     let items = drawing(None, vec![shaft_item("S", [-10.0, 0.0, 0.0], [10.0, 0.0, 0.0])]);
     let s = suggest_links(&items);
-    let to_s: Vec<GearRef> = s.iter().filter(|x| x.a == g(4, 0)).map(|x| x.b).collect();
-    assert_eq!(to_s, vec![g(0, 0)], "{s:?}");
+    // Every suggestion that touches S, either way round: only the shaft link to M's gear.
+    let s_ = g(4, 0);
+    let to_s: Vec<(LinkKind, GearRef)> = s.iter().filter(|x| x.a == s_ || x.b == s_).map(|x| (x.kind, if x.a == s_ { x.b } else { x.a })).collect();
+    assert_eq!(to_s, vec![(LinkKind::Shaft, g(0, 0))], "{s:?}");
 }
 
 #[test]
