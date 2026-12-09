@@ -420,9 +420,13 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
         let xsect_tol = edge_tol + edge_tol;
         let mut max_gap = 0.0;
         let ok = !cx.rep.need(2) || {
-            let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
-            max_gap = gap;
-            passed
+            if k.memoize_curve_caches && sampled_edge13_passes_on_net(k, b, e, &mut cx.net_gaps)? {
+                true
+            } else {
+                let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
+                max_gap = gap;
+                passed
+            }
         };
         rtn &= cx
             .rep
@@ -830,6 +834,61 @@ fn radial_order(
     Ok(rtn)
 }
 
+/// Checks Edge test 13 (`IsOnFaceEdgeForm`) using already-cached gaps and per-sample net
+/// upper bounds for procedural faces (matching the 20-sample gap measurement of
+/// `seams::assert_test_edge13`, not a full-span curve enclosure). Returns `Ok(true)` only
+/// when every incident face of `e` is bounded within `xsect_tol_3d` at all sample
+/// parameters; returns `Ok(false)` otherwise so the caller runs exact `seams::assert_test_edge13`.
+fn sampled_edge13_passes_on_net(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    net_gaps: &mut super::NetGapCache,
+) -> Result<bool> {
+    use crate::geom::tol::{self, SmallTopoType};
+    use crate::topology::face::p2 as face2;
+
+    let faces = tedge::faces(b, e, None)?;
+    let edge_zone = tol::zone_tol3d(k, tedge::tolerance(b, e)?);
+    for f in faces {
+        let Some(eu) = tedge::edgeuse_of_face(b, e, Some(f))? else {
+            continue;
+        };
+        if !eu1::has_edge_face_gap(b, eu)? {
+            continue;
+        }
+        let face = eu1::face(b, eu)?;
+        let face_zone = match face {
+            Some(face) => tol::zone_tol3d(k, face2::tolerance(b, face)?),
+            None => tol::zone_tol_3d(k, SmallTopoType::NormalSize),
+        };
+        let xsect_tol_3d = tol::xsect_tol_3d_from_zones(k, edge_zone, face_zone);
+        let cached = b.edgeuse(eu)?.max_edge_face_gap;
+        if cached.is_init() {
+            if cached.gap_3d > xsect_tol_3d {
+                return Ok(false);
+            }
+            continue;
+        }
+        let mate = eu1::mate(b, eu)?;
+        let passed = super::brep::try_bound_sampled_edge_face_gap_on_net(
+            k,
+            b,
+            f,
+            e,
+            eu,
+            mate,
+            xsect_tol_3d,
+            net_gaps,
+        )?
+        .is_some();
+        if !passed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `sm_AssertTestEdge14`: the edge-use orientations alternate round the edge.
 fn assert_test_edge14(b: &Brep, e: EdgeId) -> Result<bool> {
     let mut rtn = true;
@@ -954,18 +1013,94 @@ fn uv_trim_checks(
     let check = trim.owner() == Some((cx.keys)(this));
     if check && geo {
         let s = super::super::required(surface)?;
-        let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-            k,
-            trim.clone_for_evaluation()?,
-            s.clone_for_evaluation()?,
-            None,
-            0,
-        )?;
-        let length =
-            crate::curve::curve::p2::approximate_length(k, &on_surface, &edge_ivl, 5, false)?.0;
-        // 11: UVTrimCurve cannot have zero length
-        let ok = !need || length >= tol_3d;
-        rtn &= cx.rep.this_value(b, C, this, 11, ok, tol_3d, || length)?;
+        // On a procedural surface with a certified net (|S - N| <= bound), prove the
+        // 5-segment polyline length on S is >= tol_3d directly on N without cloning the
+        // procedural supports or evaluating S.
+        let certified_ok = if k.memoize_curve_caches {
+            if let Some(bound) = crate::heal::gap::certified_net_bound(k, s) {
+                let dom = s.natural_uv_domain_with_nurb(k)?;
+                let mut pts = [Point3::UNDEF; 6];
+                let mut valid = true;
+                for (ii, slot) in pts.iter_mut().enumerate() {
+                    let param = if ii == 0 {
+                        edge_ivl.min()
+                    } else if ii < 5 {
+                        edge_ivl.evaluate(ii as f64 / 5.0)
+                    } else {
+                        edge_ivl.max()
+                    };
+                    let Some(p_uv) = crate::error::ignored(trim.evaluate_point(k, param))? else {
+                        valid = false;
+                        break;
+                    };
+                    let uv_pt = crate::geom::vector2d::Point2::new(p_uv.x, p_uv.y);
+                    if !dom.contains_point(uv_pt, 0.0) {
+                        valid = false;
+                        break;
+                    }
+                    let Some(p) = crate::error::ignored(
+                        crate::surface::procedural_blend::NetScope::with_net(k, || {
+                            s.evaluate_point(k, uv_pt)
+                        }),
+                    )?
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                        valid = false;
+                        break;
+                    }
+                    *slot = p;
+                }
+                if valid {
+                    use crate::geom::certified::{
+                        distance, gamma, next_down, next_up, UNDERFLOW_ROOT,
+                    };
+                    let mut lower = 0.0_f64;
+                    let mut sound = true;
+                    let two_bound = next_up(2.0 * bound);
+                    for pair in pts.windows(2) {
+                        let &[a, b] = pair else {
+                            continue;
+                        };
+                        let d = distance(a, b);
+                        let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
+                        let d_lo = next_down(d.value - d_err);
+                        let seg_lo = next_down(d_lo - two_bound);
+                        if !seg_lo.is_finite() {
+                            sound = false;
+                            break;
+                        }
+                        lower = next_down(lower + seg_lo.max(0.0)).max(0.0);
+                    }
+                    sound && lower.is_finite() && lower >= tol_3d
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if certified_ok {
+            // 11: UVTrimCurve cannot have zero length
+            rtn &= cx.rep.this_value(b, C, this, 11, true, tol_3d, || tol_3d)?;
+        } else {
+            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                k,
+                trim.clone_for_evaluation()?,
+                s.clone_for_evaluation()?,
+                None,
+                0,
+            )?;
+            let length =
+                crate::curve::curve::p2::approximate_length(k, &on_surface, &edge_ivl, 5, false)?.0;
+            // 11: UVTrimCurve cannot have zero length
+            let ok = !need || length >= tol_3d;
+            rtn &= cx.rep.this_value(b, C, this, 11, ok, tol_3d, || length)?;
+        }
     }
 
     // 6

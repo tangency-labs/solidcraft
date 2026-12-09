@@ -245,6 +245,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_group_contents(app, group, scope);
             }
         }
+        "ui.sketchesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_sketches_folder(app, component, scope);
+            }
+        }
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));

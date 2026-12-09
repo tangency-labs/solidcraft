@@ -4534,6 +4534,39 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
     assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
 }
 
+/// An extrude To Object on the construction point of another component ends where that component
+/// puts the point, not where the point's numbers fall in the extrude's own, placed component.
+#[test]
+fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it() {
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == owner).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let at = crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::new(50.0, 50.0, 20.0) } };
+    let point = doc.add_feature(FeatureKind::ConstructionPoint { def: at }, Some("Stop")).unwrap();
+    doc.feature_mut(point).unwrap().component = owner;
+    // The point comes first in the timeline, then the sketch and the extrude of the part.
+    let at = doc.features.iter().position(|f| f.id == point).unwrap();
+    let moved = doc.features.remove(at);
+    doc.features.insert(0, moved);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = part;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(50.0, 50.0, 25.0)));
+    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { name: "Stop".into() }));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // The owner puts the point at z = 20 + 5 = 25 and the part sits 10 mm up, so the point is
+    // 15 mm above the part's sketch.
+    let body = &model.state().bodies[0];
+    assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
+}
+
 /// Freeze the persisted v6 face-role encoding independently of display-mesh fields and serde layout.
 #[test]
 fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {

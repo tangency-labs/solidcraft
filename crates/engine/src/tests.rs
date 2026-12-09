@@ -582,6 +582,30 @@ fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
     assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
 }
 
+/// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
+/// one that keeps the body's name first (the issue's bar and slot: a 600 mm³ offcut and the
+/// 19,000 mm³ part). A cut that splits nothing has no such note.
+#[test]
+fn a_cut_that_splits_a_body_says_so_in_its_result() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    let notch =
+        run(&mut s, "solid.box", json!({"corner": [-10, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["Bar"]}));
+    assert!(notch.get("note").is_none(), "a notch splits nothing: {notch}");
+    let r = run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+    );
+    let note = r["note"].as_str().unwrap_or_default();
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Bar", "Bar (1)"], "{r}");
+    let mut volume = |name: &str| run(&mut s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (bar, rest) = (volume("Bar"), volume("Bar (1)"));
+    assert!((bar - 600.0).abs() < 1e-6 && (rest - (19_000.0 - 80.0)).abs() < 1e-6, "{bar} {rest}");
+    assert_eq!(note, "`Bar` was split into 2 bodies: `Bar` (600 mm³) and `Bar (1)` (18,920 mm³).", "{r}");
+}
+
 /// A join that bridges two bodies makes them one body, not an overlap of the first and the second.
 #[test]
 fn extrude_a_face_where_another_body_lies_flush_on_it() {
@@ -3690,6 +3714,29 @@ fn section_folder_hides_and_shows_its_planes() {
     assert_eq!(s.section_folder, None);
     assert!(s.execute("inspect.section", &json!({"folder": false, "hide": 1})).is_err());
     assert!(s.execute("inspect.section", &json!({"folder": "no"})).is_err());
+    // A plane the hidden folder would bring back cuts nothing: adding it again shows the folder,
+    // with it, and adds no plane (#29123). A plane hidden with its own eye is still refused.
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm"}));
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 7, "add": true}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 9, "add": true}));
+    run(&mut s, "inspect.section", json!({"hide": 3}));
+    run(&mut s, "inspect.section", json!({"folder": false}));
+    assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![], vec![1, 2, 3], Some(vec![1, 2])));
+    let own_eye = s.execute("inspect.section", &json!({"plane": "XZ", "at": 9, "add": true})).unwrap_err();
+    assert!(own_eye.to_string().contains("already cuts"), "{own_eye}");
+    // A hatch given with it is the section's, as for a plane added (review of #29158).
+    assert!(s.section_hatch);
+    let r = run(&mut s, "inspect.section", json!({"plane": "YZ", "offset": "0 mm", "add": true, "hatch": false}));
+    assert_eq!((ids(&s.section), ids(&s.section_hidden), s.section_folder.clone()), (vec![1, 2], vec![3], None));
+    assert_eq!((s.section_hatch, r["section"]["hatch"].as_bool()), (false, Some(false)), "{r}");
+    assert_eq!(
+        (r["section"]["id"].as_u64(), r["section"]["axis"].as_str(), r["planes"].as_array().map(Vec::len)),
+        (Some(1), Some("X"), Some(3)),
+        "{r}"
+    );
+    assert_eq!(r["folder"], Value::Null, "{r}");
+    let shown = s.execute("inspect.section", &json!({"plane": "YZ", "offset": "0 mm", "add": true})).unwrap_err();
+    assert!(shown.to_string().contains("already cuts"), "on show, it does cut: {shown}");
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
@@ -7395,6 +7442,42 @@ fn extrude_to_a_slanted_face_reaches_its_plane_and_stops_at_material_first() {
     assert!((lo - 2.5).abs() < 1e-6 && (hi - 40.0).abs() < 1e-6 && rel(v, 4050.0) < 1e-9, "{lo} {hi} {v}");
 }
 
+/// A cut To a curved face the profile does not lie over ends where it first meets that face's
+/// body, so it takes nothing from it, and says why: "removes no material" alone sent the reader
+/// to the profile, the direction and the distance, none of which was wrong (#25529). A plate,
+/// z 0 to 10, carries a dome of radius 8 about its top's middle. A circle 15 mm from the middle,
+/// drawn 30 mm up, lies over the plate and beside the dome: cut To the dome, it stops on the
+/// plate's top. The same circle over the dome ends on the dome and has nothing to explain, and
+/// with a Distance it cuts a hole 2 mm across through the plate's 10 mm.
+#[test]
+fn a_cut_to_a_face_beside_its_profile_says_why_it_removes_nothing() {
+    let domed = |x: f64, extent: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 10], "operation": "join", "targets": ["Plate"]}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Above"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Above", "direction": "negative", "operation": "cut", "name": "Bore"});
+        for (k, v) in extent.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        run(&mut s, "solid.extrude", params);
+        let removed = before - volume(&mut s);
+        (removed, s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default())
+    };
+    let to_dome = json!({"to": [0, 0, 18]});
+    let (removed, said) = domed(15.0, to_dome.clone());
+    assert!(removed.abs() < 1e-6, "{removed}");
+    assert!(said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"), "{said:?}");
+    assert!(said.contains("the cut removes no material"), "{said:?}");
+    let (removed, said) = domed(0.0, to_dome);
+    assert!(removed.abs() < 1e-6 && !said.contains("does not lie over the whole profile"), "{removed} {said:?}");
+    let (removed, said) = domed(15.0, json!({"distance": 40}));
+    assert!(rel(removed, std::f64::consts::PI * 10.0) < 1e-6 && said.is_empty(), "{removed} {said:?}");
+}
+
 /// A 20 mm block, z 0 to 10, with a slot 2 mm wide cut through it whose walls slant across X:
 /// x = 4 (y + 11) / 7 and 2 mm further along x, from the block's side at y -10 to y -4, where
 /// the slot ends. Its volume is 4000 - 6 * 2 * 10 = 3880 mm3. Ends in an open sketch on the
@@ -7911,6 +7994,197 @@ fn hole_to_object_and_at_sketch_points() {
     let w0 = volume(&mut t);
     let r = run(&mut t, "solid.hole", json!({"sketch": "Spots", "diameter": 3}));
     assert!(rel(w0 - volume(&mut t), 3.0 * PI * 2.25 * 10.0) < 1e-3, "{r} {}", w0 - volume(&mut t));
+}
+
+/// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
+fn hole_reference_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "12 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "20 mm - D", "name": "Floor"}));
+    s
+}
+
+/// Hole To Object on a construction plane keeps the plane, so the hole follows it when a
+/// parameter moves it, also after a save and reload, and at each point of a sketch (#8527). A
+/// 4 mm hole from the top face to z = 20 - D removes 4 pi D mm³.
+#[test]
+fn hole_to_a_construction_plane_follows_it() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 12.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    for current in [&mut s, &mut cold] {
+        run(current, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+        assert!(rel(v0 - volume(current), PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(current));
+    }
+    // Two sketch points on the top face, each drilled down to the plane.
+    let mut t = hole_reference_box();
+    run(&mut t, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "Spots"}));
+    for x in [10, 30] {
+        run(&mut t, "sketch.point", json!({"point": [x, 15]}));
+    }
+    run(&mut t, "sketch.finish", json!({}));
+    let w0 = volume(&mut t);
+    run(&mut t, "solid.hole", json!({"sketch": "Spots", "diameter": 4, "to": "Floor"}));
+    assert!(rel(w0 - volume(&mut t), 2.0 * PI * 4.0 * 12.0) < 1e-6, "{}", w0 - volume(&mut t));
+}
+
+/// Hole To Object on a construction point beside the hole ends level with it, along the hole's
+/// axis (#8527): from z = 20 to z = 13, 4 pi 7 mm³.
+#[test]
+fn hole_to_a_construction_point_ends_level_with_it() {
+    let mut s = hole_reference_box();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [30, 20, 13]}, "name": "Stop"}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"construct_point": "Stop"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 7.0) < 1e-6, "{}", v0 - volume(&mut s));
+}
+
+/// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
+/// (#8527): the plane z = 10 + (x - 20) / 2 meets the axis x = 20 at z = 10, 4 pi 10 mm³. A
+/// plane the hole runs along gives no end.
+#[test]
+fn hole_to_a_slanted_plane_ends_where_its_axis_meets_it_and_one_along_it_is_refused() {
+    let mut s = hole_reference_box();
+    let slope = json!({"a": {"point": [20, 0, 10]}, "b": {"point": [40, 0, 20]}, "c": {"point": [20, 30, 10]}, "name": "Slope"});
+    run(&mut s, "construct.plane.three_points", slope);
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Slope"}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let e = s
+        .execute("solid.hole", &json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "YZ"}}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("gives no end"), "{e}");
+}
+
+/// A hole to a construction plane follows a rename of the plane, and the stored point on it names
+/// no face. A plane moved after the hole in the timeline is refused, by name (#8527).
+#[test]
+fn a_hole_reference_follows_a_rename_and_must_come_first() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}))["feature"].clone();
+    // Only the position names a face: the plane's origin, at x = y = 0, lies on the box's edge.
+    assert_eq!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.len(), 1);
+    run(&mut s, "timeline.rename", json!({"feature": "Floor", "name": "Bottom"}));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "timeline.reorder", json!({"feature": "Bottom", "position": 2, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Bottom` must come before the feature that uses it"), "{error}");
+}
+
+/// Copies of a hole to a construction plane drill to the plane too, and follow it (#8527): a row
+/// of three 4 mm holes to z = 20 - D removes 3 x 4 pi D mm³.
+#[test]
+fn a_patterned_hole_to_a_construction_plane_follows_it() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    assert!(rel(v0 - volume(&mut s), 3.0 * PI * 4.0 * 12.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+    assert!(rel(v0 - volume(&mut s), 3.0 * PI * 4.0 * 6.0) < 1e-6, "{}", v0 - volume(&mut s));
+}
+
+/// An edit that sends back the point stored with a Hole's To plane keeps the plane, as the Hole
+/// dialog reopens it as that point; another point ends the hole there (#8527).
+#[test]
+fn a_hole_edit_that_sends_the_stored_to_point_keeps_the_plane() {
+    for (to, depth) in [(None, 6.0), (Some([20.0, 15.0, 10.0]), 10.0)] {
+        let mut s = hole_reference_box();
+        let v0 = volume(&mut s);
+        let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}}))["feature"].clone();
+        let solidcraft_doc::FeatureKind::Hole { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+            panic!("a hole to an object")
+        };
+        let point = to.unwrap_or([stored.0.x, stored.0.y, stored.0.z]);
+        let params = json!({"position": [20, 15, 20], "diameter": 4, "to": point});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": "6 mm"}));
+        assert!(rel(v0 - volume(&mut s), PI * 4.0 * depth) < 1e-6, "{to:?}: {}", v0 - volume(&mut s));
+    }
+}
+
+/// A Hole redefined with the point stored with its To plane keeps drilling to the plane, also when
+/// that point (the plane's origin) lies behind the hole (#8527). The plane z = 25 - x meets a
+/// downward hole at x = 20 at z = 5, 15 mm below the top: a 4 mm hole removes 4 pi 15 mm³, and
+/// one redefined to 6 mm removes 9 pi 15 mm³.
+#[test]
+fn a_hole_redefined_with_a_stored_to_point_behind_it_keeps_the_plane() {
+    let mut s = hole_reference_box();
+    let v0 = volume(&mut s);
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 25]}, "b": {"point": [10, 0, 15]}, "c": {"point": [0, 10, 25]}, "name": "Ramp"}),
+    );
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Ramp"}}))["feature"].clone();
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let solidcraft_doc::FeatureKind::Hole { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+        panic!("a hole to an object")
+    };
+    assert!(stored.0.z > 20.0, "the stored point lies behind the hole: {stored:?}");
+    let params = json!({"position": [20, 15, 20], "diameter": 6, "to": [stored.0.x, stored.0.y, stored.0.z]});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
+    assert_eq!(f.face_names.len(), 1, "only the position names a face: {:?}", f.face_names);
+}
+
+/// The same in a component placed 10 mm up, for a hole placed 2 mm above the top face (kept in
+/// its component's frame): the Hole dialog shows it where the component puts it, so it sends the
+/// stored point 10 mm up too. The redefine
+/// still knows it as the stored point and keeps drilling to the plane (#8527).
+#[test]
+fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 25]}, "b": {"point": [10, 0, 15]}, "c": {"point": [0, 10, 25]}, "name": "Ramp"}),
+    );
+    let v0 = volume(&mut s);
+    let hole = json!({"position": [20, 15, 22], "direction": [0, 0, -1], "diameter": 4, "to": {"plane": "Ramp"}});
+    let id = run(&mut s, "solid.hole", hole)["feature"].clone();
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Part:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    let solidcraft_doc::FeatureKind::Hole { to: Some(stored), position_in_component: true, .. } = &f.kind else {
+        panic!("a hole kept in its component's frame, to an object: {:?}", f.kind)
+    };
+    assert!(stored.0.z > 20.0, "the stored point lies behind the hole: {stored:?}");
+    let shown = [stored.0.x, stored.0.y, stored.0.z + 10.0];
+    let params = json!({"position": [20, 15, 32], "direction": [0, 0, -1], "diameter": 6, "to": shown});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.hole", "params": params}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.0 * 15.0) < 1e-6, "{}", v0 - volume(&mut s));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
+}
+
+/// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
+/// face pick again: it takes the face's name, as a hole made to that point does (#8527).
+#[test]
+fn a_hole_edit_that_replaces_its_to_plane_with_a_point_names_its_face() {
+    let mut s = hole_reference_box();
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"plane": "Floor"}, "name": "H"}))["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"to": [20, 15, 0]}}));
+    let f = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: None, .. }), "{:?}", f.kind);
+    let made = run(&mut s, "solid.hole", json!({"position": [30, 15, 20], "diameter": 4, "to": [30, 15, 0]}))["feature"].clone();
+    let plain = s.doc.feature(made.as_u64().unwrap()).unwrap().face_names.len();
+    assert_eq!(plain, 2);
+    assert_eq!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.len(), plain, "{:?}", s.doc.feature(id.as_u64().unwrap()).unwrap().face_names);
 }
 
 /// #8087: deleting one sketch point of a Hole drilled at several points drops only that point's
@@ -11801,6 +12075,85 @@ fn checkpoint_strips_step_evaluations_and_restores_identically() {
     assert!((volume(&mut s) - 6000.0).abs() < 1e-6);
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - expected_vol).abs() < 1e-6);
+}
+
+/// Regression (#29271): kept step evaluations are bounded by unshared bytes (counting
+/// per-state `ModelBody` container heap even when B-rep payloads are shared), `max_bytes == 0`
+/// and `set_keep_step_evaluations(false)` drop them, and undo/redo still restore identically.
+#[test]
+fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
+    let mut s = Session::default();
+    for i in 0..8 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": 10.0,
+                "width": 10.0,
+                "height": 10.0,
+                "corner": [i as f64 * 15.0, 0.0, 0.0],
+                "name": format!("Box{i}"),
+                "body_name": format!("Box{i}"),
+            }),
+        );
+    }
+    let before_doc = s.doc.to_json();
+    let before_vol = volume(&mut s);
+
+    // Renaming the first body rebuilds every downstream `Arc<ModelState>` while preserving
+    // `NamingOrigin::before` links to the original states. A second rename replaces the first
+    // renamed states (which nothing in the live model points to any more), so all 8 of them
+    // (36 body slots) are charged as unshared containers.
+    run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Renamed"}));
+    run(&mut s, "body.rename", json!({"body": "Box1", "name": "Box1Renamed"}));
+    assert_eq!(s.undo.iter().filter(|step| step.evaluated.is_some()).count(), 2);
+
+    let newest = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("second rename kept evaluation");
+    let newest_bytes = s.model.step_evaluation_ledger().try_charge(newest, usize::MAX).expect("unbounded charge succeeds");
+    assert!(
+        newest_bytes >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
+        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {newest_bytes}"
+    );
+
+    // A budget sized for only the newest step keeps it and drops the older one, and a zero
+    // budget drops both.
+    s.trim_step_evaluations_with(STEP_EVALUATIONS, newest_bytes);
+    assert_eq!(
+        s.undo.iter().filter(|step| step.evaluated.is_some()).count(),
+        1,
+        "budget matching one superseded model keeps only the newest step evaluation"
+    );
+    assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()));
+
+    // Against an empty live model (e.g. after deleting every feature), a captured evaluation
+    // retains both the renamed result states (36 body slots) and the original
+    // `NamingOrigin::before` ancestor states (28 body slots) — the ledger must charge both sets.
+    let empty = Session::default();
+    let kept_live = s.model.kept_evaluation().expect("settled model after renames");
+    let full_retained = empty.model.step_evaluation_ledger().try_charge(&kept_live, usize::MAX).expect("unbounded charge succeeds");
+    assert!(
+        full_retained >= (36 + 28) * std::mem::size_of::<solidcraft_doc::ModelBody>(),
+        "expected ledger to charge both renamed states and NamingOrigin::before ancestors (64 body slots), got {full_retained}"
+    );
+
+    s.trim_step_evaluations_with(STEP_EVALUATIONS, 0);
+    assert!(s.undo.iter().all(|step| step.evaluated.is_none()), "zero budget drops all step evaluations");
+
+    // Undoing both renames without kept step evaluations still restores the exact model.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before_doc);
+    assert!((volume(&mut s) - before_vol).abs() < 1e-6);
+
+    // Disabling `keep_step_evaluations` drops existing evaluations and skips capturing new ones.
+    assert!(s.redo.iter().any(|step| step.evaluated.is_some()));
+    s.set_keep_step_evaluations(false);
+    assert!(s.undo.iter().chain(&s.redo).all(|step| step.evaluated.is_none()));
+    run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Again"}));
+    assert!(s.undo.iter().all(|step| step.evaluated.is_none()), "disabled session must not capture step evaluations");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before_doc);
+    assert!((volume(&mut s) - before_vol).abs() < 1e-6);
 }
 
 /// Regression (#27301): `ForeignCopy` never retains the source session's `EvalCache` or unrelated

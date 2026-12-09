@@ -59,7 +59,9 @@ use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
     turn_seams, TurnedSeam,
 };
-use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
+use solidcore::blend::chamfer_side::{
+    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
@@ -91,7 +93,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -375,6 +377,11 @@ pub struct BlendOptions {
     /// What is tested of the body and required of the result ([`Contract::Closed`] unless
     /// asked).
     pub contract: Contract,
+    /// Who judges that the result of a blend of a solid that passes the validity check at
+    /// level 2 passes it too: the caller's [`FinishJudge`], on the body it keeps of the result,
+    /// in place of the level-2 check of the result (which still decides where the judge does
+    /// not pass it). `None` (the default): the level-2 check alone.
+    pub judge: Option<FinishJudge>,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -1242,11 +1249,16 @@ struct Pass<'a> {
 /// by the planar walls beyond them ([`FilletSession::set_concave_overflow_trim`]), and whether
 /// a session took that trim ([`FilletSession::took_concave_overflow_trim`]), as each session
 /// reports it. [`blend_session`] builds a blend that took it and failed again with it off.
+/// Its sessions also report here whether an Auto turn was built other than as the Mitre
+/// ([`FilletSession::auto_turn_asked`]).
 struct ConcaveTrim {
     /// The trim is on.
     on: bool,
     /// A session of the blend took the trim (what its sessions reported).
     taken: std::cell::Cell<bool>,
+    /// A session of the blend built a Turn corner whose choice was Auto other than as the
+    /// Mitre (T-5606).
+    auto_turn_asked: std::cell::Cell<bool>,
 }
 
 impl ConcaveTrim {
@@ -1260,6 +1272,7 @@ impl ConcaveTrim {
         Self {
             on,
             taken: std::cell::Cell::new(false),
+            auto_turn_asked: std::cell::Cell::new(false),
         }
     }
 }
@@ -1614,6 +1627,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.auto_turn_asked() {
+            p.trim.auto_turn_asked.set(true);
         }
         ran
     };
@@ -3157,6 +3173,9 @@ fn blend_impl_in(
         }
     }
     let mut crossing = Vec::new();
+    // whether a session built an Auto turn other than as the Mitre: where none did, the blend
+    // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
+    let auto_turn_asked = std::cell::Cell::new(false);
     let first = blend_session(
         body,
         order,
@@ -3168,6 +3187,7 @@ fn blend_impl_in(
         corners,
         options,
         &mut crossing,
+        &auto_turn_asked,
     );
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
@@ -3196,6 +3216,7 @@ fn blend_impl_in(
                     ..options
                 },
                 &mut crossing,
+                &auto_turn_asked,
             ) {
                 Ok(made) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
@@ -3217,6 +3238,7 @@ fn blend_impl_in(
         // refusal is the answer where that does not build either.
         Err(e)
             if any_auto(turn, edge_turns)
+                && auto_turn_asked.get()
                 && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             // Step down Auto -> Mitre from newest chronological group to oldest so a failing
@@ -3272,6 +3294,7 @@ fn blend_impl_in(
                     corners,
                     mitred,
                     &mut crossing,
+                    &std::cell::Cell::new(false),
                 ) {
                     ok @ Ok(_) => {
                         last = ok;
@@ -3306,7 +3329,15 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each, options.contract) {
+            match blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -4409,14 +4440,19 @@ fn blend_session(
     corners: Corners,
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
+    auto_turn_asked: &std::cell::Cell<bool>,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
-        with_body("blend", body, |k, b| {
+        let ran = with_body("blend", body, |k, b| {
             blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
             )
-        })?
+        });
+        if trim.auto_turn_asked.get() {
+            auto_turn_asked.set(true);
+        }
+        ran?
     };
     let trim = ConcaveTrim::on();
     match run(crossing, &trim) {
@@ -4546,7 +4582,8 @@ fn blend_on_body_inner(
     let expect = match expect_override {
         Some(e) => e,
         None => blend_expect(k, b, contract)?,
-    };
+    }
+    .judged_by(options.judge);
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -5636,6 +5673,55 @@ fn edge_faces_along_impl(
     })?
 }
 
+/// The face [`chamfer_sides_facing`] gives each of `edges` its first distance along when it
+/// chamfers them together along `facing`, by index in `order`'s faces, and whether a tie set it:
+/// no edge whose two faces lean apart along `facing` set it through its tangent chain, so the
+/// faces' order did, kept across the faces tied edges share (the kernel's
+/// [`solidcore::blend::chamfer_side::sides_kept_along_chains_tied`]). `edges` index `order`'s
+/// edges.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an index past its list, an edge repeated or a direction
+/// that is not finite or has no length; as [`edge_faces_along_ordered`].
+pub fn chamfer_first_faces_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+) -> Result<Vec<(usize, bool)>> {
+    if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chamfer_first_faces", &copy, |k, b| {
+        let picked = match each_once(&mapped.edges, edges) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        if picked.len() != edges.len() || picked.iter().any(|e| !b.edge_list().contains(e)) {
+            return Ok(Err(Error::Argument));
+        }
+        let mut leans = Vec::new();
+        for &e in &picked {
+            leans.push(faces_along(
+                k,
+                b,
+                e,
+                Vec3::new(facing[0], facing[1], facing[2]),
+            )?);
+        }
+        let (first, tied) = sides_kept_along_chains_tied(k, b, &picked, &leans)?;
+        let index = |f: FaceId| mapped.faces.iter().position(|&g| g == f);
+        Ok(first
+            .into_iter()
+            .zip(tied)
+            .map(|(f, t)| index(f).map(|i| (i, t)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
+}
+
 fn faces_along_indices(
     k: &mut Kernel,
     b: &mut Brep,
@@ -6105,6 +6191,7 @@ fn blend_running_out(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -6136,7 +6223,7 @@ fn blend_running_out(
         let Some(plans) = plan(k, b, &picked, kind, each)? else {
             return Ok(Ok(None));
         };
-        let expect = blend_expect(k, b, contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
     let Some((plans, expect)) = planned else {
@@ -6717,6 +6804,39 @@ pub fn chamfer_sides_facing_with(
     )
 }
 
+/// [`chamfer_sides_facing`] with each edge's own direction: the first distance of edge i along
+/// the one of its two faces whose outward normal at the middle of the edge faces `facing[i]`
+/// most, kept on one side along each tangent chain as there. A caller that has decided each
+/// edge's first face on another body (an earlier one, before other edges were built) names it
+/// here by a direction only it faces, such as its own normal.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`]; [`Error::Argument`] for `facing` not one per edge.
+pub fn chamfer_sides_facing_each(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: &[[f64; 3]],
+) -> Result<()> {
+    if !facing
+        .iter()
+        .all(|d| d.iter().all(|x| x.is_finite()) && d.iter().any(|&x| x != 0.0))
+    {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_impl(
+        body,
+        None,
+        edges,
+        Along::FacingEach(facing),
+        distance,
+        second,
+        Contract::Closed,
+        InTurn::No,
+    )
+}
+
 /// Round the selected edges with a tangent conic between two face setbacks.
 /// Each edge's first face is the most upward-facing one, kept on one side
 /// through a tangent chain. `flip` swaps the setbacks across those same faces.
@@ -6784,9 +6904,17 @@ fn first_faces(
                 }
             }
         }
-        Along::Facing([x, y, z]) => {
+        Along::Facing(_) | Along::FacingEach(_) => {
             let mut leans = Vec::new();
-            for &e in picked {
+            for (i, &e) in picked.iter().enumerate() {
+                let [x, y, z] = match along {
+                    Along::FacingEach(each) => match each.get(i) {
+                        Some(&d) => d,
+                        None => return Ok(None),
+                    },
+                    Along::Facing(d) => d,
+                    Along::Faces(_) => return Ok(None),
+                };
                 leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
             // one side along each tangent chain (#24995)
@@ -6803,6 +6931,8 @@ enum Along<'a> {
     Faces(&'a [usize]),
     /// The one of each edge's faces that faces the direction most.
     Facing([f64; 3]),
+    /// As [`Along::Facing`], each edge by its own direction, one per edge.
+    FacingEach(&'a [[f64; 3]]),
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
@@ -6824,6 +6954,7 @@ fn chamfer_sides_impl(
     };
     let along_ok = match along {
         Along::Faces(faces) => faces.len() == edges.len(),
+        Along::FacingEach(facing) => facing.len() == edges.len(),
         Along::Facing(_) => true,
     };
     if edges.is_empty() || !along_ok || !size_ok(distance) || !second_ok {
