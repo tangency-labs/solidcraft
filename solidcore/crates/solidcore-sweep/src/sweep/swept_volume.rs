@@ -962,35 +962,6 @@ pub struct ScrewWallSpec {
     pub half_angles: Vec<f64>,
     /// Total turn angle, in radians (`v` in `[0, 1]` maps to `t = angle * v`).
     pub angle: f64,
-    /// Upper bound on the wall's axial lift deviation (carried as a record label).
-    pub bound: f64,
-}
-
-/// Closed-form upper bound on the rational quadratic lift error `E_l*(half)` for `0 < half <= pi/8`
-/// via non-cancelling 9-term alternating series for `K - 2` and `atan(x) - x / (1 + x^2)`.
-fn screw_lift_error_upper(half: f64) -> f64 {
-    let t2 = {
-        let tau = det::tan(0.5 * half);
-        tau * tau
-    };
-    let (mut k_m2, mut p) = (0.0_f64, t2);
-    for k in 1_u32..=9 {
-        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
-        k_m2 += sign * 4.0 * p / f64::from((2 * k - 1) * (2 * k + 1));
-        p *= t2;
-    }
-    if !(k_m2 > 0.0 && k_m2.is_finite()) {
-        return 0.0;
-    }
-    let x = det::sqrt(k_m2 / (4.0 + k_m2));
-    let x2 = x * x;
-    let (mut tail, mut q) = (0.0_f64, x * x2);
-    for k in 1_u32..=9 {
-        let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
-        tail += sign * (f64::from(2 * k) / f64::from(2 * k + 1)) * q;
-        q *= x2;
-    }
-    ((x / (1.0 + x2)) * k_m2 - 2.0 * tail).max(0.0) * (1.0 + 128.0 * f64::EPSILON)
 }
 
 /// The procedural definition matching the screw wall [`wall`] builds for `curve` over `interval`
@@ -1035,9 +1006,7 @@ pub fn screw_wall_spec(
         }
     };
     let pitch = rise * core::f64::consts::TAU / angle;
-    let err = (rise / angle).abs() * screw_lift_error_upper(half);
-    let bound = err + 64.0 * f64::EPSILON * (err + rise.abs() + 1.0);
-    if !(pitch.is_finite() && pitch != 0.0 && bound.is_finite() && bound >= 0.0) {
+    if !(pitch.is_finite() && pitch != 0.0) {
         return None;
     }
     Some(ScrewWallSpec {
@@ -1045,12 +1014,18 @@ pub fn screw_wall_spec(
         origin: point,
         axis,
         pitch,
+        // the last station is the whole turn, as the net's last knot, never a rounding short of it
         stations: (0..=pieces)
-            .map(|k| angle * k as f64 / pieces as f64)
+            .map(|k| {
+                if k == pieces {
+                    angle
+                } else {
+                    angle * k as f64 / pieces as f64
+                }
+            })
             .collect(),
         half_angles: vec![half; pieces],
         angle,
-        bound,
     })
 }
 

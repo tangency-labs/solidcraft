@@ -691,10 +691,65 @@ fn screw_swept_volume_walls_keep_procedural_sweep_labels() {
         .unwrap()
         .unwrap();
     assert_eq!(threaded.counts().unwrap(), [8, 17, 11]);
-    matches(
-        "fine-thread 1 turn",
-        &threaded,
-        1_562.699_048_617_0,
-        782.714_548_565_3,
+    // The rod less what the bar sweeps through it, by quadrature of the swept set (below); the
+    // area has no closed form here.
+    let v = threaded.volume(1e-10).unwrap();
+    let want = PI * 25.0 * 20.0 - bar_turn_removes();
+    assert!(
+        (v - want).abs() <= 1e-6 * want,
+        "volume {v}, quadrature {want}"
     );
+}
+
+/// The volume one right-handed turn with a rise of 1 of the bar `x` in [-12, -4.5], `|y| <= 8`,
+/// `z` in [-0.95, -0.05] sweeps through the rod `r <= 5`, `z >= 0`: at radius `r` the bar covers
+/// the turn fractions within `a(r) = acos(4.5 / r) / 2π` of the point behind it, so a point at
+/// turn fraction `g` is covered at the heights the bar's `z` range takes while its turn is within
+/// `a` of `g` (the union of `[s - 0.95, s - 0.05]` over those `s`, mod 1), above `z = 0`. That
+/// height is piecewise linear in `g`; integrated over `g` (rectangle rule, periodic) and over `r`
+/// as `r = 4.5 + w²` (midpoint rule, smooth in `w`).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn bar_turn_removes() -> f64 {
+    fn covered(g: f64, a: f64) -> f64 {
+        let (lo, hi) = (g - a, g + a);
+        let turns: Vec<(f64, f64)> = if lo < 0.0 {
+            vec![(lo + 1.0, 1.0), (0.0, hi)]
+        } else if hi > 1.0 {
+            vec![(0.0, hi - 1.0), (lo, 1.0)]
+        } else {
+            vec![(lo, hi)]
+        };
+        let mut z: Vec<(f64, f64)> = turns
+            .iter()
+            .map(|&(s1, s2)| ((s1 - 0.95).max(0.0), s2 - 0.05))
+            .filter(|&(a, b)| b > a)
+            .collect();
+        z.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let (mut total, mut run): (f64, Option<(f64, f64)>) = (0.0, None);
+        for (a, b) in z {
+            run = match run {
+                Some((ra, rb)) if a <= rb => Some((ra, rb.max(b))),
+                Some((ra, rb)) => {
+                    total += rb - ra;
+                    Some((a, b))
+                }
+                None => Some((a, b)),
+            };
+        }
+        total + run.map_or(0.0, |(a, b)| b - a)
+    }
+    let (nw, ng) = (200, 8000);
+    let w_max = det::sqrt(0.5);
+    let mut volume = 0.0;
+    for j in 0..nw {
+        let w = (f64::from(j) + 0.5) * w_max / f64::from(nw);
+        let r = 4.5 + w * w;
+        let a = det::acos(4.5 / r) / TAU;
+        let ring: f64 = (0..ng)
+            .map(|i| covered(f64::from(i) / f64::from(ng), a))
+            .sum::<f64>()
+            / f64::from(ng);
+        volume += r * 2.0 * w * ring * w_max / f64::from(nw);
+    }
+    TAU * volume
 }

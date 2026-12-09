@@ -699,34 +699,39 @@ fn assemble(
         }
     }
     bare.sort_unstable();
-    // Screw prisms always enter `union_all` and `finish`; when a screw prism has only single-loop
-    // planar caps, open profile edges (no seam loops), and no flat walls needing plane re-trimming,
-    // its rectangular wall pcurves and cap trims are already exact and skip redundant healing.
-    let all_open_edges = walled.iter().all(|&(e, _)| {
+    // A screw's prism (never the envelope: `envelope_embeds` takes no screw) of a planar face
+    // bounded by one loop of straight edges is a body the kernel's rules already hold: its walls
+    // carry their exact rectangular pcurves, its caps the face's own trims, so it is not healed
+    // again; `union_all` then joins it to the body. Any other prism is healed as before.
+    let straight = |e: usize| {
         record
             .edges
             .get(e)
-            .is_some_and(|ed| ed.vertices[0] != ed.vertices[1])
-    });
-    let all_simple_planar_caps = [kept, carried].into_iter().all(|marks| {
+            .is_some_and(|ed| matches!(ed.curve, solidcore_record::brep::Curve::Line { .. }))
+    };
+    let plain_caps = [kept, carried].into_iter().all(|marks| {
         marks.iter().enumerate().all(|(fi, &on)| {
-            !on || record
-                .faces
-                .get(fi)
-                .is_some_and(|f| matches!(f.surface, Surface::Plane { .. }) && f.loops.len() == 1)
+            !on || record.faces.get(fi).is_some_and(|f| {
+                matches!(f.surface, Surface::Plane { .. })
+                    && matches!(f.loops.as_slice(), [Loop::Edges { edges }]
+                        if edges.iter().all(|oe| usize::try_from(oe.edge).is_ok_and(straight)))
+            })
         })
     });
-    let trusted = matches!(motion, Motion::Screw { .. })
+    let trusted = one_shell
+        && matches!(motion, Motion::Screw { .. })
         && bare.is_empty()
-        && all_open_edges
-        && all_simple_planar_caps;
+        && walled.iter().all(|&(e, _)| straight(e))
+        && plain_caps;
     let (body, _) = Body::from_record_bare(&part.brep, trusted, &bare)?;
     Ok(body)
 }
 
 /// The procedural definition of the screw wall [`kernel::wall`] builds for `along` over `t`, as
-/// the record's label; `None` for another motion, or a definition the record would refuse (then
-/// the wall is its net alone, as before).
+/// the record's label, its bound the one the kernel certifies for it
+/// ([`solidcore::surface::procedural_sweep::ProceduralSweep::certify`]); `None` for another
+/// motion, or a definition the kernel or the record would refuse (then the wall is its net alone,
+/// as before).
 fn screw_label(
     motion: &Motion,
     along: &solidcore::eval::geometry::Curve,
@@ -734,7 +739,7 @@ fn screw_label(
     fit: f64,
 ) -> Option<SweepDefinition> {
     let spec = kernel::screw_wall_spec(motion, along, t, fit)?;
-    let definition = SweepDefinition {
+    let mut definition = SweepDefinition {
         profile: solidcore_convert::record_curve(spec.profile).ok()?,
         motion: SweepMotion::Screw {
             origin: spec.origin,
@@ -749,8 +754,12 @@ fn screw_label(
             b: [1.0, spec.angle],
             swapped: false,
         },
-        bound: spec.bound,
+        bound: 0.0,
     };
+    let held = solidcore_convert::sweep::sweep(&definition)?;
+    definition.bound = solidcore::surface::procedural_sweep::record::sweep_of(&held)
+        .and_then(|d| d.certify())
+        .ok()?;
     definition.validate(&mut Budget::input()).ok()?;
     Some(definition)
 }

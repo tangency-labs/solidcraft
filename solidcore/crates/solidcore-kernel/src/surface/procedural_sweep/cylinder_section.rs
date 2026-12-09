@@ -19,7 +19,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per profile span, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
-//! the seam's samples and bisections per crossing.
+//! the seam's samples and bisections per crossing; a miss reads each control point of the net
+//! once (rows times spans), with a cancellation check per span.
 
 use super::{Motion, ProceduralSweep};
 use crate::curve::curve::Curve;
@@ -808,7 +809,7 @@ fn net_strictly_off_cylinder(
         let th_b = sweep.turn_at(a_map[1] + b_map[1] * kb).0;
         let h = 0.5 * (th_b - th_a);
         let cos_h = det::cos(h);
-        if !(h.abs() > 0.0 && h.abs() < std::f64::consts::FRAC_PI_2 && cos_h > 0.0) {
+        if !(h.abs() > 0.0 && h.abs() <= super::MAX_HALF_ANGLE && cos_h > 0.0) {
             return Ok(false);
         }
         let (da, db, inv_cos_h) = (th_a - th0, th_b - th0, 1.0 / cos_h);
@@ -833,7 +834,7 @@ fn net_strictly_off_cylinder(
                 && safe_len(radial(p1) - rot(r0, sm, cm) * inv_cos_h) <= slack
                 && safe_len(radial(p2) - rot(r0, sb, cb)) <= slack;
             let weights_ok = (w0 - w_base).abs() <= ARC_SLACK * w_base
-                && (w1 / w0 - cos_h).abs() <= ARC_SLACK
+                && (w1 / (w0 * cos_h) - 1.0).abs() <= ARC_SLACK
                 && (w2 / w0 - 1.0).abs() <= ARC_SLACK;
             if !(geom_ok && weights_ok) {
                 return Ok(false);

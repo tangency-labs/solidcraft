@@ -1668,6 +1668,48 @@ fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
         }
     }
 
+    // A cylinder just outside the profile's outer radius: farther than the intersection's
+    // tolerance (`zone_tol_3d`), so the profile does not cross or touch it, but closer than the
+    // tolerance plus the certificate's rounding margin, so the certificate declines and the general
+    // intersection runs (a certificate that always said "empty" would do no SSI work here).
+    let r_outer = 5.0 + 0.05 * p;
+    let gap = k.tolerances.zone_tol_3d + 1e-13;
+    let near = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        r_outer + gap,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let near_dom = near.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (_, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &near,
+        &near_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    let c = &k.work_counters;
+    let work = [
+        c.ssi_starts_solved(),
+        c.ssi_starts_skipped(),
+        c.ssi_leaf_pairs_apart(),
+        c.line_scratch_boxes(),
+    ];
+    assert!(
+        work.iter().sum::<u64>() > 0,
+        "a cylinder inside the certificate's margin must go the general way, work {work:?}"
+    );
+
     // Crossing cylinder at r = 4.5 (strictly inside [4.0, 5.0]) still returns the exact helix.
     let cross_cyl = Surface::from(Cone::new_cylinder_bounded(
         Vec3::new(0.0, 0.0, -2.0),
@@ -1693,13 +1735,24 @@ fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
         None,
     );
     assert!(status.is_ok(), "{status:?}");
-    assert!(
-        !out.curves_3d.is_empty(),
-        "crossing cylinder at r=4.5 must intersect"
+    // The profile lies in the xz-plane, so the wall starts and ends on the cylinder's seam (its
+    // x-axis); the seam cuts the three-turn helix once per turn, into three pieces that each run
+    // from the seam to the seam.
+    assert_eq!(
+        out.curves_3d.len(),
+        3,
+        "crossing cylinder at r=4.5: one helix piece per turn"
     );
     assert_eq!(k.work_counters.ssi_starts_solved(), 0);
     for crv in &out.curves_3d {
         let ivl = crv.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let end = crv.evaluate_point(&k, t).unwrap();
+            assert!(
+                end.y.abs() <= 1e-5 && end.x > 0.0,
+                "helix piece ends off the seam at {end:?}"
+            );
+        }
         for i in 0..=8 {
             let t = ivl.min() + ivl.length() * f64::from(i) / 8.0;
             let pt = crv.evaluate_point(&k, t).unwrap();
