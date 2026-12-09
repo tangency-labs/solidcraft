@@ -127,6 +127,10 @@ impl Placement {
         let [a, b, c] = self.rotation;
         a * p.x + b * p.y + c * p.z + self.translation
     }
+    fn world_dir(&self, v: Vec3) -> Vec3 {
+        let [a, b, c] = self.rotation;
+        a * v.x + b * v.y + c * v.z
+    }
     fn local_dir(&self, v: Vec3) -> Vec3 {
         let [a, b, c] = self.rotation;
         Vec3::new(a.dot(v), b.dot(v), c.dot(v))
@@ -2699,6 +2703,61 @@ fn piece_geometry(
                 }
                 (a0, a0 + dir * turn)
             };
+            // A circle or ellipse seen edge-on projects to an exact straight line on the
+            // orthographic screen (`u2` and `v2` collinear). Emit exact monotone line segments
+            // split at any interior extrema along that line instead of degenerate collinear
+            // conics (which downstream would chord and downgrade from `CurveAccuracy::Analytic`).
+            let o2 = s(o);
+            let u2 = Vec2::from(view.screen(p.world_dir(u)));
+            let v2 = Vec2::from(view.screen(p.world_dir(v)));
+            let u2_len2 = u2.x * u2.x + u2.y * u2.y;
+            let v2_len2 = v2.x * v2.x + v2.y * v2.y;
+            let scale2 = u2_len2 + v2_len2;
+            let cross = (u2.x * v2.y - u2.y * v2.x).abs();
+            if scale2 > 0. && cross <= 1e-12 * scale2 {
+                let basis = if u2_len2 >= v2_len2 { u2 } else { v2 };
+                let basis_len = det::hypot(basis.x, basis.y);
+                if basis_len > 0. {
+                    let dir = Vec2::new(basis.x / basis_len, basis.y / basis_len);
+                    let cu = u2.x * dir.x + u2.y * dir.y;
+                    let cv = v2.x * dir.x + v2.y * dir.y;
+                    let phi = det::atan2(cv, cu);
+                    let pt = |a: f64| {
+                        let along = cu * det::cos(a) + cv * det::sin(a);
+                        Vec2::new(o2.x + dir.x * along, o2.y + dir.y * along)
+                    };
+                    let mut out = Vec::new();
+                    let mut prev = pt(a0);
+                    let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
+                    if hi - lo > 2e-12 {
+                        let pi = std::f64::consts::PI;
+                        let lo_k = ((lo - phi) / pi).floor();
+                        let hi_k = ((hi - phi) / pi).ceil();
+                        if lo_k.is_finite()
+                            && hi_k.is_finite()
+                            && hi_k >= lo_k
+                            && hi_k - lo_k <= 16.
+                        {
+                            let count = (hi_k - lo_k) as u32;
+                            for step in 0..=count {
+                                let k = if a0 <= a1 {
+                                    lo_k + f64::from(step)
+                                } else {
+                                    hi_k - f64::from(step)
+                                };
+                                let e = phi + k * pi;
+                                if e > lo + 1e-12 && e < hi - 1e-12 {
+                                    let cur = pt(e);
+                                    out.push(Seg2::Line { a: prev, b: cur });
+                                    prev = cur;
+                                }
+                            }
+                        }
+                    }
+                    out.push(Seg2::Line { a: prev, b: pt(a1) });
+                    return (out, CurveAccuracy::Analytic);
+                }
+            }
             let pieces = ((a1 - a0).abs() / std::f64::consts::FRAC_PI_2)
                 .ceil()
                 .max(1.) as usize;

@@ -8325,3 +8325,66 @@ fn a_quarter_turn_spline_patch_leaves_out_only_its_own_box() {
         .collect();
     assert!(top.iter().all(|v| *v == Visibility::Visible), "{top:?}");
 }
+
+/// A cylinder seen square to its axis projects its circular end caps edge-on as exact analytic
+/// straight lines rather than degenerate collinear conics (#29148), while an oblique view keeps
+/// its circular rims as conics.
+#[test]
+fn edge_on_cylinder_caps_project_as_analytic_lines() {
+    let side = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    for phase in [0., std::f64::consts::FRAC_PI_4, 1.1] {
+        let def = prepare(&cylinder_phased(15., 900., phase), &Options::default()).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &side,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        let visible: Vec<&Piece> = pieces(&d)
+            .filter(|p| p.visibility == Visibility::Visible && !p.covered)
+            .collect();
+        assert!(!visible.is_empty());
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for p in &visible {
+            assert_eq!(p.accuracy, CurveAccuracy::Analytic, "phase {phase}: {p:?}");
+            assert!(!p.geometry.is_empty(), "phase {phase}: {p:?}");
+            for g in &p.geometry {
+                let Seg2::Line { a, b } = *g else {
+                    panic!("edge-on cylinder should emit only exact lines, got {g:?}");
+                };
+                for q in [a, b] {
+                    min_x = min_x.min(q.x);
+                    max_x = max_x.max(q.x);
+                    min_y = min_y.min(q.y);
+                    max_y = max_y.max(q.y);
+                }
+            }
+        }
+        assert!(
+            (min_x + 15.).abs() < 1e-9
+                && (max_x - 15.).abs() < 1e-9
+                && min_y.abs() < 1e-9
+                && (max_y - 900.).abs() < 1e-9,
+            "phase {phase}: bounds ({min_x}..{max_x}, {min_y}..{max_y})"
+        );
+    }
+    // Oblique view still emits conic segments for circular rims (true ellipses on screen).
+    let def = prepare(&cylinder(15., 900.), &Options::default()).unwrap();
+    let oblique = View::new(Vec3::new(0.2, 1., 0.3), Vec3::new(0., 0., 1.)).unwrap();
+    let d = hidden_lines(
+        &[def],
+        &[identity(0, [0.; 3])],
+        &oblique,
+        &Options::default(),
+        &never,
+    )
+    .unwrap();
+    assert!(
+        pieces(&d)
+            .flat_map(|p| p.geometry.iter())
+            .any(|g| matches!(g, Seg2::Conic { .. })),
+        "oblique circular rims must remain conics"
+    );
+}
