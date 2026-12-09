@@ -315,15 +315,15 @@ fn check_pair(
     should_stop: impl Fn() -> bool,
 ) -> Outcome {
     let threshold = 1e-9 * size.max(1.0).powi(3);
-    // Each shared part measured, with whether it is a phantom ([`phantom`]): the overlap that
-    // comes back is told by its volume. A part measured without its body (the reframed retry) is
-    // kept as found.
-    let phantoms = std::cell::RefCell::new(Vec::<(f64, bool)>::new());
+    // The last shared part measured, with whether it is a phantom ([`phantom`]): the overlap
+    // that comes back is the last one measured (a candidate the checks refuse is measured before
+    // the next is tried), and is told by its whole measure. A part measured without its body
+    // (the reframed retry) matches none, and is kept as found.
+    let last = std::cell::RefCell::new(None::<(solidcraft_kernel::MassMeasure, bool)>);
     let measure = |shared: &Body| -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
         let m = solidcraft_kernel::measure_mass(shared)?;
-        if m.volume > threshold {
-            phantoms.borrow_mut().push((m.volume, phantom(a, b, shared, &m.bbox)));
-        }
+        let judged = (m.volume > threshold).then(|| phantom(a, b, shared, &m.bbox));
+        *last.borrow_mut() = judged.map(|p| (m.clone(), p));
         Ok(m)
     };
     let m = match measure_overlap(
@@ -339,7 +339,9 @@ fn check_pair(
         OverlapOutcome::Unchecked { reason, .. } => return Outcome::Unchecked(reason),
         OverlapOutcome::Measured(m) => m,
     };
-    if m.volume > threshold && !phantoms.borrow().iter().any(|&(v, p)| p && v == m.volume) {
+    let same = |x: &solidcraft_kernel::MassMeasure| x.volume == m.volume && x.area == m.area && x.centroid == m.centroid && x.bbox == m.bbox;
+    let is_phantom = last.borrow().as_ref().is_some_and(|(x, p)| *p && same(x));
+    if m.volume > threshold && !is_phantom {
         return Outcome::Hit(Overlap {
             a: na.clone(),
             b: nb.clone(),
@@ -829,14 +831,8 @@ const PROBE_GRID: usize = 7;
 /// in both. A part too thin for the grid to find a point inside, or one whose points can't be
 /// classified, is kept as found.
 fn phantom(a: &Body, b: &Body, shared: &Body, bbox: &Aabb3) -> bool {
-    let (lo, size) = (bbox.min, bbox.size());
-    let at = |i: usize| (i as f64 + 0.5) / PROBE_GRID as f64;
-    let grid: Vec<solidcraft_kernel::api::record::Vec3> = (0..PROBE_GRID.pow(3))
-        .map(|k| {
-            let (i, j, l) = (k % PROBE_GRID, (k / PROBE_GRID) % PROBE_GRID, k / (PROBE_GRID * PROBE_GRID));
-            solidcraft_kernel::api::record::Vec3::new(lo.x + size.x * at(i), lo.y + size.y * at(j), lo.z + size.z * at(l))
-        })
-        .collect();
+    let grid: Vec<solidcraft_kernel::api::record::Vec3> =
+        solidcraft_gear::placement::box_grid(bbox.min.into(), bbox.size().into(), PROBE_GRID).into_iter().map(Into::into).collect();
     use solidcraft_kernel::PointClass::{Inside, Outside};
     let Ok(in_part) = shared.classify_points(&grid) else { return false };
     let inside: Vec<solidcraft_kernel::api::record::Vec3> = grid.iter().zip(in_part).filter(|(_, c)| *c == Inside).map(|(p, _)| *p).collect();
@@ -883,10 +879,7 @@ fn clipped_to_overlap(a: &Body, b: &Body) -> Option<Option<(Body, Body)>> {
     if o.is_empty() {
         return None;
     }
-    let volume = |x: &Aabb3| {
-        let s = x.size();
-        s.x.max(0.0) * s.y.max(0.0) * s.z.max(0.0)
-    };
+    let volume = |x: &Aabb3| solidcraft_gear::placement::box_volume(x.size().into());
     // The share of a body's own box the cut keeps, at most.
     let kept = |bx: &Aabb3| volume(&o.intersection(bx)) / volume(bx).max(f64::MIN_POSITIVE);
     if kept(&ba).min(kept(&bb)) > 0.5 {

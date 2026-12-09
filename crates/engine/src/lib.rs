@@ -4160,6 +4160,32 @@ impl Session {
                 }
                 continue;
             }
+            // A Gears set that keeps its bodies' generator names (`body_keys`) reads each body's
+            // name from its key's slot, whatever the body's place in the plan: each name is pinned
+            // in the slot of the key it was named for (the name stored there, else the key itself,
+            // else the key numbered as a taken name is).
+            if let solidcraft_doc::FeatureKind::Gears { params, .. } = &f.kind
+                && let Some(keys) = params.get("body_keys").and_then(Value::as_array)
+            {
+                let keys: Vec<&str> = keys.iter().map(|k| k.as_str().unwrap_or("")).collect();
+                let mut names = f.body_names.clone();
+                if names.len() < keys.len() {
+                    names.resize(keys.len(), String::new());
+                }
+                for &name in &made {
+                    let slot = (0..keys.len())
+                        .find(|k| f.body_names.get(*k).is_some_and(|n| n == name))
+                        .or_else(|| keys.iter().position(|k| *k == name))
+                        .or_else(|| solidcraft_doc::disambiguated_body_name_base(name).and_then(|base| keys.iter().position(|k| *k == base)));
+                    if let Some(slot) = slot {
+                        names[slot] = name.to_string();
+                    }
+                }
+                if names != f.body_names {
+                    pins.push((f.id, names));
+                }
+                continue;
+            }
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.

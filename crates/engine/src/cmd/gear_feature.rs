@@ -19,7 +19,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::{Asked, BodyRecord, RECORD_VERSION, Read, Reads, Record, ask_read, assembly, axis_of, facts, keep, notes, params_of, reply};
 use crate::params::bad;
-use crate::schema::gear::{GearAxis, GearResult};
+use crate::schema::gear::{GearAxis, GearBroken, GearResult};
 use crate::{EngineError, Result, Session};
 
 /// Installs [`plan_for`] as the design's Gears planner.
@@ -102,12 +102,23 @@ fn frozen(s: &Session, cmd: &str, mut request: Value) -> Result<(Value, Vec<Sket
     match request.get("sketch").cloned() {
         Some(Value::Array(list)) => {
             let mut ids = Vec::new();
+            // Each sketch as it was named, with its id: a pick `<sketch>/<id>` names it so.
+            let mut keys: Vec<(String, u64)> = Vec::new();
             for v in &list {
                 let id = s.sketch_id(Some(v), cmd, "sketch")?;
                 add(id);
                 ids.push(json!(id));
+                keys.extend(super::super::features::sketch_key(Some(v)).map(|k| (k, id)));
             }
             request["sketch"] = Value::Array(ids);
+            if let Some(Value::Array(picks)) = request.get_mut("picks") {
+                for pick in picks.iter_mut() {
+                    let Some((sk, entity)) = pick.as_str().and_then(|p| p.split_once('/')) else { continue };
+                    if let Some((_, id)) = keys.iter().find(|(k, _)| k == sk) {
+                        *pick = json!(format!("{id}/{entity}"));
+                    }
+                }
+            }
         }
         Some(v @ (Value::Number(_) | Value::String(_))) => {
             let id = s.sketch_id(Some(&v), cmd, "sketch")?;
@@ -120,7 +131,12 @@ fn frozen(s: &Session, cmd: &str, mut request: Value) -> Result<(Value, Vec<Sket
     for key in ["axis1", "axis2"] {
         let Some(v) = request.get(key).cloned().filter(|v| !v.is_null()) else { continue };
         if let Some(sk) = v.get("sketch").filter(|_| v.get("point").is_some() || v.get("curve").is_some()) {
-            add(s.sketch_id(Some(sk), cmd, key)?);
+            // By its id, as the top-level sketch is kept: a renamed sketch is still found.
+            let id = s.sketch_id(Some(sk), cmd, key)?;
+            add(id);
+            let mut by_id = v.clone();
+            by_id["sketch"] = json!(id);
+            request[key] = by_id;
             continue;
         }
         request[key] = line(axis_of(s, &GearAxis(v), cmd, key)?);
@@ -325,7 +341,7 @@ pub(super) fn create(
     };
     keep(s, &rec, &mut warnings);
     let mut r = GearResult {
-        bodies: names.clone(),
+        bodies: made_bodies(operation, &names),
         group: Some(group),
         feature: Some(id),
         clearance: keep_out_name,
@@ -340,6 +356,13 @@ pub(super) fn create(
         super::items::fill(&mut r, it, plan, Some(&names));
     }
     reply(cmd, r)
+}
+
+/// The bodies the set makes, as a reply lists them: its members' names when it makes bodies of
+/// its own; a set that joins to, cuts or intersects other bodies makes none (the names are its
+/// tools', which the design has no body by).
+fn made_bodies(operation: Operation, names: &[String]) -> Vec<String> {
+    if operation == Operation::NewBody { names.to_vec() } else { Vec::new() }
 }
 
 /// The names the set's bodies have now: the feature's body names (a rename changes them), else
@@ -413,6 +436,10 @@ pub(super) fn update(
     let bare = request == rec.request;
     let names_before = super::current_names(s, &rec);
     let auto_before: Vec<String> = rec.bodies.iter().map(|b| b.auto.clone().unwrap_or_else(|| b.name.clone())).collect();
+    // The features outside the set that work now: one that fails after the update is reported.
+    let own: std::collections::BTreeSet<u64> = rec.features().into_iter().chain(rec.feature).collect();
+    let worked: std::collections::BTreeSet<u64> =
+        s.model.results.iter().filter(|r| r.error.is_none() && !r.skipped && !own.contains(&r.id)).map(|r| r.id).collect();
     let before = s.doc.clone();
     let converted = rec.feature.is_none();
     let id = match rec.feature {
@@ -504,9 +531,16 @@ pub(super) fn update(
     if let Some(w) = s.model.result(id).and_then(|r| r.warning.clone()) {
         warnings.push(w);
     }
+    let broken = s
+        .model
+        .results
+        .iter()
+        .filter(|r| worked.contains(&r.id))
+        .filter_map(|r| r.error.as_ref().map(|e| GearBroken { feature: r.name.clone(), error: e.clone() }))
+        .collect();
     let bodies: Vec<String> = rec.bodies.iter().map(|b| b.name.clone()).collect();
     let mut r = GearResult {
-        bodies: bodies.clone(),
+        bodies: made_bodies(operation, &bodies),
         group: Some(rec.group),
         feature: Some(id),
         clearance: keep_out_name,
@@ -516,6 +550,7 @@ pub(super) fn update(
         notes: notes(asked),
         updated: Some(if converted { "rebuilt" } else { "in_place" }.into()),
         rebuilt_because: converted.then(|| "the folder of features became one Gears feature".into()),
+        broken,
         ..GearResult::default()
     };
     if let Some(it) = &asked.items {

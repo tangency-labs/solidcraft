@@ -183,6 +183,13 @@ impl Mode {
             {
                 return Err(bad(cmd, "`parameter_prefix` must start with a letter and hold only letters, digits and _ (40 at most)"));
             }
+            // A new set's parameters are its own: a prefix that already names parameters would
+            // change what they drive.
+            if let Some(g) = given.filter(|_| fresh)
+                && s.doc.params.iter().any(|q| q.name.starts_with(&format!("{g}_")))
+            {
+                return Err(bad(cmd, format!("`parameter_prefix`: the design already has parameters named {g}_…: choose another prefix")));
+            }
             Some(match given {
                 Some(g) => g.to_string(),
                 None if fresh => unique_prefix(s, &sanitize(group_name)),
@@ -332,6 +339,11 @@ const MADE_BY: &str = "Gear Generator: ";
 /// Makes or updates the design parameters of `vars`, named `<prefix>_<key>`.
 fn ensure_vars(s: &mut Session, prefix: &str, vars: &Vars) -> Result<()> {
     let name = |k: &str| format!("{prefix}_{k}");
+    // None is changed unless all are the Gear Generator's: a parameter of the user's by one of
+    // the names would change what it drives.
+    if let Some(p) = vars.list.iter().filter_map(|v| s.doc.param(&name(&v.key))).find(|p| !p.comment.starts_with(MADE_BY)) {
+        return Err(EngineError::Other(format!("the design parameter {} is not the Gear Generator's: choose another `parameter_prefix`", p.name)));
+    }
     for v in &vars.list {
         let n = name(&v.key);
         let expr = if v.input { v.expr.clone() } else { render(&v.expr, &name) };
@@ -623,7 +635,8 @@ pub(super) fn read_back(s: &Session, request: &mut serde_json::Map<String, Value
         ("rack_height", "rack_height", false),
     ];
     for (key, field, angle) in fields {
-        if given.iter().any(|g| g == field) {
+        // A size given now as a diametral pitch is the module given.
+        if given.iter().any(|g| g == field || field == "module" && g == "diametral_pitch") {
             continue;
         }
         let Some(v) = vals.get(&format!("{prefix}_{key}")).map(|v| v.v) else { continue };

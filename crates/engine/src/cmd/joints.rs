@@ -413,6 +413,9 @@ pub(crate) fn follow_links(doc: &mut solidcraft_doc::Document) {
     for _ in 0..doc.assembly.links.len() {
         let vals = joints::joint_values(&doc.assembly);
         let value = |id: u64, i: usize| vals.get(&id).and_then(|q| q.get(i)).copied();
+        // What a follower holds now: the value stored, not its effective value (which its limits
+        // can keep from ever reaching what the link wants).
+        let stored = |id: u64, i: usize| doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.get(i).copied().unwrap_or(0.0));
         let moves: Vec<(u64, usize, f64)> = doc
             .assembly
             .links
@@ -420,7 +423,7 @@ pub(crate) fn follow_links(doc: &mut solidcraft_doc::Document) {
             .filter(|l| matches!(l.coupling, Some(Coupling::Gear { .. } | Coupling::RackPinion { .. } | Coupling::Screw { .. })))
             .filter_map(|l| {
                 let want = l.follow(value(l.a, l.ia)?);
-                let now = value(l.b, l.ib)?;
+                let now = stored(l.b, l.ib)?;
                 (want.is_finite() && (want - now).abs() > 1e-9 * (1.0 + want.abs())).then_some((l.b, l.ib, want))
             })
             .collect();

@@ -259,8 +259,8 @@ fn print_one(s: &Session, id: u64, text: &mut String) -> Option<()> {
     Some(())
 }
 
-/// Every sketch a set's request names: its `sketch` (one, or a list) and the sketches of its
-/// `selection`'s entries, each once, in that order; those still there.
+/// Every sketch a set's request names: its `sketch` (one, or a list), the sketches of its
+/// `selection`'s entries and of its axes, each once, in that order; those still there.
 pub(super) fn sketches_of(s: &Session, request: &Value) -> Vec<u64> {
     let mut keys: Vec<&Value> = Vec::new();
     match request.get("sketch") {
@@ -270,6 +270,10 @@ pub(super) fn sketches_of(s: &Session, request: &Value) -> Vec<u64> {
     }
     if let Some(items) = request.get("selection").and_then(Value::as_array) {
         keys.extend(items.iter().filter_map(|item| item.get("sketch").filter(|v| !v.is_null())));
+    }
+    // The sketch a shaft line or point of `axis1` or `axis2` is picked in.
+    for axis in ["axis1", "axis2"] {
+        keys.extend(request.get(axis).and_then(|a| a.get("sketch")).filter(|v| !v.is_null()));
     }
     // A drivetrain of items: every sketch its items' components are picked in.
     for item in request.get("items").and_then(Value::as_array).into_iter().flatten() {

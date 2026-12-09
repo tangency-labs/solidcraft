@@ -20,6 +20,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use cad_geom::prelude::*;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_gear::geom::{Outline, Region, Seg};
@@ -86,19 +87,26 @@ pub(super) fn eval(doc: &Document, f: &Feature, st: &mut ModelState, warning: &m
     // Names: the feature's own (kept across edits, so components and joints stay on their
     // bodies), else the generator's.
     let mut named: Vec<(String, Body)> = Vec::new();
-    let outputs = members.into_iter().chain(keep_out.clone().filter(|_| !cut_by_keep_out));
+    let outputs: Vec<(String, Body)> = members.into_iter().chain(keep_out.clone().filter(|_| !cut_by_keep_out)).collect();
     // A set that keeps its bodies' generator names (`body_keys`, beside its body names) names
     // each body by its own, whatever its place in this plan; others by place.
     let keys: Option<Vec<&str>> = params.get("body_keys").and_then(Value::as_array).map(|a| a.iter().map(|k| k.as_str().unwrap_or("")).collect());
-    for (k, (generated, body)) in outputs.enumerate() {
+    // The names kept from before are taken first, so a new body's generated name can't take one
+    // a body kept (whatever their order in this plan).
+    let mut taken: Vec<String> = Vec::new();
+    let mut kept: Vec<Option<String>> = Vec::with_capacity(outputs.len());
+    for (k, (generated, _)) in outputs.iter().enumerate() {
         let slot = match &keys {
-            Some(keys) => keys.iter().position(|key| *key == generated),
+            Some(keys) => keys.iter().position(|key| key == generated),
             None => Some(k),
         };
-        let name = match slot.and_then(|k| f.body_names.get(k)).filter(|n| !n.is_empty() && st.body(n).is_none()) {
-            Some(n) => n.clone(),
-            None => super::unique_body_name(st, &generated),
-        };
+        let name = slot.and_then(|k| f.body_names.get(k)).filter(|n| !n.is_empty() && st.body(n).is_none() && !taken.contains(n)).cloned();
+        taken.extend(name.clone());
+        kept.push(name);
+    }
+    for ((generated, body), kept) in outputs.into_iter().zip(kept) {
+        let name = kept.unwrap_or_else(|| super::unique_body_name_besides(st, &generated, &taken));
+        taken.push(name.clone());
         named.push((name, body));
     }
     let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
@@ -142,7 +150,7 @@ pub(super) fn eval(doc: &Document, f: &Feature, st: &mut ModelState, warning: &m
         for (i, o) in of.iter().enumerate() {
             if let Some(j) = o {
                 verdicts[i] = verdicts[*j].clone();
-                if let Some(v) = &verdicts[i] {
+                if let (Some(v), false) = (&verdicts[i], stopping()) {
                     remember(&CHECKED, (fresh[i].body.clone(), v.clone()));
                 }
             }
@@ -426,8 +434,16 @@ fn checked(body: &Body) -> Option<String> {
         return verdict;
     }
     let verdict = kernel::check_kept(body).err().map(|e| e.to_string());
-    remember(&CHECKED, (body.clone(), verdict.clone()));
+    // A check the stop cut short gave no verdict on the body: the next evaluation checks it.
+    if !stopping() {
+        remember(&CHECKED, (body.clone(), verdict.clone()));
+    }
     verdict
+}
+
+/// Whether the kernel's work on this thread is being stopped.
+fn stopping() -> bool {
+    kernel::stop_token().is_some_and(|t| t.is_cancelled())
 }
 
 /// One planned body: its steps in order, each on what the ones before made; or, the same solid,
@@ -623,13 +639,8 @@ fn section_loop(o: &Outline) -> Loop2 {
     let tangent = |a: &[[Vec2; 4]], b: &[[Vec2; 4]]| -> bool {
         let (Some(a), Some(b)) = (a.last(), b.first()) else { return false };
         let (ta, tb) = (a[3] - a[2], b[1] - b[0]);
-        let (la, lb) = (length(ta), length(tb));
-        let scale = length(a[3] - a[0]).max(length(b[3] - b[0]));
-        length(a[3] - b[0]) <= 1e-9 * scale
-            && la > 0.0
-            && lb > 0.0
-            && (ta.x * tb.y - ta.y * tb.x).abs() <= TANGENT * la * lb
-            && ta.x * tb.x + ta.y * tb.y > 0.0
+        let scale = a[3].dist(a[0]).max(b[3].dist(b[0]));
+        a[3].dist(b[0]) <= 1e-9 * scale && ta.len() > 0.0 && tb.len() > 0.0 && ta.angle_between(tb) <= TANGENT.asin()
     };
     let mut segs = Vec::with_capacity(o.segs.len());
     let mut i = 0;
@@ -675,7 +686,7 @@ fn graded_points(chain: &[[Vec2; 4]]) -> Vec<Vec2> {
     for b in chain {
         for k in 1..=SAMPLES {
             let q = at(b, k as f64 / SAMPLES as f64);
-            along.push(along[along.len() - 1] + length(q - last));
+            along.push(along[along.len() - 1] + q.dist(last));
             last = q;
         }
     }
@@ -712,11 +723,6 @@ const GRADING: usize = 2;
 /// [`section_loop`] to take them as one: the fits of a bevel tooth's fillet and of its flank,
 /// each on its own with free ends, meet half a degree apart where the tooth's sides are tangent.
 const TANGENT: f64 = 0.02;
-
-/// A vector's length.
-fn length(v: Vec2) -> f64 {
-    v.x.hypot(v.y)
-}
 
 /// The cubic Bézier pieces of the natural cubic spline through `p` at the parameters `t` (one
 /// per point, increasing; the second derivative zero at both ends), each piece on its own span.
@@ -799,11 +805,27 @@ fn tool(f: &Frame, step: &Step, nudge: f64) -> Result<Body> {
     match step {
         Step::Placed { frame, step } => tool(&f.compose(frame), step, nudge),
         // A solid of its own (one hand of V bevel teeth, trimmed to its half): its steps built as
-        // a body's, the result the tool.
-        Step::Group { steps, .. } => {
-            let part = Planned { name: "group".into(), frame: *f, steps: steps.clone() };
-            run_steps(&part, 0, None, &mut Vec::new())
-        }
+        // a body's, the result the tool. Its last intersect is the trim to its half, which it
+        // can't do without: an untrimmed half would reach into the other's, so a trim that fails
+        // on every try fails the group.
+        Step::Group { steps, .. } => match steps.split_last() {
+            Some((trim, rest)) if !rest.is_empty() && solid::op_of(trim) == Op::Intersect => {
+                let part = Planned { name: "group".into(), frame: *f, steps: rest.to_vec() };
+                let made = run_steps(&part, 0, None, &mut Vec::new())?;
+                let mut failed = None;
+                for (attempt, nudge) in solid::attempts(trim) {
+                    match tool(f, &attempt, nudge).and_then(|t| combine(Some(&made), t, Op::Intersect)) {
+                        Ok(body) => return Ok(body),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                Err(failed.unwrap_or_else(stopped))
+            }
+            _ => {
+                let part = Planned { name: "group".into(), frame: *f, steps: steps.clone() };
+                run_steps(&part, 0, None, &mut Vec::new())
+            }
+        },
         Step::Prism { region, z0, height, twist, .. } => {
             let plane = plane_at(f, *z0);
             let regions = regions_of(region);

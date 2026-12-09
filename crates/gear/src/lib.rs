@@ -64,6 +64,7 @@ pub mod mesh2d;
 pub mod mesh3d;
 pub mod octoid;
 mod par;
+pub mod placement;
 pub mod plan;
 pub mod pulley;
 pub mod select;

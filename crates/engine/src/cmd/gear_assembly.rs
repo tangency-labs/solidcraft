@@ -178,7 +178,8 @@ pub(super) fn sync(
     let _span = solidcraft_profile::span("gear", "assembly sync");
     // Driven from the member asked for: the tree turned to point away from it.
     let rerooted;
-    let a: &Assembly = match driver.filter(|d| *d > 0 && *d < plan.assembly.members.len()) {
+    // (Member 1 too: the plan's own tree can be rooted at another, the gear its drive names.)
+    let a: &Assembly = match driver.filter(|d| *d < plan.assembly.members.len()) {
         Some(d) => {
             rerooted = plan.assembly.rooted(d);
             &rerooted
@@ -369,11 +370,18 @@ pub(super) fn sync(
         occs.push(occurrence_of(s, c).ok_or_else(|| EngineError::Other(format!("assembly: component {c} is not placed")))?);
     }
     // New members are grounded or freed as the plan says (a design's first part is grounded by
-    // itself); kept ones keep what they are (the user may have grounded one), unless now held.
-    // All of them (and a new keep-out body, grounded) at once, then one solve: what
+    // itself); kept ones keep what they are (the user may have grounded one), unless now held,
+    // or held by the set before (a member the set grounded has no joint of its own) and free
+    // now. All of them (and a new keep-out body, grounded) at once, then one solve: what
     // `occurrence.ground` does for each.
-    let mut grounds: Vec<(u64, bool)> =
-        a.members.iter().enumerate().filter(|(i, m)| kept[*i].is_none() || m.grounded).map(|(i, m)| (occs[i], m.grounded)).collect();
+    let held_before = |i: usize| kept[i].as_ref().is_some_and(|k| k.joint.is_none());
+    let mut grounds: Vec<(u64, bool)> = a
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| kept[*i].is_none() || m.grounded || held_before(*i))
+        .map(|(i, m)| (occs[i], m.grounded))
+        .collect();
     let new_keep_out_component = match (keep_out_kept, &new_keep_out) {
         (None, Some(body)) => made_component(body),
         _ => None,
@@ -410,8 +418,11 @@ pub(super) fn sync(
     // A joint per member that moves: on its shaft, to the world or its carrier. A kept joint of
     // the same type on the same side keeps its id, name and value, its frames moved onto the
     // shaft as it is now.
-    let slides: Vec<bool> =
-        (0..n).map(|i| kind == Kind::Rack || a.links.iter().any(|l| matches!(l, AssemblyLink::RackPinion { rack, .. } if *rack == i))).collect();
+    // A rack slides; with a pinion on it, only the rack does (the pinion turns to drive it).
+    let paired = a.links.iter().any(|l| matches!(l, AssemblyLink::RackPinion { .. }));
+    let slides: Vec<bool> = (0..n)
+        .map(|i| if paired { a.links.iter().any(|l| matches!(l, AssemblyLink::RackPinion { rack, .. } if *rack == i)) } else { kind == Kind::Rack })
+        .collect();
     let rigid_to: Vec<Option<usize>> =
         (0..n).map(|i| a.links.iter().find_map(|l| matches!(l, AssemblyLink::Rigid { b, .. } if *b == i).then(|| l.members().0))).collect();
     let mut records: Vec<MemberRecord> = Vec::new();

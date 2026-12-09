@@ -18,10 +18,9 @@ use serde_json::{Value, json};
 use solidcraft_gear::analysis::{self, MeshKind, StepKind};
 use solidcraft_gear::drivetrain;
 use solidcraft_gear::items::{self as gi, GearRef};
+use solidcraft_gear::placement;
 use solidcraft_gear::plan::system::{SystemPlan, plan_items};
 use solidcraft_gear::plan::{Plan, Spec, solid};
-use solidcraft_geom::Vec3Geom;
-use solidcraft_kernel::api::record::Vec3;
 
 use super::{GearAxis, Reads, axis_of, bad, sketch_items, spec_of};
 use crate::schema::gear::{
@@ -661,18 +660,9 @@ fn takes_details(k: gi::ItemKind) -> bool {
     matches!(k, gi::ItemKind::Spur | gi::ItemKind::Helical | gi::ItemKind::Herringbone | gi::ItemKind::Compound)
 }
 
-fn v3(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0], p[1], p[2])
-}
-
 /// Whether circle (`c`, `n`) is concentric with gear `g`: the same centre and plane direction.
 fn concentric(g: &gi::GearGeom, c: [f64; 3], n: [f64; 3]) -> bool {
-    let r = g.radius.unwrap_or(1.0);
-    let parallel = match (v3(g.axis).normalized(), v3(n).normalized()) {
-        (Some(a), Some(b)) => a.dot(b).abs() >= 1.0 - 1e-6,
-        _ => false,
-    };
-    v3(g.centre).dist(v3(c)) <= gi::tol(r) && parallel
+    placement::concentric(g.centre, g.axis, c, n, gi::tol(g.radius.unwrap_or(1.0)))
 }
 
 /// Each gear's side A: the direction of its axis its face's side A reaches (decision 4).
@@ -680,8 +670,8 @@ fn side_a(items: &[gi::GearItem]) -> Vec<(GearRef, [f64; 3])> {
     let mut out = Vec::new();
     for (i, it) in items.iter().enumerate() {
         for (g, geo) in gi::gear_geoms(it).into_iter().enumerate() {
-            if let Some(u) = v3(geo.axis).normalized() {
-                out.push((GearRef::new(i, g), [u.x, u.y, u.z]));
+            if let Some(u) = placement::direction(geo.axis) {
+                out.push((GearRef::new(i, g), u));
             }
         }
     }
@@ -792,7 +782,7 @@ fn apply_details(
     clearance: &[(GearRef, String)],
     sp: &mut SystemPlan,
 ) -> Vec<(GearRef, Option<f64>, Option<f64>)> {
-    use solidcraft_gear::plan::{Frame, Op, Step};
+    use solidcraft_gear::plan::{Op, Step};
     use solidcraft_gear::{Outline, Region, V2};
     let mut out = Vec::new();
     // Each bored gear's body and bore Ø: a shaft stub through it is taken off below.
@@ -841,14 +831,7 @@ fn apply_details(
         let (len_a, len_b) = if w.len_a + w.len_b > 0.0 { (w.len_a, w.len_b) } else { (0.5 * (a + bb), 0.0) };
         // The gear's axis in its body's frame: the pitch circle's centre, side A along +z.
         let body = &mut sp.plan.bodies[b];
-        let f = body.frame;
-        let (fx, fy, fz) = (v3(f.x), v3(f.y()), v3(f.z));
-        let local = |p: Vec3| Vec3::new(p.dot(fx), p.dot(fy), p.dot(fz));
-        let Some(z) = v3(geo.axis).normalized().map(local) else { continue };
-        let e = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        let Some(x) = (e - z * e.dot(z)).normalized() else { continue };
-        let o = local(v3(geo.centre) - v3(f.origin));
-        let frame = Frame { origin: [o.x, o.y, o.z], x: [x.x, x.y, x.z], z: [z.x, z.y, z.z] };
+        let Some(frame) = placement::gear_frame(&body.frame, geo.centre, geo.axis) else { continue };
         let prism = |r: f64, z0: f64, height: f64, op: Op| Step::Placed {
             frame,
             step: Box::new(Step::Prism {
@@ -876,7 +859,7 @@ fn apply_details(
                 .iter()
                 .enumerate()
                 .filter(|(g, _)| *g != w.gear.gear)
-                .map(|(_, o)| (v3(o.centre) - v3(geo.centre)).dot(v3(geo.axis).normalized().unwrap_or(Vec3::Z)))
+                .map(|(_, o)| placement::along_axis(geo.centre, geo.axis, o.centre))
                 .collect();
             let far = 1000.0;
             let lo = if others.iter().any(|t| *t < -1e-6) { -bb - w.hub.map_or(0.0, |_| len_b) - 1.0 } else { -bb - far };
@@ -918,7 +901,6 @@ fn drop_bored_stubs(items: &[gi::GearItem], sp: &mut SystemPlan, bored: &[(usize
         let Some(at) = sp.plan.bodies[b].steps.iter().rposition(is_stub) else { continue };
         // The body's gears: where each reaches along the body's z, and its root Ø.
         let frame = sp.plan.bodies[b].frame;
-        let fz = v3(frame.z);
         let mut spans: Vec<(f64, f64, f64)> = Vec::new();
         for (r, m) in &sp.member_of {
             if sp.plan.members.get(*m).and_then(|x| x.body) != Some(b) {
@@ -933,11 +915,8 @@ fn drop_bored_stubs(items: &[gi::GearItem], sp: &mut SystemPlan, bored: &[(usize
                 a *= f;
                 bb *= f;
             }
-            let Some(u) = v3(geo.axis).normalized() else { continue };
-            let o = (v3(geo.centre) - v3(frame.origin)).dot(fz);
-            let s = u.dot(fz);
-            let (e0, e1) = (o - s * bb, o + s * a);
-            spans.push((e0.min(e1), e0.max(e1), shape.root_diameter));
+            let Some((e0, e1)) = placement::face_reach(&frame, geo.centre, geo.axis, a, bb) else { continue };
+            spans.push((e0, e1, shape.root_diameter));
         }
         let bore = bored.iter().filter(|(x, _)| *x == b).map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
         let body = &mut sp.plan.bodies[b];
@@ -1152,12 +1131,11 @@ fn translate(key: &str, map: &[(String, Option<String>)]) -> Option<String> {
         .split(" + ")
         .map(|part| {
             let Some((word, rest)) = part.split_once(' ') else { return Some(part.to_string()) };
-            let (id, tail) = match rest.find(['·', ' ', '(']) {
-                Some(k) => rest.split_at(k),
-                None => (rest, ""),
-            };
-            match map.iter().find(|(old, _)| old == id) {
-                Some((_, new)) => new.as_ref().map(|n| format!("{word} {n}{tail}")),
+            // The item's whole id (one can hold a space, `·` or `(` itself), then the gear's tail:
+            // the longest id that fits.
+            let ends = |old: &str| rest.strip_prefix(old).is_some_and(|t| t.is_empty() || t.starts_with(['·', ' ', '(']));
+            match map.iter().filter(|(old, _)| !old.is_empty() && ends(old)).max_by_key(|(old, _)| old.len()) {
+                Some((old, new)) => new.as_ref().map(|n| format!("{word} {n}{}", &rest[old.len()..])),
                 None => Some(part.to_string()),
             }
         })
@@ -1291,6 +1269,10 @@ pub(super) fn ratio(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let resolve = |which: &str, v: &Value| -> Result<usize> {
         let by_name = |name: &str| -> Option<usize> {
+            // A set not made yet: its bodies by their names in the plan.
+            if rec.is_none() {
+                return plan.bodies.iter().position(|b| b.name == name);
+            }
             let k = names.iter().position(|n| n == name)?;
             if feature { rigid.get(k).and_then(|r| r.bodies.first().copied()) } else { Some(k).filter(|k| *k < plan.bodies.len()) }
         };

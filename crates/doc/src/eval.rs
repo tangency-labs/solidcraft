@@ -7649,6 +7649,17 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 None => reads.all |= replayed_sources(doc, features).iter().any(|g| component_in(doc, f.component, g.component).is_some()),
             }
         }
+        // A Gears set also cuts the housings its keep-out bodies are cut from, wherever those are
+        // placed, whatever its own operation.
+        FeatureKind::Gears { operation, keep_out_cuts, .. } if !keep_out_cuts.is_empty() => {
+            if *operation != Operation::NewBody {
+                reads.drawn_targets(st, f);
+            }
+            match st {
+                Some(st) => reads.targets(st, f, &crate::plain(keep_out_cuts)),
+                None => reads.all = true,
+            }
+        }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),
         // So does a hole at sketch points, in its sketch's frame (#17623).
@@ -11657,6 +11668,10 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. }
         | FeatureKind::Combine { operation, .. } => matches!(operation, Operation::Cut | Operation::Intersect),
+        // A Gears set cuts its housings with its keep-out bodies whatever its own operation.
+        FeatureKind::Gears { operation, keep_out_cuts, .. } => {
+            matches!(operation, Operation::Cut | Operation::Intersect) || !keep_out_cuts.is_empty()
+        }
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             depth < MAX_NESTING && features.iter().filter_map(|id| doc.feature(id.0)).any(|g| !g.suppressed && takes_material(doc, g, depth + 1))
         }
@@ -29814,11 +29829,18 @@ pub fn disambiguated_body_name_base(name: &str) -> Option<&str> {
 
 /// `base`, or `base (2)`, `base (3)`… if a body already has that name.
 fn unique_body_name(st: &ModelState, base: &str) -> String {
+    unique_body_name_besides(st, base, &[])
+}
+
+/// [`unique_body_name`], also clear of `taken`: names a feature gives its other outputs before
+/// they are in the model.
+fn unique_body_name_besides(st: &ModelState, base: &str, taken: &[String]) -> String {
     let base = if base.trim().is_empty() { "Body" } else { base.trim() };
-    if st.body(base).is_none() {
+    let free = |n: &str| st.body(n).is_none() && !taken.iter().any(|t| t == n);
+    if free(base) {
         return base.to_string();
     }
-    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| free(n)).unwrap_or_else(|| base.to_string())
 }
 
 /// The model as a component sees it: bodies and sketches of components placed differently from
