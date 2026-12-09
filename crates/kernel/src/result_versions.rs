@@ -98,7 +98,7 @@ impl Family {
 /// Each family's result number. Raise a family's number in the change that makes its operations
 /// give another result for the same input; never lower or reuse one.
 pub const RESULT_VERSIONS: &[(Family, u32)] =
-    &[(Family::Make, 1), (Family::Boolean, 1), (Family::Blend, 1), (Family::Offset, 1), (Family::Split, 1), (Family::Exchange, 1)];
+    &[(Family::Make, 2), (Family::Boolean, 2), (Family::Blend, 2), (Family::Offset, 1), (Family::Split, 2), (Family::Exchange, 2)];
 
 /// This build's number for `family`.
 #[must_use]
@@ -193,7 +193,7 @@ mod tests {
         mark(OpKind::Query);
         let used = take_used();
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
-        assert_eq!(tag(used), vec![("boolean", 1), ("blend", 1)]);
+        assert_eq!(tag(used), vec![("boolean", version(Family::Boolean)), ("blend", version(Family::Blend))]);
         assert!(take_used().is_empty());
     }
 
