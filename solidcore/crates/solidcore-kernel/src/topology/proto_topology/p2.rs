@@ -2779,6 +2779,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// which only says how far apart definitions are merged, never decides it. Returns that
     /// definition with the hull points of every definition's curve, which it records
     /// ([`VertexDefinition::absorb_hull`]) so that a later move keeps them covered.
+    ///
+    /// Not upstream (tangency-labs/solidcore#3514): a curve is held as well when `start` combined
+    /// definitions away and its ball, widened to cover every point they had
+    /// ([`ProtoVertex::cover_absorbed`]), holds the curve's certified hull: the proto vertex
+    /// already made the points the curve joins one point, so the curve is a piece of it.
+    /// Splitting it instead put a new definition, with the classifications of the one
+    /// that stays, back at a point the proto vertex had combined away, and the two
+    /// vertices that made in one B-rep, farther apart than their tolerances, could not
+    /// both be related to the one vertex of the other: a tilted frustum whose seam crosses
+    /// a disc's plane 1e-10 outside its rounded rim joined to a refusal. The ball's
+    /// radius is the computed distance of the farthest absorbed point, which can be the
+    /// curve's own end, so a hull point is outside it only when proved so (its distance
+    /// shrunk by its rounding and the hull's error, as two points are one unless proved
+    /// apart: docs/booleans.md, "One point or two").
     fn curve_inside_one_vertex(
         &self,
         k: &Kernel,
@@ -2801,12 +2815,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         let v0 = self.vd_ref(vd0)?;
         let (centre, reach) = (v0.position(), v0.tolerance(k));
+        // the ball of the points the proto vertex combined away, all of them covered
+        let ball = self
+            .proto_vertex(start)
+            .filter(|p| !p.absorbed_points().is_empty() && !p.absorbed_unbounded())
+            .map(|p| (p.position(), p.tolerance(k)));
         let mut hull = Vec::new();
         for &ed in eds {
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
             let curve = curve_of(brep, d.xsect_curve_3d())?;
-            if !curve_piece_within(curve, &ivl, centre, reach) {
+            let in_ball = ball.is_some_and(|(at, r)| curve_piece_not_beyond(curve, &ivl, at, r));
+            if !curve_piece_within(curve, &ivl, centre, reach) && !in_ball {
                 return Ok(None);
             }
             // (`curve_piece_within` holds only with a certain hull)
@@ -4092,6 +4112,22 @@ fn curve_piece_within(curve: &Curve, interval: &Extent1d, centre: Point3, reach:
     !points.is_empty()
         && points.iter().all(|&(p, err)| {
             let d = p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
+            d.is_finite() && d <= reach
+        })
+}
+
+/// Not upstream (tangency-labs/solidcore#3514): whether no point of `curve` over `interval` is proved
+/// farther than `reach` from `centre`, on the same certain hull as [`curve_piece_within`]:
+/// every point's distance shrunk by its own rounding, less twice its coordinates' error
+/// bound, must be at most `reach`. `false` when the curve has no such certain hull, or for
+/// non-finite data or reach.
+fn curve_piece_not_beyond(curve: &Curve, interval: &Extent1d, centre: Point3, reach: f64) -> bool {
+    let Some(points) = curve.piece_hull_points(interval) else {
+        return false;
+    };
+    !points.is_empty()
+        && points.iter().all(|&(p, err)| {
+            let d = p.distance(centre) * (1.0 - gamma(8)) - 2.0 * err;
             d.is_finite() && d <= reach
         })
 }
@@ -5737,6 +5773,20 @@ mod tests {
         assert!(curve_piece_within(&near, &ivl, o, 1e-4));
         assert!(!curve_piece_within(&near, &ivl, o, 4e-5));
         assert!(!curve_piece_within(&near, &ivl, o, f64::NAN));
+    }
+
+    /// The ball test of a proto vertex is met unless a hull point is proved beyond it: a
+    /// line ending exactly on the reach is inside (where the proved test is not), one
+    /// reaching past it is not, and a NaN reach never holds it.
+    #[test]
+    fn curve_piece_not_beyond_takes_a_hull_on_the_reach_as_inside() {
+        let near = line([0.0, 0.0, 0.0], [5e-5, 0.0, 0.0]);
+        let ivl = near.natural_interval();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        assert!(curve_piece_not_beyond(&near, &ivl, o, 5e-5));
+        assert!(!curve_piece_within(&near, &ivl, o, 5e-5));
+        assert!(!curve_piece_not_beyond(&near, &ivl, o, 4e-5));
+        assert!(!curve_piece_not_beyond(&near, &ivl, o, f64::NAN));
     }
 
     /// WR-306 (#17888 review): a definition that absorbed a self-loop and is then moved by a
