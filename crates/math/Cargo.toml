@@ -9,7 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cad-geom = { workspace = true }
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
 # Kernel-neutral maths shared with kernels: the placement value types (the unit vector, the box)
