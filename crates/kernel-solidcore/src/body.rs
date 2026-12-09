@@ -1918,6 +1918,15 @@ impl Body {
             }
     }
 
+    /// Whether this body is `source` where the rigid motion `m` puts it, read from the two records
+    /// alone: so it holds for a body moved in several steps or read from a file, and for none whose
+    /// shape was changed. `false` for a mesh body, and a matrix that is not a rigid motion.
+    pub fn is_moved_from(&self, source: &Body, m: &[[f64; 4]; 4]) -> bool {
+        !self.is_mesh()
+            && !source.is_mesh()
+            && crate::placement::Rigid::of_matrix(m).is_some_and(|motion| crate::placement::is_moved(&self.record, &source.record, &motion))
+    }
+
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
     /// oriented face's `forward`, the side the record walks it by).
     pub(crate) fn face_forward(&self, index: usize) -> bool {

@@ -534,6 +534,20 @@ fn parameter_import_preserves_input_and_existing_table_order() {
     assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "a")["value"], 3.0);
 }
 
+/// Forward references resolve through a chain of any length. The rows stay in the file's order,
+/// and in that order a chain of more than 512 rows was refused: "parameters nested too deeply".
+#[test]
+fn parameter_import_resolves_a_long_chain_of_forward_references() {
+    let rows: Vec<String> = (0..600).rev().map(|i| if i == 0 { "p0,1".to_string() } else { format!("p{i},p{} + 1", i - 1) }).collect();
+    let mut s = Session::default();
+    let imported = run(&mut s, "parameters.import", json!({"text": format!("name,expression\n{}\n", rows.join("\n"))}));
+    assert_eq!(imported["imported"].as_array().map(Vec::len), Some(600));
+    assert_eq!(s.doc.params.first().map(|p| p.name.as_str()), Some("p599"));
+    let (values, errors) = s.doc.param_values();
+    assert_eq!(errors.iter().next(), None);
+    assert_eq!(values.get("p599").map(|v| v.v), Some(600.0));
+}
+
 #[test]
 fn parameter_import_keeps_last_duplicate_and_inherited_metadata() {
     let mut s = Session::default();
@@ -741,6 +755,27 @@ fn a_text_that_reads_like_a_built_one_exports_so_an_import_gives_it_back() {
     assert_eq!(before[1], Some(("\"A\" + k".to_string(), false)));
     assert_eq!(before[2], Some(("\"it's\" + k".to_string(), false)));
     assert_eq!(before[0].as_ref().map(|p| p.1), Some(true));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
+/// A text as typed with a space at an end, or in quotes itself, stays that text through
+/// `parameters.export` and `parameters.import`, CSV and JSON: the import takes one pair of quotes
+/// and the outer spaces off what it reads, so the export writes such a text quoted.
+#[test]
+fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it_back() {
+    let mut s = Session::default();
+    let typed = [("prefix", "'Part '"), ("dash", "' - '"), ("quoted", "'\"A\"'"), ("single", "'''tis'''"), ("formula", "' =x '")];
+    for (name, expression) in typed {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": "text"}));
+    }
+    let texts = |s: &Session| typed.map(|(name, _)| s.doc.text_param(name).map(|p| (p.text.clone(), p.built)));
+    let before = texts(&s);
+    assert_eq!(before, ["Part ", " - ", "\"A\"", "'tis'", " =x "].map(|text| Some((text.to_string(), false))));
     for format in ["csv", "json"] {
         let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
         let mut t = Session::default();

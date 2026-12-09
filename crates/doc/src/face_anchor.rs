@@ -429,7 +429,13 @@ impl Document {
                 if renew(&mut target, "face appearance") {
                     face.name = Some(target.name);
                 }
-                face.certificate = target.certificate;
+                // A painted face (not strict, with no certificate) follows its face by name and
+                // by point, and stays so: it takes the new name only. A design file keeps a
+                // certificate on a strict appearance alone, and one on any other is refused when
+                // the file is read, so the design could no longer be saved.
+                if face.strict_name || face.certificate.is_some() {
+                    face.certificate = target.certificate;
+                }
             }
         }
         warnings.extend(flat_lost);

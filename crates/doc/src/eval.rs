@@ -3745,6 +3745,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // section, tangent joints beside a corner, rails turning smooth sections), with or
         // without rails.
         "loft-pairing-16528".hash(&mut h);
+        // And lofts predating a side whose section edges lie in a guide rail's plane staying in
+        // that plane (#7746).
+        "loft-rails-side-plane-7746".hash(&mut h);
     }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
@@ -8463,6 +8466,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 let joint = doc.assembly.joints.iter().find(|j| j.id == cj.joint);
                 (cj.joint, joint.map(|j| std::mem::discriminant(&j.kind))).hash(&mut h);
             }
+            // The joints held from this marker join the solve here (#26617).
+            for j in doc.assembly.joints.iter().filter(|j| j.starts_at == Some(f.id)) {
+                ("starts", j.id).hash(&mut h);
+            }
             return h.finish() | 1;
         }
         _ => {}
@@ -9772,7 +9779,7 @@ impl Model {
                 failed = s.failed;
                 rolled_results = s.rolled_results;
                 if let Some(stepper) = stepper.as_mut() {
-                    stepper.restore(s.occurrence_transforms, s.joint_states, s.joints_dirty, s.all_joints_resolved);
+                    stepper.restore(start, s.occurrence_transforms, s.joint_states, s.joints_dirty, s.all_joints_resolved);
                 }
                 resolved_joints = s.resolved_joints;
                 checks.refuse(refused.index, refused.failure);
@@ -10892,6 +10899,25 @@ fn has_joint_loops(doc: &Document) -> bool {
     false
 }
 
+/// The joints held from a marker (`Joint::starts_at`), by marker: the marker, its index in the
+/// timeline and its joints. A suppressed joint, or one whose marker is gone, suppressed or not a
+/// `CapturePosition`, holds from the start of the timeline and is not listed.
+fn late_joints(doc: &Document) -> Vec<(u64, usize, Vec<u64>)> {
+    let mut late: Vec<(u64, usize, Vec<u64>)> = Vec::new();
+    for j in doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        let Some(marker) = j.starts_at else { continue };
+        if let Some(entry) = late.iter_mut().find(|(m, ..)| *m == marker) {
+            entry.2.push(j.id);
+            continue;
+        }
+        let Some(at) = doc.feature_index(marker) else { continue };
+        if doc.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. })) {
+            late.push((marker, at, vec![j.id]));
+        }
+    }
+    late
+}
+
 /// Tracks per-step occurrence transforms and joint values along a timeline with `CapturePosition`
 /// or `Occurrence::base_transform`, deferring `solve_step_joints_with` until a feature or caller
 /// actually observes `doc.occurrences` and skipping solves when edits only touch geometry that no
@@ -10911,6 +10937,9 @@ pub(super) struct CaptureStepper {
     feature_component: std::collections::HashMap<u64, u64>,
     joints_dirty: bool,
     all_joints_resolved: bool,
+    /// Joints held from a marker later in the timeline (`Joint::starts_at`): by marker, its index
+    /// in the timeline and the joints it starts. They are left out of the solve until then.
+    late: Vec<(u64, usize, Vec<u64>)>,
 }
 
 impl CaptureStepper {
@@ -11030,6 +11059,12 @@ impl CaptureStepper {
                 }
             }
             let feature_component = d.features.iter().rev().map(|f| (f.id, f.component)).collect();
+            let late = late_joints(&d);
+            for (_, _, ids) in &late {
+                for j in d.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+                    j.suppressed = true;
+                }
+            }
             CaptureStepper {
                 doc: d,
                 has_active_joints,
@@ -11045,8 +11080,17 @@ impl CaptureStepper {
                 feature_component,
                 joints_dirty: has_active_joints,
                 all_joints_resolved: !has_active_joints,
+                late,
             }
         })
+    }
+
+    /// The late joints a marker starts join the solve from it on.
+    fn start_late_joints(&mut self, marker: u64) {
+        let Some((_, _, ids)) = self.late.iter().find(|(m, ..)| *m == marker) else { return };
+        for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+            j.suppressed = false;
+        }
     }
 
     pub(super) fn doc(&self) -> &Document {
@@ -11079,6 +11123,7 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
+            self.start_late_joints(f.id);
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -11144,11 +11189,18 @@ impl CaptureStepper {
 
     fn restore(
         &mut self,
+        start: usize,
         occurrence_transforms: Option<Vec<Mat>>,
         joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
         joints_dirty: bool,
         all_joints_resolved: bool,
     ) {
+        // Going back to feature `start`: the late joints of the markers from there on wait again.
+        for (_, at, ids) in &self.late {
+            for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+                j.suppressed = *at >= start;
+            }
+        }
         if let Some(transforms) = occurrence_transforms {
             for (o, t) in self.doc.occurrences.iter_mut().zip(transforms) {
                 o.transform = t;
@@ -18319,16 +18371,33 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
         .collect()
 }
 
+/// What a thin extrude's wall runs along, as chains of exact segments: each of its curves whole,
+/// or with [`crate::ThinWall::outline`] each loop (outer, then holes) of the picked `profiles`
+/// merged, so the wall follows the pieces of the curves that bound them and stops at the areas'
+/// corners (#29484).
+pub fn thin_wall_paths(ss: &SolvedSketch, thin: &crate::ThinWall, profiles: &ProfileSel) -> Result<Vec<Vec<cad_values::Seg2>>> {
+    if !thin.outline {
+        return thin_curves(ss, thin);
+    }
+    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    Ok(regions.iter().flat_map(|r| r.loops().map(|l| l.segs.clone())).collect())
+}
+
 /// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
 /// one closed chain of curves that no other curve meets
 /// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
 /// one hole the chain's inner side.
-fn thin_regions_closed(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(Region2, bool)>> {
+fn thin_regions_closed(
+    vals: &BTreeMap<String, Value>,
+    ss: &SolvedSketch,
+    thin: &crate::ThinWall,
+    profiles: &ProfileSel,
+) -> Result<Vec<(Region2, bool)>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
-    let curves = thin_curves(ss, thin)?;
+    let curves = thin_wall_paths(ss, thin, profiles)?;
     solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
@@ -18621,7 +18690,7 @@ fn feature_tools_with_constructor(
             let mut closed_walls: Vec<bool> = Vec::new();
             let regions = match thin {
                 Some(thin) => {
-                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin)?.into_iter().unzip();
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
                     closed_walls = closed;
                     regions
                 }
@@ -26303,6 +26372,8 @@ pub use model_cache::{PendingChecks, SavedModel};
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_form_offset.rs"]
+mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
 #[path = "eval_loft_shape.rs"]
@@ -28834,7 +28905,10 @@ fn eval_feature_kind(
             let input = mb.traced();
             // The shell, and the operands of the operation that made it.
             let (nb, operands) = match direction.as_str() {
-                "" | "inside" => (kernel::shell(&mb.body, &open, t)?, vec![input]),
+                "" | "inside" => {
+                    let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
+                    (kernel::shell(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?, vec![mb.traced()])
+                }
                 "outside" | "both" => {
                     // Walls grown out of the faces (or half out, half in): an offset body less a
                     // cavity, the open faces pushed out of the way.
@@ -30943,7 +31017,10 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
     if st.body(base).is_none() {
         return base.to_string();
     }
-    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    // Every number tried spells `base` first: the names that do are read once, and each number is
+    // then looked up there instead of searching the bodies again (#28619).
+    let taken: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).filter(|n| n.starts_with(base)).collect();
+    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| base.to_string())
 }
 
 /// The model as a component sees it: bodies and sketches of components placed differently from
@@ -31183,6 +31260,7 @@ pub fn combine_tool_placement(
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: Some(c.rule),
             dynamics: Vec::new(),
         };
@@ -33098,6 +33176,60 @@ mod body_name_tests {
         for p in &pieces {
             assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
+    }
+
+    /// [`unique_body_name`] as it was, searching the bodies once per number tried: the reference.
+    fn unique_body_name_by_search(st: &ModelState, base: &str) -> String {
+        let base = if base.trim().is_empty() { "Body" } else { base.trim() };
+        if st.body(base).is_none() {
+            return base.to_string();
+        }
+        (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    }
+
+    /// Looking the numbers up among the names read once gives the names the search gave, in the
+    /// same order, among near spellings and duplicates (#28619).
+    #[test]
+    fn unique_body_name_matches_searching_the_bodies() {
+        let body = cube_at(0.0);
+        let pool = ["R", "R (2)", "R (2)", "R (4)", "R (02)", "R(3)", " R (5)", "R (0)", "R (2) (2)", "Rx (2)", "Body", "Body (3)", ""];
+        let bases = ["R", " R ", "R (2)", "Rx", "", "  ", "Body", "R (02)", "Q"];
+        let mut seed = 28_619u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..40 {
+            let mut st = ModelState::default();
+            for _ in 0..next(12) {
+                st.bodies.push(ModelBody::new(pool[next(pool.len())].into(), body.clone(), 1));
+            }
+            for _ in 0..30 {
+                let base = bases[next(bases.len())];
+                let expected = unique_body_name_by_search(&st, base);
+                assert_eq!(unique_body_name(&st, base), expected, "{base:?}");
+                st.bodies.push(ModelBody::new(expected, body.clone(), 2));
+            }
+        }
+    }
+
+    /// Copies of one body named one at a time search the bodies once a copy, where they searched
+    /// them once per number tried: 300 copies, 300 searches instead of 45,150 (#28619).
+    #[test]
+    fn copies_named_one_at_a_time_search_the_bodies_once_each() {
+        let body = cube_at(0.0);
+        let mut st = ModelState::default();
+        let (mut searched, mut looked_up) = (0, 0);
+        for _ in 0..300 {
+            let mut expected = String::new();
+            searched += cost_tests::counted(|| expected = unique_body_name_by_search(&st, "Pin")).body_searches;
+            let mut name = String::new();
+            looked_up += cost_tests::counted(|| name = unique_body_name(&st, "Pin")).body_searches;
+            assert_eq!(name, expected);
+            st.bodies.push(ModelBody::new(name, body.clone(), 2));
+        }
+        assert_eq!(st.bodies.last().map(|b| b.name.as_str()), Some("Pin (300)"));
+        assert_eq!((searched, looked_up), (45_150, 300));
     }
 }
 
