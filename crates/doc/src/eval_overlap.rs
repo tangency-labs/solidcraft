@@ -180,46 +180,65 @@ pub(super) struct Checks {
     threads: Threads,
 }
 
-/// The threads a batch's checks run on, counted against the batch's most ([`Checks::most`]):
-/// each feature check holds one while it runs ([`Checks::start`]), and the check of a feature's
-/// several bodies takes more only while some are free ([`super::run_kept`]), so the checks never
-/// run on more threads than that between them (or than the feature checks themselves).
+/// The threads a batch's checks run on, counted against the batch's most ([`Checks::most`]).
+/// Each feature check holds one while it runs ([`Checks::start`]). The check of a feature's
+/// several bodies takes more only while some are free ([`super::run_kept`]), and while it holds
+/// any, a feature check starts on a thread of its own only if one is free (it runs in line
+/// otherwise). So whenever extra threads are held, the checks run on at most `most` threads.
+/// Without them, the feature checks alone are bounded by [`Checks::settle`], as before.
 #[derive(Clone)]
-pub(super) struct Threads(Arc<(usize, AtomicUsize)>);
+pub(super) struct Threads(Arc<(usize, Mutex<Taken>)>);
+
+/// The threads held, and how many of them the checks of several bodies took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Taken {
+    all: usize,
+    extra: usize,
+}
 
 /// Threads taken from [`Threads`], given back when dropped (also when a check panics, or its
 /// thread could not start).
 pub(super) struct Held {
     threads: Threads,
     count: usize,
+    extra: bool,
 }
 
 impl Threads {
     pub fn new(most: usize) -> Threads {
-        Threads(Arc::new((most, AtomicUsize::new(0))))
+        Threads(Arc::new((most, Mutex::new(Taken::default()))))
     }
 
-    /// Up to `want` threads, as many as are free (none once `most` are held).
+    fn taken(&self) -> std::sync::MutexGuard<'_, Taken> {
+        self.0.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Up to `want` threads beside a check's own, as many as are free (none once `most` are held).
     pub fn take(&self, want: usize) -> Held {
-        let (most, held) = &*self.0;
-        let mut now = held.load(Ordering::Relaxed);
-        loop {
-            let count = want.min(most.saturating_sub(now));
-            if count == 0 {
-                return Held { threads: self.clone(), count };
-            }
-            match held.compare_exchange_weak(now, now + count, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return Held { threads: self.clone(), count },
-                Err(seen) => now = seen,
-            }
-        }
+        let mut taken = self.taken();
+        let count = want.min(self.0.0.saturating_sub(taken.all));
+        taken.all += count;
+        taken.extra += count;
+        Held { threads: self.clone(), count, extra: true }
     }
 
-    /// One thread for a feature check, held whatever is free: the feature checks running at once
-    /// are bounded by [`Checks::settle`], and what they hold leaves less for [`Threads::take`].
-    fn hold(&self) -> Held {
-        self.0.1.fetch_add(1, Ordering::AcqRel);
-        Held { threads: self.clone(), count: 1 }
+    /// The thread of a feature check: `None` when every thread is held and the checks of several
+    /// bodies hold some of them. While they hold none, the feature checks are bounded by
+    /// [`Checks::settle`] alone, as before.
+    fn hold(&self) -> Option<Held> {
+        let mut taken = self.taken();
+        if taken.all >= self.0.0 && taken.extra > 0 {
+            return None;
+        }
+        taken.all += 1;
+        Some(Held { threads: self.clone(), count: 1, extra: false })
+    }
+
+    /// (threads held, of them taken by the checks of several bodies).
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize) {
+        let taken = self.taken();
+        (taken.all, taken.extra)
     }
 }
 
@@ -231,7 +250,11 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.threads.0.1.fetch_sub(self.count, Ordering::AcqRel);
+        let mut taken = self.threads.taken();
+        taken.all = taken.all.saturating_sub(self.count);
+        if self.extra {
+            taken.extra = taken.extra.saturating_sub(self.count);
+        }
     }
 }
 
@@ -319,13 +342,18 @@ impl Checks {
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
         self.cancel.check_started();
+        // The thread the check runs on, held until it ends (or given back if it cannot start).
+        // None is free while the checks of several bodies hold the rest: it runs here, as when
+        // its thread cannot start.
+        let Some(hold) = self.threads.hold() else {
+            let _finished = Finished(self.cancel.clone());
+            return self.cancel.stop.within(check);
+        };
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
         let stop = self.cancel.stop.clone();
         let finished = self.cancel.clone();
-        // The thread the check runs on, held until it ends (or given back if it cannot start).
-        let hold = self.threads.hold();
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
@@ -1073,6 +1101,49 @@ mod tests {
             assert!(c.start(5, 105, 5, saved(), failure(), panics).is_ok());
             assert!(c.settle(true, &cache, &kept).is_some(), "the panic refuses the feature");
             assert_eq!(pool.take(10).count(), 4, "a check that panicked gave its thread back");
+        }
+
+        /// A check that says on which thread it ran, then ends with `r`.
+        fn sends(tx: &std::sync::mpsc::Sender<std::thread::ThreadId>, r: kernel::Result<()>) -> impl FnOnce() -> kernel::Result<()> + Send + 'static {
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(std::thread::current().id());
+                r
+            }
+        }
+
+        /// A feature check started while the checks of several bodies hold the threads left runs
+        /// here, as one whose thread cannot start: the threads held never pass the batch's most.
+        #[test]
+        fn a_feature_check_runs_here_while_the_body_checks_hold_the_rest() {
+            let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+            let mut c = checks();
+            let pool = c.threads();
+            let here = std::thread::current().id();
+            let (tx, rx) = std::sync::mpsc::channel();
+            // One feature check running, the checks of its several bodies holding the 3 others.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocked = move || -> kernel::Result<()> {
+                let _ = wait.recv();
+                Ok(())
+            };
+            assert!(c.start(0, 100, 0, saved(), failure(), blocked).is_ok());
+            let more = pool.take(10);
+            assert_eq!((more.count(), pool.held()), (3, (4, 3)));
+            // The next features' checks run here, passing or refusing as on a thread of their own.
+            assert!(c.start(1, 101, 1, saved(), failure(), sends(&tx, Ok(()))).is_ok());
+            assert_eq!(rx.recv().unwrap(), here);
+            let refused = c.start(2, 102, 2, saved(), failure(), sends(&tx, Err(KernelError::Failed("refused".into()))));
+            assert_eq!(refused, Err(KernelError::Failed("refused".into())));
+            assert_eq!(rx.recv().unwrap(), here);
+            assert_eq!(pool.held(), (4, 3), "never past the batch's most");
+            // Once they give their threads back, the next check runs on its own thread again.
+            drop(more);
+            assert!(c.start(3, 103, 3, saved(), failure(), sends(&tx, Ok(()))).is_ok());
+            assert_ne!(rx.recv().unwrap(), here);
+            drop(release);
+            assert!(c.settle(true, &cache, &kept).is_none());
+            assert_eq!(pool.held(), (0, 0));
         }
     }
 }
