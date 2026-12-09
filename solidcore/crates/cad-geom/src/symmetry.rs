@@ -11,14 +11,15 @@ pub struct MirrorPlane {
 }
 
 impl MirrorPlane {
-    /// The plane with the given normal, of any length, `offset` along it from the origin. `None`
-    /// for a normal of no length or numbers that are not finite.
+    /// The plane with the given normal, made unit here, `offset` along it from the origin. `None`
+    /// for a normal of no length, as [`Vec3Geom::normalized`] measures it (not finite, or not above
+    /// [`crate::vec_geom::EPS`]), or an offset that is not finite.
     #[must_use]
     pub fn new(normal: Vec3, offset: f64) -> Option<Self> {
         let normal = normal.normalized()?;
         offset.is_finite().then_some(Self { normal, offset })
     }
-    /// The plane through `point` with the given normal, of any length.
+    /// The plane through `point` with the given normal, made unit as in [`Self::new`].
     #[must_use]
     pub fn through(point: Vec3, normal: Vec3) -> Option<Self> {
         let normal = normal.normalized()?;
@@ -61,7 +62,8 @@ impl MirrorPlane {
         Some(v - self.normal * self.normal.dot(v)).filter(|v| v.is_finite() && v.len() >= 1e-9)
     }
     /// The plane carried by a linear `map` of the coordinates; its normal keeps to the side its own
-    /// image points to. `None` when the map flattens it.
+    /// image points to. `None` when the map flattens it: the images of two unit directions along
+    /// the plane then span no normal that [`Self::new`] takes.
     #[must_use]
     pub fn mapped(&self, map: impl Fn(Vec3) -> Vec3) -> Option<Self> {
         let along = self.normal.any_perp();

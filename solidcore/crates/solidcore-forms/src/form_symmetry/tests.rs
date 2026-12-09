@@ -475,6 +475,55 @@ fn drifted_separate_halves_pair_with_each_other() {
     assert_eq!(made.partners, nearest(&original, across_x));
 }
 
+/// A bar across the plane and two equal sheets beside it, every second sheet listing its corners the
+/// other way round, as a mirror image does. With both sheets on one side of the plane the layout
+/// still pairs them, but the plane does not pass between them: that pairing would carry one sheet
+/// across instead of mirroring it. So it is for two rows of two sheets, one row on either side and
+/// 10 mm along the plane from the other, where each sheet is nearest to the image of its neighbour.
+/// With one sheet on either side they mirror each other.
+#[test]
+fn separate_pieces_on_one_side_of_the_plane_are_not_mirrored() {
+    // Unit sheets parallel to the plane at `x`, from `y` on.
+    let with_sheets = |mut net: Net, sheets: &[[f64; 2]]| {
+        for (index, &[x, y]) in sheets.iter().enumerate() {
+            let first = net.points.len();
+            let mut corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                .map(|[along, up]| Vec3::new(x, y + along, up));
+            if index % 2 == 1 {
+                corners.reverse();
+            }
+            net.points.extend(corners);
+            net.faces.push((first..first + 4).collect());
+        }
+        net
+    };
+    let bar = || block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let keeps = [
+        MirrorKeep::Positive,
+        MirrorKeep::Negative,
+        MirrorKeep::Average,
+    ];
+    let rows = [[1.0, 0.0], [2.0, 0.0], [-1.0, 10.0], [-2.0, 10.0]];
+    let on_one_side = [
+        with_sheets(bar(), &[[5.0, 3.0], [6.0, 3.0]]),
+        with_sheets(bar(), &[[-5.0, 3.0], [-6.0, 3.0]]),
+        with_sheets(Net::default(), &rows),
+    ];
+    for (net, keep) in on_one_side
+        .iter()
+        .flat_map(|net| keeps.map(|keep| (net, keep)))
+    {
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), keep, 1e-6);
+        assert_eq!(made.unwrap_err(), Unsymmetric::NotMirrored, "{keep:?}");
+    }
+    // Sheets at x = 5 and x = -6: the kept one stays, or both meet 5.5 mm from the plane.
+    let net = with_sheets(bar(), &[[5.0, 3.0], [-6.0, 3.0]]);
+    for (keep, x) in keeps.into_iter().zip([5.0, 6.0, 5.5]) {
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), keep, 1e-6).unwrap();
+        assert_points(&made.points, &with_sheets(bar(), &[[x, 3.0], [-x, 3.0]]));
+    }
+}
+
 /// Bars at x = -20 and 20 with two cubes between them, whose faces have the same corners as the ends
 /// of the bars. The right bar is three times as long, and moved along the plane by up to 500 mm.
 #[test]

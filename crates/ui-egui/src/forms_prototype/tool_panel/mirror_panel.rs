@@ -9,7 +9,8 @@ const KEEP: [&str; 3] = ["positive", "negative", "average"];
 
 pub(super) struct Inputs {
     pub(super) plane: usize,
-    pub(super) names: Vec<String>,
+    /// The planes to choose by name; a construction plane with its feature id.
+    pub(super) names: Vec<(String, Option<u64>)>,
     pub(super) name: usize,
     /// Picked planar face: body name, face index and the picked point on it.
     pub(super) face: Option<(String, usize, Vec3)>,
@@ -19,8 +20,8 @@ pub(super) struct Inputs {
 }
 impl Inputs {
     pub(super) fn new(app: &SolveApp) -> Self {
-        let mut names: Vec<String> = ["YZ", "XZ", "XY"].map(String::from).into();
-        names.extend(solidcraft_engine::view::construction_planes(&app.session).into_iter().map(|(_, name, _)| name));
+        let mut names: Vec<(String, Option<u64>)> = ["YZ", "XZ", "XY"].map(|name| (name.to_owned(), None)).into();
+        names.extend(solidcraft_engine::view::construction_planes(&app.session).into_iter().map(|(feature, name, _)| (name, Some(feature))));
         let form = app.session.forms_prototype.as_ref();
         let own = form.and_then(|f| f.symmetry.as_ref()).and_then(|s| s.own_plane());
         let current = form
@@ -36,7 +37,8 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
     let mut given = json!({"keep":KEEP.get(inputs.keep)});
     match inputs.plane {
         0..=2 => given["axis"] = json!(inputs.plane),
-        NAMED => given["plane"] = json!(inputs.names.get(inputs.name)),
+        // A construction plane goes by its feature id: its name may be read as another feature's id.
+        NAMED => given["plane"] = json!(inputs.names.get(inputs.name).map(|(name, feature)| solidcraft_engine::Sel::pick_key(name, *feature))),
         CURRENT => given["plane"] = json!(inputs.current),
         _ => {
             let (body, index, point) = inputs.face.as_ref().ok_or_else(|| tr!(app, "forms.symmetry.face_required").to_owned())?;
@@ -63,7 +65,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     crate::scenario::publish_handle("forms_mirror_plane", r.rect.center());
     state.picking_support &= inputs.plane == FACE;
     if inputs.plane == NAMED {
-        let names: Vec<_> = inputs.names.iter().map(String::as_str).collect();
+        let names: Vec<_> = inputs.names.iter().map(|(name, _)| name.as_str()).collect();
         let r = crate::ui_kit::choice_row(ui, tr!(app, "ui.plane"), "forms_mirror_plane_name", &mut inputs.name, &names);
         crate::scenario::publish_handle("forms_mirror_plane_name", r.rect.center());
     }

@@ -325,7 +325,7 @@ impl<'a> Search<'a> {
                                 controls: self.controls.log.clone(),
                                 faces: self.faces.log.clone(),
                                 score,
-                                aside: self.aside(&upper),
+                                aside: self.aside(&upper, !own),
                                 upper,
                             });
                         }
@@ -482,8 +482,10 @@ impl<'a> Search<'a> {
     /// its partner, or to a control that is its own partner. If of those controls the upper half has
     /// one above the plane and the lower half none below it, or the other way round, one half begins
     /// on the plane or beyond it: the layout is mirrored about a plane beside this one, and the
-    /// pairing would move that half instead of mirroring it. Separate shells meet nowhere.
-    fn aside(&self, upper: &[usize]) -> bool {
+    /// pairing would move that half instead of mirroring it. Two separate shells (`apart`) meet
+    /// nowhere, so all their controls count: a shell that lies wholly on the side of its image
+    /// would be moved across the plane.
+    fn aside(&self, upper: &[usize], apart: bool) -> bool {
         let height = |v: usize| {
             let p = self.cage.points.get(v);
             p.map_or(0.0, |&p| self.plane.height(p))
@@ -492,8 +494,7 @@ impl<'a> Search<'a> {
         let meeting = |&v: &usize| {
             let image = self.controls.image(v)?;
             let mut joined = self.neighbours.get(v)?.iter();
-            joined
-                .any(|&w| w == image || self.controls.image(w) == Some(w))
+            (apart || joined.any(|&w| w == image || self.controls.image(w) == Some(w)))
                 .then(|| (height(v), height(image)))
         };
         let heights: Vec<(f64, f64)> = upper.iter().filter_map(meeting).collect();

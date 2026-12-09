@@ -1832,6 +1832,28 @@ mod tests {
         app.run("form.prototype.make_symmetric", reopened).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
     }
+    /// A construction plane called "1" in a design whose feature 1 is a box: a command given that
+    /// name finds the box, so the panel gives the plane's feature id.
+    #[test]
+    fn the_mirror_panel_gives_a_construction_plane_by_its_feature_id() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"corner":[0,-50,-50],"length":20,"width":100,"height":100,"operation":"new"})).unwrap();
+        app.run("construct.plane.offset", json!({"base":"YZ","offset":0,"name":"1"})).unwrap();
+        let (plane, name, _) = solidcraft_engine::view::construction_planes(&app.session).into_iter().next().unwrap();
+        assert_eq!(name, "1");
+        assert_ne!(app.session.doc.find_feature(&name).map(|feature| feature.id), Some(plane));
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        start(&mut app, Mode::MakeSymmetric);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let inputs = state.mirror.as_mut().unwrap();
+        // The first choice after YZ, XZ and XY.
+        (inputs.plane, inputs.name) = (3, 3);
+        let given = params(&app, &state).unwrap()["make_symmetric"].clone();
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_symmetric", given.clone()).unwrap();
+        assert_eq!(given, json!({"plane":plane.to_string(),"keep":"positive"}));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.own_plane()), Some(0));
+    }
     #[test]
     fn late_results_cannot_replace_a_cancelled_and_reopened_tool() {
         let mut app = SolveApp::new(Default::default(), Default::default());

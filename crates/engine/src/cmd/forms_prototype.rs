@@ -107,7 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
     CommandSpec::new("form.prototype.make_symmetric", "Make Form Symmetric", crate::checked!("form.prototype.make_symmetric", make_symmetric)).icon("mirror")
         .noundo().doc_only().contract(&MAKE_SYMMETRIC).output(output_schema_for::<params::Reply>)
-        .params("axis: 0 (YZ), 1 (XZ), 2 (XY) of the Form, or plane: origin plane, construction plane, {origin?, normal} or picked planar face; keep?: positive|negative|average (positive: the normal's side); tolerance?: pairing mm (0.01). Pairs controls by the face layout, mirrors the kept side, snaps self-paired controls onto the plane and turns symmetry on. Refused when the layout is not mirrored. Unrefined Forms without Match or Surface. One undoable edit."),
+        .params("axis: 0 (YZ), 1 (XZ), 2 (XY) of the Form, or plane: origin plane, construction plane, {origin?, normal} or picked planar face; keep?: positive|negative|average (positive: the normal's side); tolerance?: report threshold mm (0.01), only the moved and mismatched counts use it. Pairs controls by the face layout, mirrors the kept side, snaps self-paired controls onto the plane and turns symmetry on. Refused when the layout is not mirrored. Unrefined Forms without Match or Surface. One undoable edit."),
     CommandSpec::new("form.prototype.parameters", "Form Parameters", crate::checked!("form.prototype.parameters", parameters)).icon("params")
         .noundo().doc_only().contract(&PARAMETERS).output(output_schema_for::<params::Reply>)
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
@@ -1129,7 +1129,8 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_)) => {
             let reference = super::features::mirror_plane(s, p, CMD)?;
             let (values, _) = s.doc.param_values();
-            let component = plane_component(s, &reference);
+            let picked = args.plane.as_ref().is_some_and(|plane| plane.0.get("face").is_some());
+            let component = plane_component(s, &reference, picked);
             let frame = super::features::shown_frame(s, component);
             let plane =
                 s.doc.resolve_plane_in(&values, &reference, 0, component, Some(&s.model.state())).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1156,12 +1157,13 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 /// The component whose frame a plane is given in: none for coordinates, its own for a construction
-/// plane, and the active one for an origin plane or a picked face.
-fn plane_component(s: &Session, reference: &crate::doc::PlaneRef) -> u64 {
+/// plane, and the active one for an origin plane or a picked face (`picked`), which is read where
+/// the active component shows it whether it is followed or fixed there.
+fn plane_component(s: &Session, reference: &crate::doc::PlaneRef, picked: bool) -> u64 {
     use crate::doc::PlaneRef;
     match reference {
-        PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Datum { .. } => 0,
         PlaneRef::Construction { feature, placement: None } => s.doc.feature(feature.0).map_or(s.active_component, |f| f.component),
+        PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Datum { .. } if !picked => 0,
         _ => s.active_component,
     }
 }
@@ -4623,11 +4625,13 @@ mod tests {
         let normal = crate::doc::apply_vector(&frame, Vec3::X);
         let on_wall = crate::doc::apply_point(&frame, Vec3::new(0.0, 10.0, 10.0));
         // By name, as a construction plane of the component, as a face picked where the component
-        // shows it, and as the same plane given in world coordinates (which stay as given).
+        // shows it (followed, or fixed where it is now), and as the same plane given in world
+        // coordinates (which stay as given).
         for plane in [
             json!("YZ"),
             json!("Middle"),
             json!({"face":[on_wall.x,on_wall.y,on_wall.z]}),
+            json!({"face":[on_wall.x,on_wall.y,on_wall.z],"fixed":true}),
             json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]}),
         ] {
             let (mut s, frame, local, corner) = setup();

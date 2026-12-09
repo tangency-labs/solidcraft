@@ -165,7 +165,8 @@ pub struct MirrorColumns {
 }
 
 impl MirrorColumns {
-    /// Create a checked involution mirrored about a plane with the given normal, of any length.
+    /// Create a checked involution mirrored about a plane with the given normal, made unit as
+    /// [`MirrorPlane::new`] does; a normal of no length by that measure is refused.
     pub fn new(partners: Vec<usize>, normal: [f64; 3]) -> Result<Self> {
         let involution = partners.len() <= 256
             && partners
