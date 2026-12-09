@@ -313,7 +313,7 @@
     "the angle must be a number": "angeluak zenbakia izan behar du",
     "the curves must be in one sketch": "kurbek bozeto berean egon behar dute",
     "the direction must be an axis, a sketch line or a straight edge": "norabideak ardatz bat, bozeto-lerro bat edo ertz zuzen bat izan behar du",
-    "the duration must be a number of seconds, 0.001 or more": "iraupenak 0,001 segundo edo gehiagoko zenbakia izan behar du",
+    "the duration must be a number of seconds, 0.001 or more": "iraupenak 0.001 segundo edo gehiagoko zenbakia izan behar du",
     "the line's sketch is gone": "lerroaren bozetoa desagertu da",
     "the lines must be in one sketch": "lerroek bozeto berean egon behar dute",
     "the lines must be in one sketch, not the section's": "lerroek bozeto berean egon behar dute, ez sekzioarenean",
