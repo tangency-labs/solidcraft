@@ -11928,6 +11928,7 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
                     side: ThinSide::Center,
                     thickness2: None,
                     whole_curves: false,
+                    outline: false,
                 }),
             },
             None,
