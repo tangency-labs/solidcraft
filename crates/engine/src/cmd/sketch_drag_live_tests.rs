@@ -76,6 +76,25 @@ fn a_dimension_between_two_lines_on_a_wall_is_their_angle() {
     assert_eq!(d["sketch"]["solved"], true, "{d}");
 }
 
+/// A length dimension on one line of a wall solves: the chart line's own length is what the
+/// dimension measures, so it is not refused as a conflict or as already determined (#12660).
+#[test]
+fn a_length_dimension_on_a_wall_line_solves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Wall"}));
+    let wall = curved_face_at(&s, [5.0, 0.0, 5.0]);
+    run(&mut s, "sketch.create", json!({"plane": {"body": "Wall", "index": wall, "face": [5.0, 0.0, 5.0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 1.0], [4.0, 1.0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 1.0], [3.0, 4.0]]}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1"]}));
+    assert!(d["param"].is_string(), "{d}");
+    // The drawn line is 4 chart units long; the wall's metric bends the intrinsic length a
+    // little, so the dimension measures near 4 mm rather than exactly, and it solves.
+    let measured = d["measured"].as_f64().expect("a measured length");
+    assert!((3.5..4.6).contains(&measured), "{d}");
+    assert_eq!(d["sketch"]["solved"], true, "{d}");
+}
+
 /// A sphere's whole skin is one face, and it is now named ("surface"): a sketch on it is made
 /// and solves in its chart. Before the name, `strong_face_target` refused it as a face with no
 /// supported stable semantic lineage.

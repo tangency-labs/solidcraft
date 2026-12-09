@@ -3726,6 +3726,25 @@ pub(super) fn dof_now(sk: &Sketch) -> usize {
     solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None).dof
 }
 
+/// The surface solve's degrees of freedom of a sketch on a curved face, as it is now. The
+/// surface solver counts every point as two chart-coordinate unknowns (a surface has no planar
+/// rigid motion to subtract), so `dof_now` — the planar solver — would report a different
+/// number, and the redundancy check would compare unlike quantities (#12660).
+pub(super) fn surface_dof_now(s: &Session, id: u64) -> Result<usize> {
+    let surface = match s.doc.feature(id).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::SurfaceSketch { surface, .. }) => surface.clone(),
+        _ => return Err(EngineError::Other(format!("feature {id} is not a surface sketch"))),
+    };
+    let mut sk = sketch_store::read(&s.doc, id)?.clone();
+    let state = s.model.state();
+    let chart = match s.doc.surface_attachment(&surface, &state) {
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Healthy { chart, .. } => chart,
+        solidcraft_doc::surface_sketch::SurfaceAttachment::Lost { message } => return Err(EngineError::Other(message)),
+    };
+    let report = solidcraft_sketch::surface::surface_solve(&mut sk, &*chart).map_err(|refusal| EngineError::Other(refusal.message()))?;
+    Ok(report.dof)
+}
+
 /// A constraint just added that removes no degree of freedom (`before` → the edit's `info`) is
 /// redundant or a conflict. Redundant when it held where the sketch was before it was added
 /// (`residual`, see [`solidcraft_sketch::constraint_residual`]): what it asks for is already
@@ -4978,8 +4997,17 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let (mut residual, mut new_id) = (None, String::new());
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+    // A sketch on a curved face counts its freedoms with the surface solver; the planar
+    // dof_now would report a different number, so the redundancy check must compare like with
+    // like (#12660).
+    let surface_before = if on_sheet {
+        None
+    } else {
+        let id = sketch_store::target(s, p, cmd)?;
+        if matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::SurfaceSketch { .. })) { Some(surface_dof_now(s, id)?) } else { None }
+    };
     let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
-        before = Some(dof_now(sk));
+        before = surface_before.or_else(|| Some(dof_now(sk)));
         let ents: Vec<String> = ents
             .iter()
             .map(|r| -> Result<String> {

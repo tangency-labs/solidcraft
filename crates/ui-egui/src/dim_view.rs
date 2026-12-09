@@ -532,7 +532,14 @@ fn draft_of(app: &SolveApp, sketch: u64, entities: &[String], at: Option<Vec2>, 
         scale_sketch: app.preferences.first_dimension_scales,
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
     };
-    if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
+    // A sketch on a curved face is solved in its chart and kept in the model's surface sketches,
+    // not its planar ones, so the preview reads whichever the sketch is (#12660).
+    let solved_ok = match (draft.preview.sketch(sketch), draft.preview.surface_sketch(sketch)) {
+        (Some(solved), _) => solved.report.ok(),
+        (_, Some(solved)) => solved.report.solved(),
+        _ => false,
+    };
+    if !solved_ok {
         return Err("That dimension conflicts with the sketch constraints".into());
     }
     Ok((param, expr, draft))
