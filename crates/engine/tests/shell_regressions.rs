@@ -167,6 +167,31 @@ fn a_shell_that_opens_no_face_seals_its_void() {
     }
 }
 
+/// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
+/// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
+/// (21.96 mm³) with no error. Its outside is about 45.5 mm² (base 4π, top under π, side 3π√10), so
+/// a 0.12 mm wall holds under 45.5 × 0.12 = 5.46 mm³ and, lining a slightly smaller inside, more
+/// than 4.
+#[test]
+fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_hollow() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 2, "top_radius": 1, "height": 3, "base": [0, 0, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
+    );
+    let solid = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.12, "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "an outer and an inner shell");
+    let got = volume(&s);
+    assert!((4.0..5.46).contains(&got), "volume {got} (the solid was {solid})");
+}
+
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
 /// edges where the pocket's wall meets those sides rounded, so each round is tangent to the
 /// pocket's wall. An outside shell moves the round and the wall out together: they stay
