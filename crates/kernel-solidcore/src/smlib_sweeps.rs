@@ -141,7 +141,7 @@ mod imp {
     use crate::record;
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}"), e)
+        crate::smlib_error(format!("SMLib {what}"), e)
     }
 
     fn corner(c: crate::DraftCorner) -> DraftCorner {
@@ -567,8 +567,8 @@ mod imp {
     /// on its edge in the start plane, or whose point in `inside` lies on it. Each point names
     /// the nearest edges or faces: one where SMLib split a curve or a wall lies on both.
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
+        use solidcore_ops::eval_curve::ExactCurve;
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
-        use solidcraft_kernel_services::brep::eval::CurveEval;
         let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
@@ -605,7 +605,7 @@ mod imp {
             if start.height(a).abs() > reach || start.height(b).abs() > reach {
                 continue;
             }
-            let curve = CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
+            let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
             let [t0, t1] = e.interval;
             let mid = curve.point(0.5 * (t0 + t1)).ok_or_else(|| KernelError::Failed(format!("extrude history: edge {i} has no middle")))?;
             if start.height(mid).abs() > reach {
@@ -1154,6 +1154,7 @@ mod imp {
             crate::sweep_path::crossing_check(plane, &tangents, false)?;
         } else {
             turning_check(plane, pieces, path)?;
+            in_path_plane_check(plane, path)?;
         }
         let runs = smooth_runs(path)?;
         if runs.len() > 1 {
@@ -1187,6 +1188,21 @@ mod imp {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(()) };
         if path_starts_in(plane, pieces, start) {
             crate::sweep_path::crossing_check(plane, &[t0], true)?;
+        }
+        Ok(())
+    }
+
+    /// A profile turning with a path that runs in the profile's own plane all the way (every
+    /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
+    /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
+    /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
+    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume.
+    fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
+        if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
+            return Err(KernelError::Invalid(
+                "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
+            ));
         }
         Ok(())
     }
@@ -2875,7 +2891,7 @@ mod imp {
         connected: bool,
     ) -> Result<Body> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made = solidcore_ops::sweep::loft_with_ends(curves, true, ends).map_err(|e| match e {
+            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends)).map_err(|e| match e {
                 solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
                 e => KernelError::Failed(format!("loft: {e}")),
             })?;
@@ -2886,7 +2902,9 @@ mod imp {
             let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
         }
-        let made = solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves)
+        // (under the job's stop: a dialog's preview left behind stops in the check that the walls
+        // do not fold, which can take seconds to refuse them, #28187)
+        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves))
             .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)
@@ -3086,13 +3104,12 @@ mod imp {
         curves(plane, pieces)
     }
 
-    /// [`loft_to_point`] following one or two guide `rails` (polylines from the section to the
-    /// apex), `fit` saying how they reshape the section on the way: the base is the start cap, each
-    /// wall comes from the segment it stands on.
+    /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the
+    /// section to the apex), `fit` saying how one or two reshape the section on the way (three or
+    /// more warp it onto them): the base is the start cap, each wall comes from the segment it
+    /// stands on.
     pub(crate) fn loft_to_point_with_rails(plane: &Plane, pieces: &[Piece], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        if rails.is_empty() || rails.len() > 2 {
-            return Err(KernelError::Invalid("a loft to a point takes one or two guide rails".into()));
-        }
+        check_rail_count(rails.len())?;
         let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let base = crate::loft_rails::Section::of(plane, &segs, pieces.iter().map(|x| x.numbers.clone()).collect())?;
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;

@@ -161,6 +161,8 @@ pub(crate) struct Unchecked {
     of: Of,
     /// The step, as its own refusal names it (`SMLib fillet`).
     what: String,
+    /// Exact identity of operand zero for a subtract, not an arbitrary Boolean.
+    pub(crate) cut_target: Option<usize>,
     /// The bodies the step combined (to name one that already fails the check): let go once the
     /// check takes them.
     operands: std::sync::Mutex<Option<Vec<Operand>>>,
@@ -205,7 +207,7 @@ impl Unchecked {
             crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
             r => Of::Record(Arc::downgrade(r.arc())),
         };
-        Unchecked { of, what: what.to_string(), operands: std::sync::Mutex::new(Some(operands)) }
+        Unchecked { of, what: what.to_string(), cut_target: None, operands: std::sync::Mutex::new(Some(operands)) }
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
@@ -246,9 +248,9 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     let brep = match solidcraft_smlib::Brep::from_record(record, true) {
         Ok(b) => b,
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
-        Err(e) => return Err(KernelError::smlib(format!("{what}: re-import"), e)),
+        Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e))
+    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
 /// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
@@ -261,8 +263,8 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
-    match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
-        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
+        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded(what, body.record()),
     }
 }
@@ -448,6 +450,46 @@ fn changed_entities_from_history(body: &Body) -> Option<(Vec<usize>, Vec<usize>)
     Some((changed_faces, changed_edges))
 }
 
+/// The original target face at the failing UV trim. The message test is only
+/// a cheap gate for the second check; edge identity never comes from its text.
+pub(crate) fn grazing_cut_face(
+    body: &Body,
+    detail: &str,
+    checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+    target_faces: usize,
+    tool_faces: usize,
+) -> Option<usize> {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    let [a, b] = checks else { return None };
+    if ![a, b].into_iter().all(|c| c.as_ref().is_ok_and(|r| r.is_valid())) {
+        return None;
+    }
+    let names = test_names(detail)?;
+    if !matches!(names.as_slice(), [name] if matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
+        return None;
+    }
+    let history = body.history()?;
+    if history.operands != 2 {
+        return None;
+    }
+    let (decoded, order) = solidcore_ops::Body::from_record(body.record(), true).ok()?;
+    let edge = decoded.tight_uv_trim_edge(&order).ok()??;
+    let [EdgeOrigin::Meet { a, b }] = history.edges.get(edge)?.origins.as_slice() else { return None };
+    let (face, tool) = match (a.single()?, b.single()?) {
+        (FaceOrigin::Face { operand: 0, face }, FaceOrigin::Face { operand: 1, face: tool })
+        | (FaceOrigin::Face { operand: 1, face: tool }, FaceOrigin::Face { operand: 0, face }) => (face, tool),
+        _ => return None,
+    };
+    (face < target_faces && tool < tool_faces).then_some(face)
+}
+
+pub(crate) fn cut_refusal(detail: String, face: Option<(usize, usize)>) -> KernelError {
+    match face {
+        Some((target_id, face)) => KernelError::GrazingCut { detail, target_id, face },
+        None => KernelError::Failed(detail),
+    }
+}
+
 /// Locality-verified waiver for pre-existing `Bad CurveCusp` warnings carried over on untouched
 /// faces/edges of an imported operand: returns `true` only when [`inherited_curve_cusps_only`]
 /// holds AND [`failing_check_local`] confirms zero check failures on every face and edge created
@@ -484,13 +526,14 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
-        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
+        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands, u.cut_target),
+        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
             "SMLib",
             Some(body),
-            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
             &[],
+            None,
         ),
     }
 }
@@ -503,7 +546,7 @@ pub fn kept_check_intact(body: &Body) -> bool {
 }
 
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
-fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
+fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
@@ -512,8 +555,14 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
+            let face = cut_target.and_then(|id| {
+                let [target, tool] = operands else { return None };
+                let body = body?;
+                grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
+            });
             let detail = with_fold_note(&detail, &checks);
-            Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
+            let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
+            Err(cut_refusal(detail, face))
         }
     }
 }
@@ -529,8 +578,8 @@ pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
     if body.is_mesh() || body.smlib_refusal().is_some() {
         return Ok(None);
     }
-    let copy = body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))?;
-    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
+    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
+    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     Ok(check_failure_of(&check))
 }
 
@@ -559,7 +608,7 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
         Some((at(faces, &o.faces)?, at(edges, &o.edges)?))
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
-    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
+    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     Ok(check_failure_of(&check))
 }
 
@@ -607,7 +656,7 @@ enum Kept {
     Nothing,
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
-    Step { what: String, body: Box<Body>, operands: Vec<Operand> },
+    Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
 }
@@ -622,13 +671,13 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands }, stop);
+        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target }, stop);
     }
     // Another kernel's body does not change: its kernel checks it when the check runs.
     if body.held_body().is_some() {
-        return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new() }, stop);
+        return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
-    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
+    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
 }
 
 impl KeptCheck {
@@ -644,12 +693,13 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands } => verdict(&what, Some(&body), check_imported(&what, &body), &operands),
+            Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
             Kept::Copy(copy) => verdict(
                 "SMLib",
                 None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
                 &[],
+                None,
             ),
         }
     }

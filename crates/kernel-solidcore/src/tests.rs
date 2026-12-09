@@ -1,6 +1,8 @@
 use solidcraft_geom::prelude::*;
+use std::cell::Cell;
 use std::f64::consts::PI;
 
+use solidcore_record::brep::{self, Curve, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::*;
@@ -85,6 +87,38 @@ fn join_a_cylinder_on_its_chamfered_top() {
         let joined = boolean(&base, &tool, BoolOp::Union).unwrap().unwrap();
         assert!(rel(measure(&joined).unwrap().volume, expected) < 5e-4);
         assert_eq!(joined.lumps().unwrap().len(), 1);
+    }
+}
+
+/// A thin tube (walls 4 to 5) with a bar joined across its top: the bar rests on the rim.
+fn tube_with_a_bar_on_top() -> Body {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let bar = box_solid(Vec3::new(-4.3, -2.4, 10.0), Vec3::new(4.3, -0.8, 14.0)).unwrap();
+    boolean(&tube, &bar, BoolOp::Union).unwrap().unwrap()
+}
+
+/// T-5609: a chamfer of the tube's outer top rim narrower than the wall builds with the bar
+/// joined on the rim kept; one as wide as the wall (or wider) leaves the bar touching the tube
+/// along a line, and is refused naming why, never built with the bar taken away.
+#[test]
+fn chamfer_never_removes_a_joined_bar() {
+    let body = tube_with_a_bar_on_top();
+    let before = measure(&body).unwrap().volume;
+    let rim = [Vec3::new(0.0, 5.0, 10.0)];
+    for d in [0.5, 0.99] {
+        let b = chamfer_carrying_face(&body, &rim, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
+        assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
+        // what a chamfer of the whole rim takes at most: its triangle d²/2 round the rim
+        let most = 0.5 * d * d * 2.0 * PI * 5.0;
+        assert!(m.volume < before && m.volume > before - most, "{d}: {} of {before}", m.volume);
+    }
+    for d in [1.0, 1.2] {
+        let e = chamfer_carrying_face(&body, &rim, d).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("would take off part of the body beyond its sheet"), "{d}: {e}");
     }
 }
 
@@ -405,6 +439,27 @@ fn fillet_max_finds_the_largest_radius_that_works() {
     assert_eq!(fillet_max(&b, &[Vec3::new(500.0, 0.0, 5.0)], 1.0, FilletTurn::Mitre).unwrap_err().to_string(), e.to_string());
 }
 
+/// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
+/// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
+/// name the search builds it and refuses the next size up (0.501): two blends, where bisecting
+/// from 0.5 down the grid refuses 0.75, 0.625, ... 0.501 one after another, each a whole blend.
+#[test]
+fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)];
+    let Err(KernelError::TooLarge(why)) = fillet(&tube, &edges, 1.0) else { panic!("R1 on both rims of a 1 mm wall") };
+    let hint = named_fit(&why);
+    assert_eq!(hint, Some(0.5), "{why}");
+    let search = fillet_max_why(&tube, &edges, 1.0, FilletTurn::Auto, hint).unwrap();
+    assert_eq!(search.found.as_ref().map(|(r, _)| *r), Some(0.5));
+    assert_eq!(search.tried, 2);
+    let (radii, b) = fillet_max_each(&tube, &edges, 1.0, FilletTurn::Auto, hint).unwrap().unwrap();
+    assert_eq!(radii, vec![0.5, 0.5]);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 /// Edges that share no face get their own largest radius: a 2 mm fin's top edge takes at most
 /// its thickness, while a corner of the block it stands on, far from it, keeps the 4 asked for.
 /// Edges that limit each other (the post's four, sharing faces) still share one.
@@ -424,7 +479,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     // at its edge less the quarter disc about (17, 26), inside the fin (x >= 19): 2 x 4 less the
     // disc's part, in closed form; the corner's round (1 − π/4)·16 along 20.
     let both = fillet(&body, &edges, 4.0).unwrap();
-    let (radii, b) = fillet_max_each(&body, &edges, 4.0, FilletTurn::Mitre).unwrap().unwrap();
+    let (radii, b) = fillet_max_each(&body, &edges, 4.0, FilletTurn::Mitre, None).unwrap().unwrap();
     assert_eq!(radii, vec![4.0, 4.0], "{radii:?}");
     assert!(b.validity().is_empty(), "{:?}", b.validity());
     let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).asin());
@@ -435,7 +490,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     // The post's four edges limit each other: one radius, as `fillet_max`.
     let post = box_solid(Vec3::new(14.0, 0.0, 0.0), Vec3::new(28.0, 6.0, 10.0)).unwrap();
     let mids = [Vec3::new(14.0, 0.0, 5.0), Vec3::new(28.0, 0.0, 5.0), Vec3::new(14.0, 6.0, 5.0), Vec3::new(28.0, 6.0, 5.0)];
-    assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
+    assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
@@ -2859,6 +2914,46 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
 }
 
+/// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick
+/// (what `nearest_edge` finds): on a box and on tilted cylinders (their rims are not in the box's
+/// planes), with picks from on an edge to far off; anything not finite keeps the search.
+#[test]
+fn edges_may_reach_never_rules_out_an_edge_within_reach() {
+    let mut seed = 29324u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut bodies = vec![box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 5.0, 4.0)).unwrap()];
+    for k in 0..6 {
+        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd());
+        bodies.push(cylinder(Vec3::new(rnd() * 50.0, rnd() * 50.0, 0.0), axis, 1.0 + f64::from(k) * 4.0, 0.5 + rnd() * 20.0).unwrap());
+    }
+    let (mut ruled_out, mut checked) = (0, 0);
+    for body in &bodies {
+        let size = body.size();
+        let (tol, reach) = ((size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let lines = body.edge_polylines(tol).unwrap();
+        for _ in 0..400 {
+            let line = &lines[(rnd() * lines.len() as f64) as usize];
+            // Any direction, from a hundredth of the body's size to ten times it.
+            let off = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * (size * 10f64.powf(rnd() * 3.0 - 2.0));
+            let p = line[(rnd() * line.len() as f64) as usize] + off;
+            let (_, d) = body.nearest_edge(p, tol).unwrap().unwrap();
+            checked += 1;
+            if !body.edges_may_reach(p, reach) {
+                ruled_out += 1;
+                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but ruled out");
+            }
+        }
+        assert!(body.edges_may_reach(Vec3::new(f64::NAN, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
+    }
+    assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
+}
+
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box
 /// faces from inside and out, crossing cylinders touching along a line (their seams used to lie
 /// exactly where the other body cut them).
@@ -3815,7 +3910,7 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
 fn edge_near(b: &Body, p: Vec3) -> usize {
     let record = b.record();
     let off = |e: &solidcore_record::brep::Edge| {
-        let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=1024).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 1024.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -4420,18 +4515,19 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
 
 #[test]
 fn iso_line_across_a_round_hole_stops_at_both_sides() {
-    use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_ops::eval_surface::ExactSurface;
     let region = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
     let body = extrude(&Plane::XY, &[region], 0.0, 5.0).unwrap().pop().unwrap();
     let (fi, face) = body.record().faces.iter().enumerate().find(|(_, f)| f.loops.len() == 2).unwrap();
-    let surface = SurfaceEval::new(face.parameters()).unwrap();
+    let surface = ExactSurface::new(face.parameters()).unwrap();
     let center = Vec3::new(20.0, 15.0, surface.point([0.0, 0.0]).unwrap().z);
     let uv = surface.project(center, None, 1e-7).unwrap();
     let dir = surface.partials(uv[0], uv[1]).unwrap()[1][0].normalized().unwrap();
     let sections = iso_curves(&body, fi, center + dir * 8.0, true).unwrap();
     assert_eq!(sections.len(), 2);
     for ((curve, range), end) in sections.iter().zip([1, 0]) {
-        let point = CurveEval::new(curve).unwrap().point(range[end]).unwrap();
+        let point = ExactCurve::read(curve).unwrap().point(range[end]).unwrap();
         assert!((point.dist(center) - 5.0).abs() < 1e-7);
     }
 }
@@ -4684,7 +4780,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         SpaceBezier::new(&ctrl).unwrap()
     };
     let flat = span(0.0);
-    let n = PathSeg::plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&[PathSeg::Bezier(flat)], 1e-6).unwrap();
     assert!(n.cross(Vec3::Z).len() < 1e-9, "{n:?}");
     let peak = (0..=4000).map(|i| flat.point(i as f64 / 4000.0).unwrap().z.abs()).fold(0.0, f64::max);
     assert!(peak == 0.0);
@@ -4697,7 +4793,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let d = bowed.derivative(k as f64 / 8.0).unwrap();
         assert!(d.z.abs() <= 1e-9 * d.len(), "level at {k}/8: {d:?}");
     }
-    assert_eq!(PathSeg::plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
     let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
@@ -4712,9 +4808,9 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
         let b = tilted(lift);
         vec![PathSeg::Bezier(b), PathSeg::Line { a: b.end(), b: at(30.0, 10.0, 0.0) }]
     };
-    let n = PathSeg::plane_normal(&path(0.0), 1e-6).unwrap();
+    let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
-    assert_eq!(PathSeg::plane_normal(&path(1e-3), 1e-6), None);
+    assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
 /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
@@ -4774,4 +4870,274 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
+}
+
+// `body::edge_points` evaluates each point of an edge once and splits a segment by pushing its
+// midpoint, where it used to evaluate both ends of the segment again on every step, insert the
+// midpoint in the middle of the list, and evaluate every point once more at the end (#28211).
+// The old code is kept here as the reference: the points, their order and the errors are the
+// same, bit for bit.
+
+/// What the old code did, counted: curve points evaluated, and list entries `insert` moved.
+#[derive(Default)]
+struct Before {
+    evaluations: Cell<usize>,
+    moved: Cell<usize>,
+}
+
+/// [`crate::body::edge_points`] before #28211, word for word but for the two counters. It reads
+/// the curve with the same evaluator (`ExactCurve` since #28560): another one may round a rational
+/// curve's points differently.
+fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
+    const MAX_POINTS: usize = 4096;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let [t0, t1] = e.interval;
+    let at = |t: f64| {
+        count.evaluations.set(count.evaluations.get() + 1);
+        curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")))
+    };
+    if let Curve::Line { .. } = e.curve {
+        return Ok(vec![at(t0)?, at(t1)?]);
+    }
+    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
+    let mut ts = vec![t0, t1];
+    let mut k = 0;
+    while k + 1 < ts.len() && ts.len() < MAX_POINTS {
+        let (a, b) = (ts[k], ts[k + 1]);
+        let m = 0.5 * (a + b);
+        let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
+        let (first, second) = (pa.dist(pm), pm.dist(pb));
+        let across = pa.dist(pb);
+        let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+            count.moved.set(count.moved.get() + ts.len() - (k + 1));
+            ts.insert(k + 1, m);
+        } else {
+            k += 1;
+        }
+    }
+    ts.into_iter().map(at).collect()
+}
+
+/// The points as bits, or the error as written.
+type Bits = std::result::Result<Vec<[u64; 3]>, String>;
+
+fn bits(r: &Result<Vec<Vec3>>) -> Bits {
+    match r {
+        Ok(points) => Ok(points.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect()),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Both versions on `e`: (old evaluations, old moves, new evaluations, the result). Panics unless
+/// they give the same points or error.
+fn same(e: &brep::Edge, chord: f64, what: &str) -> (usize, usize, usize, Result<Vec<Vec3>>) {
+    let before = Before::default();
+    let old = edge_points_before(e, chord, &before);
+    crate::body::EDGE_POINTS_EVALUATED.with(|n| n.set(0));
+    let new = crate::body::edge_points(e, chord);
+    let evaluated = crate::body::EDGE_POINTS_EVALUATED.with(Cell::get);
+    assert_eq!(bits(&old), bits(&new), "{what}: chord {chord}, interval {:?}", e.interval);
+    (before.evaluations.get(), before.moved.get(), evaluated, new)
+}
+
+fn edge(curve: Curve, interval: [f64; 2]) -> brep::Edge {
+    brep::Edge { curve, nurbs: None, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
+}
+
+fn circle(radius: f64) -> Curve {
+    Curve::Circle { frame: brep::Frame { origin: [1.0, -2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius }
+}
+
+fn ellipse(radii: [f64; 2]) -> Curve {
+    Curve::Ellipse { frame: brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radii }
+}
+
+/// A clamped B-spline of `degree` through `points`, knots evenly spaced on [0, 1].
+fn spline(degree: usize, points: Vec<[f64; 3]>) -> Curve {
+    let inner = points.len() - degree;
+    let mut knots = vec![0.0; degree];
+    knots.extend((0..=inner).map(|i| i as f64 / inner as f64));
+    knots.extend(std::iter::repeat_n(1.0, degree));
+    Curve::Spline { knots, points }
+}
+
+fn quarter_circle() -> Curve {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![[20.0, 0.0, 0.0, 1.0], [20.0 * w, 20.0 * w, 0.0, w], [0.0, 20.0, 0.0, 1.0]],
+    }
+}
+
+/// Fixed-seed numbers in [0, 1).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next()
+    }
+}
+
+#[test]
+fn edge_points_random_edges_give_the_same_points_in_the_same_order() {
+    let mut rng = Lcg(28211);
+    for case in 0..300 {
+        let size = 10f64.powf(rng.range(-5.0, 3.0));
+        let point = |rng: &mut Lcg| [rng.range(-size, size), rng.range(-size, size), rng.range(-size, size)];
+        let kind = (rng.next() * 6.0) as usize;
+        let (curve, interval) = match kind {
+            0 => (Curve::Line { start: point(&mut rng), end: point(&mut rng) }, [rng.range(-1.0, 1.0), rng.range(0.0, 2.0)]),
+            1 => (circle(size), [rng.range(-7.0, 7.0), rng.range(-7.0, 7.0)]),
+            2 => (ellipse([size, size * rng.range(0.01, 1.0)]), [rng.range(-4.0, 4.0), rng.range(-4.0, 4.0)]),
+            3 => {
+                let degree = 1 + (rng.next() * 3.0) as usize;
+                let count = degree + 1 + (rng.next() * 6.0) as usize;
+                (spline(degree, (0..count).map(|_| point(&mut rng)).collect()), [rng.range(0.0, 0.5), rng.range(0.5, 1.0)])
+            }
+            4 => {
+                let count = 2 + (rng.next() * 8.0) as usize;
+                (Curve::Polyline { points: (0..count).map(|_| point(&mut rng)).collect() }, [rng.range(-1.0, 2.0), rng.range(0.0, count as f64)])
+            }
+            _ => (quarter_circle(), [rng.range(0.0, 0.5), rng.range(0.5, 1.0)]),
+        };
+        let chord = match case % 7 {
+            0 => (size * 2e-3).max(1e-3),
+            1 => size * 1e-4,
+            _ => size * 10f64.powf(rng.range(-5.0, 0.0)),
+        };
+        let (old, _, new, out) = same(&edge(curve, interval), chord, &format!("case {case}, kind {kind}"));
+        if let Ok(points) = out {
+            // Each step evaluates one midpoint where it used to evaluate three points, and the
+            // points are not evaluated again at the end.
+            assert_eq!(old, 3 * (new - 2) + points.len(), "case {case}");
+        }
+    }
+}
+
+#[test]
+fn edge_points_edge_cases_give_the_same_points_or_errors() {
+    let tau = std::f64::consts::TAU;
+    let plane = |v_axis: [f64; 3]| Box::new(Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis });
+    // A leader whose fourth piece has no length: the intersection has no point along it.
+    let stalled = Curve::SurfaceIntersection {
+        surfaces: [plane([0.0, 0.0, 1.0]), plane([0.0, 1.0, 0.0])],
+        leader: Box::new(Curve::Polyline {
+            points: vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+        }),
+        tolerance: 1e-7,
+    };
+    let cases: Vec<(&str, Curve, [f64; 2], f64)> = vec![
+        ("line", Curve::Line { start: [0.0; 3], end: [1.0, 2.0, 3.0] }, [0.0, 1.0], 0.01),
+        ("line from NaN", Curve::Line { start: [0.0; 3], end: [1.0, 2.0, 3.0] }, [f64::NAN, 1.0], 0.01),
+        ("full circle", circle(10.0), [0.0, tau], 0.01),
+        ("reversed", circle(10.0), [tau, 0.0], 0.01),
+        ("one parameter", circle(10.0), [1.0, 1.0], 0.01),
+        ("below a micron", circle(1e-4), [0.0, tau], 1e-9),
+        ("chord exactly a midpoint's", circle(1.0), [0.0, std::f64::consts::FRAC_PI_2], 1.0 - std::f64::consts::FRAC_PI_4.cos()),
+        ("chord 0", circle(10.0), [0.0, tau], 0.0),
+        ("chord below 0: capped", circle(10.0), [0.0, tau], -1.0),
+        ("chord NaN", circle(10.0), [0.0, tau], f64::NAN),
+        ("chord inf", circle(10.0), [0.0, tau], f64::INFINITY),
+        ("start NaN", circle(10.0), [f64::NAN, 1.0], 0.01),
+        ("end inf", circle(10.0), [0.0, f64::INFINITY], 0.01),
+        ("start -inf", circle(10.0), [f64::NEG_INFINITY, 0.0], 0.01),
+        ("midpoint overflows", circle(10.0), [1e308, 1.7e308], 0.01),
+        ("huge interval", circle(10.0), [-1e300, 1e300], 0.01),
+        ("huge radius", circle(1e300), [0.0, 1.0], 0.01),
+        ("NaN radius", circle(f64::NAN), [0.0, 1.0], 0.01),
+        ("flat ellipse", ellipse([5.0, 0.0]), [0.0, tau], 0.01),
+        ("rational", quarter_circle(), [0.0, 1.0], 1e-4),
+        ("zigzag", Curve::Polyline { points: vec![[0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [3.0, 1.0, 0.0]] }, [0.0, 3.0], 1e-3),
+        ("duplicate points", Curve::Polyline { points: vec![[0.0; 3], [0.0; 3], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]] }, [0.0, 3.0], 1e-3),
+        ("spline out of its knots", spline(2, vec![[0.0; 3], [5.0, 5.0, 0.0], [10.0, 0.0, 0.0]]), [-1.0, 2.0], 0.01),
+        ("degree 0 spline", Curve::Spline { knots: vec![0.0, 1.0], points: vec![[0.0; 3], [1.0, 0.0, 0.0]] }, [0.0, 1.0], 0.01),
+        ("intersection that stalls", stalled, [0.0, 5.0], 0.01),
+    ];
+    for (what, curve, interval, chord) in cases {
+        let _ = same(&edge(curve, interval), chord, what);
+    }
+    // Errors met after the ends are evaluated, in the middle of the halving, are the old ones.
+    let (.., out) = same(&edge(circle(10.0), [1e308, 1.7e308]), 0.01, "midpoint overflows");
+    assert!(out.is_err_and(|e| format!("{e:?}").contains("no point at inf")));
+    // The cap stops at the same point, and the old one shifted most of the list on every split.
+    let (_, moved, _, out) = same(&edge(circle(10.0), [0.0, tau]), -1.0, "capped");
+    assert_eq!(out.map(|p| p.len()).ok(), Some(4096));
+    assert!(moved > 1_000_000, "{moved}");
+}
+
+#[test]
+fn edge_points_evaluates_each_point_once_and_each_rejected_midpoint_once() {
+    let (old, _, new, out) = same(&edge(circle(50.0), [0.0, std::f64::consts::TAU]), 0.01, "circle");
+    let n = out.map(|p| p.len()).unwrap_or_default();
+    assert!(n > 100, "{n}");
+    // Old: three points a step over 2n - 3 steps, then the n points again.
+    assert_eq!(old, 7 * n - 9);
+    // New: both ends, then one midpoint a step (n - 2 kept, n - 1 rejected).
+    assert_eq!(new, 2 * n - 1);
+    assert!(old >= 3 * new, "{old} vs {new}");
+}
+
+#[test]
+#[ignore = "bench: prints the curve points evaluated before and after"]
+fn bench_edge_points_counts() {
+    let tau = std::f64::consts::TAU;
+    let scenarios: Vec<(&str, Curve, [f64; 2], f64)> = vec![
+        ("circle r50, chord 0.2 (100 mm part)", circle(50.0), [0.0, tau], 0.2),
+        ("circle r50, chord 0.001", circle(50.0), [0.0, tau], 0.001),
+        ("ellipse 80 x 20, chord 0.01", ellipse([80.0, 20.0]), [0.0, tau], 0.01),
+        (
+            "cubic spline, chord 0.001",
+            spline(3, vec![[0.0; 3], [10.0, 30.0, 0.0], [40.0, -20.0, 5.0], [70.0, 10.0, 0.0], [100.0, 0.0, 0.0]]),
+            [0.0, 1.0],
+            0.001,
+        ),
+        ("capped (chord below 0)", circle(10.0), [0.0, tau], -1.0),
+    ];
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    for (what, curve, interval, chord) in scenarios {
+        let (old, moved, new, out) = same(&edge(curve, interval), chord, what);
+        let n = out.map(|p| p.len()).unwrap_or_default();
+        println!("| {what}: curve points ({n} kept) | {old} | {new} | {:.1}x |", old as f64 / new.max(1) as f64);
+        println!("| {what}: entries moved by insert | {moved} | 0 | - |");
+    }
+}
+
+/// #27978: cutting a blind cylinder through an extruded wall tilted ~2.7e-7 rad from the
+/// cylinder axis produces a very eccentric plane-cylinder intersection ellipse (`rx ≈ 1.67e7`).
+/// Re-importing the boolean result through `check_decoded` must pass `SmEllipse::Test #1`
+/// rather than keeping stale affine-angle endpoints from the record.
+#[test]
+fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
+    let p0 = Vec2::new(4.000_000_344_917_806, -15.0);
+    let p1 = Vec2::new(4.0, -16.282_48);
+    let p2 = Vec2::new(10.0, -16.282_48);
+    let p3 = Vec2::new(10.0, -15.0);
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: p1, b: p2 }, Seg2::Line { a: p2, b: p3 }, Seg2::Line { a: p3, b: p0 }],
+        },
+        holes: vec![],
+    };
+    let slab = crate::build::extrude(&Plane::XY, &[region], -200.0, 200.0).unwrap().remove(0);
+    let cyl = crate::build::cylinder(Vec3::new(0.01, -26.0, 174.99), Vec3::Y, 4.5, 15.0).unwrap();
+    let body = crate::ops::boolean(&slab, &cyl, crate::BoolOp::Cut).unwrap().expect("non-empty cut");
+    match crate::validation::check_decoded("SMLib boolean", body.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("decoded check refused: {detail}"),
+    }
+    let dy = 16.282_48 - 15.0;
+    let slab_vol = 400.0 * dy * (6.0 - 0.5 * (p0.x - p1.x));
+    let r = 4.5_f64;
+    let d = 3.99_f64;
+    let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let expected_vol = slab_vol - seg_area * dy;
+    let vol = body.volume_at(1e-6).unwrap();
+    assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }

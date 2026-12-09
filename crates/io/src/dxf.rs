@@ -2705,6 +2705,34 @@ mod tests {
         );
     }
 
+    /// An arc's centre and angles and a lightweight polyline's vertices are in the entity's own
+    /// coordinate system, as a circle's centre is. With the Z axis reversed that system's X axis
+    /// is -X, so the entity is the mirror image of its stored numbers and must import as its
+    /// plain twin does.
+    #[test]
+    fn sketch_import_places_reversed_ocs_arcs_and_polylines_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let near = |p: Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-12;
+        // A quarter arc about (-4, 2) from 0 to 90 degrees is, mirrored, the quarter about (4, 2)
+        // from 90 to 180 degrees.
+        let arc = read("0~ARC~10~-4~20~2~40~1~50~0~51~90~210~0~220~0~230~-1~");
+        assert!(matches!(arc.as_slice(), [Geom2::Arc { c, a, b }] if near(*c, 4.0, 2.0) && near(*a, 4.0, 3.0) && near(*b, 3.0, 2.0)), "{arc:?}");
+        assert_eq!(arc, read("0~ARC~10~4~20~2~40~1~50~90~51~180~"));
+        // An arc across 0 degrees is, mirrored, one across 180 degrees.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~350~51~10~230~-1~"), read("0~ARC~10~4~20~2~40~1~50~170~51~190~"));
+        // The usual Z axis, written or not, changes nothing.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1~50~0~51~90~230~1~"), read("0~ARC~10~-4~20~2~40~1~50~0~51~90~"));
+        // A polyline's vertices mirror, and its bulge turns the other way: the half circle over
+        // (-1, 0) to (-3, 0) is the one over (1, 0) to (3, 0).
+        let polyline = read("0~LWPOLYLINE~90~3~70~0~10~-1~20~0~42~1~10~-3~20~0~10~-3~20~5~210~0~220~0~230~-1~");
+        assert_eq!(polyline, read("0~LWPOLYLINE~90~3~70~0~10~1~20~0~42~-1~10~3~20~0~10~3~20~5~"));
+        assert!(
+            matches!(polyline.as_slice(), [Geom2::Arc { c, a, b }, Geom2::Line(p, q)]
+                if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
+            "{polyline:?}"
+        );
+    }
+
     #[test]
     fn existing_input_byte_cap_is_inclusive_before_parsing() {
         let prefix = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n999\n";
@@ -3985,6 +4013,41 @@ mod tests {
                 Geom2::Point(Vec2::new(8.0, 9.0))
             ]
         );
+    }
+
+    /// A POLYLINE's group 70 says what its VERTEX records are (DXF reference). A spline-fit
+    /// polyline (4) lists the control points of its frame (VERTEX flag 16) beside the points of
+    /// its curve (flag 8), and only the curve is drawn. A polyface mesh (64) or a polygon mesh
+    /// (16) is a surface: its records are not the corners of one line, so it is left out.
+    #[test]
+    fn source_polyline_draws_its_curve_without_its_spline_frame_and_leaves_meshes_out() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        // The frame (0,0) (5,10) (10,0), and the curve it shapes through (0,0) (5,5) (10,0).
+        let frame = ["0~VERTEX~10~0~20~0~70~16~", "0~VERTEX~10~5~20~10~70~16~", "0~VERTEX~10~10~20~0~70~16~"];
+        let curve = ["0~VERTEX~10~0~20~0~70~8~", "0~VERTEX~10~5~20~5~70~8~", "0~VERTEX~10~10~20~0~70~8~"];
+        let (a, b, c) = (Vec2::ZERO, Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0));
+        let open = vec![Geom2::Line(a, b), Geom2::Line(b, c)];
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~4~{}{}0~SEQEND~", frame.concat(), curve.concat())), open);
+        // Wherever the frame's points stand among the curve's.
+        let mixed: String = frame.iter().zip(curve).flat_map(|(f, c)| [*f, c]).collect();
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~4~{mixed}0~SEQEND~")), open);
+        // A closed one closes its curve.
+        let closed = read(&format!("0~POLYLINE~66~1~70~5~{}{}0~SEQEND~", frame.concat(), curve.concat()));
+        assert_eq!(closed, vec![Geom2::Line(a, b), Geom2::Line(b, c), Geom2::Line(c, a)]);
+        // A polyface mesh: four corners and the record of its one face, which has no place of its
+        // own. Nothing of it is drawn, and the entity after it is read.
+        let corners = "0~VERTEX~10~0~20~0~70~192~0~VERTEX~10~4~20~0~70~192~0~VERTEX~10~4~20~3~70~192~0~VERTEX~10~0~20~3~70~192~";
+        let face = "0~VERTEX~10~0~20~0~70~128~71~1~72~2~73~3~74~4~";
+        let after = vec![Geom2::Point(Vec2::new(8.0, 9.0))];
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~64~71~4~72~1~{corners}{face}0~SEQEND~0~POINT~10~8~20~9~")), after);
+        // A polygon mesh of two rows of two points.
+        let grid = "0~VERTEX~10~0~20~0~70~64~0~VERTEX~10~4~20~0~70~64~0~VERTEX~10~0~20~3~70~64~0~VERTEX~10~4~20~3~70~64~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~16~71~2~72~2~{grid}0~SEQEND~0~POINT~10~8~20~9~")), after);
+        // A 3D polyline (8) and a curve-fit polyline (2) are still drawn through all their points.
+        let plain = "0~VERTEX~10~0~20~0~70~32~0~VERTEX~10~5~20~5~70~32~0~VERTEX~10~10~20~0~70~32~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~8~{plain}0~SEQEND~")), open);
+        let fitted = "0~VERTEX~10~0~20~0~70~2~0~VERTEX~10~5~20~5~70~1~0~VERTEX~10~10~20~0~70~2~";
+        assert_eq!(read(&format!("0~POLYLINE~66~1~70~2~{fitted}0~SEQEND~")), open);
     }
 
     #[test]

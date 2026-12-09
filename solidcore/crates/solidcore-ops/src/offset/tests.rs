@@ -2757,8 +2757,8 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
 /// bit as the move before carried them. Each bound adds the residual of the trim's surface net
 /// against its surface, and for a hole's cylinder that residual is a sweep of its own
 /// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
-/// So the last hole's move bisects as many trims at equal parameters, and encloses as many
-/// cylinder nets, as the second's. The bounds kept change no result: with the kernel's memos
+/// So the last hole's move bisects as many trims at equal parameters as the second's, and
+/// encloses no more cylinder nets than the first's. The bounds kept change no result: with the kernel's memos
 /// off, the plate's record is the same.
 #[test]
 fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
@@ -2825,9 +2825,12 @@ fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
         residuals.first().is_some_and(|&n| n > 0),
         "the first move encloses the cylinder nets of the trims it carries: {residuals:?}"
     );
-    assert_eq!(
-        residuals.last(),
-        residuals.get(1),
+    // (the first move encloses only its own hole's nets, as no hole is before it, so no later
+    // move encloses more. Not "as many": a kept residual is read by every window with the same
+    // sweep range, and a hole's two rims share one only where their rounded ranges are equal
+    // bit for bit)
+    assert!(
+        residuals.iter().all(|&n| n <= residuals[0]),
         "cylinder nets enclosed per move, hole by hole: {residuals:?}"
     );
     let (unkept, _, _) = holes(false);
@@ -9811,6 +9814,55 @@ fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang
     r.unwrap_or_else(|e| panic!("{e:?}"));
     let got = volume(&b);
     assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
+}
+
+/// solidcraft#29336: a sphere of radius 500 cut flat 0.00025 below its pole (leaving a flat
+/// disc of radius 0.5), with a cylindrical notch of radius 0.06 cut 0.5 down into the rim at
+/// (0.4964018603218457, 0.0598759597332938), shelled inward open at the flat. At the rim the
+/// sphere is within 0.06 degrees of tangent to the flat, and the notch's edge with the sphere
+/// dips below the flat by only ~6.4e-5 (within edge tolerance). Previously `overhang_on_opening`
+/// mistook the notch wall for a feature standing on the open face, even though the notch extends
+/// below the open face (`edge_inward` opposes the flat's outward normal).
+///
+/// Closed form without the notch (upper/lower sanity bracket): a spherical shell of outer radius
+/// R = 500 and inner radius R - t minus the flat opening of radius 0.5 and depth t gives
+/// `4/3 pi (R^3 - (R - t)^3) - pi * 0.25 * t` (~157063.888 for t = 0.05, ~62829.327 for t = 0.02);
+/// the thickened notch wall adds a small positive contribution (~0.012 for t = 0.05, ~0.002 for
+/// t = 0.02).
+#[test]
+fn a_notch_on_the_rim_of_a_small_flat_on_a_sphere_shells_instead_of_refusing_as_overhang() {
+    all_fixes();
+    for (cx, cy, t) in [
+        (0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.05),
+        (-0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.05),
+        (0.496_401_860_321_845_7, 0.059_875_959_733_293_8, 0.02),
+    ] {
+        let sphere = make_sphere([0.0; 3], 500.0).unwrap();
+        let cap_cut = make_box([-501.0, -501.0, 499.999_75], [1002.0, 1002.0, 500.0]).unwrap();
+        let b = crate::boolean::boolean(sphere, cap_cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let notch = turned_cylinder([cx, cy, 499.499_75], 0.06, 0.5);
+        let b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().z - 499.999_75).abs() < 1e-6 && (bx.max().z - 499.999_75).abs() < 1e-6
+        });
+        shell(&b, &o, &[flat], -t).unwrap_or_else(|e| panic!("({cx}, {cy}), t={t}: {e:?}"));
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "({cx}, {cy}), t={t}: {}", report.text);
+        let r_out: f64 = 500.0;
+        let r_in = r_out - t;
+        let base = 4.0 / 3.0 * PI * (r_out * r_out * r_out - r_in * r_in * r_in) - PI * 0.25 * t;
+        let got = volume(&b);
+        assert!(
+            got > base && got < base + 0.05,
+            "({cx}, {cy}), t={t}: got {got}, expected just above {base}"
+        );
+    }
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge

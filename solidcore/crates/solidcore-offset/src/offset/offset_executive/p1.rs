@@ -263,6 +263,7 @@ pub struct OffsetExecutive {
     /// its neighbours' offsets to meet its own ([`super::reach::extension_reach`]), by the
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
+    thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -415,6 +416,7 @@ impl OffsetExecutive {
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
+            thread_reach: None,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1010,7 +1012,9 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
-        let reach = if self.local_faces.is_empty() {
+        let reach = if let Some(thread) = &self.thread_reach {
+            thread.margin(face)
+        } else if self.local_faces.is_empty() {
             super::reach::extension_reach(
                 kernel,
                 original,
@@ -1060,6 +1064,14 @@ impl OffsetExecutive {
             self.faceuse_extension_reaches.insert(faceuse, reach);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+        self.thread_reach = Some(reach);
+    }
+
+    pub(super) fn has_thread_reach(&self) -> bool {
+        self.thread_reach.is_some()
     }
 
     /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
@@ -1353,8 +1365,20 @@ impl OffsetExecutive {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 // The obsolete offset-specific `else` at cpp:2158 is unreachable:
                 // NER(pBase) already established pOrigSurf == pBase != NULL.
+                let thread = self.thread_reach.as_ref().zip(
+                    base.kept_sweep()
+                        .filter(|d| d.normal_offset_source().is_some()),
+                );
                 let extension = if margin == 0.0 {
                     base.clone()
+                } else if let Some((thread, definition)) = thread {
+                    crate::sweep::screw::continue_screw_support(
+                        kernel,
+                        definition,
+                        margin,
+                        thread.turns,
+                        self.approximation_tol_3d,
+                    )?
                 } else {
                     // a blend as its net (above)
                     let net;
@@ -4733,10 +4757,11 @@ struct SeamRimPlan {
     vertices: Vec<(VertexId, Vec3)>,
 }
 
-/// A closed planar rim has one vertex at its chart cut. When the net replaces the implicit
-/// offset, that vertex belongs on the net's seam. The old 3D rim and seam curves may end beside
-/// the new chart cut. Keep the rim's curve where the existing tolerances cover its two ends
-/// and the nearby cap ([`rim_vertex_move_fits`]).
+/// A closed planar rim has a vertex at its chart cut (the rim one closed edge, or split there
+/// into several). When the net replaces the implicit offset, that vertex belongs on the net's
+/// seam. The old 3D rim and seam curves may end beside the new chart cut. Keep the rim's curves
+/// where the existing tolerances cover their ends at the vertex and the nearby cap
+/// ([`rim_vertex_move_fits`]).
 ///
 /// The seam itself needs no bound against its old curve: it bounds `f` alone (every use of it
 /// is on `f`), and its new curve is `f`'s own iso curve along the seam, so it lies on the only
@@ -4840,6 +4865,12 @@ fn closed_rims_on_seam(
     }))
 }
 
+/// Whether vertex `v`, one end of seam `seam` on `seam_face`, may move to `point` (on the net's
+/// seam) within the tolerances it already has. Its other edges are the rim on the planar cap:
+/// one closed edge, or the rim split into several edges at `v` (a cap circle made of two arcs,
+/// T-202's group). Each of their ends at `v` and each of their faces other than `seam_face`
+/// must stay within the tolerance pass's gaps of `point`; their curves and other vertices do
+/// not move.
 fn rim_vertex_move_fits(
     k: &Kernel,
     brep: &Brep,
@@ -4848,61 +4879,63 @@ fn rim_vertex_move_fits(
     v: VertexId,
     point: Vec3,
 ) -> Result<bool> {
-    let incident = vertex::edges(brep, v, None)?;
-    let mut other_edges = incident.into_iter().filter(|&e| e != seam);
-    let (Some(rim), None) = (other_edges.next(), other_edges.next()) else {
-        return Ok(false);
-    };
-    if edge::start_end_vertices(brep, rim)? != (Some(v), Some(v)) {
+    let rims: Vec<EdgeId> = vertex::edges(brep, v, None)?
+        .into_iter()
+        .filter(|&e| e != seam)
+        .collect();
+    if rims.is_empty() {
         return Ok(false);
     }
-    let record = brep.edge(rim)?;
-    let Some(curve) = record.curve.as_ref() else {
-        return Ok(false);
-    };
     let vertex_tolerance = vertex::tolerance(brep, v)?;
     let seam_tolerance = edge::tolerance(brep, seam)?;
-    if ![vertex_tolerance, record.tolerance, seam_tolerance]
-        .into_iter()
-        .all(|t| t.is_finite() && t > 0.0)
-    {
+    // The tolerance pass allows vertex/edge and vertex/face gaps up to τ_v / 2
+    // (docs/validity-and-tolerances.md), and the moved point must stay in every edge's tube.
+    let mut tolerance = (vertex_tolerance * 0.5).min(seam_tolerance);
+    for &rim in &rims {
+        tolerance = tolerance.min(brep.edge(rim)?.tolerance);
+    }
+    if !(tolerance.is_finite() && tolerance > 0.0) {
         return Ok(false);
     }
-    // The tolerance pass allows vertex/edge and vertex/face gaps up to τ_v / 2
-    // (docs/validity-and-tolerances.md), and the moved point must stay in both edges' tubes.
-    let tolerance = (vertex_tolerance * 0.5)
-        .min(record.tolerance)
-        .min(seam_tolerance);
     // NaN fits nothing.
     let fits = |gap: f64| gap <= tolerance;
     let old = point_intervals(vertex::point(brep, v)?);
     if !fits(point_gap_upper(point, old)) {
         return Ok(false);
     }
-    for t in [record.interval.min(), record.interval.max()] {
-        let Some(end) = curve_point_enclosure(k, curve, t)? else {
-            return Ok(false);
-        };
-        if !fits(point_gap_upper(point, end)) {
-            return Ok(false);
-        }
-    }
     let mut checked_other_face = false;
-    for f in edge::faces(brep, rim, None)? {
+    for rim in rims {
         k.check_cancelled(OP)?;
-        if f == seam_face {
-            continue;
-        }
-        // Shrinking can discard the cap's UV trim before this step. Its plane
-        // already determines the UV witness without the lost trim.
-        let Some(SurfaceKind::Plane(plane)) = face::surface(brep, f)?.map(Surface::kind) else {
+        let (start, end) = edge::start_end_vertices(brep, rim)?;
+        let record = brep.edge(rim)?;
+        let Some(curve) = record.curve.as_ref() else {
             return Ok(false);
         };
-        let uv = plane.project_point_to_uv_domain(point);
-        if !point_face_gap_bound(k, brep, f, point, uv)?.is_some_and(|gap| gap <= tolerance) {
-            return Ok(false);
+        // the rim's ends at `v`: one, or both for a closed rim
+        let ends = [(start, record.interval.min()), (end, record.interval.max())];
+        for (_, t) in ends.into_iter().filter(|&(w, _)| w == Some(v)) {
+            let Some(end) = curve_point_enclosure(k, curve, t)? else {
+                return Ok(false);
+            };
+            if !fits(point_gap_upper(point, end)) {
+                return Ok(false);
+            }
         }
-        checked_other_face = true;
+        for f in edge::faces(brep, rim, None)? {
+            if f == seam_face {
+                continue;
+            }
+            // Shrinking can discard the cap's UV trim before this step. Its plane
+            // already determines the UV witness without the lost trim.
+            let Some(SurfaceKind::Plane(plane)) = face::surface(brep, f)?.map(Surface::kind) else {
+                return Ok(false);
+            };
+            let uv = plane.project_point_to_uv_domain(point);
+            if !point_face_gap_bound(k, brep, f, point, uv)?.is_some_and(|gap| gap <= tolerance) {
+                return Ok(false);
+            }
+            checked_other_face = true;
+        }
     }
     Ok(checked_other_face)
 }

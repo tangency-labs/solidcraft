@@ -204,7 +204,3 @@ impl JsonSchema for SketchFeatureId {
         json_schema!({"description": "A sketch's feature id.", "type": "integer", "minimum": 0, "maximum": u64::MAX})
     }
 }
-
-#[cfg(test)]
-#[path = "split_tests.rs"]
-mod tests;

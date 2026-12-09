@@ -759,7 +759,7 @@ mod smlib {
     /// and the bound is at or over the radius, so "the wall must be thinner than" it is true.
     #[test]
     fn a_fold_names_a_bound_at_or_over_the_radius() {
-        use crate::fold_wall_bound;
+        use solidcraft_kernel_api::error::fold_wall_bound;
         for (radius, bound) in
             [(0.668634, 0.67), (0.6747217659156589, 0.68), (0.25, 0.25), (1.457435, 1.46), (2.0, 2.0), (0.0834, 0.084), (0.005, 0.005)]
         {

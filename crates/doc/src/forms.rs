@@ -1,8 +1,8 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
+use solidcraft_feature_forms::{Cage, primitives::Parameters};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::subdivision::{Cage, primitives::Parameters};
 
 mod association;
 mod capping;
@@ -74,9 +74,9 @@ pub struct Definition {
     pub cage: Cage,
     pub parameters: Parameters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symmetry: Option<solidcraft_geom::subdivision::symmetry::Symmetry>,
+    pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hierarchy: Option<solidcraft_geom::subdivision::hierarchy::Hierarchy>,
+    pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
@@ -280,9 +280,9 @@ fn roots_from_origins(faces: &[crate::kernel::history::FaceProv], roots: &[usize
 }
 
 fn root_sheets(
-    hierarchy: &solidcraft_geom::subdivision::hierarchy::Hierarchy,
+    hierarchy: &solidcraft_feature_forms::hierarchy::Hierarchy,
     tolerance: f64,
-) -> Result<(solidcraft_geom::subdivision::fitting::Fit, Vec<crate::kernel::Body>)> {
+) -> Result<(solidcraft_feature_forms::fitting::Fit, Vec<crate::kernel::Body>)> {
     let mut fit = hierarchy.fit_root_patches(tolerance).map_err(|e| DocError::Invalid(e.to_string()))?;
     let regions = hierarchy.cad_regions().map_err(|e| DocError::Invalid(e.to_string()))?;
     let mut sheets = Vec::with_capacity(regions.len());
@@ -308,7 +308,7 @@ fn root_sheets(
         let (sheet, deviation) = crate::kernel::fitted_nurbs_sheet(&patch, remaining)?;
         sheets.push(sheet);
         rechart_deviation = rechart_deviation.max(deviation);
-        fit.charts.push(solidcraft_geom::subdivision::fitting::PatchChart::whole(fit.patches.len()));
+        fit.charts.push(solidcraft_feature_forms::fitting::PatchChart::whole(fit.patches.len()));
         fit.patches.push(patch);
         owners.push(hierarchy.leaves.len());
     }
@@ -317,7 +317,7 @@ fn root_sheets(
     Ok((fit, sheets))
 }
 
-fn fitted_sheets(fit: &mut solidcraft_geom::subdivision::fitting::Fit, tolerance: f64) -> Result<Vec<crate::kernel::Body>> {
+fn fitted_sheets(fit: &mut solidcraft_feature_forms::fitting::Fit, tolerance: f64) -> Result<Vec<crate::kernel::Body>> {
     let remaining = tolerance - fit.sampled_deviation;
     let mut rechart_deviation = 0.0_f64;
     let mut sheets = Vec::with_capacity(fit.patches.len());
@@ -330,7 +330,7 @@ fn fitted_sheets(fit: &mut solidcraft_geom::subdivision::fitting::Fit, tolerance
     Ok(sheets)
 }
 struct FittedSource {
-    fit: solidcraft_geom::subdivision::fitting::Fit,
+    fit: solidcraft_feature_forms::fitting::Fit,
     sheets: Vec<crate::kernel::Body>,
     trimmed_roots: bool,
     quad_caps: Vec<quad_cap::FittedQuadCap>,
@@ -366,8 +366,8 @@ fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource
     Ok(FittedSource { fit, sheets, trimmed_roots: false, quad_caps: Vec::new() })
 }
 fn filter_evaluator_patches(
-    fit: &mut solidcraft_geom::subdivision::fitting::Fit,
-    hierarchy: &solidcraft_geom::subdivision::hierarchy::Hierarchy,
+    fit: &mut solidcraft_feature_forms::fitting::Fit,
+    hierarchy: &solidcraft_feature_forms::hierarchy::Hierarchy,
 ) -> Result<()> {
     let owners = hierarchy.layout().map_err(|e| DocError::Invalid(e.to_string()))?.owners;
     for ((patch, root), chart) in
@@ -521,7 +521,7 @@ mod tests {
         placed.placement.axes = [Vec3::Y, -Vec3::X, Vec3::Z];
         let world = edge_curves(&placed, 0.01, &[edge]).unwrap().remove(0);
         assert!(world.at(0.3).unwrap().dist(placed.placement.point(curves[0].at(0.3).unwrap())) < 1e-10);
-        let hierarchy = solidcraft_geom::subdivision::hierarchy::Hierarchy::new(source.cage.clone()).unwrap().subdivide(&[0], [2, 2]).unwrap();
+        let hierarchy = solidcraft_feature_forms::hierarchy::Hierarchy::new(source.cage.clone()).unwrap().subdivide(&[0], [2, 2]).unwrap();
         let (edge, _) = hierarchy.layout().unwrap().paths.into_iter().find(|(_, path)| path.len() > 2).unwrap();
         let mut refined = source;
         refined.cage = hierarchy.evaluate().unwrap();
@@ -536,8 +536,8 @@ mod tests {
 
     #[test]
     fn rational_tiled_edge_restrictions_use_exact_parameter_positions() {
+        use solidcraft_feature_forms::fitting::{EdgeChart, PatchChart};
         use solidcraft_geom::bspline::NurbsSurface;
-        use solidcraft_geom::subdivision::fitting::{EdgeChart, PatchChart};
         use solidcraft_kernel::api::Vec3;
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let surface = std::sync::Arc::new(
@@ -584,7 +584,7 @@ mod tests {
     }
     #[test]
     fn nested_t_junction_edge_targets_follow_independent_leaf_root_parameters() {
-        use solidcraft_geom::subdivision::hierarchy::{Hierarchy, MAX_DEPTH};
+        use solidcraft_feature_forms::hierarchy::{Hierarchy, MAX_DEPTH};
         use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
         let mut hierarchy = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 2]).unwrap().subdivide(&[6], [2, 2]).unwrap();
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn pipe_sources_follow_sketch_and_named_cad_edges_until_the_cage_is_sculpted() {
-        use solidcraft_geom::subdivision::pipe_network::PipeSettings;
+        use solidcraft_feature_forms::pipe_network::PipeSettings;
         use solidcraft_kernel::api::{Plane, Vec2, Vec3};
         let mut state = crate::ModelState::default();
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
@@ -755,7 +755,7 @@ mod tests {
     }
     #[test]
     fn network_pipe_cages_fit_closed_cad_at_junctions_and_closed_paths() {
-        use solidcraft_geom::subdivision::pipe_network::{Network, PathEdge, PipeSettings};
+        use solidcraft_feature_forms::pipe_network::{Network, PathEdge, PipeSettings};
         use solidcraft_kernel::api::Vec3;
         let mut paths =
             vec![vec![Vec3::X, -Vec3::X, Vec3::Y], vec![Vec3::X, Vec3::new(-0.5, 0.866025403784, 0.0), Vec3::new(-0.5, -0.866025403784, 0.0)]];
@@ -805,18 +805,19 @@ mod tests {
     fn surface_rim_parameters_keep_exact_closed_seam_identity_and_refuse_unrelated_rewrites() {
         use solidcraft_kernel::api::Vec3;
         let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 2.0).unwrap();
-        let source = body.record().edges.iter().find(|edge| edge.vertices[0] == edge.vertices[1]).unwrap();
+        let topology = body.topology();
+        let seam = (0..topology.edge_count()).find(|&edge| topology.edge_vertices(edge).is_some_and(|[a, b]| a == b)).unwrap();
+        let source = &body.edge_exact(seam).unwrap();
         let [low, high] = source.interval;
         let middle = 0.5 * low + 0.5 * high;
-        let parameter = super::profile::quilt::rim_parameter;
+        let parameter = |source, value, interval| super::profile::quilt::rim_parameter(source, true, value, interval);
         assert_eq!(parameter(source, low, [middle, high]), Some(high));
         assert_eq!(parameter(source, high, [low, middle]), Some(low));
         assert_eq!(parameter(source, middle, [low, middle]), Some(middle));
         assert_eq!(parameter(source, middle, [middle + 0.25 * (high - low), high]), None, "interior parameters never wrap");
         assert_eq!(parameter(source, f64::from_bits(low.to_bits() + 1), [middle, high]), None, "near an endpoint is not that endpoint");
-        let mut open = source.clone();
-        open.vertices[1] = open.vertices[0] + 1;
-        assert_eq!(parameter(&open, low, [middle, high]), None, "an open edge does not establish a seam alias");
+        let open = super::profile::quilt::rim_parameter(source, false, low, [middle, high]);
+        assert_eq!(open, None, "an open edge does not establish a seam alias");
         assert_eq!(parameter(source, low, [middle, high - 0.01 * (high - low)]), None, "the other exact endpoint must belong to the known interval");
         assert_eq!(parameter(source, f64::NAN, [low, high]), None);
     }
@@ -1263,7 +1264,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
         };
-        let guides = SelectionGuides::Native(native.clone());
+        let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
         let normal = |u: f64, v: f64| Vec3::new(10.0, 0.0, 2.0 * v).cross(Vec3::new(0.0, 6.0, 2.0 * u)).normalized().unwrap();
         let on_cell = frames.faces[&0];
@@ -1286,7 +1287,7 @@ mod tests {
         assert_eq!(unowned.edges[&[4, 5]], routed);
         let mut kinked = native.clone();
         kinked.edges.last_mut().unwrap().pieces[0].points[2] = DisplayGuidePoint::Surface([0.5, 0.8]);
-        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(kinked));
+        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(Box::new(kinked)));
         assert!(!refused.edges.contains_key(&[4, 5]), "two incompatible sided tangents cannot define the central station");
         assert_eq!(refused.faces[&0], on_cell);
 
@@ -1295,7 +1296,7 @@ mod tests {
         let mut placed = definition;
         placed.placement = Placement::from_matrix(&matrix).unwrap();
         native.body = moved.clone();
-        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(native));
+        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(Box::new(native)));
         for (actual, original) in [(frames.faces[&0], on_cell), (frames.edges[&[0, 1]], on_edge), (frames.points[&0], at_point)] {
             for (actual, original) in actual.into_iter().zip(original) {
                 assert!(actual.dist(original) < 1e-10, "native world derivatives are stored in Form-local axes once");
@@ -1540,6 +1541,7 @@ mod tests {
     #[test]
     fn moved_circular_surface_quilt_retains_the_resized_source_rim_at_saved_tolerance() {
         use solidcraft_kernel::api::Vec3;
+        use solidcraft_kernel::api::eval::CurveEval as _;
         let mut doc = crate::Document::new("Moved circular Surface display");
         let source = doc
             .add_feature(
@@ -1617,8 +1619,8 @@ mod tests {
         };
         let origins = map(fit.patch.history().unwrap()).unwrap();
         let outer = fit.patch.record().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
-        let source_edge = &state.bodies[0].body.record().edges[origins[outer].unwrap()];
-        let patch_edge = &fit.patch.record().edges[outer];
+        let source_edge = &state.bodies[0].body.edge_exact(origins[outer].unwrap()).unwrap();
+        let patch_edge = &fit.patch.edge_exact(outer).unwrap();
         assert_ne!(source_edge.parameters(), patch_edge.parameters(), "the fixture must exercise actual native coefficient roundoff");
         let retained = super::profile::quilt::retained_parameters;
         assert!(retained(source_edge, patch_edge));
@@ -1631,7 +1633,7 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         for knot in knots {
@@ -1640,33 +1642,33 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::record_curve(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::record_curve(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);
@@ -2348,7 +2350,7 @@ mod tests {
     #[test]
     fn forms_deleted_local_leaf_is_an_open_cad_shell_with_surviving_identities() {
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
-        let original = solidcraft_geom::subdivision::hierarchy::Hierarchy::new(parameters.build().unwrap()).unwrap();
+        let original = solidcraft_feature_forms::hierarchy::Hierarchy::new(parameters.build().unwrap()).unwrap();
         let refined = original.subdivide(&[0], [2, 1]).unwrap();
         let hierarchy = refined.delete_faces(&[6]).unwrap();
         let definition = Definition {
@@ -2370,7 +2372,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Definition>(&serde_json::to_string(&definition).unwrap()).unwrap(), definition);
     }
     fn collapse_plane_fixture(detail: bool) -> Definition {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { kind: "plane".into(), dimensions: [8., 8., 1.], segments: [1, 1, 1], ..Default::default() };
         let mut h = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 1]).unwrap();
@@ -2509,7 +2511,7 @@ mod tests {
 
     fn refined_weld_source(lower: bool) -> crate::FeatureKind {
         use crate::{FeatureKind, Operation};
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "box".into(), dimensions: [8.0, 8.0, 5.0], ..Default::default() };
@@ -2681,7 +2683,7 @@ mod tests {
     }
 
     fn quad_cap_opening_fixture() -> (Definition, [usize; 2], [usize; 2]) {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [8.0, 8.0, 1.0], segments: [4, 4, 1], ..Default::default() };
@@ -2772,7 +2774,7 @@ mod tests {
     }
     #[test]
     fn nonplanar_cap_on_original_rounded_rim_keeps_one_logical_owner() {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [64.0, 64.0, 1.0], segments: [8, 8, 1], ..Default::default() };
@@ -2939,7 +2941,7 @@ mod tests {
     }
     #[test]
     fn disjoint_quad_caps_replay_and_reshape_independently_with_stable_ids() {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [64.0, 64.0, 1.0], segments: [8, 8, 1], ..Default::default() };
@@ -3050,7 +3052,7 @@ mod tests {
 
     #[test]
     fn disjoint_quad_caps_close_a_box_and_either_cap_can_reopen_it() {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
 
         let parameters = Parameters { kind: "box".into(), dimensions: [20.0; 3], segments: [1; 3], ..Default::default() };
         let base = parameters.build().unwrap();
@@ -3088,7 +3090,7 @@ mod tests {
 
     #[test]
     fn refined_erase_and_fill_replaces_a_real_fine_sculpt_with_a_native_cap() {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
         let parameters = Parameters { kind: "face".into(), dimensions: [8.0, 8.0, 1.0], segments: [4, 4, 1], ..Default::default() };
         let mut hierarchy = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[10], [4, 4]).unwrap();
@@ -3164,8 +3166,7 @@ mod tests {
     #[test]
     fn hierarchical_form_sews_and_retains_logical_leaf_ids() {
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
-        let hierarchy =
-            solidcraft_geom::subdivision::hierarchy::Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 1]).unwrap();
+        let hierarchy = solidcraft_feature_forms::hierarchy::Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 1]).unwrap();
         let definition = Definition {
             placement: Default::default(),
             cage: hierarchy.evaluate().unwrap(),
@@ -3207,7 +3208,7 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
 
         let parameters = Parameters { kind: "face".into(), dimensions: [64.0, 64.0, 1.0], segments: [8, 8, 1], ..Default::default() };
-        let hierarchy = solidcraft_geom::subdivision::hierarchy::Hierarchy::new(parameters.build().unwrap())
+        let hierarchy = solidcraft_feature_forms::hierarchy::Hierarchy::new(parameters.build().unwrap())
             .unwrap()
             .subdivide(&[27], [2, 2])
             .unwrap()
@@ -3257,7 +3258,7 @@ mod tests {
 
     #[test]
     fn nested_sculpted_leaves_are_exact_root_trims_and_deleted_regions_stay_open() {
-        use solidcraft_geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
         let mut h = Hierarchy::new(parameters.build().unwrap()).unwrap().subdivide(&[0], [2, 1]).unwrap().subdivide(&[6], [2, 1]).unwrap();
         let vertex = *h.controls.iter().find(|(_, level)| **level == 2).unwrap().0;
@@ -3560,7 +3561,7 @@ mod tests {
             }
         }
         assert_eq!(edges.len(), 3);
-        creased.edge_creases = edges.into_iter().map(|(a, b)| solidcraft_geom::subdivision::EdgeCrease { edge: [a, b], sharpness: 10.0 }).collect();
+        creased.edge_creases = edges.into_iter().map(|(a, b)| solidcraft_feature_forms::EdgeCrease { edge: [a, b], sharpness: 10.0 }).collect();
         let rows = seam_rows(&plain_form(parameters, creased));
         let crease = row(&rows, seams::SeamKind::Crease);
         assert!(crease.seams == 3 && crease.over_threshold == 0 && crease.max_normal_angle_deg > 1.0, "{crease:?}");

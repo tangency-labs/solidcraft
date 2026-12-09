@@ -80,6 +80,21 @@ pub struct RouteDeleteParams {
     pub route: Option<Value>,
 }
 
+/// Add the cable's body for a saved route to the timeline: a Cable feature that sweeps the
+/// route's outside diameter along the cable where the parts are placed, rebuilt whenever a joint
+/// or an edit moves a part the route is tied to, and seen by interference checks and exports.
+/// A route with lengths lays the cable as the shape `route.check` solves (solved afresh at each
+/// rebuild); one without, along its anchors with its rounded corners. Only in the top assembly.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteBodyParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    #[serde(flatten, deserialize_with = "super::types::feature_common")]
+    pub common: super::types::FeatureCommon,
+}
+
 fn route_required(schema: &mut schemars::Schema) {
     require(schema, "route");
 }
@@ -195,7 +210,3 @@ pub struct RouteListed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "routes_tests.rs"]
-mod tests;

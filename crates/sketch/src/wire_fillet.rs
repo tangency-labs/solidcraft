@@ -8,8 +8,8 @@
 //! a dimension to it, a third curve joined there) goes to a 3D point kept at the corner on both
 //! lines, the way the planar Fillet keeps a virtual corner.
 
+use cad_geom::constraint::values as constraint;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::constraint;
 
 use crate::model::{Result, Sketch, SketchError};
 use crate::wire::{arc_from_3_points, drawn_polyline};

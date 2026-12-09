@@ -6,7 +6,7 @@ use super::*;
 use std::cell::Cell;
 
 thread_local! {
-    static COUNTS: Cell<Counts> = const { Cell::new(Counts { clones: 0, linear_searches: 0, body_maps: 0 }) };
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { clones: 0, bodies_visited: 0, body_maps: 0 }) };
 }
 
 /// What a rebinding did on this thread.
@@ -14,8 +14,9 @@ thread_local! {
 pub(super) struct Counts {
     /// Whole-design clones.
     pub clones: usize,
-    /// Searches of a state's bodies one by one for a name.
-    pub linear_searches: usize,
+    /// Bodies of a state looked at to find a body by its name: each body a search in order
+    /// passes (before), each body put in a name map (now).
+    pub bodies_visited: usize,
     /// Name maps of a state's bodies built.
     pub body_maps: usize,
 }
@@ -44,6 +45,33 @@ impl Document {
                 .then(|| target.name.clone())
         };
         self.rebind_faces_legacy(None, feature, before, after, &pick, &|_| true)
+    }
+
+    /// Move the face attachments on `body` to the faces of the base feature `feature` that Remove
+    /// History put in its place: `renamed` gives each of the body's face names the name of the
+    /// base feature's face it became. `before_doc` is the design before, whose features made the
+    /// faces the attachments name now. A sketch on such a face stays where it was. What can't
+    /// move is said, never dropped.
+    pub(super) fn rebind_frozen_faces_legacy(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        feature: u64,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: &ModelState,
+    ) -> Vec<String> {
+        let pick = |target: &ConfigFaceTarget| {
+            if target.body != body {
+                return None;
+            }
+            renamed.get(&target.name).or_else(|| renamed.get(crate::naming::strip_piece(&target.name))).cloned()
+        };
+        // A feature before the base feature still finds the faces the features kept before it
+        // made; only those after it are built on the base feature's faces.
+        let at = self.feature_index(feature).unwrap_or(usize::MAX);
+        let later: std::collections::BTreeSet<u64> = self.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
+        self.rebind_faces_legacy(Some(before_doc), feature, before, after, &pick, &|id| later.contains(&id))
     }
 
     /// The face attachments `pick` names a face of `feature`'s for (by its name there), given that
@@ -123,11 +151,10 @@ impl Document {
                     let what = if linked { "linked face" } else { "face" };
                     DocError::Unknown(format!("{what} `{}` on `{}` no longer exists", target.name, target.body))
                 };
-                count(|c| c.linear_searches += 1);
-                let old = before.bodies.iter().find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
+                let visit = |_: &&ModelBody| count(|c| c.bodies_visited += 1);
+                let old = before.bodies.iter().inspect(visit).find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                count(|c| c.linear_searches += 1);
-                let new = after.bodies.iter().find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
+                let new = after.bodies.iter().inspect(visit).find(|b| b.definition_name() == target.body).ok_or_else(missing)?;
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
                 let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);
@@ -254,7 +281,8 @@ fn step_box(x: f64, size: f64) -> Arc<str> {
 }
 
 /// `links` linked sources in the root, each one box; a sketch attached to a face of each source
-/// in `anchored`, and the face of source `printed` (if any) as its print face.
+/// in `anchored` (one per time it is named there), and the face of source `printed` (if any) as
+/// its print face.
 struct Design {
     doc: Document,
     features: Vec<u64>,
@@ -262,6 +290,12 @@ struct Design {
 }
 
 fn design(links: usize, anchored: &[usize], printed: Option<usize>) -> Design {
+    design_in(links, anchored, printed, false)
+}
+
+/// [`design`], with the attached sketches in a component of their own (`in_part`), so that each
+/// anchor is measured in that component's frame (author not 0).
+fn design_in(links: usize, anchored: &[usize], printed: Option<usize>, in_part: bool) -> Design {
     let mut doc = Document::new("links");
     let mut features = Vec::new();
     for i in 0..links {
@@ -279,9 +313,15 @@ fn design(links: usize, anchored: &[usize], printed: Option<usize>) -> Design {
     }
     let mut model = Model::new();
     model.evaluate(&doc);
+    let (author, author_path) = if in_part {
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        (part, doc.first_path(part))
+    } else {
+        (0, Vec::new())
+    };
     let mut sources = anchored.to_vec();
     sources.extend(printed.filter(|p| !anchored.contains(p)));
-    for i in sources {
+    for (n, i) in sources.into_iter().enumerate() {
         let state = model.state();
         let raw = state.bodies.iter().find(|b| b.feature == features[i]).expect("the source's body");
         let index = (0..raw.body.face_sources().map_or(0, <[_]>::len))
@@ -296,14 +336,16 @@ fn design(links: usize, anchored: &[usize], printed: Option<usize>) -> Design {
             doc.print_faces.insert(raw.name.clone(), target);
         }
         if anchored.contains(&i) {
-            let anchor = doc.capture_face_anchor(raw, index, &picked, &[], 0, &[]).unwrap();
+            let anchor = doc.capture_face_anchor(raw, index, &picked, &[], author, &author_path).unwrap();
             assert!(matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. })), "{:?}", anchor.target);
-            let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+            assert_eq!(anchor.placement.is_some(), in_part, "an anchor in the part keeps where the source was placed");
+            let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
             let mut sketch = Sketch::new();
             let a = sketch.add_point(cad_values::Vec2::ZERO, None).unwrap();
             let b = sketch.add_point(cad_values::Vec2::new(3., 3.), None).unwrap();
             sketch.add_line_pts(a, b, None).unwrap();
-            doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some(&format!("On {i}"))).unwrap();
+            let id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some(&format!("On {i} {n}"))).unwrap();
+            doc.feature_mut(id).unwrap().component = author;
         }
     }
     model.evaluate(&doc);
@@ -377,6 +419,12 @@ fn same_result(update: &Update) -> (Counts, Counts, bool) {
     (old, new, old_doc.to_json() != update.doc.to_json())
 }
 
+/// The bodies the batch looks at to find them by name: for each source in `held` (those with an
+/// attachment to renew), every body of its states before and after, each put once in a name map.
+fn mapped(update: &Update, held: &[u64]) -> usize {
+    update.changed.iter().filter(|(id, ..)| held.contains(id)).map(|(_, before, after)| before.bodies.len() + after.bodies.len()).sum()
+}
+
 /// Several sources, only one changed: the attachments of that source are renewed, the others stay.
 #[test]
 fn one_changed_source_among_several_is_renewed_as_before() {
@@ -385,8 +433,8 @@ fn one_changed_source_among_several_is_renewed_as_before() {
     let (old, new, renewed) = same_result(&update);
     assert!(renewed, "the attachments of the changed source are renewed");
     assert_eq!((old.clones, new.clones), (1, 1));
-    assert!(old.linear_searches > 0 && new.linear_searches == 0, "{old:?} {new:?}");
     assert_eq!(new.body_maps, 2, "one map of the bodies before and one after, for the one source with attachments");
+    assert_eq!(new.bodies_visited, mapped(&update, &[design.features[2]]), "{old:?} {new:?}");
 }
 
 /// A changed source no attachment names a face of: nothing is copied, nothing changes.
@@ -397,7 +445,7 @@ fn a_source_without_an_imported_attachment_copies_nothing() {
     let (old, new, renewed) = same_result(&update);
     assert!(!renewed);
     assert_eq!((old.clones, new.clones), (1, 0));
-    assert_eq!(new.body_maps, 0);
+    assert_eq!((new.body_maps, new.bodies_visited), (0, 0));
 }
 
 /// A changed source whose body is gone after the update: the attachment is not renewed and says
@@ -415,7 +463,8 @@ fn an_attachment_whose_body_is_gone_gives_the_same_warning() {
     let (old, new, renewed) = same_result(&update);
     assert!(!renewed, "nothing is renewed when the body is gone");
     assert_eq!(old.clones, 1);
-    assert!(old.linear_searches > 0 && new.linear_searches == 0, "{old:?} {new:?}");
+    assert_eq!(new.body_maps, 2, "the map after is made, and is empty");
+    assert_eq!(new.bodies_visited, mapped(&update, &[design.features[2]]), "{old:?} {new:?}");
 }
 
 /// Several sources changed, some with attachments and some without: one copy for all of them,
@@ -428,7 +477,22 @@ fn several_changed_sources_share_one_copy_and_give_the_same_design() {
     assert!(renewed);
     assert_eq!((old.clones, new.clones), (4, 1));
     assert_eq!(new.body_maps, 4, "two maps for each of the two sources with attachments");
-    assert!(old.linear_searches > new.linear_searches);
+    assert_eq!(new.bodies_visited, mapped(&update, &[design.features[1], design.features[3]]), "{old:?} {new:?}");
+}
+
+/// Many attachments on one source: the search in order passed the bodies again for each of them,
+/// the maps take each body once.
+#[test]
+fn many_attachments_on_one_source_look_at_each_body_once() {
+    let design = design(3, &[2; 8], Some(2));
+    let update = update(&design, &[2]);
+    let (old, new, renewed) = same_result(&update);
+    assert!(renewed);
+    assert_eq!(new.bodies_visited, mapped(&update, &[design.features[2]]));
+    // Nine attachments, each passing at least one body before and one after; at most three
+    // bodies in each state.
+    assert!(new.bodies_visited <= 6 && old.bodies_visited >= 18, "{old:?} {new:?}");
+    assert!(old.bodies_visited >= 3 * new.bodies_visited, "{old:?} {new:?}");
 }
 
 /// The sources in another order give the same design as the sources one after the other in that order.
@@ -439,6 +503,123 @@ fn the_order_of_the_sources_is_kept() {
         let update = update(&design, &order);
         let (.., renewed) = same_result(&update);
         assert!(renewed);
+    }
+}
+
+/// One source named twice in the batch: renewed twice, the second time from what the first left,
+/// as two calls one after the other did, each with its own copy.
+#[test]
+fn the_same_source_twice_is_renewed_twice_as_before() {
+    let design = design(4, &[1, 2], Some(2));
+    let mut update = update(&design, &[2, 1]);
+    update.changed.push(update.changed[0].clone());
+    let (old, new, renewed) = same_result(&update);
+    assert!(renewed);
+    assert_eq!((old.clones, new.clones), (3, 1));
+}
+
+/// Two bodies of one name in a state: the first is the one found, by the search in order as by
+/// the map, whether it is the source's body or another.
+#[test]
+fn two_bodies_of_one_name_find_the_first_as_before() {
+    let design = design(4, &[1, 2], Some(2));
+    let other = design.model.state().bodies.iter().find(|b| b.feature == design.features[1]).unwrap().clone();
+    for first in [true, false] {
+        let mut update = update(&design, &[2, 1]);
+        for (id, before, after) in &mut update.changed {
+            if *id != design.features[2] {
+                continue;
+            }
+            for state in [before, after] {
+                let mut copy = (**state).clone();
+                let own = copy.bodies.iter().find(|b| b.feature == design.features[2]).unwrap();
+                let mut twin = other.clone();
+                twin.name = own.name.clone();
+                twin.source_name = own.source_name.clone();
+                if first {
+                    copy.bodies.insert(0, twin);
+                } else {
+                    copy.bodies.push(twin);
+                }
+                *state = Arc::new(copy);
+            }
+        }
+        let (.., renewed) = same_result(&update);
+        assert!(renewed, "source 1 is renewed in any case");
+    }
+}
+
+/// Sketches in a component, whose anchors are measured in its frame (author not 0).
+#[test]
+fn anchors_in_a_component_are_renewed_as_before() {
+    let design = design_in(4, &[1, 2, 2], Some(3), true);
+    assert!(design.doc.features.iter().any(|f| f.component != 0 && matches!(f.kind, FeatureKind::Sketch { .. })));
+    for changed in [&[2usize][..], &[1, 2, 3], &[3, 2]] {
+        let update = update(&design, changed);
+        let (.., renewed) = same_result(&update);
+        assert!(renewed);
+    }
+}
+
+/// Remove History's rebinding ([`Document::rebind_frozen_faces`]) against the one it replaces,
+/// which took its own copy too, with the design before (`before_doc`) read for the faces before:
+/// faces renamed to themselves (renewed), to a face that is gone, to the faces of another
+/// producer, and none renamed; the base feature before the sketches or after them; the sketches
+/// in the root or in a component.
+#[test]
+fn the_frozen_rebinding_is_the_same_as_before() {
+    for in_part in [false, true] {
+        let design = design_in(4, &[1, 2, 2], Some(2), in_part);
+        let update = update(&design, &[2]);
+        let (id, before, after) = &update.changed[0];
+        let own = before.bodies.iter().find(|b| b.feature == *id).unwrap();
+        let body = own.definition_name().to_string();
+        // The body's face names, and the names its attachments hold (the print face's is one).
+        let mut names: Vec<String> = crate::naming::face_names(own).iter().filter(|name| !name.is_empty()).cloned().collect();
+        names.extend(design.doc.print_faces.values().filter(|target| target.body == body).map(|target| target.name.clone()));
+        assert!(!names.is_empty());
+        let to = |name: &dyn Fn(&str) -> String| -> std::collections::BTreeMap<String, String> {
+            names.iter().map(|old| (old.clone(), name(old))).collect()
+        };
+        let last = design.doc.features.last().unwrap().id;
+        let cases = [
+            ("renamed to themselves", *id, to(&|old| old.to_string()), true),
+            ("renamed to a face that is gone", *id, to(&|_| format!("F{id}:link:gone")), false),
+            ("of another producer", design.features[1], to(&|old| old.to_string()), false),
+            ("none renamed", *id, std::collections::BTreeMap::new(), false),
+            ("the base after every feature", last, to(&|old| old.to_string()), false),
+        ];
+        for (what, feature, renamed, renews) in cases {
+            let run = |legacy: bool| {
+                let mut doc = update.doc.clone();
+                let mut notes = Vec::new();
+                let counts = counted(|| {
+                    notes = if legacy {
+                        doc.rebind_frozen_faces_legacy(&design.doc, &body, feature, &renamed, before, after)
+                    } else {
+                        doc.rebind_frozen_faces(&design.doc, &body, feature, &renamed, before, after)
+                    }
+                });
+                (doc.to_json(), notes, counts)
+            };
+            let (old_doc, old_notes, old) = run(true);
+            let (new_doc, new_notes, new) = run(false);
+            assert_eq!(old_doc, new_doc, "{what} (in a part: {in_part}): the design differs");
+            assert_eq!(old_notes, new_notes, "{what} (in a part: {in_part}): the notes differ");
+            assert_eq!((old.clones, new.clones), (1, 1), "{what}");
+            if renews {
+                assert_ne!(new_doc, update.doc.to_json(), "{what}: the attachments are renewed");
+                assert_eq!(new.body_maps, 2, "{what}");
+            } else {
+                assert!(new.body_maps <= 2, "{what}");
+            }
+            if renamed.is_empty() {
+                assert_eq!((new.body_maps, new.bodies_visited), (0, 0), "{what}: nothing named, nothing looked at");
+                assert!(old_notes.is_empty(), "{what}");
+            } else if !renews {
+                assert!(!new_notes.is_empty(), "{what}: what can't move is said");
+            }
+        }
     }
 }
 
@@ -471,8 +652,8 @@ fn bench_rebind() {
                 new_ms = new_ms.min(start.elapsed().as_secs_f64() * 1e3);
             }
             println!(
-                "A rebind L={links:<3} {what:<11} clones {}->{}  linear body searches {}->{}  body maps {}->{}  time {old_ms:.2} ms -> {new_ms:.2} ms",
-                old.clones, new.clones, old.linear_searches, new.linear_searches, old.body_maps, new.body_maps
+                "A rebind L={links:<3} {what:<11} clones {}->{}  bodies visited {}->{}  body maps {}->{}  time {old_ms:.2} ms -> {new_ms:.2} ms",
+                old.clones, new.clones, old.bodies_visited, new.bodies_visited, old.body_maps, new.body_maps
             );
         }
     }

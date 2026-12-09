@@ -1,14 +1,14 @@
 //! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::curves::{RationalCurveRef, RimError, RimPiece};
+use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use super::Solidcore;
 
@@ -111,7 +111,7 @@ impl Curves for Solidcore {
     }
 
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
-        let eval = CurveEval::new(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
         Ok(match order {
             CurveOrder::Point => eval.point(t).map(CurveAt::Point),
             CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
@@ -125,6 +125,11 @@ impl Curves for Solidcore {
 
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused> {
         curve_fit::curve_distance(a, b).map_err(refused)
+    }
+
+    fn conic_ellipse_arc(&self, a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+        let arc = solidcore_ops::prism::conic_ellipse(a, apex, b, w)?;
+        Some(EllipseArc { center: arc.center, major: arc.major, ratio: arc.ratio, start: arc.start, end: arc.end })
     }
 
     fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {
@@ -143,6 +148,19 @@ impl Curves for Solidcore {
         // removal certified on the stretch it can move, each span's moves summed
         // (`curve_knots::without_smooth_joints`).
         curve_knots::without_smooth_joints(&curve, tolerance).map(|(out, _)| out).map_err(refused)
+    }
+
+    fn join_bezier_chains(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain> {
+        curve_knots::bezier_chains(pieces, tolerance)
+            .into_iter()
+            .map(|chain| {
+                let run: Vec<Vec<[f64; 2]>> = chain
+                    .iter()
+                    .filter_map(|(i, backwards)| pieces.get(*i).map(|p| if *backwards { p.iter().rev().copied().collect() } else { p.clone() }))
+                    .collect();
+                BezierChain { curve: self.join_bezier_pieces(&run, tolerance), pieces: chain }
+            })
+            .collect()
     }
 
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
@@ -239,7 +257,7 @@ impl Curves for Solidcore {
 
     fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
         let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
-        Some(ts.iter().map(|&t| exact.point(t)).collect())
+        Some(ts.iter().map(|&t| exact.point(t).map(|p| [p.x, p.y, p.z])).collect())
     }
 
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
@@ -395,6 +413,28 @@ mod tests {
         assert!(points.last().is_some_and(|p| (p[0] - 3.0).abs() < 1e-12 && (p[1] - 27.0).abs() < 1e-9), "{points:?}");
     }
 
+    /// The two spans of (t, t³) given loose, the second first and backwards, with a line that
+    /// leaves the cubic's end round a corner: the spans come back as one chain, run either way
+    /// round, and the one cubic they were cut from (four control points, ending at the cubic's
+    /// ends), the line as a chain of its own.
+    #[test]
+    fn join_bezier_chains_puts_loose_spans_back_together() {
+        let third = 1.0 / 3.0;
+        let first = vec![[0.0, 0.0], [third, 0.0], [2.0 * third, 0.0], [1.0, 1.0]];
+        let second = vec![[2.0, 8.0], [5.0 * third, 4.0], [4.0 * third, 2.0], [1.0, 1.0]];
+        let corner = vec![[2.0, 8.0], [3.0, 8.0], [4.0, 8.0], [5.0, 8.0]];
+        let chains = Solidcore.join_bezier_chains(&[second, corner, first], 1e-9);
+        assert_eq!(chains.len(), 2, "{chains:?}");
+        let cubic = chains.iter().find(|c| c.pieces.len() == 2).unwrap();
+        assert!(cubic.pieces == vec![(2, false), (0, true)] || cubic.pieces == vec![(0, false), (2, true)], "{:?}", cubic.pieces);
+        let Ok(Curve::Spline { points, .. }) = &cubic.curve else { panic!("{cubic:?}") };
+        assert_eq!(points.len(), 4, "{points:?}");
+        let at = |p: &[f64; 3], x: f64, y: f64| (p[0] - x).abs() < 1e-12 && (p[1] - y).abs() < 1e-12;
+        let (first, last) = (points[0], points[3]);
+        assert!((at(&first, 0.0, 0.0) && at(&last, 2.0, 8.0)) || (at(&first, 2.0, 8.0) && at(&last, 0.0, 0.0)), "{points:?}");
+        assert!(chains.iter().any(|c| c.pieces == vec![(1, false)] && c.curve.is_ok()));
+    }
+
     /// The adapter's placed sketch segment is solidcore-ops' sweep curve's record.
     #[test]
     fn the_adapters_seg_curve_is_solidcore_ops() {
@@ -411,7 +451,7 @@ mod tests {
         }
     }
 
-    /// The adapter's curve evaluation is the services' `CurveEval`, bit for bit, at every order;
+    /// The adapter's curve evaluation is the services' `ExactCurve`, bit for bit, at every order;
     /// a record it cannot evaluate is refused in its words.
     #[test]
     fn the_adapters_curve_at_is_curve_eval() {
@@ -432,7 +472,7 @@ mod tests {
             },
         ];
         for curve in &curves {
-            let eval = CurveEval::new(curve).unwrap();
+            let eval = ExactCurve::read(curve).unwrap();
             for t in [0.0, 0.25, 0.4, 0.7, 1.0, 1.5, f64::NAN] {
                 assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Point), Ok(eval.point(t).map(CurveAt::Point)));
                 let velocity = eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first });
@@ -442,7 +482,7 @@ mod tests {
             }
         }
         let bad = Curve::Spline { knots: vec![0.0, 1.0], points: vec![[0.0; 3]; 3] };
-        let words = CurveEval::new(&bad).unwrap_err().to_string();
+        let words = ExactCurve::read(&bad).unwrap_err().to_string();
         assert_eq!(Solidcore.curve_at(&bad, 0.5, CurveOrder::Point), Err(CurveRefused(words)));
     }
 

@@ -139,7 +139,3 @@ fn point_pair_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     json_schema!({"type": ["array", "null"], "items": point, "minItems": 2, "maxItems": 2})
 }
-
-#[cfg(test)]
-#[path = "surface_blend_tests.rs"]
-mod tests;

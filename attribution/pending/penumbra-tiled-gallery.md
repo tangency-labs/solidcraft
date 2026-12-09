@@ -1,0 +1,2 @@
+| docs/penumbra/gallery/tiled-fifty-optical-bodies.png | SolidCraft contributors (selun3) | Original native render of the procedural 50-body optical capacity and directional shadow fixture; see tools/penumbra/evidence/tiled-fifty-optical-bodies.json | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/tiled-large-scene-atlas.png | SolidCraft contributors (selun3) | Original native render of the procedural 511-body atlas-capacity fixture with and without compact bindings; no Opus model rendered; see tools/penumbra/evidence/opus-tiled-capacity-and-atlas.json | MIT OR Apache-2.0 |

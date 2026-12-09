@@ -36,7 +36,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeAsked, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
+use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
@@ -48,7 +48,7 @@ use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
 use crate::weld_passes::{PassRefusal, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
-use crate::weld_seam::{SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamWeld, seam_site, seam_weld};
+use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site, seam_site_curved, seam_weld_on};
 use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_curved, spot_weld_on};
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
@@ -631,6 +631,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
                     index: Some(st.face),
                     name: None,
                     from_edges: None,
+                    source: None,
                 })
             });
             Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))
@@ -737,7 +738,7 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
         let body = match slot_groove(&slot, depth)? {
             Some(body) => body,
-            None => slot_cap(&slot, parts[plate].1, None, true)?,
+            None => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
         };
         return Ok(BuiltWeld { bodies: vec![body], notices: passes_not_shown() });
     }
@@ -915,6 +916,18 @@ fn spot_look(s: &WeldSettings) -> SpotLook {
     }
 }
 
+/// What a resistance seam shows, from the look saved for spots and seams alike (T353): `ball` the
+/// nugget alone, `marks_ball` the marks and the nugget, anything else the marks; the nugget's depth
+/// is `nugget_depth`, else [`NUGGET_DEPTH`].
+fn seam_shows(s: &WeldSettings) -> SeamShows {
+    let depth = s.nugget_depth.unwrap_or(NUGGET_DEPTH);
+    match s.spot_look.as_str() {
+        "ball" => SeamShows::Nugget { depth },
+        "marks_ball" => SeamShows::MarksAndNugget { depth },
+        _ => SeamShows::Marks,
+    }
+}
+
 /// The sheets a spot or a seam goes through, from its picks in `own` and `area`, and where each
 /// part is among them.
 fn stack<'a>(own: &[Picked], area: &[Picked], parts: &[(&str, &'a Body)]) -> (Vec<usize>, Vec<&'a Body>) {
@@ -1069,17 +1082,14 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let w = size(s, "w")?;
     match heat(s)? {
         Heat::Resistance => {
-            let site = seam_site(&sheets, picked_sheet, first.index, start, &path, w)?;
-            let weld = SeamWeld {
-                start: site.start,
-                path: site.path,
-                normal: site.normal,
-                thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
-                width: w,
-                look: SeamLook::Band,
-                room: site.room,
+            // on curved sheets (T343) where a face under the seam is not flat or not square
+            let site = match seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
+                Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. } | SpotRefusal::FaceNotSquare { .. }, .. }) => {
+                    seam_site_curved(&sheets, picked_sheet, first.index, start, &path, w)?
+                }
+                site => site?,
             };
-            let seam = seam_weld(&weld)?;
+            let seam = seam_weld_on(&sheets, &site, w, seam_shows(s))?;
             Ok(BuiltWeld {
                 bodies: seam.pieces.into_iter().map(|x| x.body).collect(),
                 notices: seam.notices.into_iter().map(WeldNotice::Seam).collect(),
@@ -1188,22 +1198,33 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     Ok(BuiltWeld { bodies: t.bodies, notices: t.notices.into_iter().map(WeldNotice::Tack).collect() })
 }
 
+/// How an edge weld's cap turns its path's corners: following the material (a mitre at a square
+/// corner) unless the user asked to wrap them round.
+fn corner_of(s: &WeldSettings) -> EdgeCorner {
+    if s.wrap_corners { EdgeCorner::Wrap } else { EdgeCorner::Material }
+}
+
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let what = "an edge weld from the saved weld joins two plates: faces of both in `area`";
-    // a flush tab in a slot: a cap round it on top
+    // `h` and `c` together: `h` the face's height at its highest, `c` its bulge (convex) or dip
+    // (concave) from its toes. `h` alone keeps its older meaning: a convex face's height, a concave
+    // face's dip below its toes with the flush mark in its middle; `c` alone is the same. Neither:
+    // a convex cap at a quarter of its width (Q169), a concave dip of 1 mm.
+    let (h, c) = (s.size.get("h").copied(), s.size.get("c").copied());
+    let face = match (s.face.as_str(), h, c) {
+        ("flat", ..) => Some(EdgeFace::Flush),
+        ("concave", Some(height), Some(c)) => Some(EdgeFace::Crowned { height, crown: -c }),
+        ("concave", h, c) => Some(EdgeFace::Concave { depth: h.or(c).unwrap_or(FACE_HEIGHT) }),
+        (_, Some(height), Some(crown)) => Some(EdgeFace::Crowned { height, crown }),
+        (_, h, c) => h.or(c).map(|height| EdgeFace::Convex { height }),
+    };
+    // a flush tab in a slot: a cap round it on top, with the face asked
     let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
     if let Some((slot, plate)) = slot_of(parts, &tops) {
-        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), s.face == "flat")?;
+        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), face, corner_of(s))?;
         return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
     }
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
-    // convex: the height `h` given, else a quarter of the stack (Q169); concave: the depth `h`
-    let h = s.size.get("h").copied();
-    let face = match s.face.as_str() {
-        "flat" => Some(EdgeFace::Flush),
-        "concave" => Some(EdgeFace::Concave { depth: h.unwrap_or(FACE_HEIGHT) }),
-        _ => h.map(|height| EdgeFace::Convex { height }),
-    };
     let end = match s.ends.as_str() {
         "tapered" => EdgeEnd::Taper,
         "rounded" => EdgeEnd::Round,
@@ -1214,7 +1235,8 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
         (false, "other") => EdgeSide::Other,
         _ => EdgeSide::Arrow,
     };
-    let welds = edge_weld_found_as(pair, &joint, &EdgeAsked { face, ends: [end; 2], side }, s, level)?;
+    let width = s.size.get("w").copied();
+    let welds = edge_weld_found_as(pair, &joint, &EdgeAsked { face, ends: [end; 2], side, width }, s, level)?;
     let (mut bodies, mut notices) = (Vec::new(), Vec::new());
     for e in welds {
         bodies.push(e.body);
