@@ -277,13 +277,16 @@ pub fn plan_text(call: &Value) -> Option<String> {
 }
 
 /// The MCP server the agent starts to reach the design: `solidcraft-cli mcp --connect` bridged to
-/// this app's control port. The server finds the port's token in the token file the app wrote
+/// this app's control port. `cli` is usually SolidCraft's own executable, with `--cli` first in
+/// `cli_args` ([`super::bridge_cli`]). The server finds the port's token in the token file the app wrote
 /// (docs/control-protocol.md), so the token never travels through the agent, and it keeps its
 /// folder limits (docs/mcp.md): only folders the user explicitly allowed in `allow_paths`, never
 /// `--allow-any-path`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpBridge {
     pub cli: std::path::PathBuf,
+    /// Arguments before `mcp`: `--cli` when `cli` is the app's own executable.
+    pub cli_args: Vec<String>,
     pub port: u16,
     pub allow_paths: Vec<std::path::PathBuf>,
 }
@@ -298,7 +301,7 @@ impl McpBridge {
             .token_path(self.port)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .and_then(absolute_path);
-        let mut args = vec!["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)];
+        let mut args = self.mcp_args();
         for dir in &self.allow_paths {
             let text = dir.to_string_lossy();
             let trimmed = text.trim();
@@ -314,11 +317,17 @@ impl McpBridge {
             "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
         })
     }
+    /// The arguments that start the MCP server: [`Self::cli_args`], then `mcp --connect`.
+    pub fn mcp_args(&self) -> Vec<String> {
+        let mut args = self.cli_args.clone();
+        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
+        args
+    }
     /// The same bridge for an agent inside WSL: the CLI as WSL sees it. It still runs on the
     /// Windows side (WSL starts Windows programs itself), so the port and `--allow-path` folders
     /// stay as Windows paths.
     pub fn in_wsl(&self) -> McpBridge {
-        McpBridge { cli: wsl_path(&self.cli), port: self.port, allow_paths: self.allow_paths.clone() }
+        McpBridge { cli: wsl_path(&self.cli), cli_args: self.cli_args.clone(), port: self.port, allow_paths: self.allow_paths.clone() }
     }
 }
 
@@ -379,9 +388,10 @@ On a drawing, make section views and their section lines with `drawing.view.sect
 view, cannot be selected as section lines or dimensions, and do not update the model. If a drawing object has no command, say so \
 and explain the limitation instead of drawing an imitation. Keep answers short.";
 
-/// The most of the user's custom instructions (#8220) a session gets, in characters: the
-/// Preferences field takes no more, and a longer text from an edited settings file is cut here.
-pub const INSTRUCTIONS_LIMIT: usize = 4000;
+/// The most of the user's custom instructions (#8220, raised in #28300) a session gets, in
+/// characters: the Preferences field takes no more, and a longer text from an edited settings
+/// file is cut here.
+pub const INSTRUCTIONS_LIMIT: usize = 8_000;
 
 /// [`SYSTEM_NOTE`] with the user's custom instructions (#8220) after it. Blank instructions leave
 /// the note as it is.
@@ -1104,7 +1114,7 @@ mod tests {
 
     #[test]
     fn the_session_gets_the_bridged_mcp_server_without_a_token_or_any_path() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         let p = session_new_params(std::path::Path::new("/home/u/designs"), Some(&b), &json!({}), SYSTEM_NOTE, true);
         let s = &p["mcpServers"][0];
         assert_eq!(s["name"], BRIDGE_NAME);
@@ -1127,6 +1137,7 @@ mod tests {
     fn the_bridged_mcp_server_forwards_configured_allow_paths() {
         let b = McpBridge {
             cli: "/opt/solidcraft/solidcraft-cli".into(),
+            cli_args: Vec::new(),
             port: 41234,
             allow_paths: vec![" /work/cad ".into(), "".into(), "/work/shared".into()],
         };
@@ -1144,7 +1155,7 @@ mod tests {
     /// recognised (#16458).
     #[test]
     fn claude_code_gets_only_the_chats_server_and_named_tools() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         for (bridge, claude) in [(Some(&b), true), (None, true), (None, false)] {
             let p = session_new_params(std::path::Path::new("/tmp"), bridge, &json!({}), SYSTEM_NOTE, claude);
             let options = &p["_meta"]["claudeCode"]["options"];
@@ -1200,6 +1211,8 @@ mod tests {
         let note = system_note("\n  Use M3 screws.\nPrint flat side down.  \n");
         assert!(note.starts_with(SYSTEM_NOTE), "{note}");
         assert!(note.ends_with("preferences:\nUse M3 screws.\nPrint flat side down."), "{note}");
+        let over_old_limit = system_note(&"ż".repeat(6_000));
+        assert_eq!(over_old_limit.chars().filter(|c| *c == 'ż').count(), 6_000);
         let note = system_note(&"ż".repeat(INSTRUCTIONS_LIMIT + 10));
         assert_eq!(note.chars().filter(|c| *c == 'ż').count(), INSTRUCTIONS_LIMIT);
     }
@@ -1223,12 +1236,16 @@ mod tests {
         assert_eq!(wsl("/home/u/designs"), "/home/u/designs");
         assert_eq!(wsl(r"\\server\share\x"), r"\\server\share\x");
 
-        let b =
-            McpBridge { cli: r"C:\Program Files\SolidCraft\solidcraft-cli.exe".into(), port: 41234, allow_paths: vec![r"D:\Projects\CAD".into()] };
+        let b = McpBridge {
+            cli: r"C:\Program Files\SolidCraft\solidcraft.exe".into(),
+            cli_args: vec!["--cli".into()],
+            port: 41234,
+            allow_paths: vec![r"D:\Projects\CAD".into()],
+        };
         let p = session_new_params(&wsl_path(std::path::Path::new(r"C:\Users\u\work")), Some(&b.in_wsl()), &json!({}), SYSTEM_NOTE, true);
         assert_eq!(p["cwd"], "/mnt/c/Users/u/work");
-        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft-cli.exe");
-        assert_eq!(p["mcpServers"][0]["args"], json!(["mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
+        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft.exe");
+        assert_eq!(p["mcpServers"][0]["args"], json!(["--cli", "mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
     }
 
     #[test]

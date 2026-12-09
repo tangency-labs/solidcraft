@@ -994,6 +994,24 @@ fn end_plate_dialog_and_window_keep_clear_of_history() {
     assert!(h.widget("0.5\"").is_some() && h.widget("5 mm").is_none(), "inch steps in an inch design");
 }
 
+/// Top Chamfer is the member side: it comes first and edits the stored `bottom` (z = 0), and
+/// Bottom Chamfer edits `top`. The hole chamfers follow the same rule.
+#[test]
+fn end_plate_top_chamfer_is_the_member_side() {
+    let mut h = editor();
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.params["plate"]["chamfer"] = json!({"top": "1.1 mm", "bottom": "2.2 mm", "hole_top": "0.3 mm", "hole_bottom": "0.4 mm"});
+    }
+    h.frames_after_preview(3);
+    let row = |label: &str| h.widget(label).unwrap_or_else(|| panic!("no {label} row"))[1];
+    assert!(row("Top Chamfer") < row("Bottom Chamfer"), "Top Chamfer first");
+    assert!(row("Hole Top Chamfer") < row("Hole Bottom Chamfer"), "Hole Top Chamfer first");
+    for (value, label) in [("2.2 mm", "Top Chamfer"), ("1.1 mm", "Bottom Chamfer"), ("0.4 mm", "Hole Top Chamfer"), ("0.3 mm", "Hole Bottom Chamfer")]
+    {
+        assert!((row(value) - row(label)).abs() < 1.0, "{label} shows {value}");
+    }
+}
+
 /// The dialog's preview only shows the plate: a drag and the wheel over it change neither the
 /// type nor its fit (nor the model's camera), and a click opens Edit Plate.
 #[test]

@@ -520,6 +520,8 @@ mod web {
         autosave_discard: bool,
         /// A stored design being renamed: (its name, the new name).
         renaming: Option<(String, String)>,
+        /// Renames whose copy is being stored: (old name, new name, the store's reply).
+        rename_pending: Vec<(String, String, std::sync::mpsc::Receiver<files::SaveOutcome>)>,
         /// The rename field takes the keyboard when it appears.
         rename_focus: bool,
         /// The start page's recent designs were filled from the stored ones.
@@ -742,6 +744,45 @@ mod web {
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
             self.autosave_tick(ctx);
+            self.rename_tick();
+        }
+
+        /// A rename whose copy is stored moves the design's references to the new name; one whose
+        /// copy failed leaves them, and the design, under the old name.
+        fn rename_tick(&mut self) {
+            let mut i = 0;
+            while let Some((_, _, done)) = self.rename_pending.get(i) {
+                let result = match done.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the browser stopped storing the copy".into()),
+                };
+                let (from, name, _) = self.rename_pending.remove(i);
+                if let Err(e) = result {
+                    self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    continue;
+                }
+                // Recent designs follow the new name.
+                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
+                for r in &mut self.app.home.recent {
+                    if *r == old {
+                        *r = new.clone();
+                    }
+                }
+                if let Some(at) = self.app.home.opened_at.remove(&old) {
+                    self.app.home.opened_at.insert(new.clone(), at);
+                }
+                // A forgotten design follows its new name.
+                if self.app.home.forgotten.remove(&old) {
+                    self.app.home.forgotten.insert(new.clone());
+                }
+                // An open tab of that file keeps its path and, when the name came from the file,
+                // the title that matches the file list (#11375).
+                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+            }
         }
 
         fn autosave_tick(&mut self, ctx: &egui::Context) {
@@ -1221,25 +1262,8 @@ mod web {
                 "rename" => {
                     if let Some((from, _)) = self.renaming.take() {
                         match files::rename(&self.files, &from, &name) {
-                            Ok(()) => {
-                                // Recent designs follow the new name.
-                                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
-                                for r in &mut self.app.home.recent {
-                                    if *r == old {
-                                        *r = new.clone();
-                                    }
-                                }
-                                if let Some(at) = self.app.home.opened_at.remove(&old) {
-                                    self.app.home.opened_at.insert(new.clone(), at);
-                                }
-                                // A forgotten design follows its new name.
-                                if self.app.home.forgotten.remove(&old) {
-                                    self.app.home.forgotten.insert(new.clone());
-                                }
-                                // An open tab of that file keeps its path and, when the name came
-                                // from the file, the title that matches the file list (#11375).
-                                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
-                            }
+                            // The design takes its new name once the copy is stored (`rename_tick`).
+                            Ok(done) => self.rename_pending.push((from, name.trim().to_string(), done)),
                             Err(e) => self.app.set_status(e, true),
                         }
                     }
@@ -1526,8 +1550,11 @@ mod web {
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            // Match named and unnamed pen mirrors before duplicate-press recovery runs.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            let pen_touches = self.app.pointers.pen_touch_ids(&input, &raw.events);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
-            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &pen_touches);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -1542,8 +1569,6 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            // The raw pointer stream: Pencil mode and pen clicks read the source from it.
-            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
             self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1824,6 +1849,7 @@ mod web {
                             autosave_exists: false,
                             autosave_discard: false,
                             renaming: None,
+                            rename_pending: Vec::new(),
                             rename_focus: false,
                             recents_synced: false,
                             recents_checked: Vec::new(),
@@ -1873,6 +1899,11 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
+    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry" (tests and the rig, which never

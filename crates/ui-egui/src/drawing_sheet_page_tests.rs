@@ -251,7 +251,7 @@ fn committed_sheet_focus_restores_exact_sheet_picks_and_keeps_model_selection_se
     let note = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
     assert!(h.app.session.doc.drawing(drawing).unwrap().on_sheet(sheet).notes.contains(&note));
     crate::documents::view_activate(&mut h.app, model);
-    let model_picks = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+    let model_picks = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
     h.app.session.selection = model_picks.clone();
     crate::documents::view_activate(&mut h.app, records[2].3);
     assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing: records[2].0, object: records[2].2 }]);
@@ -1609,6 +1609,42 @@ fn the_overall_size_option_makes_the_dimension_the_parts_width() {
     assert!((read["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{read}");
 }
 
+/// On a view turned on its sheet, clicks dimension the part as they do on the unturned view (#27445):
+/// the plate's bottom and top edges read its 20 mm height, and its bottom edge with the overall size
+/// option its 100 mm width.
+#[test]
+fn dimension_tool_measures_a_view_turned_on_its_sheet() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_overall};
+    for turn in [30.0_f64, 90.0] {
+        let (mut h, front) = plate_sheet();
+        h.app.run("drawing.view.edit", json!({"view": front, "set": {"rotation": turn}})).unwrap();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        // A click at paper millimetres (x, y) from the view's centre on its own axes: the plate is 50 × 10 there.
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let click = |h: &mut Harness, x: f64, y: f64| click_paper(h, (140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
+        let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+
+        let before = known(&h);
+        click(&mut h, -15.0, -5.0);
+        click(&mut h, -15.0, 5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 2, "turned {turn}: both edges are picked");
+        click(&mut h, -40.0, 0.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "turned {turn}: {read}");
+
+        settle(&mut h);
+        let before = known(&h);
+        click(&mut h, 5.0, -5.0);
+        assert_eq!(picked_shapes(&h.app).len(), 1, "turned {turn}: the bottom edge is picked");
+        assert!(set_overall(&mut h.app, true), "turned {turn}: the overall size is offered");
+        click_paper(&mut h, 300.0, 60.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 100.0).abs() < 1e-6, "turned {turn}: {read}");
+    }
+}
+
 /// The overall size is offered only for an edge that runs across or up the sheet (#20123): along it, as
 /// the view shows it, a slanted edge has no overall width or height, so the option isn't offered rather
 /// than placing the edge's own length with the option ticked.
@@ -2725,7 +2761,7 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
         meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
     };
     let kept = vertices(kept_shapes);
-    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, None, false)));
+    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, &[], None, false)));
     assert!(!kept.is_empty());
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
@@ -2854,6 +2890,36 @@ fn a_shaded_views_picture_is_painted_on_the_page() {
     );
 }
 
+/// A placed image is painted on the sheet page as its pixels, over its rectangle, once drawn: not only
+/// its dashed frame (#18413).
+#[test]
+fn a_placed_image_shows_its_pixels_not_its_frame() {
+    let (mut h, _) = plate_sheet();
+    // A whole PNG of two pixels, red then blue.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=";
+    let folder = std::env::temp_dir().join(format!("solidcraft-page-image-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("image.png");
+    std::fs::write(&file, solidcraft_engine::doc::canvas::base64_decode(png).unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(active_sheet(&h.app).unwrap());
+    let rect = [300.0, 40.0, 380.0, 80.0];
+    let placed = h.app.run("drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": rect})).unwrap();
+    let source = solidcraft_engine::doc::ids::decode(placed["image"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = page(&mut h)["pictures"].as_array().unwrap().iter().find(|p| p["source"] == source).cloned();
+    assert_eq!(shown.as_ref().map(|p| p["shown"].clone()), Some(json!("pixels")), "{}", page(&mut h)["pictures"]);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let screen = |x: f64, y: f64| pos2(paper.left() + (x / 420.0) as f32 * paper.width(), paper.bottom() - (y / 297.0) as f32 * paper.height());
+    let expected = Rect::from_two_pos(screen(rect[0], rect[1]), screen(rect[2], rect[3]));
+    let meshes = textured(&h.shapes);
+    assert!(
+        meshes.iter().any(|(_, b)| (b.min - expected.min).length() < 1.5 && (b.max - expected.max).length() < 1.5),
+        "a textured mesh covers the image's place {expected:?}: {:?}",
+        meshes.iter().map(|(_, b)| *b).collect::<Vec<_>>()
+    );
+}
+
 /// A picture of a `width` × `height` grid, one millimetre a pixel, with its lower-left corner at the
 /// sheet's origin: red pixels, or none (`rows: None`) and `why`.
 fn hand_picture(source: u64, width: u32, height: u32, rows: bool, why: Option<&str>) -> SheetPicture {
@@ -2864,9 +2930,27 @@ fn hand_picture(source: u64, width: u32, height: u32, rows: bool, why: Option<&s
 
 /// One view's group holding a picture over `rect`, on a 100 mm square sheet, cut to `clip`.
 fn picture_scene(source: u64, rect: Aabb2, opacity: f64, clip: Option<Clip>) -> Scene {
-    let item = Item::Picture(solidcraft_engine::geom::paper::Picture { source, rect, opacity });
+    let item = Item::Picture(solidcraft_engine::geom::paper::Picture { source, rect, opacity, clip: None });
     let groups = vec![Group { object: 1, kind: ObjectKind::View, items: vec![item] }];
     Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: clip.map(|c| vec![(1, c)]).unwrap_or_default() }
+}
+
+/// A picture's own clip, a detail view's window (#25425), reaches its mark as its object's clip
+/// would, in its place: the sheet cuts its pixels to it and draws only within its box, even when its
+/// object's clip, which holds all of it, is there too.
+#[test]
+fn a_pictures_own_clip_reaches_its_mark() {
+    let rect = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(30.0, 30.0) };
+    let own = Clip::Circle { center: Vec2::new(20.0, 20.0), radius: 5.0 };
+    let around = Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(50.0, 50.0) };
+    for object in [None, Some(around)] {
+        let mut scene = picture_scene(7, rect, 1.0, object);
+        scene.groups[0].items = vec![Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: Some(own) })];
+        let marks = Marks::of(&scene, 1, 0.01);
+        let all: Vec<&Mark> = marks.iter().collect();
+        let [Mark::Picture { clip, within, .. }] = all.as_slice() else { panic!("one picture: {all:?}") };
+        assert_eq!((*clip, *within), (Some(own), own.bounds()), "{object:?}");
+    }
 }
 
 /// What `marks` paints with `pictures`, at 10 points a millimetre with the paper's origin at (0, 0).
@@ -3042,7 +3126,7 @@ fn fills_and_pictures_paint_in_the_scenes_order() {
     pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
     let rect = Aabb2 { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
     let fill = Item::Fill { region: Region2 { outer: square(Vec2::new(2.0, 2.0), 5.0), holes: Vec::new() } };
-    let picture = Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0 });
+    let picture = Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: None });
     for (items, expected) in [(vec![fill.clone(), picture.clone()], [false, true]), (vec![picture, fill], [true, false])] {
         let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
         let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
@@ -3222,12 +3306,108 @@ fn a_drags_preview_leaves_a_details_callout_where_it_is() {
     // The preview's camera: the view 30 mm to the right, as the drag's offset shifts the paper.
     let shifted = OnScreen { centre: Pos2::ZERO, target: Vec2::new(-30.0, 0.0), scale: 10.0 };
     let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
-    let moving = run(&|painter| marks.paint_moving(painter, &shifted, visible, 1.0, &pictures, &[2], Color32::RED));
+    let moving = run(&|painter| marks.paint_moving(painter, &shifted, visible, 1.0, &pictures, &[], &[2], Color32::RED));
     let drawn = paths(&moving);
     assert_eq!(drawn.len(), 1, "only the view's own line moves, not the callout: {drawn:?}");
     assert!(drawn[0].iter().all(|p| p.y.abs() < 1e-3), "it is the view's line: {drawn:?}");
-    let lit = run(&|painter| marks.paint_lit(painter, &shifted, visible, 1.0, &pictures, &[2], Color32::RED));
+    let lit = run(&|painter| marks.paint_lit(painter, &shifted, visible, 1.0, &pictures, &[], &[2], Color32::RED));
     assert_eq!(paths(&lit).len(), 2, "a lit detail still shows its callout");
+}
+
+/// Every rectangle's corners in `shapes`, in paint order.
+fn rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Rect(r) => out.push(r.rect),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// A selected, hovered or dragged object with no marks of its own, such as a view that can't be
+/// drawn, shows its box in the accent colour instead, where it is or where the drag takes it
+/// (#25425). An object with marks shows only them. An object whose group is there but empty, as a
+/// view that drew nothing has, counts as having no marks: its group alone doesn't hide its box.
+#[test]
+fn a_lit_object_with_no_marks_shows_its_box() {
+    let line =
+        Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }], closed: false, width_mm: 0.35, pattern: None };
+    let groups = vec![Group { object: 2, kind: ObjectKind::View, items: vec![line] }, Group { object: 5, kind: ObjectKind::View, items: Vec::new() }];
+    let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
+    let marks = Marks::of(&scene, 1, 0.01);
+    let boxed = |object: u64, min: Vec2, max: Vec2| drawing_scene::SheetObject {
+        object,
+        kind: ObjectKind::View,
+        bounds_mm: Aabb2 { min, max },
+        boundary_mm: Some(Aabb2 { min, max }),
+    };
+    let objects = [boxed(2, Vec2::new(0.0, -1.0), Vec2::new(10.0, 1.0)), boxed(5, Vec2::new(20.0, 20.0), Vec2::new(40.0, 30.0))];
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    let shifted = OnScreen { target: Vec2::new(-30.0, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let near = |a: &[Rect], b: &[Rect]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.min - b.min).length() < 1e-3 && (a.max - b.max).length() < 1e-3)
+    };
+    let box5 = |at: &OnScreen| at.rect(&objects[1].bounds_mm);
+    let lit = run(&|painter| marks.paint_lit(painter, &at, visible, 1.0, &pictures, &objects, &[2, 5], Color32::RED));
+    assert!(near(&rects(&lit), &[box5(&at)]), "only the unmarked view's box: {:?}", rects(&lit));
+    assert_eq!(paths(&lit).len(), 1, "and the marked view's line");
+    let moving = run(&|painter| marks.paint_moving(painter, &shifted, visible, 1.0, &pictures, &objects, &[5], Color32::RED));
+    assert!(near(&rects(&moving), &[box5(&shifted)]), "where the drag takes it: {:?}", rects(&moving));
+    let marked = run(&|painter| marks.paint_lit(painter, &at, visible, 1.0, &pictures, &objects, &[2], Color32::RED));
+    assert!(rects(&marked).is_empty(), "no box round a view with lines");
+}
+
+/// A selected view that can't be drawn shows its accent box on top of its red crossed box
+/// (#25425): the lit pass paints after the views' state boxes, so the last box painted where it is
+/// is in the accent colour, not hidden under the red one. Its words are written after both, so a
+/// lit label doesn't cover them.
+#[test]
+fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
+    let front = front["view"].as_str().unwrap().to_owned();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+    // A shaded section can't be drawn yet: the section follows its parent's new style.
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
+    h.frames(2);
+    let t = Tokens::get();
+    // Every rectangle in paint order: its corners, its stroke's colour, and its fill.
+    let mut boxes = Vec::new();
+    fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, Color32, Color32)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Rect(r) => out.push((r.rect, if r.stroke.width > 0.0 { r.stroke.color } else { Color32::TRANSPARENT }, r.fill)),
+            _ => {}
+        }
+    }
+    h.shapes.iter().for_each(|s| walk(&s.shape, &mut boxes));
+    let red = boxes.iter().find(|(_, stroke, _)| *stroke == t.error).map(|(rect, ..)| *rect).expect("the red crossed box");
+    let at_red = |rect: &Rect| (rect.min - red.min).length() < 1.0 && (rect.max - red.max).length() < 1.0;
+    let last = boxes.iter().rposition(|(rect, stroke, _)| at_red(rect) && *stroke != Color32::TRANSPARENT);
+    assert_eq!(last.map(|i| boxes[i].1), Some(t.accent), "the accent box is painted last: {boxes:?}");
+    // The words' chip sits above the box's top-left corner.
+    let chip = boxes
+        .iter()
+        .rposition(|(rect, _, fill)| *fill == t.panel && rect.bottom() <= red.top() && (rect.left() - red.left()).abs() < 2.0 * t.space_8);
+    assert!(chip > last, "the words are written after the accent box: chip {chip:?}, box {last:?}");
 }
 
 /// Dragging a detail view moves the detail and leaves its callout on the parent where it was, in the
@@ -3266,6 +3446,128 @@ fn dragging_a_detail_view_leaves_its_callout_in_place() {
     let moved = after - from;
     assert!((moved.x - by.x).abs() < 1.0 && (moved.y - by.y).abs() < 1.0, "the detail moved by {moved:?}, not {by:?}");
     assert_eq!(callout(&mut h), before, "the callout stays where it was");
+}
+
+/// Detail `detail`'s outline box on its parent, as the sheet's object for it gives it.
+fn outline_box(h: &mut Harness, detail: u64) -> Aabb2 {
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let outline = objects.iter().find(|o| o.object == detail && o.kind == ObjectKind::ViewLabel && o.boundary_mm.is_some());
+    outline.and_then(|o| o.boundary_mm).expect("the outline's object")
+}
+
+/// Detail view of the plate's front made with `boundary_mm`, selected and settled.
+fn selected_detail(h: &mut Harness, front: &str, boundary_mm: Value) -> u64 {
+    use solidcraft_engine::Sel;
+    let made = h.app.run("drawing.view.detail", json!({"parent": front, "boundary_mm": boundary_mm, "place": {"at": [300, 100]}})).unwrap();
+    let detail = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    settle(h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: detail }];
+    h.frames(2);
+    detail
+}
+
+fn near_box(a: Aabb2, min: (f64, f64), max: (f64, f64)) -> bool {
+    (a.min - Vec2::new(min.0, min.1)).len() < 0.2 && (a.max - Vec2::new(max.0, max.1)).len() < 0.2
+}
+
+/// A selected detail's region reshapes on its parent (#25423): the handle on its circle's edge sets
+/// the radius, and a drag inside the outline moves the region, not the parent round it. Each drag is
+/// one undo step.
+#[test]
+fn a_detail_regions_handle_and_inside_reshape_it_in_one_undo_step_each() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    assert!(near_box(outline_box(&mut h, detail), (130.0, 170.0), (150.0, 190.0)));
+    let parent = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let parent_at = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(parent).unwrap();
+    let before = parent_at(&h);
+    h.step(&json!({"drag": [on_screen(150.0, 180.0), on_screen(155.0, 180.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let grown = outline_box(&mut h, detail);
+    assert!(near_box(grown, (125.0, 165.0), (155.0, 195.0)), "the radius handle: {grown:?}");
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let moved = outline_box(&mut h, detail);
+    assert!(near_box(moved, (135.0, 155.0), (165.0, 185.0)), "a drag inside: {moved:?}");
+    assert_eq!(parent_at(&h), before, "the parent stays");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (125.0, 165.0), (155.0, 195.0)), "one step back: the move");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (130.0, 170.0), (150.0, 190.0)), "and the radius");
+}
+
+/// A drag on a detail's outline when the detail isn't selected takes the detail and moves its region
+/// (#25423), never the detail's own label beside it. A note placed inside a selected detail's region
+/// still drags as itself: only a press on nothing else moves the region.
+#[test]
+fn a_details_outline_drags_its_region_and_a_note_inside_drags_the_note() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    h.app.session.selection.clear();
+    h.frames(2);
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let moved = outline_box(&mut h, detail);
+    assert!(near_box(moved, (140.0, 160.0), (160.0, 180.0)), "the region moved: {moved:?}");
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(h.app.session.selection, vec![Sel::Drawing { drawing, object: detail }], "and the detail is selected");
+    // A note inside the selected region: a drag from it moves the note, and the region stays.
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [146, 166], "content": "N"})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(note["note"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: detail }];
+    h.frames(2);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let at_note = |h: &mut Harness| {
+        let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+        objects.iter().find(|o| o.object == note).map(|o| o.bounds_mm.center()).expect("the note on the sheet")
+    };
+    let from = at_note(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (140.0, 160.0), (160.0, 180.0)) && (from - Vec2::new(150.0, 170.0)).len() < 10.0, "{from:?}");
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(from.x + 20.0, from.y)], "steps": 6})).unwrap();
+    settle(&mut h);
+    assert!((at_note(&mut h) - from - Vec2::new(20.0, 0.0)).len() < 0.5, "the note followed the pointer");
+    assert!(near_box(outline_box(&mut h, detail), (140.0, 160.0), (160.0, 180.0)), "the region stayed");
+}
+
+/// A region dragged while its parent is drawn at an old scale keeps its size on the parent's plane:
+/// the outline on the sheet is the old drawing's, so the drag waits for the new one (#25423).
+#[test]
+fn a_detail_region_keeps_its_size_when_its_parent_is_rescaled() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    let radius = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(detail).unwrap().kind {
+        solidcraft_engine::doc::drawing::view::ViewKind::Detail {
+            boundary: solidcraft_engine::doc::drawing::view::DetailBoundary::Circle { radius, .. },
+            ..
+        } => radius,
+        _ => panic!("a circular detail"),
+    };
+    let before = radius(&h);
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"scale": "1:1"}})).unwrap();
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    assert_eq!(radius(&h), before, "the region's radius on the parent's plane");
+}
+
+/// A rectangular detail's corner handle moves that corner, and an edge's middle only that edge
+/// (#25423); the opposite sides stay.
+#[test]
+fn a_rectangular_detail_regions_corner_and_edge_handles_resize_it() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"rectangle": {"min": [130, 170], "max": [150, 190]}}));
+    h.step(&json!({"drag": [on_screen(150.0, 190.0), on_screen(160.0, 200.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let corner = outline_box(&mut h, detail);
+    assert!(near_box(corner, (130.0, 170.0), (160.0, 200.0)), "the corner: {corner:?}");
+    h.step(&json!({"drag": [on_screen(130.0, 185.0), on_screen(125.0, 185.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let edge = outline_box(&mut h, detail);
+    assert!(near_box(edge, (125.0, 170.0), (160.0, 200.0)), "the left edge's middle: {edge:?}");
 }
 
 /// One part with two bodies (#22107), as woodwork makes a cabinet's boards: Carcass, 100 x 50 x 20 mm

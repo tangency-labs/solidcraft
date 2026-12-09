@@ -299,14 +299,28 @@ fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     [seg(a, b), seg(b, c), seg(c, a)].into_iter().min_by(|x, y| x.dist(p).total_cmp(&y.dist(p))).unwrap_or(a)
 }
 
-/// Smallest radius of curvature over a face of a mesh, from the turn of the vertex normals
-/// along each triangle side: (radius, where).
-fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> {
-    let mut best: Option<(f64, Vec3)> = None;
-    for (ti, t) in m.triangles.iter().enumerate() {
-        if m.tri_face.get(ti) != Some(&face) {
+#[cfg(test)]
+thread_local! {
+    /// Triangles `face_min_radius` has read on this thread, so the tests can count its scans.
+    static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Smallest radius of curvature over each of the `count` faces numbered from `first` of a mesh,
+/// from the turn of the vertex normals along each triangle side: (radius, where), one entry a face.
+///
+/// One pass over the triangles serves every face, instead of one pass a face (#28127). The result
+/// is the same as scanning the mesh once for each face: a face's entry is updated only by its own
+/// triangles (those whose `tri_face` is that face), still in triangle order and with the same sums,
+/// so each face keeps the same smallest radius, and the first of equal ones, bit for bit.
+fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Option<(f64, Vec3)>> {
+    let mut found: Vec<Option<(f64, Vec3)>> = vec![None; count as usize];
+    // A triangle without a `tri_face` entry is on no face, as `zip` leaves it out.
+    for (t, face) in m.triangles.iter().zip(&m.tri_face) {
+        #[cfg(test)]
+        TRIANGLES_READ.with(|n| n.set(n.get() + 1));
+        let Some(best) = face.checked_sub(first).and_then(|i| found.get_mut(i as usize)) else {
             continue;
-        }
+        };
         for k in 0..3 {
             let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
             let (Some(pi), Some(pj), Some(ni), Some(nj)) = (m.positions.get(i), m.positions.get(j), m.normals.get(i), m.normals.get(j)) else {
@@ -319,11 +333,11 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, face: u32) -> Option<(f64, Vec3)> 
             }
             let kappa = ((*nj - *ni).dot(d) / dd).abs();
             if kappa > 1e-6 && best.is_none_or(|b| 1.0 / kappa < b.0) {
-                best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
+                *best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
             }
         }
     }
-    best
+    found
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
@@ -356,15 +370,15 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     for at in &faces {
         let (bi, f) = face_at(&st, *at).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = st.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f)));
+        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body.
+        // Every face of every body, each body's faces in one pass over its mesh.
         for b in &st.bodies {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for f in 0..n.min(100_000) {
-                items.push((format!("{}:face{f}", b.name), face_min_radius(&m, f)));
+            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                items.push((format!("{}:face{f}", b.name), found));
             }
         }
     }
@@ -514,6 +528,10 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
+
+#[cfg(test)]
+#[path = "sketch_inspect_min_radius_tests.rs"]
+mod min_radius_tests;
 
 #[cfg(test)]
 mod tests {

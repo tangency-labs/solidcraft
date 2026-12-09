@@ -721,9 +721,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   top edges after its upright edges were chamfered). Where their bands reach past each other
   across the edge, the End ribs cross and the chamfer planes meet the end face in a point no
   per-vertex End makes. A chamfer between planes keeps a half-space near the corner, and
-  intersections commute, so such a selection is built in two passes, no two picks of a pass
-  meeting this way and picks that share a vertex in one pass: each End of the second pass is
-  the single-edge End on the first pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
+  intersections commute, so such a selection is built in passes, no two picks of a pass
+  meeting this way and picks that share a vertex in one pass: each End of a later pass is
+  the single-edge End on an earlier pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
+  Where picks sharing vertices link the two picks of a meeting (a box's four top edges after
+  one upright edge was chamfered), the later of the two leaves them (the earlier, where the
+  later runs straight on into another pick) and its corners with them are built in turns, the
+  same solid; meetings that close an odd ring take a third pass. With the Facet asked, a pick
+  ending at a corner whose every edge is picked never leaves (in turns that corner would be the
+  mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two

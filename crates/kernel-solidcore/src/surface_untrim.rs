@@ -103,7 +103,7 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_plac
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib untrim: {what}"), e)
+    crate::smlib_error(format!("SMLib untrim: {what}"), e)
 }
 
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
