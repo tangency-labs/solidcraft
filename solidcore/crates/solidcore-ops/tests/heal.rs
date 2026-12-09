@@ -5021,6 +5021,52 @@ fn repair_surface_poles_collapses_uniformly_thin_two_edge_sliver_face() {
     }
 }
 
+/// #25635 review: a cancel at any poll of the surface pole heal that collapses a sliver stops
+/// it with `Cancelled` and leaves the B-rep as it came: no face removed, no edge rewritten (the
+/// collapse is probed on a copy, and its replay on the B-rep is kept only when it completes).
+#[test]
+fn a_cancelled_sliver_collapse_leaves_the_brep_as_it_came() {
+    use solidcore::heal::surface_poles::heal_near_singular_surfaces;
+    use solidcore::kernel::CancelToken;
+    use solidcore::topology::brep::p3::edit_brep;
+    let rec = thin_two_edge_sliver_box_record();
+    let shape = |b: &solidcore::topology::Brep| {
+        (
+            b.face_list().len(),
+            b.edge_list().len(),
+            b.vertex_list().len(),
+        )
+    };
+    let heal = |token: CancelToken| {
+        let mut k = solidcore::Kernel::default();
+        let (mut b, _) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let came = shape(&b);
+        k.set_cancel_token(token);
+        let r = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_near_singular_surfaces(k, b, scope.env, 0.05)
+        });
+        (r, came, shape(&b))
+    };
+    let probe = CancelToken::after_polls(u64::MAX);
+    let (healed, came, now) = heal(probe.clone());
+    let healed = healed.unwrap();
+    assert_eq!(healed.collapsed_slivers.len(), 1, "{healed:?}");
+    assert_ne!(came, now, "the collapse changes the B-rep");
+    let whole = probe.polls().unwrap();
+    assert!(whole >= 2, "the heal polls {whole} times");
+    let wrong: Vec<_> = (1..=whole)
+        .filter_map(|n| match heal(CancelToken::after_polls(n)) {
+            (Err(e), came, now) if e.is_cancelled() && came == now => None,
+            (r, came, now) => Some((n, format!("{:?}", r.map(|_| ())), came, now)),
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "of {whole} polls, a cancel at these did not stop the heal with the B-rep as it came: \
+         {wrong:?}"
+    );
+}
+
 #[test]
 fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
     use solidcore_ops::boolean::boolean;

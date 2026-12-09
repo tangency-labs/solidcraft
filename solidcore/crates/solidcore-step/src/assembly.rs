@@ -3869,7 +3869,7 @@ pub(crate) fn face_domain(surface: &BSurface, pcs: &[Vec<Curve2>]) -> R<[[f64; 2
 /// As [`face_domain`], widening non-periodic open directions narrower than `min_span` (at least
 /// [`OPEN_DOMAIN_SPAN`]) so sliver faces on coarse-tolerance imports stay wider than the surface
 /// approximation tolerance.
-fn face_domain_with_min_span(surface: &BSurface, pcs: &[Vec<Curve2>], min_span: f64) -> R<[[f64; 2]; 2]> {
+pub(crate) fn face_domain_with_min_span(surface: &BSurface, pcs: &[Vec<Curve2>], min_span: f64) -> R<[[f64; 2]; 2]> {
     let min_open_span = min_span.max(OPEN_DOMAIN_SPAN);
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
@@ -3914,7 +3914,7 @@ fn face_domain_with_min_span(surface: &BSurface, pcs: &[Vec<Curve2>], min_span: 
                     let span = min_open_span.min(*n1 - *n0);
                     // the box's latest start: the range's own where the range is narrower than
                     // the span (`n1 - span` there is `n0`, which rounding may put below it)
-                    let last = if span < min_open_span { *n0 } else { *n1 - span };
+                    let last = if *n1 - *n0 <= min_open_span { *n0 } else { *n1 - span };
                     // the range is the surface's, from the file: refused where it leaves no
                     // room (crossed, or not a number), never clamped into one
                     if !(*n0 <= last) {

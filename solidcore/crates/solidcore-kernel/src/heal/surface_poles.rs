@@ -40,7 +40,7 @@ use crate::query::curve_surface_gap::{
 use crate::query::face::p2::face_vertices;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
-use crate::topology::brep::p3::collapse_two_edge_face_pair;
+use crate::topology::brep::p3::{collapse_two_edge_face_pair, TwoEdgeLoopArea};
 use crate::topology::brep::validation::{check_brep_local, BrepCheck, CheckLevel};
 use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -474,7 +474,9 @@ fn verify_face_gaps_after(
                     return Ok(Err(PoleRefusal::EdgeOffFace(e, Some(new_g))));
                 }
             }
-            (Some(_), None) => {
+            // the edge's gap to the edited surface has no enclosure: a sample below the limit
+            // proves nothing, so the edit is refused
+            (_, None) => {
                 return Ok(Err(PoleRefusal::EdgeOffFace(e, None)));
             }
             (None, Some(new_g)) => {
@@ -482,23 +484,6 @@ fn verify_face_gaps_after(
                 let limit = (0.5 * edge_tol).max(old_s);
                 if new_g > limit {
                     return Ok(Err(PoleRefusal::EdgeOffFace(e, Some(new_g))));
-                }
-            }
-            (None, None) => {
-                let old_s = before.edge_sampled.get(&e).copied().unwrap_or(0.0);
-                let mut new_s = 0.0_f64;
-                for eu in edge::edgeuses(b, e, None, None)? {
-                    if eu1::face(b, eu)? == Some(f) {
-                        if let Some(g) = eu1::max_edge_face_gap(k, b, eu, true)? {
-                            if g.gap_3d.is_finite() {
-                                new_s = new_s.max(g.gap_3d);
-                            }
-                        }
-                    }
-                }
-                let limit = (0.5 * edge_tol).max(old_s);
-                if new_s > limit {
-                    return Ok(Err(PoleRefusal::EdgeOffFace(e, Some(new_s))));
                 }
             }
         }
@@ -624,8 +609,11 @@ fn rebuild_face_trims_preserving_tols(
     old_verts: &BTreeMap<VertexId, f64>,
 ) -> Result<bool> {
     face1::remove_uv_trim_curves(b, f)?;
-    if face3::create_uv_trim_curves(k, b, f, false, None).is_err() {
-        return Ok(false);
+    match face3::create_uv_trim_curves(k, b, f, false, None) {
+        // a stop is the caller's, never a failed trim
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+        Ok(_) => {}
     }
     if tolerances_grew(b, old_edges, old_verts)? {
         return Ok(false);
@@ -757,6 +745,9 @@ fn try_heal_bspline_face(
             }));
         }
 
+        // the first rational point makes the whole net rational (one scan of the net); the
+        // rest are written in the same homogeneous form, without scanning it again
+        let mut net_made_rational = false;
         for (j, &[_, _, _, raw_w]) in side_line.iter().enumerate() {
             let (u_i, v_i) = match dir {
                 SurfParamType::U => (boundary_idx, j),
@@ -765,6 +756,15 @@ fn try_heal_bspline_face(
             };
             if raw_w == NOW {
                 candidate.set_control_point(ControlPointForm::NonRational, u_i, v_i, pole, 1.0)?;
+            } else if net_made_rational {
+                let homogeneous = Point3::new(pole.x * raw_w, pole.y * raw_w, pole.z * raw_w);
+                candidate.set_control_point(
+                    ControlPointForm::HomogeneousRational,
+                    u_i,
+                    v_i,
+                    homogeneous,
+                    raw_w,
+                )?;
             } else {
                 candidate.set_control_point(
                     ControlPointForm::EuclideanRational,
@@ -773,6 +773,7 @@ fn try_heal_bspline_face(
                     pole,
                     raw_w,
                 )?;
+                net_made_rational = true;
             }
         }
         planned.push(SplinePoleCollapse {
@@ -1114,7 +1115,7 @@ fn collapse_sliver_with_env(
     if reversed {
         edge::reverse_orientation(k, b, gone)?;
     }
-    let Some(collapsed_other) = collapse_two_edge_face_pair(k, b, env, f, keep, gone, false)?
+    let Some(collapsed_other) = collapse_two_edge_face_pair(k, b, env, f, keep, gone, TwoEdgeLoopArea::Skip)?
     else {
         return Ok(None);
     };
@@ -1269,7 +1270,15 @@ fn try_collapse_thin_two_edge_sliver(
             |_| false,
         )?;
         if accepted {
-            collapse_sliver_with_env(k, b, env, f, keep, gone, reversed)?;
+            // the replay is kept only when it completes as the probe did: a stop or an error
+            // part way leaves `b` as it came
+            let replayed = b.with_rollback_untouched(
+                |real| collapse_sliver_with_env(k, real, env, f, keep, gone, reversed),
+                |r| matches!(r, Ok(Some(o)) if *o == other_face),
+            )?;
+            if replayed != Some(other_face) {
+                continue;
+            }
             return Ok(Some(SliverFaceCollapse {
                 face: f,
                 kept_edge: keep,

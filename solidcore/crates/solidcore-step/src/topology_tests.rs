@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, onto_form, onto_knots, onto_seam, seams};
+use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, face_domain_with_min_span, onto_form, onto_knots, onto_seam, seams};
 use crate::p21;
 use crate::write::{GeomWriter, Writer};
 use solidcore::math::det;
@@ -4780,6 +4780,20 @@ fn face_domain_sliver_at_a_natural_bound() {
     let mid = face_domain(&ball, &loop_at(0.0, 1e-6)).unwrap();
     assert!((mid[1][1] - mid[1][0] - OPEN_DOMAIN_SPAN).abs() < 1e-12 && mid[1][0] < 0.0 && mid[1][1] > 1e-6, "{mid:?}");
     assert!(face_domain(&ball, &loop_at(FRAC_PI_2 + 1e-4, FRAC_PI_2 + 2e-4)).is_err());
+}
+
+/// #25635 review: a natural range exactly as wide as the box's floor leaves room for the box,
+/// although `n1 - span` rounds below `n0` there: the box is the whole range, not a refusal.
+#[test]
+fn face_domain_floor_as_wide_as_the_natural_range() {
+    let (n0, n1, tol) = (0.003, 0.023, 0.01);
+    let knots = vec![n0, n0, n1, n1];
+    let patch = BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]] };
+    // an interior sliver across u, the whole range across v
+    let pcs = vec![vec![Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.010, n0], [0.0115, n1]] }]];
+    let d = face_domain_with_min_span(&patch, &pcs, OPEN_DOMAIN_SPAN.max(2.0 * tol)).unwrap();
+    assert!(n0 <= d[0][0] && d[0][0] < d[0][1] && d[0][1] <= n1, "{d:?}");
+    assert!(d[0][1] - d[0][0] > 0.02 - 1e-15, "{d:?}");
 }
 
 /// A prism over a closed periodic cubic (an octagon's uniform B-spline, written unclamped with

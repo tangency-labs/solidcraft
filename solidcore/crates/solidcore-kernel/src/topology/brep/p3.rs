@@ -4902,6 +4902,11 @@ fn collapse_two_edge_faces_among_inner(
     faces: &[FaceId],
     require_zero_area: bool,
 ) -> Result<bool> {
+    let area = if require_zero_area {
+        TwoEdgeLoopArea::RequireNone
+    } else {
+        TwoEdgeLoopArea::Test
+    };
     let mut collapsed = false;
     for &f in faces {
         if b.face(f).is_err() {
@@ -4919,11 +4924,24 @@ fn collapse_two_edge_faces_among_inner(
         let (Some(keep), Some(gone)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
             continue;
         };
-        if collapse_two_edge_face_pair(k, b, env, f, keep, gone, require_zero_area)?.is_some() {
+        if collapse_two_edge_face_pair(k, b, env, f, keep, gone, area)?.is_some() {
             collapsed = true;
         }
     }
     Ok(collapsed)
+}
+
+/// What [`collapse_two_edge_face_pair`] asks of the face's loop area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwoEdgeLoopArea {
+    /// The loop's orientation is computed (building any missing trim, a stop passed on) and
+    /// must read as no area (`OrientType::Unknown`).
+    RequireNone,
+    /// The loop's orientation is computed as for `RequireNone` (a stop passed on), whatever
+    /// it reads: the batch collapse of faces whose edges are certified coincident.
+    Test,
+    /// No orientation is computed: the caller's own certificate stands for it.
+    Skip,
 }
 
 /// Collapses two-edge face `f` by removing `gone` and moving its other-face uses onto `keep`.
@@ -4938,7 +4956,7 @@ pub(crate) fn collapse_two_edge_face_pair(
     f: FaceId,
     keep: EdgeId,
     gone: EdgeId,
-    require_unknown_area: bool,
+    area: TwoEdgeLoopArea,
 ) -> Result<Option<FaceId>> {
     if b.face(f).is_err() || keep == gone {
         return Ok(None);
@@ -4963,15 +4981,15 @@ pub(crate) fn collapse_two_edge_face_pair(
     if ends != edge::start_end_vertices(b, gone)? || ends.0 == ends.1 || ends.0.is_none() {
         return Ok(None);
     }
-    if require_unknown_area {
+    if area != TwoEdgeLoopArea::Skip {
         // the loop has no area; a test that could not answer reads as area, except that a
         // cancellation (or an unported status) stops the collapse, never swallowed (#21915)
-        let area =
+        let orient =
             match crate::topology::face::p3::compute_loop_orientation(k, b, f, l, None, false) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                area => area,
+                orient => orient,
             };
-        if !matches!(area, Ok(OrientType::Unknown)) {
+        if area == TwoEdgeLoopArea::RequireNone && !matches!(orient, Ok(OrientType::Unknown)) {
             return Ok(None);
         }
     }

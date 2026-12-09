@@ -595,24 +595,14 @@ pub fn repair_surface_poles(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the surface pole repair failed: {e}")))),
         };
-        let mut grew = 0usize;
-        for (x, before_tol) in tolerances {
-            let after_tol = match x {
-                EntityRef::Edge(e) => a.edge(e).ok().map(|r| r.tolerance),
-                EntityRef::Vertex(v) => a.vertex(v).ok().map(|r| r.tolerance),
-                _ => None,
-            };
-            if after_tol.is_some_and(|t| t > before_tol || t.is_nan()) {
-                grew += 1;
-            }
-        }
+        let grew = count_grown_tolerances(&a, &tolerances, None);
         if grew > 0 {
             return Ok(Ok(Err(format!(
                 "the surface pole repair would grow {grew} tolerances"
             ))));
         }
         Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies)),
+            Ok(a) => Ok((a, healed, copies, tolerances)),
             Err(e) => Err(format!(
                 "the repaired copy fails the result contract: {e:?}"
             )),
@@ -631,7 +621,7 @@ pub fn repair_surface_poles(
             return Ok((None, report));
         }
     };
-    let (healed_brep, healed, copies) = match made {
+    let (healed_brep, healed, copies, tolerances) = match made {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
@@ -644,6 +634,14 @@ pub fn repair_surface_poles(
         && healed.collapsed_slivers.is_empty()
     {
         report.why_not = Some("no near-singular surface boundary could be repaired".into());
+        return Ok((None, report));
+    }
+    // `finish` can give a sheet its missing trims, which can grow a tolerance
+    let grew = count_grown_tolerances(&healed_brep, &tolerances, None);
+    if grew > 0 {
+        report.why_not = Some(format!(
+            "the surface pole repair would grow {grew} tolerances"
+        ));
         return Ok((None, report));
     }
     let before = body.check(CheckLevel::All)?;
@@ -676,6 +674,17 @@ pub fn repair_surface_poles(
         return Ok((None, report));
     }
     let (record, healed_order) = candidate.to_record()?;
+    // the record attaches any trim still missing, which can grow a tolerance too
+    let rec_grew = {
+        let g = candidate.lock();
+        count_grown_tolerances(&g, &tolerances, None)
+    };
+    if rec_grew > 0 {
+        report.why_not = Some(format!(
+            "the surface pole repair would grow {rec_grew} tolerances"
+        ));
+        return Ok((None, report));
+    }
     let face_source = healed_order
         .faces
         .iter()
