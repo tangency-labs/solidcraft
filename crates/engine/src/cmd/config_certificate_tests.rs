@@ -338,23 +338,9 @@ fn a_sketch_saved_by_0_30_1_on_a_reversed_imported_face_opens_where_it_was_drawn
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap();
     let step = with_first_face_reversed(&solidcraft_kernel::step_export(&[&block], "reversed face").unwrap());
     imported(&mut s, step, "Block");
-    let reversed: Vec<u64> = s
-        .model
-        .state()
-        .body("Block")
-        .unwrap()
-        .body
-        .record()
-        .shells
-        .iter()
-        .filter_map(|shell| match shell {
-            solidcore_record::brep::Shell::Faces { faces, .. } => Some(faces),
-            _ => None,
-        })
-        .flatten()
-        .filter(|face| !face.forward)
-        .map(|face| u64::from(face.face))
-        .collect();
+    let state = s.model.state();
+    let block = &state.body("Block").unwrap().body;
+    let reversed: Vec<u64> = (0..block.face_count()).filter(|&face| !block.face_forward(face)).map(|face| face as u64).collect();
     let faces = run(&mut s, "model.faces", json!({"body":"Block"}));
     let faces = faces.get("faces").unwrap_or(&faces).as_array().unwrap().clone();
     let face = faces
