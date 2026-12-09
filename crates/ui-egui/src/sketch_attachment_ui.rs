@@ -281,13 +281,14 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         drag_bounds,
         egui::vec2(crate::frame::DIALOG_MIN_W, 200.0),
     );
-    let docked = by_bar.map_or(edge, |(at, _)| at);
+    let docked = by_bar.map_or(edge, |b| b.at);
+    let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let frame = ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     let spec = solidcraft_engine::find_command("sketch.redefine");
     let command = spec.as_ref().map_or("", |s| solidcraft_ui_text::tr_command(s.id, s.label));
     let title = tr!("sketch_panel.redefine_title", command = command, name = name);
-    let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, drag_bounds, side, frame);
+    let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, card_room, side, frame);
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: &title };
     let host =
