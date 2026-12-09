@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.assemble_drag_grounded": "{name} is grounded, so it stays where it is. Unground it to drag it.",
+    "ui.assemble_drag_held": "This part can't be dragged: {why}",
+    "ui.assemble_drag_plain_body": "{name} is a body, not a component. Make it a component (From Bodies) to drag it."
+  },
+  "ar": {
+    "ui.assemble_drag_grounded": "{name} مثبّت، لذا يبقى في مكانه. ألغِ تثبيته لسحبه.",
+    "ui.assemble_drag_held": "لا يمكن سحب هذا الجزء: {why}",
+    "ui.assemble_drag_plain_body": "{name} جسم وليس مكوّنًا. اجعله مكوّنًا (من الأجسام) لسحبه."
+  },
+  "de": {
+    "ui.assemble_drag_grounded": "{name} ist fixiert und bleibt daher, wo es ist. Heben Sie die Fixierung auf, um es zu ziehen.",
+    "ui.assemble_drag_held": "Dieses Teil lässt sich nicht ziehen: {why}",
+    "ui.assemble_drag_plain_body": "{name} ist ein Körper, keine Komponente. Machen Sie daraus eine Komponente (Aus Körpern), um es zu ziehen."
+  },
+  "he": {
+    "ui.assemble_drag_grounded": "{name} מקובע, ולכן הוא נשאר במקומו. בטל את הקיבוע כדי לגרור אותו.",
+    "ui.assemble_drag_held": "אי אפשר לגרור את החלק הזה: {why}",
+    "ui.assemble_drag_plain_body": "{name} הוא גוף ולא רכיב. הפוך אותו לרכיב (מגופים) כדי לגרור אותו."
+  },
+  "ja": {
+    "ui.assemble_drag_grounded": "{name} は固定されているため、その位置から動きません。ドラッグするには固定を解除してください。",
+    "ui.assemble_drag_held": "この部品はドラッグできません: {why}",
+    "ui.assemble_drag_plain_body": "{name} はボディで、コンポーネントではありません。ドラッグするにはコンポーネントにしてください（ボディから）。"
+  },
+  "ko": {
+    "ui.assemble_drag_grounded": "{name}은(는) 고정되어 있어 제자리에 있습니다. 끌려면 고정을 해제하세요.",
+    "ui.assemble_drag_held": "이 부품은 끌 수 없습니다: {why}",
+    "ui.assemble_drag_plain_body": "{name}은(는) 컴포넌트가 아닌 바디입니다. 끌려면 컴포넌트로 만드세요(바디에서)."
+  },
+  "vi": {
+    "ui.assemble_drag_grounded": "{name} đã được cố định nên nằm yên tại chỗ. Bỏ cố định để kéo nó.",
+    "ui.assemble_drag_held": "Không thể kéo chi tiết này: {why}",
+    "ui.assemble_drag_plain_body": "{name} là một khối, không phải thành phần. Hãy biến nó thành thành phần (Từ khối) để kéo."
+  },
+  "zh": {
+    "ui.assemble_drag_grounded": "{name} 已固定，因此保持原位。取消固定后即可拖动。",
+    "ui.assemble_drag_held": "无法拖动此零件：{why}",
+    "ui.assemble_drag_plain_body": "{name} 是实体而不是部件。将其设为部件（从实体）后即可拖动。"
+  }
+}
