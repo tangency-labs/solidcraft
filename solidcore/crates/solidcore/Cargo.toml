@@ -58,6 +58,7 @@ solidcore-forms = { version = "1.0.1", path = "../solidcore-forms" }
 solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
 solidcore-deform = { version = "1.0.1", path = "../solidcore-deform" }
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
+solidcore-local = { version = "1.0.1", path = "../solidcore-local" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
