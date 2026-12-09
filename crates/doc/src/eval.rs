@@ -4831,6 +4831,23 @@ fn json_strings<'a>(v: &'a serde_json::Value, out: &mut std::collections::BTreeS
     }
 }
 
+/// The feature ids of the construction points, axes and planes that sketch links in `v` name
+/// (#28953): `{"type": "construction_axis", "feature": 7}` and the like.
+fn json_construction_ids(v: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter().for_each(|x| json_construction_ids(x, out)),
+        serde_json::Value::Object(o) => {
+            if let (Some(serde_json::Value::String(kind)), Some(id)) = (o.get("type"), o.get("feature").and_then(serde_json::Value::as_u64))
+                && matches!(kind.as_str(), "construction_point" | "construction_axis" | "construction_plane")
+            {
+                out.insert(id);
+            }
+            o.values().for_each(|x| json_construction_ids(x, out));
+        }
+        _ => {}
+    }
+}
+
 /// The construction planes, axes and points feature `f` names (#6183), and those they are built
 /// on in turn, as `st` holds them (or by their definitions, for one not evaluated by then). A
 /// pattern or mirror also reads those its replayed features name. Taking any string in the
@@ -4876,6 +4893,8 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
                 ids.insert(id.0);
             }
         });
+        // A sketch's links to construction geometry carry plain feature ids (#28953).
+        json_construction_ids(&json, &mut ids);
         for c in constructions
             .iter()
             .filter_map(|&idx| doc.features.get(idx))
@@ -4886,7 +4905,7 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
             }
             named = true;
             c.name.hash(&mut h);
-            match st.map(|st| st.construct.iter().filter(|x| x.name == c.name).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
+            match st.map(|st| st.construct.iter().filter(|x| x.feature == c.id).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
                 // Evaluated already: as it came out (it may stand on faces and edges).
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {
@@ -5176,11 +5195,68 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
-fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>) -> kernel::Result<()> {
-    for (name, check) in checks {
-        check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
+///
+/// Each check owns what it checks, so when the batch's check threads have some free (`pool`,
+/// [`overlap::Threads`]) the checks run side by side on them and this one
+/// ([`kernel::map_on_threads`]), and their verdicts are read in order: the error is still the
+/// first failing body's, a panic is the first panicking check's (resumed here, for the caller's
+/// guard), and no check after the first that failed or panicked is started, as the loop in order
+/// never reached it. With none free they run in order here.
+fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>, pool: &overlap::Threads) -> kernel::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type Slot = std::sync::Mutex<Option<kernel::KeptCheck>>;
+    // The threads beside this one, held until the checks end (given back on a panic too).
+    let more = pool.take(checks.len().saturating_sub(1));
+    let threads = 1 + more.count();
+    #[cfg(test)]
+    KEPT_THREADS.with(|c| c.set(threads));
+    if threads <= 1 {
+        for (name, check) in checks {
+            check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
+        }
+        return Ok(());
+    }
+    // Each check is taken by the thread that runs it.
+    let take = |slot: &Slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let (names, slots): (Vec<String>, Vec<(usize, Slot)>) =
+        checks.into_iter().enumerate().map(|(i, (name, check))| (name, (i, Slot::new(Some(check))))).unzip();
+    // The first check that failed or panicked so far: none after it is started.
+    let first_bad = AtomicUsize::new(usize::MAX);
+    let verdicts = kernel::map_on_threads(&slots, threads, |(i, slot)| {
+        if *i > first_bad.load(Ordering::Relaxed) {
+            return None;
+        }
+        let check = take(slot)?;
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check.run()));
+        if !matches!(verdict, Ok(Ok(()))) {
+            first_bad.fetch_min(*i, Ordering::Relaxed);
+        }
+        Some(verdict)
+    });
+    // The threads are done with: the batch's other checks may take them.
+    drop(more);
+    for ((name, (_, slot)), verdict) in names.iter().zip(&slots).zip(verdicts) {
+        let verdict = match verdict.flatten() {
+            Some(verdict) => verdict,
+            // Not started (only a check after one that failed is not): it runs here, as in the loop.
+            None => Ok(match take(slot) {
+                Some(check) => check.run(),
+                None => Err(kernel::KernelError::Internal(format!("body `{name}`: its check did not end"))),
+            }),
+        };
+        match verdict {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(kept_refused_with_faces(name, e, &inputs)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The threads this thread's last [`run_kept`] ran its checks on: one when in order.
+    static KEPT_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bodies of `before` a feature that made `after` replaced or used up: its inputs, whose own
@@ -5439,9 +5515,9 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { name } => match doc.find_feature(name) {
-                Some(point) => {
-                    self.components.insert(point.component);
+            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => match doc.feature(*feature) {
+                Some(construct) => {
+                    self.components.insert(construct.component);
                 }
                 None => self.all = true,
             },
@@ -5486,7 +5562,7 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature(name.as_ref()) {
+            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -5992,7 +6068,14 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::ConstructionPoint { .. } => None,
         // In the sketch's own frame (construction axes it names are in its key), or text. A view
         // edge is refused in a model sketch, whatever the model holds.
-        L::Origin | L::Axis { .. } | L::SketchAxis { .. } | L::Plane { .. } | L::Text { .. } | L::ViewEdge { .. } => Some(()),
+        L::Origin
+        | L::Axis { .. }
+        | L::ConstructionAxis { .. }
+        | L::SketchAxis { .. }
+        | L::Plane { .. }
+        | L::ConstructionPlane { .. }
+        | L::Text { .. }
+        | L::ViewEdge { .. } => Some(()),
     }
 }
 
@@ -6168,8 +6251,8 @@ impl Feature {
                     read.sketches.push(*axis_sk);
                     Some(())
                 }
-                crate::AxisRef::Construction { name } => {
-                    if !doc.find_feature(name.as_ref()).is_some_and(|x| x.component == self.component) {
+                crate::AxisRef::Construction { feature } => {
+                    if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
                         return None;
                     }
                     Some(())
@@ -7478,8 +7561,8 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
 fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoRef, out: &mut std::collections::BTreeSet<u64>) {
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
-        crate::construct::GeoRef::Axis { name } | crate::construct::GeoRef::ConstructPoint { name } => {
-            if let Some(owner) = doc.find_feature(name.as_ref()).map(|f| f.component)
+        crate::construct::GeoRef::Axis { feature } | crate::construct::GeoRef::ConstructPoint { feature } => {
+            if let Some(owner) = doc.feature(feature.0).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -7735,9 +7818,9 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // The Coil reads the axis in its own frame, using the same owner as axis evaluation.
         let owner = match axis {
             AxisRef::World { .. } => Some(0),
-            AxisRef::Construction { name } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { name } } => {
-                st.and_then(|st| st.construct.iter().find(|c| c.name == *name)).map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component))
-            }
+            AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
+                .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
+                .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
                 reads.paths.push(path.clone());
@@ -7768,8 +7851,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     reads.sketch(doc, *sketch);
                 }
             }
-            AxisRef::Construction { name } => {
-                if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+            AxisRef::Construction { feature } => {
+                if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -8088,8 +8171,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                                 reads.components.insert(src.component);
                             }
                         }
-                        AxisRef::Construction { name } => {
-                            if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+                        AxisRef::Construction { feature } => {
+                            if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -10053,9 +10136,10 @@ impl Model {
                                 ms: r.ms,
                             };
                             let name = f.name.clone();
+                            let pool = checks.threads();
                             // (a check that could not start beside the evaluation ran here: the
                             // feature is built and checked as usual instead)
-                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs))).is_ok()
+                            checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool))).is_ok()
                         }
                         None => !build.deferred,
                     };
@@ -10392,8 +10476,9 @@ impl Model {
                         ms: t0.elapsed().as_secs_f64() * 1000.0,
                     };
                     let name = f.name.clone();
+                    let pool = checks.threads();
                     let (after, inputs) = after;
-                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs)));
+                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
                 }
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
@@ -13949,17 +14034,26 @@ fn hole_on_surface_in(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fro
 /// [`hole_start`] keeps the snapped boundary point without falling through to display-mesh
 /// probing.
 fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], from_inside: bool) -> (Vec3, bool) {
-    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
-    let eps = size * 1e-6;
+    hole_on_surface_hit_by(st, p, dir, scope, from_inside, |_, b| hole_point_class(b, p))
+}
+
+/// [`hole_on_surface_hit`], with `class` saying where `p` lies against each body it asks about
+/// (given with its index in `st.bodies`), so a caller that already has the answer reuses it.
+fn hole_on_surface_hit_by(
+    st: &ModelState,
+    p: Vec3,
+    dir: Vec3,
+    scope: &[String],
+    from_inside: bool,
+    mut class: impl FnMut(usize, &ModelBody) -> kernel::Result<kernel::PointClass>,
+) -> (Vec3, bool) {
+    let eps = hole_surface_eps(st);
     let mut best: Option<Vec3> = None;
-    for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
-        // The ray runs along the line through `p`: a body whose exact box that line misses has
-        // nothing for it to meet (in an assembly of hundreds of parts, most of them).
-        let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
-        if b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad))) {
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| in_hole_scope(scope, b)) {
+        if hole_axis_misses(b, p, dir, eps) {
             continue;
         }
-        let inside = match b.body.classify_point(p) {
+        let inside = match class(i, b) {
             // Within the body's boundary tolerance of a face: snap along the drill axis onto the
             // exact surface so a sub-tolerance offset off a curved face does not leave a
             // countersink rim slicing a microscopic sliver of that face.
@@ -13980,6 +14074,69 @@ fn hole_on_surface_hit(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], fr
         }
     }
     (best.unwrap_or(p), false)
+}
+
+/// The model's scale for [`hole_axis_misses`]: a millionth of the size of its largest body (taken
+/// as 1 mm at least).
+fn hole_surface_eps(st: &ModelState) -> f64 {
+    st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max) * 1e-6
+}
+
+/// Whether the line through `p` along `dir` misses the exact box of `b`: a ray along it has
+/// nothing there to meet (in an assembly of hundreds of parts, most of them).
+fn hole_axis_misses(b: &ModelBody, p: Vec3, dir: Vec3, eps: f64) -> bool {
+    let pad = (eps * 8.0).max(b.body.tolerance() * 4.0);
+    b.body.exact_bounds().is_ok_and(|bb| !line_meets_box(p, dir, &bb.inflated(pad)))
+}
+
+/// Where `p` lies against `b`, as the kernel says.
+fn hole_point_class(b: &ModelBody, p: Vec3) -> kernel::Result<kernel::PointClass> {
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    b.body.classify_point(p)
+}
+
+/// [`hole_on_surface_in`] for each of `points`, in order. A body is classified against all the
+/// points whose axis meets it in one [`kernel::Body::classify_points`] call, made when a point
+/// first asks it, where each point made its own call (#28828). The same classes from the same
+/// kernel, so the same starts; a body that call fails for answers a point at a time, as before.
+fn holes_on_surface(st: &ModelState, points: &[Vec3], dir: Vec3, scope: &[String], from_inside: bool) -> Vec<Vec3> {
+    let eps = hole_surface_eps(st);
+    let mut known: Vec<Option<Vec<Option<kernel::PointClass>>>> = st.bodies.iter().map(|_| None).collect();
+    let mut on = Vec::new();
+    for (k, &p) in points.iter().enumerate() {
+        let class = |i: usize, b: &ModelBody| {
+            let kept = known.get_mut(i).and_then(|slot| slot.get_or_insert_with(|| hole_points_classes(b, points, k, dir, eps)).get_mut(k)?.take());
+            kept.map_or_else(|| hole_point_class(b, p), Ok)
+        };
+        on.push(hole_on_surface_hit_by(st, p, dir, scope, from_inside, class).0);
+    }
+    on
+}
+
+/// The classes of `points` from `first` on against `b`, by index in `points`, for those whose
+/// axis meets it, in one call. Empty when no call is made or it fails: for a mesh, a body another
+/// kernel holds (it answers one point at a time), a body only one point asks, or a failed call;
+/// each point then asks on its own.
+fn hole_points_classes(b: &ModelBody, points: &[Vec3], first: usize, dir: Vec3, eps: f64) -> Vec<Option<kernel::PointClass>> {
+    if b.body.is_mesh() || b.body.held_body().is_some() {
+        return Vec::new();
+    }
+    let (asked, at): (Vec<usize>, Vec<Vec3>) =
+        points.iter().copied().enumerate().skip(first).filter(|&(_, p)| !hole_axis_misses(b, p, dir, eps)).unzip();
+    if at.len() < 2 {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    hole_start_tests::count_class();
+    let Ok(found) = b.body.classify_points(&at) else { return Vec::new() };
+    let mut classes: Vec<Option<kernel::PointClass>> = points.iter().map(|_| None).collect();
+    for (k, c) in asked.into_iter().zip(found) {
+        if let Some(slot) = classes.get_mut(k) {
+            *slot = Some(c);
+        }
+    }
+    classes
 }
 
 /// Where the drill axis through `p` along `dir` meets the exact surface of the boundary face of
@@ -14384,8 +14541,8 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
         return None;
     }
     let size = b.body.size();
-    // A body whose (kept) box is out of reach has no edge that near: its edges are not sampled.
-    if !Body::outline_may_reach(b.outline_bounds(), p, blend_edge_reach(size)) {
+    // A body whose edges' box is out of reach has no edge that near: its edges are not sampled.
+    if !b.body.edges_may_reach(p, blend_edge_reach(size)) {
         return None;
     }
     #[cfg(test)]
@@ -14704,7 +14861,7 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
     }
     let size = b.body.size();
     let reach = (size * 2e-3).max(1e-3);
-    if !Body::outline_may_reach(b.outline_bounds(), p, reach) {
+    if !b.body.edges_may_reach(p, reach) {
         return None;
     }
     #[cfg(test)]
@@ -15566,7 +15723,7 @@ pub(crate) fn revolve_axis(
     ss: &SolvedSketch,
     axis: &AxisRef,
     st: &ModelState,
-    construct: &dyn Fn(&str) -> Result<(Vec3, Vec3)>,
+    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
     sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
 ) -> Result<(Vec2, Vec2)> {
     match axis {
@@ -15607,8 +15764,8 @@ pub(crate) fn revolve_axis(
             let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
             line_in_sketch_plane(ss, o, d)
         }
-        AxisRef::Construction { name } => {
-            let (o, d) = construct(name)?;
+        AxisRef::Construction { feature } => {
+            let (o, d) = construct(*feature)?;
             line_in_sketch_plane(ss, o, d)
         }
     }
@@ -15651,14 +15808,13 @@ fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(V
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
 /// of the face it is attached to (#12075). The point is kept in its own component's frame.
-pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<Vec3> {
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| DocError::Unknown(format!("construction point `{name}` (it must come earlier in the timeline)")))?;
+pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, author: u64, frame: &Mat) -> Result<Vec3> {
+    let c =
+        st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+            DocError::Unknown(format!("construction point `{}` (it must come earlier in the timeline)", doc.feature_label(feature.0)))
+        })?;
     let crate::construct::ConstructGeom::Point(p) = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction point")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction point", c.name)));
     };
     if doc.occurrences.is_empty() {
         return Ok(*p);
@@ -15675,27 +15831,41 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str,
     Ok(crate::apply_point(&relative, *p))
 }
 
-/// A construction axis `name` of the timeline so far, as evaluated, in the frame of component
-/// `comp`: a point on it and its direction. Without a document (`doc` None) it is taken in its
-/// own component's frame.
-pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, name: &str, comp: u64) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(doc, st, name, comp, None)
+/// The construction axis `feature` of the timeline so far, as evaluated, in the frame of
+/// component `comp`: a point on it and its direction. Without a document (`doc` None) it is
+/// taken in its own component's frame.
+pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(doc, st, feature, comp, None)
 }
 
 /// [`construction_axis_in`] in an explicit `frame` placing `author` in the world (for a sketch on
 /// a face or occurrence, #9324/#12075).
-pub(crate) fn construction_axis_in_frame(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(Some(doc), st, name, author, Some(frame))
+pub(crate) fn construction_axis_in_frame(
+    doc: &Document,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: &Mat,
+) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(Some(doc), st, feature, author, Some(frame))
 }
 
-fn construction_axis_in_with(doc: Option<&Document>, st: &ModelState, name: &str, author: u64, frame: Option<&Mat>) -> Result<(Vec3, Vec3)> {
+fn construction_axis_in_with(
+    doc: Option<&Document>,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    author: u64,
+    frame: Option<&Mat>,
+) -> Result<(Vec3, Vec3)> {
+    // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
+    let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
     let c = st
         .construct
         .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| DocError::Unknown(format!("construction axis `{name}` (it must come earlier in the timeline)")))?;
+        .find(|c| c.feature == feature.0)
+        .ok_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
-        return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
+        return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
     let Some(doc) = doc else { return Ok((*origin, *dir)) };
     let owner = doc.feature(c.feature).map_or(0, |f| f.component);
@@ -16090,8 +16260,9 @@ const CURVATURE_ROUNDING: f64 = 1e-9;
 
 /// Whether `p` is in the air over a mouth of `b` ([`over_a_mouth`]). A point beyond the body's
 /// exact box grown by [`mouth_reach`] is over none, so it is not classified. A box that is empty
-/// or not finite, or a body whose box is not known, is asked as before.
-fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
+/// or not finite, or a body whose box is not known, is asked as before; `class` says where `p`
+/// lies against `b`.
+fn over_a_mouth_of(b: &ModelBody, p: Vec3, class: impl FnOnce() -> kernel::Result<kernel::PointClass>) -> bool {
     if let Ok(bb) = b.body.exact_bounds()
         && !bb.is_empty()
         && bb.min.is_finite()
@@ -16102,7 +16273,7 @@ fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
     }
     #[cfg(test)]
     hole_start_tests::count();
-    matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
+    matches!(class(), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
 }
 
 /// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
@@ -16127,12 +16298,19 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     if !scope.is_empty() && st.bodies.iter().any(|b| b.body.is_mesh()) && on_a_brep_face(st, p, scope) {
         return (p, false);
     }
+    // A body is asked where `p` lies once: the mouth test and the surface hits read the same
+    // answer (#28828).
+    let mut known: Vec<Option<kernel::Result<kernel::PointClass>>> = st.bodies.iter().map(|_| None).collect();
+    let mut class = |i: usize, b: &ModelBody| match known.get_mut(i) {
+        Some(slot) => slot.get_or_insert_with(|| hole_point_class(b, p)).clone(),
+        None => hole_point_class(b, p),
+    };
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p)) {
+    if p.is_finite() && st.bodies.iter().enumerate().any(|(i, b)| is_hole_target(f, b) && over_a_mouth_of(b, p, || class(i, b))) {
         return (p, false);
     }
-    let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
+    let (anywhere, on_boundary) = hole_on_surface_hit_by(st, p, dir, &[], true, &mut class);
     // `hole_on_surface_hit` marks `on_boundary` when `p` lies on a body's boundary (already
     // snapped along `dir` onto that face's exact surface), and hands `p` itself back when it meets
     // no body at all. Neither is a move to a face ahead: the snap is a correction of where the
@@ -16151,7 +16329,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
         anywhere
     } else {
         let scope: Vec<String> = targets.iter().map(|b| b.name.clone()).collect();
-        hole_on_surface(st, p, dir, &scope)
+        hole_on_surface_hit_by(st, p, dir, &scope, true, &mut class).0
     };
     (at, ahead_of(p, dir, at))
 }
@@ -16339,8 +16517,9 @@ pub(crate) fn hole_spots<'a>(
         return Err(DocError::Invalid("a hole needs 1…10000 points".into()));
     }
     let from_inside = hole_from_inside(doc, f);
-    for spot in &mut spots {
-        spot.at = hole_on_surface_in(st, spot.at, dir, hole_scope(f), from_inside);
+    let given: Vec<Vec3> = spots.iter().map(|spot| spot.at).collect();
+    for (spot, at) in spots.iter_mut().zip(holes_on_surface(st, &given, dir, hole_scope(f), from_inside)) {
+        spot.at = at;
     }
     Ok((spots, dir, StartReport::default()))
 }
@@ -19678,16 +19857,16 @@ fn feature_tools_with_constructor(
             // edge, a cylinder, a flat end face's round outline), as the model is now.
             let mut picked_diameter = None;
             let (base, direction) = match axis_ref {
-                Some(AxisRef::Construction { name }) => {
+                Some(AxisRef::Construction { feature }) => {
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
-                        let axis = st.construct.iter().find(|axis| axis.name == *name)?;
+                        let axis = st.construct.iter().find(|axis| axis.feature == feature.0)?;
                         (doc.feature(axis.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
                     });
                     if let Some(frame) = recorded {
                         // The axis belongs to the transferred profile: read both through the
                         // same recorded boundary, not the profile's current component placement.
-                        let (origin, direction) = construction_axis_in(None, st, name, f.component)?;
+                        let (origin, direction) = construction_axis_in(None, st, *feature, f.component)?;
                         // line_in_frame maps into its argument's local frame. Its argument must
                         // therefore be the inverse of the owner-to-feature transfer frame.
                         let inverse = solidcraft_kernel::affine::inverse(&frame)
@@ -19697,7 +19876,7 @@ fn feature_tools_with_constructor(
                         (origin.into(), direction.into())
                     } else {
                         // An independent axis still follows its live component placement.
-                        construction_axis_in(Some(doc), st, name, f.component)?
+                        construction_axis_in(Some(doc), st, *feature, f.component)?
                     }
                 }
                 Some(AxisRef::Model { geo }) => match geo {
@@ -22952,7 +23131,7 @@ fn source_pattern_transforms(
             // else through its origin, whose expressions follow the parameters (#10852).
             let (origin, axis) = match (axis_ref, axis_feature) {
                 (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
-                (None, Some(name)) => construction_axis_in(Some(doc), st, name, component)?,
+                (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
                 (None, None) => {
                     let [x, y, z] = origin;
                     let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
@@ -23157,19 +23336,18 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// The bodies a hole cuts: those its feature names, else its component's and its own (as
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
-    let all = f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*");
-    st.bodies
-        .iter()
-        .filter(|b| {
-            if all {
-                !b.envelope
-            } else if f.participants.is_empty() {
-                b.in_default_scope(f)
-            } else {
-                f.participants.contains(&b.name)
-            }
-        })
-        .collect()
+    st.bodies.iter().filter(|b| is_hole_target(f, b)).collect()
+}
+
+/// Whether hole `f` cuts body `b` ([`hole_targets`]).
+fn is_hole_target(f: &Feature, b: &ModelBody) -> bool {
+    if f.participants.len() == 1 && f.participants.first().is_some_and(|t| t == "*") {
+        !b.envelope
+    } else if f.participants.is_empty() {
+        b.in_default_scope(f)
+    } else {
+        f.participants.contains(&b.name)
+    }
 }
 
 /// Whether every face of `mb`, as the feature that made it traces them, came from `mb` as it was
@@ -26095,6 +26273,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
+pub use cable_body::swept_cable_body;
 pub use model_cache::{PendingChecks, SavedModel};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
@@ -26252,6 +26431,7 @@ fn hole_threads(
             && let Some(next) = thread::cut_apart_taps(st, &own.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &own.ons);
             return Ok(0);
         }
     }
@@ -26262,7 +26442,12 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls).and_then(|t| match t {
-            Tapped::Cut(on) => on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None)).map(drop)),
+            Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
+                let info = o.info.clone();
+                thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None))?;
+                st.modelled_threads.entry(id).or_default().push(info);
+                Ok(())
+            }),
             Tapped::Listed(threads) => {
                 st.threads.extend(threads);
                 Ok(())
@@ -26282,6 +26467,12 @@ struct TapBatch {
     ons: Vec<thread::ThreadOn>,
     /// A spot could not be planned: the copies go one by one, as before.
     failed: bool,
+}
+
+/// Lists the modelled taps `ons` just cut as feature `id`'s modelled threads, as a Thread feature
+/// lists its own (`model.threads`, thread engagement).
+fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
+    st.modelled_threads.entry(id).or_default().extend(ons.iter().map(|o| o.info.clone()));
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
@@ -26307,6 +26498,7 @@ fn hole_threads_copies(
             && let Some(next) = thread::cut_apart_taps(st, &batch.ons, false)?
         {
             *st = next;
+            record_taps(st, id, &batch.ons);
             return Ok(0);
         }
     }
@@ -28836,7 +29028,7 @@ fn eval_feature_kind(
                     match ids.as_slice() {
                         [] => return Err(DocError::Invalid("a sketch tool needs its line or its curves".into())),
                         [one] if *extend && !mb.is_surface() && sketch_curve_is_line(doc, st, sketch.0, one)? => {
-                            split_by_plane_traced(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?)?
+                            split_body_by_plane(&input, &sketch_line_plane_in(doc, st, sketch.0, one)?, "the plane through the sketch line", body)?
                         }
                         _ => {
                             // In the sketch's own frame, as a straight line's plane is read, so a
@@ -28880,7 +29072,7 @@ fn eval_feature_kind(
                                 .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
                             placed_plane(&crate::mat_mul(&inverse, &source), &plane)?
                         };
-                        split_by_plane_traced(&input, &plane)?
+                        split_body_by_plane(&input, &plane, "the plane of the tool face", body)?
                     } else {
                         // Faces used as they are cut where they are shown: a tool placed
                         // differently from the body is moved into the body's frame (#9305).
@@ -28993,7 +29185,7 @@ fn eval_feature_kind(
                 }
                 None => {
                     let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
-                    split_by_plane_traced(&input, &pl)?
+                    split_body_by_plane(&input, &pl, "the splitting plane", body)?
                 }
             };
             if parts.len() < 2 {
@@ -30726,7 +30918,14 @@ fn link_reads_own_frames(link: &solidcraft_sketch::Link) -> bool {
     use solidcraft_sketch::LinkSource;
     link.frozen
         || (link.placement.is_some() && link.sketch_placements.is_empty())
-        || matches!(link.source, LinkSource::Text { .. } | LinkSource::SketchAxis { .. } | LinkSource::Origin | LinkSource::Axis { .. })
+        || matches!(
+            link.source,
+            LinkSource::Text { .. }
+                | LinkSource::SketchAxis { .. }
+                | LinkSource::Origin
+                | LinkSource::Axis { .. }
+                | LinkSource::ConstructionAxis { .. }
+        )
 }
 
 /// Whether `plane` is given by the origin planes and numbers alone.
@@ -32752,6 +32951,20 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
         if let Some(part) = half_traced(input, plane, positive)? {
             parts.push(part);
         }
+    }
+    Ok(parts)
+}
+
+/// [`split_by_plane_traced`] for Split Body, refused where the whole of `body` is on one side of
+/// the plane: the plane misses the body, or only touches it (it lies on one of its faces), so
+/// there is nothing to split off (#11226, #7514). The kernel decides the sides exactly. `tool`
+/// says where the plane came from, as the user gave it ("the plane through the sketch line").
+fn split_body_by_plane(input: &Traced, plane: &Plane, tool: &str, body: &crate::BodyName) -> Result<Vec<Traced>> {
+    let parts = split_by_plane_traced(input, plane)?;
+    if parts.len() == 1 {
+        return Err(DocError::Invalid(format!(
+            "{tool} does not cut `{body}`: the whole body is on one side of it, so there is nothing to split off"
+        )));
     }
     Ok(parts)
 }

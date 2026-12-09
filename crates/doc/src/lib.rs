@@ -298,6 +298,7 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
 pub use eval::tab_slot::TabSlotReport;

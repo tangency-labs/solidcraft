@@ -4853,7 +4853,8 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
 /// Yes while components were moved without capturing their positions, except for the commands
-/// that capture, revert or keep moving.
+/// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
+/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     app.session.has_uncaptured_positions()
         && !matches!(
@@ -4863,6 +4864,13 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "occurrence.move"
                 | "occurrence.align"
                 | "occurrence.drag"
+                | "occurrence.ground"
+                | "joint.create"
+                | "joint.as_built"
+                | "joint.edit"
+                | "joint.limits"
+                | "joint.rigid_group"
+                | "joint.delete"
                 | "joint.drive"
                 | "joint.reach"
                 | "joint.gear"
