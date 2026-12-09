@@ -127,7 +127,7 @@ fn brep_face_count(body: &Body) -> Result<usize> {
 /// The analytic surface face `face` of `body` lies on, with its outward side, from the body's
 /// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`solidcraft_kernel::offset::surf_of`] reads
 /// from the record, without the record.
-fn face_surf(body: &Body, face: usize) -> Option<Surf> {
+pub(crate) fn face_surf(body: &Body, face: usize) -> Option<Surf> {
     solidcraft_kernel::api::brep_values::surf_from(&body.face_exact(face)?.surface, body.face_sense(face)?)
 }
 
