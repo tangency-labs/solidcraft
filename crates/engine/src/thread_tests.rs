@@ -5675,7 +5675,13 @@ fn a_cosmetic_taper_thread_in_a_pipe_od_hole_names_its_tap_drill() {
         s
     };
     let thread = |s: &mut Session, r: f64, modeled: bool| {
-        let id = run(s, "solid.thread", json!({"face": [r, 0.0, 10.0], "designation": "1/2-14 NPT", "modeled": modeled, "from": [r, 0, 20], "length": 12}))["feature"].as_u64().unwrap();
+        let id = run(
+            s,
+            "solid.thread",
+            json!({"face": [r, 0.0, 10.0], "designation": "1/2-14 NPT", "modeled": modeled, "from": [r, 0, 20], "length": 12}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
         s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default()
     };
     let mut wide = hole_in_plate(21.336);
