@@ -64,8 +64,10 @@ pub const MAX_DEPTH: u32 = 6;
 /// box's: on a leaf at most this many times the box, that term shrinks with the box at
 /// order `MAX_S` as the box is cut, which a fixed leaf does not. The box's size is its
 /// wider side, s or t: a box narrow in s alone (a cell along a line of constant s) is cut
-/// along t, where a finer leaf does not narrow it.
-const SHARPEN: f64 = 4.0;
+/// along t, where a finer leaf does not narrow it. On the rooted pipe of #13644, 4 spent
+/// most of `enclose_volume`'s time proving leaves and 64 most of it on cells (2101 and
+/// 27603 cells against 5151 at 16).
+const SHARPEN: f64 = 16.0;
 
 /// The most halvings of a leaf, those for its proof and those a box asks for together.
 pub const MAX_SHARPEN: u32 = 16;
