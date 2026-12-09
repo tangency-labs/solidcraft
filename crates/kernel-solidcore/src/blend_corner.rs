@@ -454,8 +454,8 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.
@@ -500,7 +500,7 @@ mod tests {
             if rec.plane_normal(f).is_some() || rec.plane_normal(g).is_some() {
                 continue;
             }
-            let c = CurveEval::new(e.parameters()).unwrap();
+            let c = ExactCurve::read(e.parameters()).unwrap();
             let [t0, t1] = e.interval;
             for k in 1..10 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 10.0).unwrap();

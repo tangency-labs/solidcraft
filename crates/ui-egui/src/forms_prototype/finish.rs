@@ -32,7 +32,7 @@ pub(super) fn permit(_app: &SolveApp) -> Option<WorkerPermit> {
 pub(super) struct Pending {
     command: &'static str,
     revision: u64,
-    cage: solidcraft_engine::geom::subdivision::Cage,
+    cage: solidcraft_feature_forms::Cage,
     feature: Option<u64>,
     done: std::sync::mpsc::Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
 }

@@ -672,15 +672,20 @@ impl<'s> Browser<'s> {
             });
             egui::DragAndDrop::set_payload(ui.ctx(), Dragged { source, class, ids, data });
         }
+        if keyboard {
+            state.keys = done.keys;
+            // A search draws only its matches and the rows above them: the keys move over those.
+            // Taken before the update below, the set is the one this frame was drawn with.
+            if searching && let Some(shown) = &state.shown {
+                state.keys.retain(|row| shown.contains(&row.id));
+            }
+        }
         if searching {
             let shown = search_shown(&done.matches);
             if state.shown.as_ref() != Some(&shown) {
                 state.shown = Some(shown);
                 ui.ctx().request_repaint();
             }
-        }
-        if keyboard {
-            state.keys = done.keys;
         }
         if done.clicked_row {
             state.focused = true;
@@ -1245,7 +1250,8 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
         }
         let to = if left && row.fold != Some(true) {
             parent_row(&state.keys, row.id)
-        } else if right && row.fold == Some(true) {
+        } else if right && !left && row.fold == Some(true) {
+            // Not with Left in the same frame: that closes the row, hiding its items.
             first_child_row(&state.keys, row.id)
         } else {
             None
@@ -1256,6 +1262,8 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
             state.scroll_to = Some(id);
             out.push(Event::Select { id, how: How::Only });
         }
+        // Enter and F2 in the same frame act on the row just moved to.
+        let row = to.and_then(|id| state.keys.iter().find(|r| r.id == id).cloned()).unwrap_or(row);
         if take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
         }

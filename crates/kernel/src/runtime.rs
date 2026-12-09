@@ -79,7 +79,6 @@ impl CancelToken {
 ///
 /// # Errors
 /// The kernel's error for a panic in `f`.
-#[cfg(feature = "solidcore")]
 pub fn guarded_refusable<T, R: std::fmt::Display>(
     call: &'static str,
     kind: &'static str,

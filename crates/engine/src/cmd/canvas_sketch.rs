@@ -70,7 +70,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
     }
     let resolution = resolution_params(p, cmd)?;
-    let Loaded { w, h, ink, rgb } = load(bytes, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
+    let Loaded { w, h, ink, rgb } = load(bytes, canvas.orientation, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
     let anchored = canvas.anchor.as_ref().and_then(|a| {
@@ -174,6 +174,21 @@ fn pick(s: &Session, p: &Value, cmd: &str) -> Result<Canvas> {
     })
 }
 
+/// A canvas's picture `bytes` decoded under `limits` and turned by its `orientation`, as the canvas
+/// shows it (#19112); an error when it can't be read under them or isn't a PNG or JPEG, the only
+/// pictures a canvas holds. Tracing and the exports read a canvas's picture through this: tracing
+/// at most `MAX_PIXELS`, whatever the header said, and the exports what the view reads.
+pub(crate) fn shown_picture(bytes: &[u8], orientation: u8, limits: image::Limits) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+        return Err(image::ImageError::Unsupported(image::error::ImageFormatHint::Unknown.into()));
+    }
+    reader.limits(limits);
+    let mut img = reader.decode()?;
+    solidcraft_render::image_orientation::turn(&mut img, orientation);
+    Ok(img)
+}
+
 fn resolution_params(p: &Value, cmd: &str) -> Result<u32> {
     match p.get("resolution") {
         None | Some(Value::Null) => Ok(WORK_RES),
@@ -256,18 +271,19 @@ impl PreparedTrace {
     /// Request every source pixel, still subject to the 40 megapixel decode limit.
     pub const SOURCE_RESOLUTION: u32 = MAX_PIXELS as u32;
 
-    /// Read a PNG or JPEG at the default working resolution.
-    pub fn new(bytes: &[u8]) -> Option<Self> {
-        Self::with_resolution(bytes, WORK_RES)
+    /// Read a PNG or JPEG at the default working resolution, turned by the canvas's `orientation` as
+    /// `canvas.to_sketch` reads it, so a preview's pixels are the traced ones.
+    pub fn new(bytes: &[u8], orientation: u8) -> Option<Self> {
+        Self::with_resolution(bytes, orientation, WORK_RES)
     }
 
     /// Read once at the requested longest side, without enlarging a smaller source.
-    pub fn with_resolution(bytes: &[u8], resolution: u32) -> Option<Self> {
+    pub fn with_resolution(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Self> {
         let (_, [w, h]) = image_info(bytes)?;
         if !(1..=Self::SOURCE_RESOLUTION).contains(&resolution) || u64::from(w) * u64::from(h) > MAX_PIXELS {
             return None;
         }
-        let Loaded { w, h, rgb, .. } = load(bytes, resolution)?;
+        let Loaded { w, h, rgb, .. } = load(bytes, orientation, resolution)?;
         Some(Self { resolution, w, h, rgb: rgb.into() })
     }
 
@@ -387,14 +403,12 @@ fn flood(rgb: &[[f64; 3]], w: usize, h: usize, seed: (usize, usize), tolerance: 
     mask
 }
 
-/// Ink (0 background … 1 drawing) at working resolution, row-major. The decoder is limited to
-/// `MAX_PIXELS` too, whatever the header said.
-fn load(bytes: &[u8], resolution: u32) -> Option<Loaded> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+/// Ink (0 background … 1 drawing) and each pixel's colour at the requested resolution, row-major,
+/// as the canvas shows it ([`shown_picture`], at most `MAX_PIXELS`).
+fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
-    reader.limits(limits);
-    let img = reader.decode().ok()?.to_rgba8();
+    let img = shown_picture(bytes, orientation, limits).ok()?.to_rgba8();
     let (iw, ih) = img.dimensions();
     if iw == 0 || ih == 0 {
         return None;
@@ -863,8 +877,8 @@ mod tests {
     use crate::Session;
     use crate::tests::image_file;
 
-    /// A white 200x100 PNG with a black ring (outer r 40, inner r 15) and a black square.
-    fn picture() -> String {
+    /// A white 200x100 picture with a black ring (outer r 40, inner r 15) and a black square.
+    fn drawing() -> image::RgbaImage {
         let mut img = image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 255, 255, 255]));
         for (x, y, px) in img.enumerate_pixels_mut() {
             let d = ((x as f64 - 50.0).powi(2) + (y as f64 - 50.0).powi(2)).sqrt();
@@ -872,8 +886,13 @@ mod tests {
                 *px = image::Rgba([0, 0, 0, 255]);
             }
         }
+        img
+    }
+
+    /// [`drawing`] as a PNG file.
+    fn picture() -> String {
         let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        drawing().write_to(&mut out, image::ImageFormat::Png).unwrap();
         image_file(&out.into_inner())
     }
 
@@ -1126,7 +1145,7 @@ mod tests {
     fn prepared_preview_uses_the_trace_pixels_and_colour_rule() {
         let s = placed();
         let canvas = &s.doc.canvases[0];
-        let preview = super::PreparedTrace::new(canvas.bytes()).unwrap();
+        let preview = super::PreparedTrace::new(canvas.bytes(), canvas.orientation).unwrap();
         assert_eq!(preview.dimensions(), [200, 100]);
         let ring = preview.mask([75, 50], 0.0);
         let disc = preview.mask([75, 50], 20.0);
@@ -1154,7 +1173,7 @@ mod tests {
         let img = image::RgbaImage::from_pixel(1024, 256, image::Rgba([20, 40, 60, 255]));
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-        assert_eq!(super::PreparedTrace::new(out.get_ref()).unwrap().dimensions(), [512, 128]);
+        assert_eq!(super::PreparedTrace::new(out.get_ref(), 1).unwrap().dimensions(), [512, 128]);
     }
 
     #[test]
@@ -1165,12 +1184,12 @@ mod tests {
         for (resolution, dimensions) in
             [(512, [512, 256]), (1024, [1024, 512]), (2048, [1280, 640]), (super::PreparedTrace::SOURCE_RESOLUTION, [1280, 640])]
         {
-            let prepared = super::PreparedTrace::with_resolution(out.get_ref(), resolution).unwrap();
+            let prepared = super::PreparedTrace::with_resolution(out.get_ref(), 1, resolution).unwrap();
             assert_eq!(prepared.dimensions(), dimensions);
             assert_eq!(prepared.resolution(), resolution);
         }
-        assert!(super::PreparedTrace::with_resolution(out.get_ref(), 0).is_none());
-        assert!(super::PreparedTrace::with_resolution(out.get_ref(), u32::MAX).is_none());
+        assert!(super::PreparedTrace::with_resolution(out.get_ref(), 1, 0).is_none());
+        assert!(super::PreparedTrace::with_resolution(out.get_ref(), 1, u32::MAX).is_none());
         for value in [json!(0), json!(-1), json!(1.5), json!(40000001), json!("1024")] {
             assert!(super::resolution_params(&json!({"resolution": value}), "canvas.to_sketch").is_err());
         }
@@ -1246,5 +1265,38 @@ mod tests {
         let e = s.execute("canvas.to_sketch", &json!({})).unwrap_err().to_string();
         assert!(e.contains("40 megapixels"), "{e}");
         assert!(s.doc.features.is_empty(), "nothing is added");
+    }
+
+    /// A picture stored on its side with an EXIF orientation is traced as its canvas shows it,
+    /// upright (#19112): [`drawing`] stored 200 x 100 with orientation 6 shows 100 x 200, the ring
+    /// above the square, so the outlines run taller than wide. The region preview reads the same
+    /// upright pixels.
+    #[test]
+    fn a_turned_picture_is_traced_as_its_canvas_shows_it() {
+        let img = drawing();
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, img.width(), img.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        // A big-endian TIFF block whose IFD0 has one entry: Orientation (0x0112) = 6.
+        let exif = [b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".as_slice(), &[0; 6]].concat();
+        writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif).unwrap();
+        writer.write_image_data(img.as_raw()).unwrap();
+        writer.finish().unwrap();
+        let mut s = Session::default();
+        s.execute("canvas.insert", &json!({"path": image_file(&out), "plane": "XY", "width": 50})).unwrap();
+        let canvas = &s.doc.canvases[0];
+        assert_eq!(super::PreparedTrace::new(canvas.bytes(), canvas.orientation).unwrap().dimensions(), [100, 200]);
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        assert_eq!((&r["outlines"], &r["holes"]), (&json!(2), &json!(1)), "{r}");
+        let ss = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().clone();
+        let extent =
+            |values: Vec<f64>| values.iter().copied().fold(f64::NEG_INFINITY, f64::max) - values.iter().copied().fold(f64::INFINITY, f64::min);
+        let points = &ss.sketch.points;
+        let wide = extent(points.iter().map(|p| p.pos.x).collect());
+        let high = extent(points.iter().map(|p| p.pos.y).collect());
+        // 80 by 170 pixels of drawing at 0.5 mm a pixel.
+        assert!(high > 1.5 * wide, "upright: {wide} mm wide, {high} mm high");
     }
 }

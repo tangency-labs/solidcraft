@@ -771,6 +771,27 @@ pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
 }
 
+/// Whether a component's Sketches folder, its groups and every sketch it lists all show. If they
+/// do, Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them
+/// all (#29117).
+pub(crate) fn sketches_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    !app.session.folder_hidden(&format!("{scope}/sketches"))
+        && doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && g.folder == "sketches")
+            .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
+        && model_feature_indices(app, component, true).into_iter().filter_map(|i| doc.features.get(i)).all(|f| sketch_visible(app, f.id))
+}
+
+/// Show every sketch in a Sketches folder, or hide them all when all of them show, as one undo
+/// step (#29117).
+pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
+    let show = !sketches_folder_shown(app, component, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -880,6 +901,13 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    if folder == "sketches" {
+        // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
+        let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
+        let mut contents = Item::action("ui.sketchesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        contents.tip = Some(tr!("browser.sketches_all_tip").into());
+        v.push(contents);
+    }
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
         let fold_params =
@@ -1363,16 +1391,16 @@ fn sel_of_key(k: &str) -> Option<Sel> {
     if let Some(name) = k.strip_prefix("origin:") {
         return match name {
             "O" => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string() }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string(), feature: None }),
             _ => None,
         };
     }
     if let Some((_, item)) = solidcraft_engine::origins::item(k) {
         return match item {
-            "O" => Some(Sel::ConstructionPoint { name: k.to_string() }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string() }),
+            "O" => Some(Sel::ConstructionPoint { name: k.to_string(), feature: None }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string(), feature: None }),
             _ => None,
         };
     }
@@ -1643,9 +1671,9 @@ impl Lit {
                         None => continue,
                     }
                 }
-                Sel::Plane { name } => Thing::Plane(name.clone()),
-                Sel::Axis { name } => Thing::Axis(name.clone()),
-                Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+                Sel::Plane { name, .. } => Thing::Plane(name.clone()),
+                Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+                Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
                 Sel::Occurrence { path } if !path.is_empty() => {
                     if follows {
                         paths.push(path.clone());
@@ -1667,8 +1695,8 @@ impl Lit {
                 | Hit::Profile { sketch, .. },
             ) => Some(Thing::Sketch(*sketch)),
             Some(Hit::Plane { name, .. }) => Some(Thing::Plane(name.clone())),
-            Some(Hit::Axis { name }) => Some(Thing::Axis(name.clone())),
-            Some(Hit::ConstructionPoint { name }) => Some(Thing::Point(name.clone())),
+            Some(Hit::Axis { name, .. }) => Some(Thing::Axis(name.clone())),
+            Some(Hit::ConstructionPoint { name, .. }) => Some(Thing::Point(name.clone())),
             Some(Hit::PointCloudPoint { .. }) => None,
             Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. }) => None,
             None => {
@@ -2419,6 +2447,76 @@ fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth:
     cache.occurrences.insert(path, placement);
 }
 
+/// What only paints a placement's row (#28118): its appearance in the Render workspace, its
+/// component's colour bar, and whether it was cut (a cut component has a dashed outline until
+/// Paste moves it).
+///
+/// They are worked out for a row `on_screen` only, so the rows of a long assembly scrolled out of
+/// view no longer each walk the components, the cut placements and, in Render, every body's look,
+/// at every frame. The rows drawn are the same: the panel takes an off-screen row's place without
+/// painting it (`tree_row` returns before it reads the swatch, the colour bar, the face count, the
+/// secondary text or the cut flag), and `on_screen` is the very test it makes, on the same rect:
+/// nothing is laid out between the two and a placement row has no subtitle to change its height.
+/// A search is the one reader of an off-screen row: it matches the secondary text, which is the
+/// appearance's name, so `searching` keeps the appearance. In Render the placement's bodies are
+/// still remembered for its hover, on screen or not, as they were.
+fn placement_paint(
+    app: &SolveApp,
+    path: &[u64],
+    component: u64,
+    hover_bodies: &mut Option<Vec<String>>,
+    on_screen: bool,
+    searching: bool,
+) -> (crate::render_workspace::scene::Decoration, Option<Color32>, bool) {
+    let appearance = if crate::render_workspace::active(app) {
+        let bodies = hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
+        if on_screen || searching {
+            #[cfg(test)]
+            count_placement_row(|work| work.decorated += 1);
+            crate::render_workspace::scene::decoration(app, bodies)
+        } else {
+            crate::render_workspace::scene::Decoration::default()
+        }
+    } else {
+        crate::render_workspace::scene::Decoration::default()
+    };
+    if !on_screen {
+        return (appearance, None, false);
+    }
+    #[cfg(test)]
+    count_placement_row(|work| work.painted += 1);
+    let colour_bar = component_colour_bar(app, component);
+    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
+    (appearance, colour_bar, cut)
+}
+
+/// The placement rows emitted, and how many had their paint worked out (#28118), for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementRowWork {
+    /// Placement rows emitted, on screen or not.
+    pub(crate) rows: usize,
+    /// Rows whose colour bar and cut outline were worked out.
+    pub(crate) painted: usize,
+    /// Rows whose Render appearance was worked out.
+    pub(crate) decorated: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
+        const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+}
+
+#[cfg(test)]
+fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
+    PLACEMENT_ROW_WORK.with(|cell| {
+        let mut work = cell.get();
+        add(&mut work);
+        cell.set(work);
+    });
+}
+
 /// Draws the Browser row of one placement and acts on what was done to it (fold, eye, activate,
 /// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
 /// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
@@ -2448,8 +2546,6 @@ fn occurrence_rows_inner(
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
-    // A cut component has a dashed outline until Paste moves it.
-    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
     let badges: &[&str] = match (placement.grounded, placement.kept) {
@@ -2460,13 +2556,10 @@ fn occurrence_rows_inner(
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
-    let appearance = if crate::render_workspace::active(app) {
-        let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
-        crate::render_workspace::scene::decoration(app, bodies)
-    } else {
-        crate::render_workspace::scene::Decoration::default()
-    };
-    let colour_bar = component_colour_bar(app, placement.component);
+    #[cfg(test)]
+    count_placement_row(|work| work.rows += 1);
+    let (appearance, colour_bar, cut) =
+        placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -2839,9 +2932,9 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         let label = app.preferences.origin_plane_names.label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
-            "plane" => Some(Sel::Plane { name: name.clone() }),
-            "axis" => Some(Sel::Axis { name: name.clone() }),
-            _ if component => Some(Sel::ConstructionPoint { name: name.clone() }),
+            "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),
+            "axis" => Some(Sel::Axis { name: name.clone(), feature: None }),
+            _ if component => Some(Sel::ConstructionPoint { name: name.clone(), feature: None }),
             _ => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
         };
         let (selected, mark) = lit_row(lit(&thing));
@@ -3544,16 +3637,16 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         app.dialog = Some(d);
         return;
     }
-    if let Sel::Axis { name } = &x
+    if let Sel::Axis { name, .. } = &x
         && app.dialog.is_none()
         && crate::tools::pick_axis_from_browser(app, name)
     {
         return;
     }
     let hit = match &x {
-        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO },
-        Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },
-        Sel::ConstructionPoint { name } => crate::viewport::Hit::ConstructionPoint { name: name.clone() },
+        Sel::Plane { name, feature } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO, feature: *feature },
+        Sel::Axis { name, feature } => crate::viewport::Hit::Axis { name: name.clone(), feature: *feature },
+        Sel::ConstructionPoint { name, feature } => crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature },
         Sel::Vertex { body, point } if body.is_empty() => crate::viewport::Hit::Vertex { body: String::new(), point: *point },
         _ => return,
     };
@@ -3665,8 +3758,8 @@ impl Entry {
     fn plane(app: &SolveApp, f: &solidcraft_engine::doc::Feature) -> Self {
         let sel = solidcraft_engine::browser_find::construction_sel(f);
         let thing = match &sel {
-            Sel::Axis { name } => Thing::Axis(name.clone()),
-            Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+            Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+            Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
             _ => Thing::Plane(f.name.clone()),
         };
         Self {
@@ -3695,7 +3788,9 @@ impl Entry {
             Some(Sel::Feature { id }) => sketch_visible(app, *id),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
-            Some(Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }) => !app.session.visibility.hidden_origin.contains(name),
+            Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
+                !app.session.visibility.hidden_origin.contains(name)
+            }
             _ => self.visible,
         }
     }
@@ -3948,7 +4043,12 @@ fn folder_rows_at(
             }
         }
         if r.eye {
-            toggle_folder(app, key);
+            // Alt-click (Option on macOS) shows or hides every sketch in the folder (#29117).
+            if fstatic == "sketches" && rows.ui().input(|i| i.modifiers.alt) {
+                toggle_sketches_folder(app, comp, prefix);
+            } else {
+                toggle_folder(app, key);
+            }
         }
         if r.hovered {
             acts.hover(data.entries().flat_map(|e| &e.bodies));
@@ -4643,6 +4743,8 @@ pub(crate) fn sketch_dims(
     if fade <= 0.0 {
         return;
     }
+    let doc = &app.session.doc;
+    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
@@ -4652,7 +4754,10 @@ pub(crate) fn sketch_dims(
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
-        let reference = c.driven && !annotation;
+        // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
+        // is boxed below.
+        let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
+        let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
@@ -4664,7 +4769,9 @@ pub(crate) fn sketch_dims(
         let label =
             crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
         let galley = painter.layout_no_wrap(
-            crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit) + tolerance.as_str(),
+            crate::dim_view::count_prefix(c.count, asme)
+                + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
+                + tolerance.as_str(),
             FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
             col,
         );
@@ -4685,6 +4792,9 @@ pub(crate) fn sketch_dims(
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
             painter.rect_filled(r, tk.radius_sm / 2, back);
+            if basic {
+                painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            }
             painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
@@ -4693,7 +4803,7 @@ pub(crate) fn sketch_dims(
             let corners: Vec<Pos2> =
                 [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
             let r = Rect::from_points(&corners);
-            painter.add(egui::Shape::convex_polygon(corners, back, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
             let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
             text.angle = angle;
             painter.add(text);
@@ -4743,7 +4853,8 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
 /// Yes while components were moved without capturing their positions, except for the commands
-/// that capture, revert or keep moving.
+/// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
+/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     app.session.has_uncaptured_positions()
         && !matches!(
@@ -4753,6 +4864,13 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "occurrence.move"
                 | "occurrence.align"
                 | "occurrence.drag"
+                | "occurrence.ground"
+                | "joint.create"
+                | "joint.as_built"
+                | "joint.edit"
+                | "joint.limits"
+                | "joint.rigid_group"
+                | "joint.delete"
                 | "joint.drive"
                 | "joint.reach"
                 | "joint.gear"
@@ -4811,3 +4929,7 @@ mod section_browser_tests;
 #[cfg(test)]
 #[path = "browser_card_tests.rs"]
 mod card_tests;
+
+#[cfg(test)]
+#[path = "browser_placement_paint_tests.rs"]
+mod placement_paint_tests;

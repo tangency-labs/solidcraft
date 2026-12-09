@@ -5,8 +5,15 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Weld graphics are saved separately from timeline features and bodies. They do
-not create bead solids or change mass properties. The panel builds the symbol from the same settings for fillet and butt welds.
+Welds are saved separately from timeline features. A weld whose picks place it
+builds its bead as a body of the design, after every feature: `W1 bead` (or the
+weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
+`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
+own, and they count in mass properties and go into exports like any
+other body. No feature is built on a bead. A weld that does not build (its part or
+face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
+weld is built again only when its settings or the parts its picks name change.
+The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
 The first app integration leaves the panel's Where chips local: their strings
@@ -133,12 +140,48 @@ Manufacturing data, all optional and saved only when set: `position` (ISO 6947
 main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 `ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
 (`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
-most 100, plus a `note`), `tail_text` and `filler` (designation). Texts are one
-plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
+most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
+(`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
+`low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
+pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
+bytes).
+
+A design can carry an execution class to EN 1090-2 for its welds as one
+weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
+`clear: true` removes it, and without either it is read. Only the class name is
+saved; the app derives no requirements from it.
 
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
+
+`weld.export` writes the saved welds as a QA list, as `{"format":"json"}` (the default) or
+`{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
+(`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
+reads the records only: nothing is built, measured or changed, and a weld that does not build is
+listed like any other. Welds come in number order. `ids`, `numbers`, `process` and `weld_type`
+narrow the list (a weld must pass every filter given). `"bom": true` puts a UTF-8 byte order
+mark before a CSV for Excel; the default is none.
+
+The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
+weld with its `sides` nested. Every key is always there; a value the record does not hold is
+`null`, never `0`. The CSV has one row per side under fixed English column names (units in the
+name, `.` as the decimal mark), every field quoted, a missing value an empty field, and text a
+spreadsheet would run as a formula written with a leading `'`. Both rows of a two-sided weld
+carry the same `id`, and `side_count` says how many rows the weld has.
+
+- `joint_length_mm` is a value of the weld, repeated on each of its CSV rows: count it once per
+  `id`. No record holds it yet, so it is `null` / empty in this version.
+- `deposited_length_mm` is the specified deposited length. For an intermittent weld it comes
+  from the saved spans, count × element length, for each side; it is not the travel summed over
+  passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
+  sides when every side's length is known. It is `null` / empty where the saved settings do
+  not give the length, and for a continuous weld, which may cover only part of its joint.
+- `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
+  `pass_total`; all three are `null` / empty for a weld with no pass layout.
+- `execution_class`, `status` and `status_reason` are reserved and always `null` / empty: no
+  record holds an execution class, and status needs each weld's geometry followed.
+- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:

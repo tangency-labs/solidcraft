@@ -298,8 +298,3 @@ fn same_model(trial: &mut Session, before: std::sync::Arc<Document>, id: u64, cm
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "extrude_component_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

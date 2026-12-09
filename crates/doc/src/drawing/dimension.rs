@@ -20,7 +20,8 @@
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
 //!   shows them, each dimension stacked above the last on paper, nearest first.
 //! - **Ordinate** (W41, #13052): the same distances, each shown as a number at the end of a leader
-//!   from its target, the origin's as 0, with no dimension lines.
+//!   from its target, the origin's as 0, with no dimension lines. A target before the origin reads
+//!   negative (#15539): the line runs right, or up when it is upright, as its layout runs it.
 //! - **Cylinder** (W20b): a whole cylinder's diameter between its two silhouettes, on a view that
 //!   doesn't look along its axis (a face, [`ModelFace`]).
 //! - **Sphere** (R2b): a sphere's size on any view (a face, [`ModelFace`]): SØ, its diameter, when
@@ -78,7 +79,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
@@ -96,7 +97,7 @@ use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
-use crate::appearance::face_index_at;
+use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
     BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
@@ -141,14 +142,23 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) ->
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
-/// `decimals`. The one rule for a dimension's text and a view's measurements.
+/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that reads
+/// zero at those decimals reads `0`, never `-0`: an ordinate a hair before its origin is at it.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
 
 /// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
-    let length = || length_in_format(value, units, decimals, format);
+    let length = || {
+        let zero = length_in_format(0.0, units, decimals, format);
+        // A length before its origin that reads as zero is at it: `0`, never `-0`.
+        if value <= 0.0 && length_in_format(-value, units, decimals, format) == zero {
+            zero
+        } else {
+            length_in_format(value, units, decimals, format)
+        }
+    };
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -672,8 +682,9 @@ pub struct Resolved {
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
-    /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
-    /// is then the chain's overall, or the set's farthest target.
+    /// order, each as it reads and its text (an ordinate set's with a sign): empty unless measured,
+    /// and for other kinds. `measured` is then the chain's overall, or how far the set's farthest
+    /// target is.
     pub members: Vec<Member>,
     /// Every name it measures was found by exact history, each as one edge.
     pub exact: bool,
@@ -769,14 +780,12 @@ impl Document {
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        let record = b.body.record();
-        let line = record
-            .edges
-            .get(edge)
-            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
-            .ok_or_else(not_straight)?;
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
-        let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
+        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+            return Err(not_straight());
+        }
+        let ends = b.body.topology().edge_vertices(edge).ok_or_else(not_straight)?;
+        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+        let [Some(start), Some(end)] = ends.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
         Ok([apply_point(&frame, start), apply_point(&frame, end)])
     }
@@ -788,14 +797,14 @@ impl Document {
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
             let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-            let record = b.body.record();
-            let ends = record.edges.get(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?.vertices;
+            let topology = b.body.topology();
+            let ends = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
             if ends[0] == ends[1] {
                 return Err(DocError::Invalid(format!("edge {edge} of `{}` is closed and has no ends", b.name)));
             }
             let named = BodyEdges::new(b);
             let candidates: [Vec<usize>; 2] = ends.map(|v| {
-                record.edges.iter().enumerate().filter(|(i, e)| e.vertices.contains(&v) && named.name(*i).is_some()).map(|(i, _)| i).collect()
+                (0..topology.edge_count()).filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(&v)) && named.name(i).is_some()).collect()
             });
             (b.name.clone(), candidates)
         };
@@ -1601,7 +1610,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
+        let length = |m: Measured| reading_label_in(LabelKind::Length, m.value, units, d.decimals, format);
         let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
@@ -1684,7 +1693,10 @@ impl<'a> Lookup<'a> {
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
-                let mut set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
+                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
+                // An ordinate set reads a target before its origin as negative, a baseline set refuses it.
+                let kind = if baseline { SetKind::Baseline } else { SetKind::Ordinate };
+                let mut set = measure::from_origin(basis, *origin, targets, *direction, kind).map_err(unmeasurable)?;
                 let origin_3d = in_3d.first().copied().unwrap_or(true);
                 for (member, target_3d) in set.members.iter_mut().zip(in_3d.iter().skip(1)) {
                     if !origin_3d || !*target_3d {
@@ -1695,7 +1707,6 @@ impl<'a> Lookup<'a> {
                     set.farthest.foreshortened = true;
                 }
                 // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
-                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }
@@ -2309,6 +2320,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
             AxisRefusal::ZeroAxis => "the view's axis is zero",
             AxisRefusal::FlatMap => "the occurrence its body is placed through flattens it",
             AxisRefusal::NotFinite => "the body's box is not finite",
+            AxisRefusal::NoKernel => "this build has no geometry kernel",
         }
         .into(),
     )
@@ -2316,7 +2328,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether
 /// it found one face by exact history.
-fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
+pub(crate) fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
     let named: Vec<usize> = (0..b.body.face_count()).filter(|f| face_has_name(b, *f, name)).collect();
     match named.as_slice() {
         [f] => {
@@ -2356,14 +2368,10 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
 /// each once. None when the faces close up on their own, as a whole sphere's do: its seam's and
 /// its poles' uses are all its own. Read off the record's topology, so exact.
 fn rim(b: &ModelBody, faces: &[usize]) -> Vec<usize> {
-    let record = b.body.record();
-    let edges = faces.iter().filter_map(|f| record.faces.get(*f)).flat_map(|f| &f.loops).flat_map(|l| match l {
-        Loop::Edges { edges } => edges.as_slice(),
-        Loop::Vertex { .. } => [].as_slice(),
-    });
-    let bounds =
-        |e: &usize| record.edges.get(*e).is_some_and(|edge| edge.uses.len() < 2 || edge.uses.iter().any(|u| !faces.contains(&(u.face as usize))));
-    let mut rim: Vec<usize> = edges.map(|u| u.edge as usize).filter(bounds).collect();
+    let topology = b.body.topology();
+    let edges = faces.iter().filter_map(|f| topology.face_edge_loops(*f)).flatten().flatten();
+    let bounds = |e: &usize| topology.edge_uses(*e).is_some_and(|mut uses| uses.len() < 2 || uses.any(|u| !faces.contains(&(u.face as usize))));
+    let mut rim: Vec<usize> = edges.map(|(edge, _)| edge as usize).filter(bounds).collect();
     rim.sort_unstable();
     rim.dedup();
     rim
@@ -2804,8 +2812,10 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The face `pick` names: its body's index and its own. A point picks the face it lies on, to
-    /// its body's pick tolerance ([`face_index_at`]), on whichever placed body has one there.
+    /// The face `pick` names: its body's index and its own. A point prefers faces it actually lies
+    /// on (exact B-rep geometry, tightest tolerance first) over another body that is merely within
+    /// its 5 % pick reach, keeping the 5 % fallback ([`face_index_at`]) only when the point is off
+    /// every face (#28793).
     fn face(&mut self, pick: &EdgePick) -> Result<(usize, usize)> {
         let on: Vec<(usize, usize)> = match pick {
             EdgePick::Index { body, index } => {
@@ -2815,12 +2825,33 @@ impl<'a> Picker<'a> {
                 vec![(b, *index)]
             }
             EdgePick::Point(p) => {
-                let mut on = Vec::new();
-                for (i, b) in self.state.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
-                    let back = self.doc.body_frame_at(b, self.path).ok().and_then(|frame| mat_inverse(&frame));
-                    on.extend(back.and_then(|back| face_index_at(b, apply_point(&back, *p))).map(|f| (i, f)));
+                let bodies: Vec<_> = self
+                    .state
+                    .bodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| !b.body.is_mesh())
+                    .filter_map(|(i, b)| {
+                        let frame = self.doc.body_frame_at(b, self.path).ok()?;
+                        let back = mat_inverse(&frame)?;
+                        Some((i, b, apply_point(&back, *p)))
+                    })
+                    .collect();
+                let exact_tol = point_tolerance(*p);
+                let ref_size = bodies.iter().map(|(_, b, _)| b.body.size()).fold(0.0_f64, f64::max);
+                let reach = (ref_size * 1e-4 + 1e-9).max(exact_tol);
+                let mut hits: Vec<(usize, usize, f64)> = Vec::new();
+                for &(i, b, local) in &bodies {
+                    if let Ok(near) = b.body.faces_within(local, reach.min(pick_tolerance(b))) {
+                        hits.extend(near.into_iter().map(|(f, d)| (i, f, d)));
+                    }
                 }
-                on
+                if !hits.is_empty() {
+                    let best = hits.iter().map(|(_, _, d)| *d).fold(f64::INFINITY, f64::min);
+                    hits.into_iter().filter(|(_, _, d)| *d <= best + exact_tol).map(|(i, f, _)| (i, f)).collect()
+                } else {
+                    bodies.into_iter().filter_map(|(i, b, local)| face_index_at(b, local).map(|f| (i, f))).collect()
+                }
             }
         };
         match on.as_slice() {

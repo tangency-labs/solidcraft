@@ -26,7 +26,6 @@
 
 use crate::{Refused, Result};
 use cad_values::Plane as SketchPlane;
-use solidcore_record::brep::Loop;
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along, segment_crossings};
 use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
 use solidcraft_math::prelude::*;
@@ -667,26 +666,22 @@ struct FaceRead {
     start_low: f64,
 }
 
-/// Every face of `b` read over `frame` ([`FaceRead`]) from the body's record; nothing is changed
-/// and no region is built.
+/// Every face of `b` read over `frame` ([`FaceRead`]) from the body's topology and vertex points
+/// ([`Body::topology`], [`Body::vertex_point`]); nothing is changed and no region is built.
 fn read_faces(b: &Body, frame: &SketchPlane) -> Result<Vec<FaceRead>> {
-    let record = b.record();
-    let mut out = Vec::with_capacity(record.faces.len());
-    for (index, face) in record.faces.iter().enumerate() {
+    let topology = b.topology();
+    let mut out = Vec::with_capacity(topology.face_count());
+    for index in 0..topology.face_count() {
         let (mut high, mut start_low, mut at) = (f64::NEG_INFINITY, f64::INFINITY, None);
-        for lp in &face.loops {
-            let Loop::Edges { edges } = lp else {
-                continue;
-            };
-            for oe in edges {
-                let Some(edge) = record.edges.get(oe.edge as usize) else {
+        for edges in topology.face_edge_loops(index).unwrap_or_default() {
+            for (edge, _) in edges {
+                let Some(vertices) = topology.edge_vertices(edge as usize) else {
                     continue;
                 };
-                for (end, v) in edge.vertices.iter().enumerate() {
-                    let Some(vertex) = record.vertices.get(*v as usize) else {
+                for (end, v) in vertices.iter().enumerate() {
+                    let Some(q) = b.vertex_point(*v as usize) else {
                         continue;
                     };
-                    let q = Vec3::from(vertex.point);
                     let h = frame.height(q);
                     high = high.max(h);
                     if end == 0 {

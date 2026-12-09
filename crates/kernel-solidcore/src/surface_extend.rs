@@ -41,10 +41,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::ruled_strip::{Reach, far_tolerance, ruling_angle};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;
@@ -185,11 +185,11 @@ fn plain_planar(record: &brep::Brep) -> bool {
 /// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
 fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves: Vec<CurveEval> = record
+    let curves: Vec<ExactCurve> = record
         .edges
         .iter()
         .enumerate()
-        .map(|(i, e)| CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
+        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
         .collect::<Result<_>>()?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
@@ -413,7 +413,7 @@ fn continuing(r: &brep::Brep, g: usize, side: usize, at: u32) -> Result<usize> {
 /// The point halfway along record edge `e`.
 fn edge_middle(r: &brep::Brep, e: usize) -> Result<Vec3> {
     let edge = record_edge(r, e)?;
-    let c = CurveEval::new(edge.parameters()).map_err(|err| failed("edge", format!("edge {e}'s curve: {err}")))?;
+    let c = ExactCurve::read(edge.parameters()).map_err(|err| failed("edge", format!("edge {e}'s curve: {err}")))?;
     c.point(0.5 * (edge.interval[0] + edge.interval[1])).ok_or_else(|| failed("edge", format!("edge {e} has no middle")))
 }
 
@@ -695,7 +695,7 @@ fn keeps_far_edge(body: &Body, long: &Body, cut: &Body, tol: f64) -> Result<bool
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib extend: {what}"), e)
+    crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
 
 #[cfg(test)]

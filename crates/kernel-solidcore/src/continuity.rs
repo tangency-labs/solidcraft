@@ -20,11 +20,12 @@
 //! the join, and backs the engine's `inspect.continuity`.
 
 use serde::Serialize;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{SectionJet, normal_section};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::normal_section::{SectionJet, normal_section};
-use solidcraft_kernel_services::brep::{eval::CurveEval, eval::SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Continuity;
@@ -305,7 +306,7 @@ fn two_sided(adjacent: &[Vec<usize>], index: usize) -> bool {
 fn nearest_edge(edges: &[b::Edge], p: Vec3, reach: f64) -> Result<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (index, edge) in edges.iter().enumerate() {
-        let Ok(curve) = CurveEval::new(edge.parameters()) else { continue };
+        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let [t0, t1] = edge.interval;
         for k in 0..=PICK_SAMPLES {
             let Some(q) = curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
@@ -362,7 +363,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
             continue;
         }
         budget -= samples;
-        let report = match (face(first), face(second), CurveEval::new(edge.parameters())) {
+        let report = match (face(first), face(second), ExactCurve::read(edge.parameters())) {
             (Some(a), Some(b), Ok(curve)) => seam(index, &curve, edge.interval, a, b, samples, tolerances),
             _ => None,
         };
@@ -377,7 +378,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
 /// One edge's worst gap, normal angle and jumps of curvature, its change and that change's rate.
 fn seam(
     index: usize,
-    curve: &CurveEval,
+    curve: &ExactCurve,
     [t0, t1]: [f64; 2],
     mut on_a: FaceSurface,
     mut on_b: FaceSurface,
@@ -459,7 +460,7 @@ fn keep(worst: &mut Option<SeamWorst>, value: f64, at: Vec3, edge_fraction: f64)
 /// A face's surface, kept over the stations of one edge so each search can start at the last
 /// answer (stations run along the edge, so the parameters move smoothly).
 struct FaceSurface {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     /// +1 where the natural normal points out of the material, −1 where it points in.
     side: f64,
     hint: Option<[f64; 2]>,
@@ -467,7 +468,7 @@ struct FaceSurface {
 
 impl FaceSurface {
     fn new(surface: &b::Surface, outward: bool) -> Option<Self> {
-        Some(Self { surface: SurfaceEval::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, hint: None })
+        Some(Self { surface: ExactSurface::new(surface).ok()?, side: if outward { 1.0 } else { -1.0 }, hint: None })
     }
 
     /// The nearest point of the surface to `p`, the outward unit normal there and the

@@ -1645,7 +1645,7 @@ mod tests {
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
-        use solidcraft_engine::geom::subdivision::pipe_network::PipeSettings;
+        use solidcraft_feature_forms::pipe_network::PipeSettings;
 
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Support"})).unwrap();

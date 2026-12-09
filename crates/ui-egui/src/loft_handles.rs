@@ -11,6 +11,9 @@
 //! stand in; the kernel turns the pointer into the angle arrow's angle. This module only finds the
 //! pointer on those polylines on screen and writes the dialog's `connectors` and `leave`, which go
 //! to the command as they are.
+//!
+//! A handle dropped where the loft is refused (its walls may fold, or it turns into a section's
+//! plane) goes back to where its drag began once the preview says so, and the dialog says why.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -81,6 +84,24 @@ pub(crate) struct LoftShape {
     /// Each end's typed angle and strength (`[end][0 angle, 1 strength]`), with the value each
     /// text was last written for: the text follows the value while it is not what was typed.
     typed: [[(String, Option<f64>); 2]; 2],
+    /// What the drag in progress goes back to where the loft is refused at its drop: the
+    /// connectors and end leaves when it began (or when the drop before it began, while that
+    /// one was not answered), and how many drags that takes back.
+    before_drag: Option<(Kept, usize)>,
+    /// The last drop, until the preview answers for it.
+    dropped: Option<Dropped>,
+}
+
+/// The dialog's stored connectors and end leaves, each `None` when it has none.
+type Kept = [Option<Value>; 2];
+
+/// A drop the preview has not answered for yet: what goes back where the loft is refused, the
+/// loft parameters it was dropped at, and how many drags led there (each an Undo step).
+#[derive(Clone, Debug)]
+struct Dropped {
+    before: Kept,
+    params: Value,
+    drags: usize,
 }
 
 /// The question the handles answer: the loft command and its parameters, read against the
@@ -590,10 +611,20 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     d.loft_shape.grips.clear();
     d.loft_shape.near = None;
     d.loft_shape.ends_shown = [[false; 2]; 2];
-    let Some(asked) = loft_params(app, d) else {
+    let Some(mut asked) = loft_params(app, d) else {
         d.loft_shape.drag = None;
         return;
     };
+    // A drop the loft is refused at goes back before the handles are asked again, so the reason
+    // shows with the values put back.
+    let refused = settle_drop(app, d, &asked);
+    if refused.is_some() {
+        let Some(again) = loft_params(app, d) else {
+            d.loft_shape.drag = None;
+            return;
+        };
+        asked = again;
+    }
     // Other sections end a drag. The stored connectors stay in the dialog: the command gets
     // none while they do not fit the sections (the rows say so), and Undo of the pick that
     // changed them finds them as they were.
@@ -606,6 +637,9 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
+    if let Some(why) = refused {
+        d.loft_shape.notice = Some(tr!("ui.loft_drop_refused", reason = &why).to_string());
+    }
     if shown.outlines.len() < 2 {
         d.loft_shape.drag = None;
         return;
@@ -627,12 +661,64 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             }
         }
     }
+    let (was_dragging, before) = (d.loft_shape.drag.is_some(), kept(&d.extra));
     let mut held = false;
     connectors(ui, painter, proj, d, &shown, &mut held);
     arrows(ui, painter, proj, d, &shown, &mut held);
     if !held {
         d.loft_shape.drag = None;
     }
+    match (was_dragging, d.loft_shape.drag.is_some()) {
+        // A drag begins. Over a drop not answered yet, it goes back as far as that one would.
+        (false, true) => {
+            d.loft_shape.before_drag = Some(d.loft_shape.dropped.take().map_or((before, 0), |dropped| (dropped.before, dropped.drags)));
+        }
+        // A drop that changed something waits for the preview's answer.
+        (true, false) => {
+            if let Some((before, drags)) = d.loft_shape.before_drag.take()
+                && before != kept(&d.extra)
+                && let Some(now) = loft_params(app, d)
+            {
+                d.loft_shape.dropped = Some(Dropped { before, params: now.params, drags: drags + 1 });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The dialog's stored connectors and end leaves.
+fn kept(extra: &Map<String, Value>) -> Kept {
+    [extra.get(CONNECTORS).cloned(), extra.get(LEAVE).cloned()]
+}
+
+/// Put `kept` back as the dialog's stored connectors and end leaves.
+fn put_back(extra: &mut Map<String, Value>, kept: Kept) {
+    for (key, value) in [CONNECTORS, LEAVE].into_iter().zip(kept) {
+        match value {
+            Some(value) => extra.insert(key.into(), value),
+            None => extra.remove(key),
+        };
+    }
+}
+
+/// The preview's answer to the last drop, once it has one for the parameters the drop left
+/// (`asked`): where the loft is refused, the connectors and end leaves go back to where the drag
+/// began, its Undo steps go, and the reason comes back. Other parameters since (a value typed,
+/// a pick, Undo) or no preview forget the drop.
+fn settle_drop(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<String> {
+    let dropped = d.loft_shape.dropped.as_ref().filter(|_| d.loft_shape.drag.is_none())?;
+    if dropped.params != asked.params || !d.preview_enabled {
+        d.loft_shape.dropped = None;
+        return None;
+    }
+    let why = app.preview.answer()?.err().map(str::to_string);
+    let dropped = d.loft_shape.dropped.take()?;
+    let why = why?;
+    put_back(&mut d.extra, dropped.before);
+    for _ in 0..dropped.drags {
+        crate::dialog_drag_undo::taken_back(d);
+    }
+    Some(why)
 }
 
 /// The connectors' dots and lines, the outline place a right-click adds one at, and their drags.

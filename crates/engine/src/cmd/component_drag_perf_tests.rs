@@ -77,7 +77,7 @@ fn reference_drag_group(s: &Session, path: &[u64]) -> Moves {
         let (Some(o), Some(top)) = (find_occurrence(doc, o), find_occurrence(doc, top)) else {
             return false;
         };
-        o.parent != 0 && reference_component_within(doc, o.parent, top.component)
+        o.parent != 0 && (reference_component_within(doc, o.parent, top.component) || doc.inside_component(o.parent, top.component))
     };
     let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     let mut members = vec![dragged];
