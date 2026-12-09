@@ -205,7 +205,8 @@ fn status(h: &Harness) -> String {
 fn a_drag_on_a_grounded_part_says_why_it_stays() {
     let (mut h, base, free) = two_parts();
     let undo = h.app.session.undo.len();
-    let a = screen(&mut h, Vec3::new(0.0, 2.0, 10.0));
+    // Off the origin, whose axes a press on the base's centre picks first.
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
     let b = a + egui::vec2(60.0, 40.0);
     press_and_move(&mut h, a, b, Default::default());
     assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
@@ -232,7 +233,7 @@ fn a_drag_on_a_plain_body_says_it_needs_a_component() {
     h.app.cam.distance = 200.0;
     h.frames(3);
     let doc = h.app.session.doc.clone();
-    let a = screen(&mut h, Vec3::new(0.0, 2.0, 10.0));
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
     let b = a + egui::vec2(60.0, 40.0);
     press_and_move(&mut h, a, b, Default::default());
     assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
@@ -442,7 +443,15 @@ fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let face = hits.iter().position(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if cube_bodies.contains(body)));
     assert!(plane.is_some_and(|p| face.is_some_and(|f| p < f)), "the plane lies in front of the cube: {hits:?}");
     press_and_move(&mut h, a, b, Default::default());
-    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "the plane in front stops the drag");
+    assert!(
+        h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(),
+        "the plane in front stops the drag: drag {}, box {}, refused {}, plane resize {}, status {:?}",
+        h.app.viewport.occurrence_drag.is_some(),
+        h.app.viewport.boxsel.is_some(),
+        h.app.viewport.refused_press,
+        crate::plane_resize::dragging(),
+        status(&h)
+    );
     release(&mut h, b);
     assert!(origin(&h, &[cube]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[cube]));
 }
