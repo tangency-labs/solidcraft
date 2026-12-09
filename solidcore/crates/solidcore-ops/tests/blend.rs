@@ -4717,16 +4717,16 @@ fn a_round_at_a_notch_s_radius_ending_on_a_side_through_its_axis_names_the_size_
 
 /// A body the kernel sweeps along +z, `height` high, from a closed profile in z = 0.
 fn swept(profile: &[solidcore::curve::curve::Curve], height: f64) -> Body {
+    swept_along(profile, Vec3::new(0.0, 0.0, 1.0), height)
+}
+
+/// A body the kernel sweeps along the unit `direction`, `length` long, from a closed profile in
+/// z = 0.
+fn swept_along(profile: &[solidcore::curve::curve::Curve], direction: Vec3, length: f64) -> Body {
     let mut k = Kernel::default();
     let refs: Vec<Option<&solidcore::curve::curve::Curve>> = profile.iter().map(Some).collect();
-    let b = solidcore::sweep::api_brep::create_linear_sweep(
-        &mut k,
-        &refs,
-        Vec3::new(0.0, 0.0, 1.0),
-        height,
-        true,
-    )
-    .unwrap();
+    let b = solidcore::sweep::api_brep::create_linear_sweep(&mut k, &refs, direction, length, true)
+        .unwrap();
     let store = AttributeStore::default();
     let records = NotifyRecords::new();
     let env = FromBrepEnv {
@@ -5792,9 +5792,19 @@ fn ledge() -> Body {
 
 /// The ledge's concave edge rounded first (r 0.5, alone: it ends flush on the bore's flat
 /// wall x = 12), then its convex edge's remainder with the concave round's end rib on that
-/// wall rounded as one chain: the second pass's trim leaks past its rails (the convex ball
-/// would have to end where the chain runs into the sharp edge it leaves unselected). The
-/// refusal keeps the kernel's class and statement, not a bare status 1001.
+/// wall rounded as one chain. At the rib's top, (12, 30, 33.5), the rib runs on tangentially
+/// (straight up) into the sharp edge between the wall and the arch's front face y = 30, which
+/// is not picked: the concave round runs on smoothly into that face there, so the convex ball
+/// rolls onto it and, touching the wall and that face, rounds that edge. The chain cannot end
+/// there, and the refusal says so ([`Error::ContinuesInto`]: the rib, and the edge it runs on
+/// into), not the step that failed past it.
+///
+/// Before, `Error::BlendFailed` with status 1001 and the trim's "the faces the rails enclose
+/// reach past the rails": the trim of a corner the old Join placed at the rib's foot, the same
+/// corner whose face comes to a point, by the first blend's search wherever it found its rail
+/// on the smooth edge. With that Join built on the rounds' one ball, the step that fails is the
+/// rollover's, a bare step failure (class `Failed`, "Unable to Process Rollover"); neither
+/// names the rib's top, where the chain cannot end.
 #[test]
 fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
     rig_fixes();
@@ -5807,16 +5817,18 @@ fn a_ledge_rounded_concave_first_refuses_its_convex_chain_with_its_reason() {
         nearest_edge(&b, [12.0, 25.0, 33.0]),
     ];
     assert_ne!(chain[0], chain[1]);
+    // the sharp edge up the arch's corner, from the rib's top to the arch's top
+    let up_the_corner = nearest_edge(&b, [12.0, 30.0, 39.25]);
     let got = blend(&b, Blend::Round, &chain, &[0.5], &[], Corners::Filled);
     match got {
-        Err(Error::BlendFailed { status, phrase, .. }) => {
-            assert_eq!(status, 1001);
-            assert!(
-                phrase.contains("the faces the rails enclose reach past the rails"),
-                "{phrase}"
-            );
+        Err(Error::ContinuesInto {
+            edge,
+            continues_into,
+        }) => {
+            assert_eq!(edge, chain[0]);
+            assert_eq!(continues_into, up_the_corner);
         }
-        other => panic!("not the trim's typed refusal: {other:?}"),
+        other => panic!("not refused where the chain runs on into the corner's edge: {other:?}"),
     }
 }
 
@@ -10526,10 +10538,128 @@ fn a_plate_s_twelve_edges_at_half_its_thickness_are_a_full_round() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// solidcore#3577: a plate whose upright faces meet at any angle, all its edges rounded at half
+/// its thickness, is a full round too. Rounding all edges of a convex solid at one radius r is
+/// its opening (shrink by r, then swell by r), whatever its corners' angles, so the solid is the
+/// outline shrunk by r at the mid-plane and swelled by r. By Steiner's formula for a convex
+/// polygon of area A and perimeter P shrunk by r, with exterior angles `e_i`, the shrunk polygon
+/// has area A - P r + r^2 S and perimeter P - 2 r S, where S is the sum of `tan(e_i / 2)`; the
+/// solid's volume and area then follow as for the rectangle above. The cases: the issue's plate
+/// 100 x 100 x 20 with its upright corners chamfered 32 (135 degree corners), a triangle (60),
+/// a regular hexagon (120), an irregular pentagon, a square with one corner chamfered (90 and
+/// 135 together) and a parallelogram (about 72 and 108), each in both orders of the edges.
+#[test]
+fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_round() {
+    type Plate = (&'static str, Vec<(f64, f64)>, f64);
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let hexagon: Vec<(f64, f64)> = (0..6)
+        .map(|i| {
+            let a = f64::from(i) * PI / 3.0;
+            (50.0 * a.cos(), 50.0 * a.sin())
+        })
+        .collect();
+    // (name, the outline counter-clockwise, the thickness); the radius is half the thickness
+    let plates: Vec<Plate> = vec![
+        (
+            "chamfered square (the issue)",
+            vec![
+                (-18.0, -50.0),
+                (18.0, -50.0),
+                (50.0, -18.0),
+                (50.0, 18.0),
+                (18.0, 50.0),
+                (-18.0, 50.0),
+                (-50.0, 18.0),
+                (-50.0, -18.0),
+            ],
+            20.0,
+        ),
+        (
+            "triangle",
+            vec![(-60.0, -40.0), (60.0, -40.0), (0.0, 64.0)],
+            20.0,
+        ),
+        ("regular hexagon", hexagon, 20.0),
+        (
+            "pentagon",
+            vec![
+                (-50.0, -40.0),
+                (45.0, -45.0),
+                (60.0, 20.0),
+                (0.0, 55.0),
+                (-55.0, 10.0),
+            ],
+            20.0,
+        ),
+        (
+            "square, one corner chamfered",
+            vec![
+                (-50.0, -50.0),
+                (50.0, -50.0),
+                (50.0, 18.0),
+                (18.0, 50.0),
+                (-50.0, 50.0),
+            ],
+            20.0,
+        ),
+        (
+            "parallelogram",
+            vec![(0.0, 0.0), (40.0, 0.0), (50.0, 30.0), (10.0, 30.0)],
+            6.0,
+        ),
+    ];
+    for (name, corners, thickness) in &plates {
+        let r = thickness / 2.0;
+        let n = corners.len();
+        let (mut area, mut perimeter, mut turns) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let (p, q, o) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+            area += (q.0 * o.1 - o.0 * q.1) / 2.0;
+            perimeter += (o.0 - q.0).hypot(o.1 - q.1);
+            let (a, b) = ((q.0 - p.0, q.1 - p.1), (o.0 - q.0, o.1 - q.1));
+            turns += ((a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1) / 2.0).tan();
+        }
+        let (shrunk_area, shrunk_perimeter) = (
+            area - perimeter * r + r * r * turns,
+            perimeter - 2.0 * r * turns,
+        );
+        let want_volume = 2.0 * r * shrunk_area
+            + shrunk_perimeter * PI * r * r / 2.0
+            + 4.0 * PI * r * r * r / 3.0;
+        let want_area = 2.0 * shrunk_area + shrunk_perimeter * PI * r + 4.0 * PI * r * r;
+        for reversed in [false, true] {
+            let case = format!("{name} r {r}, reversed {reversed}");
+            let profile: Vec<_> = (0..n)
+                .map(|i| segment(corners[i], corners[(i + 1) % n]))
+                .collect();
+            let b = swept(&profile, *thickness);
+            let mut edges: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+            if reversed {
+                edges.reverse();
+            }
+            let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            assert!(made.dropped.iter().all(|d| !d), "{case}: {made:?}");
+            assert!(
+                rel(volume(&b), want_volume) < 1e-9,
+                "{case}: volume {} vs {want_volume}",
+                volume(&b)
+            );
+            let got = b.area(1e-8).unwrap();
+            assert!(
+                rel(got, want_area) < 1e-9,
+                "{case}: area {got} vs {want_area}"
+            );
+        }
+    }
+}
+
 /// #23551's two turns are for a plate's full round only: whatever else the kernel refuses as
 /// taking a face whole stays refused as before (above the full round, faces that become a
-/// point, a chamfer, unequal radii, open corners, a setback, a concave corner, corners that
-/// are not square, swept turns).
+/// point, a chamfer, unequal radii, open corners, a setback, a concave corner, uprights that
+/// are not square to the top and bottom, swept turns).
 #[test]
 fn what_is_not_a_plate_s_full_round_stays_refused() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -10593,15 +10723,18 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         "L plate r 3",
         blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
     ));
-    // not square: a parallelogram plate's corner balls are one point too
+    // uprights not square to the top and bottom: a parallelogram plate swept on a slant has
+    // corner balls that are one point too (solidcore#3577 builds the upright one)
     let corners = [(0.0, 0.0), (40.0, 0.0), (50.0, 30.0), (10.0, 30.0)];
     let profile: Vec<_> = (0..4)
         .map(|i| segment(corners[i], corners[(i + 1) % 4]))
         .collect();
-    let b = swept(&profile, 6.0);
+    let slant = Vec3::new(0.3, 0.0, 1.0);
+    let slant = slant * (1.0 / slant.length());
+    let b = swept_along(&profile, slant, 6.0 / slant.z);
     let e: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
     got.push((
-        "parallelogram plate r 3",
+        "leaning parallelogram plate r 3",
         blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
     ));
     let (b, e) = all(plate);
@@ -10613,7 +10746,8 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
         "plate swept turns",
         blend_with(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled, options),
     ));
-    // as main refuses each (main 23ccfa4da21); the parallelogram reaches the squareness check
+    // as main refuses each (main 23ccfa4da21); the leaning parallelogram reaches the
+    // squareness check
     // and the swept turns the request's own
     let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 10] = [
         (
@@ -10653,7 +10787,7 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
         (
-            "parallelogram plate r 3",
+            "leaning parallelogram plate r 3",
             FitKind::Radius,
             Some(solidcore_ops::RoomReason::FaceConsumed),
         ),
