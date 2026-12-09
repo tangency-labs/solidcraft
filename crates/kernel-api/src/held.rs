@@ -655,6 +655,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A thread's end chamfered on `body` ([`crate::EndChamfer`]), held by this kernel. `None`:
+    /// the router runs solidcore's.
+    fn chamfer_end(&self, _body: &dyn HeldBody, _end: &crate::EndChamfer) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A round of the edge of `body` nearest `edge_at` whose radius follows `law` from the end
     /// nearest `start`, held by this kernel, with its history over `[body]`. One end's radius
     /// may be zero. `None`: the router runs solidcore's.
@@ -1205,6 +1211,55 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _tool: &HeldSplitTool<'_>,
         _keep: crate::TrimKeep<'_>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The closed `profile` (curves in space) turned `angle` (radians) about the line through
+    /// `origin` along `axis`, `cap` closing the ends of a turn short of a whole one, then moved by
+    /// `place` when given ([`crate::profiles::Profiles::revolve_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn revolve_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _origin: [f64; 3],
+        _axis: [f64; 3],
+        _angle: f64,
+        _cap: bool,
+        _place: Option<&crate::affine::Matrix>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The closed `profile` moved `distance` along `direction`, its walls straight, `cap`
+    /// closing both ends ([`crate::profiles::Profiles::extrude_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    fn extrude_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _direction: [f64; 3],
+        _distance: f64,
+        _cap: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A sheet of planar faces bounded by the closed `loops`
+    /// ([`crate::profiles::Profiles::planar_faces`]). Held by this kernel, with its history over
+    /// no operands. `None`: the router runs solidcore's.
+    fn planar_faces(&self, _loops: &[crate::profiles::ProfileCurve]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A ball of `radius` about `center`, moved by `place` when given
+    /// ([`crate::profiles::Profiles::ball`]). Held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn ball(
+        &self,
+        _center: [f64; 3],
+        _radius: f64,
+        _place: Option<&crate::affine::Matrix>,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

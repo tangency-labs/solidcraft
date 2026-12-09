@@ -1112,6 +1112,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 continue;
             }
             let factor = self.vertex_combine_factor(brep, vd, other)?;
+            let pair_tol = factor * (v.tolerance(k) + o.tolerance(k));
+            if dist > pair_tol
+                && crate::geom::tol::vertex_tol_covering_gap(dist, o.position())
+                    >= self.wide_vertex_limit()
+            {
+                continue;
+            }
             if self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0 {
                 continue;
             }
@@ -1891,10 +1898,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     jj += 1;
                     continue;
                 };
+                let mut recentered_old: Option<(f64, Vec<Point3>)> = None;
                 let combined = self
                     .vertex_combine_factor(brep, vd1, vd2)
                     .and_then(|factor| {
-                        self.can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)
+                        let which = self
+                            .can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)?;
+                        if which == 0 {
+                            return Ok(0);
+                        }
+                        let (p1, t1) = {
+                            let d1 = self.vd_ref(vd1)?;
+                            (d1.position(), d1.tolerance(k))
+                        };
+                        let (p2, t2) = {
+                            let d2 = self.vd_ref(vd2)?;
+                            (d2.position(), d2.tolerance(k))
+                        };
+                        let dist = p1.distance(p2);
+                        if dist > factor * (t1 + t2) {
+                            let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
+                            let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
+                            let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
+                            if !self.recenter_same_contact_definition(k, brep, keep, drop, dist)? {
+                                return Ok(0);
+                            }
+                            recentered_old = Some((old_tol, old_pts));
+                        }
+                        Ok(which)
                     })
                     // Not upstream (WR-306): the definition that stays takes over the hull
                     // of a self-loop the deleted one absorbed, and covers it
@@ -1930,6 +1961,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         return Err(e);
                     }
                 };
+                if let Some((old_tol, old_pts)) = recentered_old {
+                    absorbed_defs.push((old_tol, absorbed.len()..absorbed.len() + old_pts.len()));
+                    absorbed.extend(old_pts);
+                }
                 if delete_which == 1 {
                     let (points, bounded) = self.absorbed_points_of(k, brep, vd1);
                     let tol = self.vd_ref(vd1).map_or(f64::NAN, |d| d.tolerance(k));
@@ -2271,6 +2306,114 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             None => v.cover_absorbed(),
         }
         self.set_grown_proto_vertex(k, pv, v)
+    }
+
+    /// Not upstream (#27975): when two grazing-crossing definitions on the same `(Face, Edge)`
+    /// or `(Face, Face)` topology are combined across a distance past `factor * (t1 + t2)`,
+    /// re-projects the surviving definition `keep` onto the midpoint between `keep` and `drop`
+    /// and verifies that every attached proto-edge curve end at `pv` either already lies within
+    /// half of `Test #82`'s ratio limit (`LARGE_SMALL_SIZE_RATIO * min_brep_tol`) or can be
+    /// extended/trimmed onto the centered point by `imprint_ends`. Returning `false` leaves the
+    /// two definitions uncombined so a refusal never turns into an invalid body.
+    fn recenter_same_contact_definition(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        keep: VertexDefId,
+        drop: VertexDefId,
+        dist: f64,
+    ) -> Result<bool> {
+        let limit = self.wide_vertex_limit();
+        let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
+        let (keep_pos, keep_tol, keep_pv, mut pc1, mut pc2) = {
+            let d = self.vd_ref(keep)?;
+            (
+                d.position(),
+                d.tolerance(k),
+                d.proto_vertex(),
+                *d.brep_point_classif(1),
+                *d.brep_point_classif(2),
+            )
+        };
+        let Some(pv) = keep_pv else {
+            return Ok(false);
+        };
+        let drop_pos = self.vd_ref(drop)?.position();
+        let mid = keep_pos + (drop_pos - keep_pos) * 0.5;
+        let project = |pc: &mut PointClassification<O>| -> Result<bool> {
+            match pc.compute_point_parameters(k, brep, mid) {
+                Ok(()) => Ok(pc.are_parameters_set()),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        };
+        let projected_pv_pos = |candidate: Point3| -> Option<Point3> {
+            let p = self.proto_vertex(pv)?;
+            if p.absorbed_unbounded() {
+                return Some(p.position());
+            }
+            let mut sum = Point3::new(0.0, 0.0, 0.0);
+            let mut count = 0usize;
+            for &vd in p.vertex_definitions() {
+                if vd == drop {
+                    continue;
+                }
+                let pt = if vd == keep {
+                    candidate
+                } else if let Some(d) = self.vertex_def(vd) {
+                    d.position()
+                } else {
+                    continue;
+                };
+                sum += pt;
+                count += 1;
+            }
+            if count == 0 {
+                return Some(p.position());
+            }
+            let avg = sum / count as f64;
+            finite_point(avg).then_some(avg)
+        };
+        if project(&mut pc1)? && project(&mut pc2)? {
+            let found = match find_position_from_pcs(k, brep, &mut pc1, &mut pc2) {
+                Ok(f) => Some(f),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            if let Some(found) = found {
+                let reach = found
+                    .position
+                    .distance(keep_pos)
+                    .max(found.position.distance(drop_pos));
+                let pv_after = projected_pv_pos(found.position).unwrap_or(found.position);
+                let ok_pos = finite_point(found.position)
+                    && reach.is_finite()
+                    && crate::geom::tol::vertex_tol_covering_gap(reach, found.position) < ceiling
+                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?;
+                if ok_pos
+                    && !self.growth_reaches_another(
+                        k,
+                        keep_pos,
+                        keep_tol,
+                        found.position,
+                        reach.max(keep_tol),
+                        keep_pv,
+                        &[keep, drop],
+                    )?
+                {
+                    let d = self.vd_mut(keep)?;
+                    *d.brep_point_classif_mut(1) = pc1;
+                    *d.brep_point_classif_mut(2) = pc2;
+                    d.set_position(k, found.position)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let pv_after = projected_pv_pos(keep_pos).unwrap_or(keep_pos);
+        Ok(
+            crate::geom::tol::vertex_tol_covering_gap(dist, keep_pos) < ceiling
+                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?,
+        )
     }
 
     /// Not upstream (WR-306): the hull points the definition `from`, about to be combined
@@ -4042,12 +4185,43 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok(0);
         }
 
-        // Check distance: if they're too far apart, we can't combine them.
+        // Check distance: if they're too far apart, we can't combine them — unless both
+        // definitions sit on the exact same topology in both B-reps with at least one on a
+        // face, belong to one proto vertex with no self-loop proto edge connecting them,
+        // and that proto vertex's uncertainty regions (or a declared contact) did not prove
+        // them apart (docs/booleans.md, "One point or two"). On `(Edge, Edge)` pairs the
+        // existing operand edges (and any self-loop proto edges split by `resolve_proto_edge`)
+        // already connect distinct crossings along the edge; on a face without a self-loop,
+        // leaving both definitions uncombined imprints two isolated vertices in the face
+        // interior so attached edges dangle as unsplit spurs.
         let dist = v1.position().distance(v2.position());
         let mut tol = v1.tolerance(k) + v2.tolerance(k);
         tol *= factor;
         if dist > tol {
-            return Ok(0);
+            let on_face = t11.class_kind() == ClassObjectKind::Face
+                || t12.class_kind() == ClassObjectKind::Face;
+            let same_contact = if on_face && t11 == t21 && t12 == t22 {
+                match (v1.proto_vertex(), v2.proto_vertex()) {
+                    (Some(pv1), Some(pv2))
+                        if pv1 == pv2 && !self.proto_vertex_has_self_loop(pv1) =>
+                    {
+                        self.points_not_proved_apart_at(
+                            k,
+                            pv1,
+                            v1.position(),
+                            v1.tolerance(k),
+                            v2.position(),
+                            v2.tolerance(k),
+                        )
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !same_contact {
+                return Ok(0);
+            }
         }
 
         // get rid of the ones on the higher-dimensional Brep objects.
@@ -4637,6 +4811,146 @@ mod tests {
         m.resolve_proto_vertex(&k, &geo, pv).unwrap();
         assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions(), &[b, c]);
         assert!(m.vertex_def(a).is_none());
+    }
+
+    /// solidcraft#27975: two vertex definitions on the same topology in both B-reps (with
+    /// at least one on a face and no self-loop proto edge at the proto vertex) that were
+    /// combined into one proto vertex because their grazing crossing regions overlap
+    /// combine during `resolve_proto_vertex` even when their point distance exceeds
+    /// `VD_TOL_FACTOR * (t1 + t2)`; without overlapping regions, on `(Edge, Edge)` pairs,
+    /// or when a self-loop proto edge joins the proto vertex to itself they remain separate.
+    #[test]
+    fn combine_vertex_definitions_across_overlapping_crossing_regions() {
+        use super::super::p1::DeclaredContact;
+
+        let k = Kernel::default();
+        let e0 = H(30, ClassObjectKind::Edge);
+        let e1 = H(31, ClassObjectKind::Edge);
+        let geo = Geo {
+            curves: vec![line([-1.0, -8.0, 16.0], [1.0, -8.0, 16.0])],
+            edge_ivl: vec![
+                (e0.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+                (e1.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+            ],
+            ..Geo::default()
+        };
+        let p1 = Point3::new(-0.0066, -8.0, 16.0);
+        let p2 = Point3::new(0.0066, -8.0, 16.0);
+        let edge_pc = |e: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        let mk_pair = |m: &mut ProtoTopologyManager<H>,
+                       pc1: PointClassification<H>,
+                       pc2: PointClassification<H>| {
+            let d1 = VertexDefinition::new(&k, &geo, &pc1, &pc2, p1, 1e-5, 1e-6, None).unwrap();
+            let d2 = VertexDefinition::new(&k, &geo, &pc1, &pc2, p2, 1e-5, 2e-6, None).unwrap();
+            let a = m.insert_vertex_definition(d1).unwrap();
+            let b = m.insert_vertex_definition(d2).unwrap();
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, -8.0, 16.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            m.add_vertex_definition(pv, a).unwrap();
+            m.add_vertex_definition(pv, b).unwrap();
+            (pv, a, b)
+        };
+        let note_overlapping = |m: &mut ProtoTopologyManager<H>, pv: ProtoVertexId| {
+            m.note_region(
+                pv,
+                DeclaredContact {
+                    a: Point3::new(-0.0166, -8.0, 16.0),
+                    b: Point3::new(0.0034, -8.0, 16.0),
+                    radius: 1e-5,
+                },
+            );
+            m.note_region(
+                pv,
+                DeclaredContact {
+                    a: Point3::new(-0.0034, -8.0, 16.0),
+                    b: Point3::new(0.0166, -8.0, 16.0),
+                    radius: 1e-5,
+                },
+            );
+        };
+
+        // Without noted uncertainty regions: 0.0132 > 5 * 2e-5 stays uncombined.
+        let mut m0 = manager();
+        let (_, a0, b0) = mk_pair(&mut m0, face_pc(F0), edge_pc(e0));
+        assert_eq!(
+            m0.can_combine_vertex_definitions(&k, &geo, a0, b0).unwrap(),
+            0
+        );
+
+        // With disjoint regions: still stays uncombined.
+        let mut m1 = manager();
+        let (pv1, a1, b1) = mk_pair(&mut m1, face_pc(F0), edge_pc(e0));
+        m1.note_region(
+            pv1,
+            DeclaredContact {
+                a: Point3::new(-0.008, -8.0, 16.0),
+                b: Point3::new(-0.005, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        m1.note_region(
+            pv1,
+            DeclaredContact {
+                a: Point3::new(0.005, -8.0, 16.0),
+                b: Point3::new(0.008, -8.0, 16.0),
+                radius: 1e-5,
+            },
+        );
+        assert_eq!(
+            m1.can_combine_vertex_definitions(&k, &geo, a1, b1).unwrap(),
+            0
+        );
+
+        // `(Edge, Edge)` pairs stay separate so existing edges / lens strips keep both ends.
+        let mut m_ee = manager();
+        let (pv_ee, a_ee, b_ee) = mk_pair(&mut m_ee, edge_pc(e0), edge_pc(e1));
+        note_overlapping(&mut m_ee, pv_ee);
+        assert_eq!(
+            m_ee.can_combine_vertex_definitions(&k, &geo, a_ee, b_ee)
+                .unwrap(),
+            0
+        );
+
+        // `(Face, Edge)` with a self-loop proto edge stays separate for `resolve_proto_edge`.
+        let mut m_loop = manager();
+        let (pv_loop, a_loop, b_loop) = mk_pair(&mut m_loop, face_pc(F0), edge_pc(e0));
+        note_overlapping(&mut m_loop, pv_loop);
+        let self_pe = m_loop
+            .new_proto_edge(
+                &k,
+                Some(pv_loop),
+                Some(pv_loop),
+                Extent1d::from_min_max(0.0, 1.0),
+            )
+            .unwrap();
+        m_loop.add_proto_edge(self_pe);
+        m_loop
+            .proto_vertex_mut(pv_loop)
+            .unwrap()
+            .add_proto_edge(self_pe);
+        assert_eq!(
+            m_loop
+                .can_combine_vertex_definitions(&k, &geo, a_loop, b_loop)
+                .unwrap(),
+            0
+        );
+
+        // `(Face, Edge)` with overlapping grazing-crossing regions and no self-loop: combines
+        // into one definition (keeping the tighter-gap definition `a2`).
+        let mut m2 = manager();
+        let (pv2, a2, b2) = mk_pair(&mut m2, face_pc(F0), edge_pc(e0));
+        note_overlapping(&mut m2, pv2);
+        assert_eq!(
+            m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
+            2
+        );
     }
 
     /// #16637 review: a proto vertex that combines a definition away moves to the average
