@@ -1,7 +1,6 @@
 use solidcraft_derive::json;
 
 use super::{TabSlotParams, TabSlotResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{input_schema_for, output_schema_for};
 
@@ -47,7 +46,7 @@ fn the_contract_refuses_what_the_handler_refuses() {
 
 #[test]
 fn the_reply_is_a_tab_slot_result() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (id, p) in [
         ("solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"})),
         ("solid.box", json!({"corner": [20, 30, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"})),

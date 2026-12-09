@@ -21,7 +21,7 @@ fn volume(s: &mut Session) -> f64 {
 #[test]
 fn shell_a_box_with_a_drilled_hole() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 8, "depth": 10, "type": "drilled", "tip_angle": 118}));
     let v_body = volume(&mut s);
@@ -45,7 +45,7 @@ fn shell_a_box_with_a_drilled_hole() {
 #[test]
 fn offset_cone_and_sphere_faces() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10}));
     let r = run(&mut s, "solid.offset_face", json!({"faces": [[10, 0, 0]], "distance": 2}));
     let v = volume(&mut s);
@@ -56,7 +56,7 @@ fn offset_cone_and_sphere_faces() {
 #[test]
 fn offset_torus_face() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.torus", json!({"major": 20, "minor": 5}));
     let v0 = volume(&mut s);
     assert!((v0 - 2.0 * PI * PI * 20.0 * 25.0).abs() < 1e-3 * v0, "{v0}");
@@ -74,7 +74,7 @@ fn offset_torus_face() {
 /// 1571977505.58073713 mm³.
 #[test]
 fn a_split_sphere_notched_across_its_seam_shells_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"center": [0.0, 0.0, 0.0], "radius": 1200.0, "operation": "new", "body_name": "Part"}));
     run(
         &mut s,

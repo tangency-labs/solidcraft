@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn projected_ground_shadow_preserves_gaps_and_display_opacity() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     // A connected rectangular frame still has one ellipse after main's per-group shadow
     // change. Its opening distinguishes that ellipse from the projected silhouette.
     for (x, y, length, width) in [(-20, -20, 4, 40), (16, -20, 4, 40), (-16, -20, 32, 4), (-16, 16, 32, 4)] {

@@ -40,14 +40,14 @@ fn breaking_offset_preserves_downstream_material_history_and_source_independence
         run(&mut session, "parameters.change", json!({"name":radius,"expression":"2 mm"}));
         assert!(session.model.results.iter().all(|result| result.error.is_none()));
         assert!((session.world_state().unwrap().bodies.last().unwrap().mesh().measure().volume.abs() - before_volume).abs() < 1e-6);
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
         assert!(reopened.model.results.iter().all(|result| result.error.is_none()));
         assert!((reopened.world_state().unwrap().bodies.last().unwrap().mesh().measure().volume.abs() - before_volume).abs() < 1e-6);
     }
 }
 
 fn rounded_source() -> (Session, u64, String) {
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "sketch.create", json!({"plane":"XY","name":"Rounded"}));
     let sketch = session.active_sketch.unwrap();
     run(&mut session, "sketch.rectangle.two_point", json!({"p0":[-38,-33],"p1":[38,33]}));
@@ -90,7 +90,7 @@ fn inset_past_corner_radius_creates_a_real_boundary_and_saved_profile_identity()
     };
     check(&session);
     let saved = session.doc.to_json();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     check(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
     let undo = session.undo.len();
@@ -117,7 +117,7 @@ fn inset_past_corner_radius_creates_a_real_boundary_and_saved_profile_identity()
 /// bone, as both crossings are as far from the notch.
 #[test]
 fn an_outline_outside_a_dog_bone_meets_outside_both_notches() {
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "sketch.create", json!({"plane":"XY","name":"Bone"}));
     let sketch = session.active_sketch.unwrap();
     run(&mut session, "sketch.line", json!({"points":[[-10,-10],[10,-10]]}));
@@ -158,7 +158,7 @@ fn an_outline_outside_a_dog_bone_meets_outside_both_notches() {
 #[test]
 fn an_outline_inside_a_dog_bone_rounds_each_notch() {
     use solidcraft_geom::prelude::*;
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "sketch.create", json!({"plane":"XY","name":"Bone"}));
     let sketch = session.active_sketch.unwrap();
     run(&mut session, "sketch.line", json!({"points":[[-10,-10],[10,-10]]}));
@@ -202,7 +202,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
         }
     };
     check(&session);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
     check(&reopened);
 }
 

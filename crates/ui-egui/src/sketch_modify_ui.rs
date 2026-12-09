@@ -1032,11 +1032,20 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            // The command takes more than 0 and at most 360 degrees either way: no arrow leaves that
+            // range, and a typed value outside it can still be stepped back.
+            let accepted = |text: &str| {
+                doc.eval(text.trim(), ValueKind::Angle).is_ok_and(|v| {
+                    let degrees = v.to_degrees().abs();
+                    degrees > 1e-9 && degrees <= 360.0 + 1e-9
+                })
+            };
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, None).filter(|next| accepted(next) || !accepted(text));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
@@ -1601,7 +1610,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             let line = match items(inputs, 1).first() {
                 Some(Sel::SketchCurve { id, .. }) => json!(id),
-                Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
+                Some(sel @ Sel::Axis { name, .. }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
                     } else if sketch_dir(app, sel).is_some() {

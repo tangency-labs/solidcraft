@@ -114,6 +114,10 @@ fn create_parsed(s: &mut Session, settings: WeldSettings, symbol: Option<Symbol>
     if s.doc.welds.len() >= MAX_WELDS {
         return Err(bad(CMD, "too many weld graphics"));
     }
+    // A source id names one spot in the design: existing welds stay as they are.
+    if let Some((weld, source)) = solidcraft_doc::weld::source_taken(&s.doc.welds, &settings) {
+        return Err(bad(CMD, format!("the source id {source} is already on a point of weld {}", weld.name())));
+    }
     let number = solidcraft_doc::weld::next_number(&s.doc.welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
     if s.doc.next_item_id()? > solidcraft_doc::MAX_FEATURE_ID {
         return Err(bad(CMD, "too many document identities"));

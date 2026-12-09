@@ -27,7 +27,7 @@ fn loose_square(s: &mut Session) -> Vec<String> {
 
 #[test]
 fn a_square_closed_by_position_has_four_untied_corners() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     loose_square(&mut s);
     assert_eq!(run(&mut s, "sketch.solve", json!({}))["profiles"], 1);
     let r = run(&mut s, "sketch.loose_ends", json!({}));
@@ -39,7 +39,7 @@ fn a_square_closed_by_position_has_four_untied_corners() {
 
 #[test]
 fn tying_keeps_the_profile_closed_when_a_side_moves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let lines = loose_square(&mut s);
     let r = run(&mut s, "sketch.loose_ends.tie", json!({}));
     assert_eq!(r["constraints"].as_array().unwrap().len(), 4, "{r}");
@@ -56,7 +56,7 @@ fn tying_keeps_the_profile_closed_when_a_side_moves() {
 
 #[test]
 fn tie_takes_only_the_points_asked_for() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     loose_square(&mut s);
     let r = run(&mut s, "sketch.loose_ends", json!({}));
     let first = r["untied"][0]["point"].clone();
@@ -67,7 +67,7 @@ fn tie_takes_only_the_points_asked_for() {
 
 #[test]
 fn a_gap_shows_two_open_ends() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 9.9]], "infer": false}));
     let r = run(&mut s, "sketch.loose_ends", json!({}));
@@ -80,7 +80,7 @@ fn a_gap_shows_two_open_ends() {
 /// is no closed profile.
 #[test]
 fn an_extrude_refused_for_a_gap_says_where_the_gap_is() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [10, 12], [0, 0.0001]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
@@ -94,7 +94,7 @@ fn an_extrude_refused_for_a_gap_says_where_the_gap_is() {
 /// beside two stray lines has six.
 #[test]
 fn the_refusal_names_four_open_ends_and_counts_the_rest() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20], [0, 1]], "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[40, 40], [40.2, 40]], "infer": false}));
@@ -108,7 +108,7 @@ fn the_refusal_names_four_open_ends_and_counts_the_rest() {
 /// refusal names all three (the end on the other line's middle touches it, so it is not open).
 #[test]
 fn a_t_is_refused_naming_its_open_ends() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 8]], "infer": false}));
@@ -120,7 +120,7 @@ fn a_t_is_refused_naming_its_open_ends() {
 
 #[test]
 fn hostile_tie_params_are_errors() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     loose_square(&mut s);
     for p in [json!({"points": 3}), json!({"points": ["nope"]}), json!({"points": [null, 1e308]}), json!({"sketch": "missing"})] {
         assert!(s.execute("sketch.loose_ends.tie", &p).is_err(), "{p}");
@@ -132,7 +132,7 @@ fn hostile_tie_params_are_errors() {
 
 #[test]
 fn outside_a_sketch_they_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     assert!(s.execute("sketch.loose_ends", &json!({})).is_err());
     assert!(s.execute("sketch.loose_ends.tie", &json!({})).is_err());
 }

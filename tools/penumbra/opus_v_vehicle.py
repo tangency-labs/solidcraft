@@ -18,8 +18,14 @@ WHEEL_RADIUS = 12.0
 RIDE_HEIGHT = 18.0
 TRACK_SPEED = 2450.0
 BALLISTIC_LENGTH = 264.0
-BALLISTIC_DURATION = BALLISTIC_LENGTH / TRACK_SPEED
-JUMP_SLOPE = GRAVITY * BALLISTIC_DURATION / (2 * TRACK_SPEED)
+# For a level landing at range L and total launch speed v,
+# v² = h² + (gL/(2h))². The larger root in h² is the shallow arc.
+BALLISTIC_HORIZONTAL = sqrt(
+    (TRACK_SPEED**2 + sqrt(TRACK_SPEED**4 - (GRAVITY * BALLISTIC_LENGTH)**2)) / 2
+)
+BALLISTIC_DURATION = BALLISTIC_LENGTH / BALLISTIC_HORIZONTAL
+BALLISTIC_VERTICAL = GRAVITY * BALLISTIC_DURATION / 2
+JUMP_SLOPE = BALLISTIC_VERTICAL / BALLISTIC_HORIZONTAL
 BASE = 52.0
 RAMP = 136.0
 JUMP_Z = BASE + RAMP * JUMP_SLOPE / 2
@@ -85,7 +91,7 @@ def ramp(x, falling, y=285.0):
 
 def jump(u, y=285.0):
     t = u * BALLISTIC_DURATION
-    return (132.0 - TRACK_SPEED * t, y,
+    return (132.0 - BALLISTIC_HORIZONTAL * t, y,
             JUMP_Z + GRAVITY * t * (BALLISTIC_DURATION - t) / 2)
 
 
@@ -245,7 +251,7 @@ def build(fps=120, layout="perimeter"):
         if not midpoint.airborne:
             wheel += midpoint.speed * dt / WHEEL_RADIUS
         if segment.airborne:
-            speed = sqrt(TRACK_SPEED**2 + (GRAVITY * BALLISTIC_DURATION * (0.5 - u))**2)
+            speed = sqrt(BALLISTIC_HORIZONTAL**2 + (BALLISTIC_VERTICAL - GRAVITY * BALLISTIC_DURATION * u)**2)
             targets = [-2.4] * 4
             # A linear offset joins both sprung chassis endpoints without
             # adding a rotating road-normal offset or extra acceleration.
@@ -299,6 +305,15 @@ def verify(model):
         q, g, _, _ = nxt.pose(0.0)
         assert magnitude(sub(p, q)) < 1e-9, (segment.phase, nxt.phase, p, q)
         assert dot(f, g) > 0.99999, (segment.phase, nxt.phase, f, g)
+    takeoff, flight, landing = segments[7:10]
+    # Verify magnitudes and directions independently at both real joins;
+    # the general path check above already verifies position and tangent.
+    for ground, u in ((takeoff, 1.0), (landing, 0.0)):
+        _, tangent, _, _ = ground.pose(u)
+        step = 1e-6
+        lo, hi = (0., step) if u == 1.0 else (1. - step, 1.)
+        average = scale(sub(flight.curve(hi), flight.curve(lo)), 1.0 / ((hi - lo) * flight.duration))
+        assert magnitude(sub(scale(tangent, ground.speed), average)) < 0.05, (ground.phase, tangent, average)
     track = model["track"]
     for i, point in enumerate(track):
         prev = track[i - 1]

@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
-     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name (projected into primary plane); \
+     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
@@ -137,6 +137,10 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         if let Some(vec) = axis {
             return Ok(DirectionInput::Vector(vec));
         }
+        // A construction axis as other commands find it: by its id (a dialog's pick, #28984) or its
+        // name, kept by its own name.
+        let named = s.doc.find_feature(trimmed).filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }));
+        let trimmed = named.map_or(trimmed, |f| f.name.as_str());
         let world = s.world_state()?;
         let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;

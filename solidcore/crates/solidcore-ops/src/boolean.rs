@@ -14,6 +14,8 @@
 //! the result valid and facing out, refuses a result it cannot prove, and keeps the proof on
 //! the result for the next proved operation that takes it (#14830).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
@@ -29,6 +31,7 @@ use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
+use solidcore::topology::brep::validity_failure;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
 
@@ -483,11 +486,15 @@ fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
 /// 25 pegs that each stand in it but meet no other peg batch all 25 pegs side by side first and
 /// take a single boolean against the plate instead of 5 (#21438). Each union result gets
 /// [`after_boolean`]'s tolerance update, as [`boolean`] does, so a later level unions a
-/// repaired operand and the result passes the same check a chain of single unions does. A
-/// single body makes no union and is untouched.
+/// repaired operand and the result passes the same check a chain of single unions does. Where
+/// a pair took a boolean, the solid result also takes the validity check (pointers and
+/// `AssertValid`, no volume), beyond the topology tests of [`Contract::Closed`]: a boolean can
+/// build a curve the check refuses (#26689), and the list refuses that result rather than
+/// return it. A single body makes no union and is untouched.
 ///
 /// # Errors
 /// [`Error::Argument`] for no body; [`Error::Empty`] for an empty result; [`Error::NotSolid`];
+/// [`Error::NotSolidBecause`] for a result of a pairwise boolean the validity check refuses;
 /// the kernel's error.
 pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
     union_all_with(bodies, Contract::Closed)
@@ -510,10 +517,25 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let booleans = AtomicBool::new(false);
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| union_step(wk, a, b))
+            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                union_step(wk, a, b, &booleans)
+            })
         })? {
-            Some(r) => finished(k, r, expect, contract),
+            Some(mut r) => {
+                // a pairwise boolean can build geometry the check refuses (#26689), which the
+                // topology tests of `Contract::Closed` let through
+                if contract == Contract::Closed
+                    && expect.solid()
+                    && booleans.load(Ordering::Relaxed)
+                {
+                    if let Some(test) = validity_failure(k, &mut r)? {
+                        return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                    }
+                }
+                finished(k, r, expect, contract)
+            }
             None => Ok(Done::Empty),
         }
     })?;
@@ -521,14 +543,24 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 }
 
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
-/// any other pair is `SmApiBoolean`'s union. Either result gets [`after_boolean`]'s update, so
+/// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
+/// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
+/// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
 /// both routes leave the same tolerances for the next level.
-fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
+fn union_step(
+    k: &mut Kernel,
+    mut a: Brep,
+    mut b: Brep,
+    booleans: &AtomicBool,
+) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
-        Apart::NotProved(a, b) => sm::boolean(k, *a, *b, BooleanOperation::Union)?.result,
+        Apart::NotProved(a, b) => {
+            booleans.store(true, Ordering::Relaxed);
+            sm::boolean_union_constrained(k, *a, *b)?
+        }
     };
     after_boolean(k, &mut r)?;
     Ok(r)

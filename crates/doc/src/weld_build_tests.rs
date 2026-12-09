@@ -14,7 +14,7 @@ use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, sam
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// The settings of a weld of `weld_type` with `size` and `picks`, saved as a record and read back.
@@ -425,9 +425,10 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
             .iter()
             .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - p[2]).abs() < 1e-9 && ([q.x, q.y][fixed] - p[fixed]).abs() < 1e-9))
             .unwrap();
-        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None }
+        WeldPick { point: None, edge: Some(p), face: None, body: Some(name.into()), index: Some(index), name: None, from_edges: None, source: None }
     };
-    let vertex = |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let vertex =
+        |p: [f64; 3]| WeldPick { point: Some(p), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
     let near = |r: Result<f64, WeldBuildRefusal>, want: f64| matches!(r, Ok(v) if (v - want).abs() < 1e-9);
     let plate_edge = edge("base", &base, [12.0, 0.0, 8.0], 0);
     let plate_end = [12.0, 0.0, 4.0];
@@ -625,7 +626,7 @@ fn a_fillet_from_the_edge_where_two_parts_meet_builds_from_its_record() {
     // the web's foot edge, clicked on the web only: the base it stands on is found
     let (web, base, far) =
         (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), block([100.0, 0.0, 0.0], [110.0, 10.0, 10.0]));
-    let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None };
+    let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None, source: None };
     let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
     assert!(!built(&s, &[("web", &web), ("base", &base), ("far", &far)]).is_empty());
 }
@@ -1325,7 +1326,7 @@ fn a_plug_weld_from_its_hole_s_wall_alone_builds_from_its_record() {
 
 /// An edge pick: the edge `index` of part `body`, picked at `p`.
 fn edge_pick(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: Some(p), face: None, body: Some(body.into()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: Some(p), face: None, body: Some(body.into()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// A plate (60 x 60, z 0..8) with a round hole of radius 6 through it at each x of `holes` (on
@@ -1412,7 +1413,7 @@ fn a_plate_with_several_holes_takes_the_hole_nearest_the_click() {
     let got = filled(vec![face("top", wall.face, wall.point)]);
     assert!((got - 15.0).abs() < 1e-6, "the wall of the hole at 15: the hole at {got}");
     // the plate's face with no point picked on it does not say which hole
-    let bare = WeldPick { point: None, edge: None, face: None, body: Some("top".into()), index: Some(up), name: None, from_edges: None };
+    let bare = WeldPick { point: None, edge: None, face: None, body: Some("top".into()), index: Some(up), name: None, from_edges: None, source: None };
     let got = plugged(&parts, vec![bare]);
     assert!(matches!(got, Err(WeldBuildRefusal::Picks(_))), "{got:?}");
 }
@@ -1504,13 +1505,13 @@ fn weld_timing_probe() {
     }
     {
         let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
-        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None };
+        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0), name: None, from_edges: None, source: None };
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         cases.push(("fillet T, two parts, one click on the web's foot edge, a3", s, vec![("web", web), ("base", base)]));
     }
     cases.extend(risky("fillet in one part's inside corner, 40 mm, a3", &|| {
         let one = solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
-        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("part".into()), index: Some(0), name: None, from_edges: None };
+        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("part".into()), index: Some(0), name: None, from_edges: None, source: None };
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         (s, vec![("part", one)])
     }));

@@ -654,7 +654,7 @@ fn start_join(h: &mut Harness, sketch: u64, axis: &str) {
     h.frames(4);
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    d.inputs[1].items = vec![Sel::Axis { name: axis.into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: axis.into(), feature: None }];
     let Kind::Revolve { operation, .. } = &mut d.kind else { panic!("revolve") };
     *operation = 1;
     h.app.dialog.as_mut().unwrap().op_auto.manual = true;

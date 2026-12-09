@@ -31,7 +31,7 @@ fn a_new_sweep_takes_its_options_from_the_dialog() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
-    d.inputs[2].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[2].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     opts.orientation = 2;
     opts.twist = "90 deg".into();

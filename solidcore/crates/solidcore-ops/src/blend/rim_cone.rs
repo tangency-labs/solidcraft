@@ -6,7 +6,8 @@
 //! part's material within it is the ring the chamfer takes off the bore as it was before it
 //! was threaded and nothing else, and cuts it.
 
-use solidcore::blend::rim_cone::{crosses_a_screw_wall, plan, RimCone};
+use solidcore::blend::rim_cone::{plan, threaded_rim, RimCone};
+use solidcore::math::{Point3, Vec3};
 use solidcore::topology::{Brep, EdgeId};
 
 use super::done;
@@ -56,16 +57,28 @@ pub(super) fn chamfer_by_cone(
     if rest.iter().any(|&x| x != d) {
         return Ok(None);
     }
+    // the picks on the rim: a tangent chain from it runs on along the thread's crest, whose
+    // edges the rim's chamfer trims whichever are picked
     let threaded = read_body("chamfer_by_cone", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(false));
+            return Ok(Ok(None));
         };
-        Ok(Ok::<_, Error>(crosses_a_screw_wall(b, &picked)?))
+        let Some(rim) = threaded_rim(b, &picked)? else {
+            return Ok(Ok(None));
+        };
+        let on_rim: Vec<usize> = edges
+            .iter()
+            .zip(&picked)
+            .filter(|(_, e)| rim.contains(e))
+            .map(|(&i, _)| i)
+            .collect();
+        Ok(Ok::<_, Error>(Some(on_rim)))
     })??;
-    if !threaded {
+    let Some(edges) = threaded else {
         return Ok(None);
-    }
+    };
+    let edges = &edges[..];
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -91,26 +104,134 @@ pub(super) fn chamfer_by_cone(
     };
     // from here the plan applies: this is the rim's one construction, and where it does not
     // build that is the answer, refused or failed with its own reason
-    let cutter = tool(&cone)?;
-    let Some(within) = boolean(snapshot.copy()?, cutter.copy()?, BooleanOp::Intersect)? else {
-        return Err(Error::Unsupported(
-            "the cone of a threaded rim's chamfer holds none of the part",
-        ));
+    cut_by_cone(
+        body,
+        snapshot,
+        seen,
+        &cone,
+        expect,
+        contract,
+        Within::OnlyTheRing,
+    )
+    .map(Some)
+}
+
+/// The chamfer of a thread's end on `body`, the cut by its cone ([`RimCone::at_end`]): the
+/// crest's circle about `axis` (the end's flat face's outward normal) through `centre` on that
+/// face, of `radius`, the chamfer's foot `distance` in from it along the face (out from it in a
+/// bore) and `depth` down the crest's wall, which runs on `wall` from the end face
+/// ([`RimCone::at_end`]). The same cut and refusals as a chamfer of a threaded rim picked by
+/// its edges ([`chamfer_by_cone`]), so a thread's own chamfered end and a chamfer of its rim
+/// after it are one construction; it builds on a threaded end and on a plain one alike. What
+/// lies within the section is the thread's own end, laid out from the thread, so it is not
+/// read for material the chamfer would run into.
+/// The faces the cut made are returned by index in `body`'s native face list.
+///
+/// # Errors
+/// [`Error::Argument`] where the numbers make no section ([`RimCone::at_end`]);
+/// [`Error::Unsupported`] where the cut leaves none of the part. The kernel's errors from the
+/// revolve, the boolean and the faces' checks; the contract's refusals;
+/// [`Error::ChangedMeanwhile`] as for [`chamfer_by_cone`].
+#[allow(clippy::too_many_arguments)]
+pub fn chamfer_end_by_cone(
+    body: &Body,
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    distance: f64,
+    depth: f64,
+    bore: bool,
+    wall: f64,
+    contract: Contract,
+) -> Result<Vec<usize>> {
+    let (snapshot, seen) = body.copy_counted()?;
+    let planned = with_body("chamfer_end_by_cone", &snapshot, |k, b| {
+        let [x, y, z] = centre;
+        let [ax, ay, az] = axis;
+        let Some(cone) = RimCone::at_end(
+            k,
+            b,
+            Point3::new(x, y, z),
+            Vec3::new(ax, ay, az),
+            radius,
+            distance,
+            depth,
+            bore,
+            wall,
+        )?
+        else {
+            return Ok(Ok(None));
+        };
+        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        Ok(Ok::<_, Error>(Some((cone, expect))))
+    })??;
+    let Some((cone, expect)) = planned else {
+        return Err(Error::Argument);
     };
-    let alone = cone.takes_only_the_ring(within.volume(1e-8)?)
-        && read_body("chamfer_by_cone", &within, |_, b| {
-            Ok(Ok::<_, Error>(cone.holds_only_the_ring(b)?))
-        })??;
-    if !alone {
-        let p = cone.at([cone.radius, 0.0]);
-        return Err(Error::TooLarge {
-            size: 0.0,
-            kind: FitKind::Distance,
-            at: Some([p.x, p.y, p.z]),
-            face: None,
-            why: Some(RoomReason::RunsIntoMaterial),
-            builds: false,
-        });
+    cut_by_cone(
+        body,
+        snapshot,
+        seen,
+        &cone,
+        expect,
+        contract,
+        Within::TheThreadsOwn,
+    )
+}
+
+/// What the part's material within a cone's section must be for its cut to be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    /// The ring the chamfer takes off, by its volume, and bounded by the rim's own faces alone
+    /// ([`RimCone::holds_only_the_ring`]): a rim found by its edges, where nothing but those
+    /// faces says the material is the thread's.
+    OnlyTheRing,
+    /// Whatever the thread left there: a thread's end laid out from the thread itself (its
+    /// crest, its free end, the wall's length), where what lies within the section is the
+    /// thread's and its end's, whatever surfaces they are (a taper's flanks, a runout's, a
+    /// boss's extruded side, the end a part was made with).
+    TheThreadsOwn,
+}
+
+/// The cut of `snapshot` (a copy of `body`, `seen` its count when copied) by `cone`'s section
+/// turned about its axis, its checks (the material within it `held` to the ring for a rim found
+/// by its edges), and `body`
+/// given the result: the construction a threaded rim's chamfer and a thread's chamfered end
+/// share. The faces the cut made are returned.
+///
+/// # Errors
+/// As [`chamfer_by_cone`] once its plan applies.
+fn cut_by_cone(
+    body: &Body,
+    snapshot: Body,
+    seen: u64,
+    cone: &RimCone,
+    expect: Expect,
+    contract: Contract,
+    held: Within,
+) -> Result<Vec<usize>> {
+    let cutter = tool(cone)?;
+    if held == Within::OnlyTheRing {
+        let Some(within) = boolean(snapshot.copy()?, cutter.copy()?, BooleanOp::Intersect)? else {
+            return Err(Error::Unsupported(
+                "the cone of a threaded rim's chamfer holds none of the part",
+            ));
+        };
+        let alone = cone.takes_only_the_ring(within.volume(1e-8)?)
+            && read_body("chamfer_by_cone", &within, |_, b| {
+                Ok(Ok::<_, Error>(cone.holds_only_the_ring(b)?))
+            })??;
+        if !alone {
+            let p = cone.at([cone.radius, 0.0]);
+            return Err(Error::TooLarge {
+                size: 0.0,
+                kind: FitKind::Distance,
+                at: Some([p.x, p.y, p.z]),
+                face: None,
+                why: Some(RoomReason::RunsIntoMaterial),
+                builds: false,
+            });
+        }
     }
     let Some(out) = boolean(snapshot, cutter, BooleanOp::Subtract)? else {
         return Err(Error::Unsupported(
@@ -123,7 +244,8 @@ pub(super) fn chamfer_by_cone(
         }
         Ok(Ok(cone.cone_faces(b)?))
     })??;
-    if made.is_empty() {
+    // a thread's end whose cone the part's own end already clears takes nothing more
+    if made.is_empty() && held == Within::OnlyTheRing {
         return Err(Error::Unsupported(
             "the cut of a threaded rim's chamfer made no face on its cone",
         ));
@@ -131,7 +253,7 @@ pub(super) fn chamfer_by_cone(
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(made))
+    Ok(made)
 }
 
 /// The edges of `b` at the indices `edges` of `edge_order`; `None` where an index is past it or

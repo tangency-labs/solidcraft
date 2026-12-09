@@ -89,7 +89,7 @@ fn strict_keeps_todays_errors() {
 /// it reads the other keys.
 #[test]
 fn paste_strict_keeps_todays_errors() {
-    let mut source = Session::default();
+    let mut source = crate::session();
     plate(&mut source);
     run(&mut source, "timeline.copy", json!({"features": ["S"]}));
     let cases = [

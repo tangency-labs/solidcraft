@@ -7,6 +7,7 @@ use solidcore::eval::ray_tensor as tensor;
 
 use solidcore_record::brep::Brep;
 use std::borrow::Borrow;
+use std::sync::OnceLock;
 use tensor::{Interval as I, spend};
 
 pub use face::{FaceError, FaceProof, PreparedFace};
@@ -80,6 +81,9 @@ struct Face<Owner> {
     native: usize,
     target: Target<Owner>,
     bounds: Option<[I; 3]>,
+    /// The face's chart and trim (`None`: none the proof reads) and the work
+    /// preparing them spent, kept by the first ray that prepares the face.
+    prepared: OnceLock<(Option<PreparedFace>, usize)>,
 }
 
 struct Candidate<'a, Owner> {
@@ -113,6 +117,7 @@ impl Ray {
 
 /// Native identity and conservative world bounds, reusable across rays. Keep
 /// each immutable record with its bounds, either borrowed or shared by `Arc`.
+/// A face is prepared for proofs once, by the first ray that needs it.
 pub struct Scene<Record, Owner> {
     records: Vec<Record>,
     faces: Vec<Face<Owner>>,
@@ -172,7 +177,7 @@ impl<Record: Borrow<Brep> + Clone, Owner: Copy + Eq> Scene<Record, Owner> {
 fn append<Owner>(faces: &mut Vec<Face<Owner>>, index: usize, record: &Brep, target: impl Fn(usize) -> Target<Owner>, work: &mut usize) -> Result<()> {
     for (native, face) in record.faces.iter().enumerate() {
         let bounds = qualified(face::world_bounds(face, work))?;
-        faces.push(Face { record: index, native, target: target(native), bounds });
+        faces.push(Face { record: index, native, target: target(native), bounds, prepared: OnceLock::new() });
     }
     Ok(())
 }
@@ -183,6 +188,22 @@ fn qualified<T>(outcome: std::result::Result<T, FaceError>) -> Result<Option<T>>
         Err(FaceError::Proof(error @ (ProofError::WorkExhausted | ProofError::Allocation | ProofError::InvalidRay))) => Err(error.into()),
         Err(_) => Ok(None),
     }
+}
+
+/// The face's preparation, made once per scene. It depends only on the record,
+/// so a later ray is charged the work it cost and gets the same value. A ray
+/// with less work left prepares again, to stop exactly where it always did.
+fn prepared<'a, Owner>(record: &Brep, face: &'a Face<Owner>, work: &mut usize) -> Result<Option<&'a PreparedFace>> {
+    if let Some((kept, cost)) = face.prepared.get().filter(|(_, cost)| *cost <= *work) {
+        spend(work, *cost)?;
+        return Ok(kept.as_ref());
+    }
+    let before = *work;
+    #[cfg(test)]
+    tests::PREPARES.with(|count| count.set(count.get() + 1));
+    let fresh = qualified(PreparedFace::prepare(record, face.native, work))?;
+    let cost = before.saturating_sub(*work);
+    Ok(face.prepared.get_or_init(|| (fresh, cost)).0.as_ref())
 }
 
 fn choose<Record: Borrow<Brep>, Owner: Copy + Eq>(
@@ -198,7 +219,7 @@ fn choose<Record: Borrow<Brep>, Owner: Copy + Eq>(
             break;
         }
         let record = records.get(candidate.face.record).ok_or(FrontError::InvalidOwnerMap)?.borrow();
-        let Some(face) = qualified(PreparedFace::prepare(record, candidate.face.native, work))? else { continue };
+        let Some(face) = prepared(record, candidate.face, work)? else { continue };
         let proof = qualified(face.prove(ray.origin, ray.direction, ray.depth.pair(), work))?;
         let witness = match proof {
             Some(FaceProof::Miss) => {
@@ -239,4 +260,195 @@ fn choose<Record: Borrow<Brep>, Owner: Copy + Eq>(
         Target::Foreign => Front::Foreign { depth },
         Target::Context => Front::Occluded { depth },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The scene's faces are prepared once (#28660). The old query is the same scene with its
+    //! preparations cleared before every ray: each ray then prepares its candidates anew.
+    use super::*;
+    use crate::fixtures::fixture;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// `PreparedFace::prepare` calls the queries on this thread made.
+        pub(super) static PREPARES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The viewport's budget for one ray (`face_pick`'s `RAY_WORK`).
+    const WORK: usize = 8_000_000;
+    /// An engraved block: 459 faces, planes and splines, whose text trims have 2,526 edge uses.
+    const TEXT: &str = "rig_tapered_text_cut_over_block_edge";
+
+    type Probe = ([f64; 3], [f64; 3], [f64; 2]);
+
+    fn scene(name: &str) -> Scene<Brep, usize> {
+        let record = fixture(name);
+        let owners: Vec<_> = (0..record.faces.len()).map(|face| (face % 5 != 4).then_some(face / 2)).collect();
+        Scene::prepare(record, &owners, &[], &mut { WORK }).unwrap()
+    }
+
+    /// The old query: no face prepared before the ray.
+    fn uncached(scene: &mut Scene<Brep, usize>, (origin, direction, range): Probe, work: &mut usize) -> Result<Front<usize>> {
+        for face in &mut scene.faces {
+            face.prepared = OnceLock::new();
+        }
+        scene.front(origin, direction, range, work)
+    }
+
+    /// A grid of rays down each axis over the scene's box, its edges included, then seeded rays
+    /// from outside the box through a point in it.
+    fn rays(scene: &Scene<Brep, usize>, n: usize) -> Vec<Probe> {
+        let boxes: Vec<[I; 3]> = scene.faces.iter().filter_map(|face| face.bounds).collect();
+        let lo: [f64; 3] = std::array::from_fn(|a| boxes.iter().map(|b| b[a].lo).fold(f64::INFINITY, f64::min));
+        let hi: [f64; 3] = std::array::from_fn(|a| boxes.iter().map(|b| b[a].hi).fold(f64::NEG_INFINITY, f64::max));
+        let size = (0..3).map(|a| hi[a] - lo[a]).fold(1.0, f64::max);
+        let at = |a: usize, k: usize| lo[a] + (hi[a] - lo[a]) * k as f64 / n as f64;
+        let mut probes = Vec::new();
+        for a in 0..3 {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+            for (i, j) in (0..=n).flat_map(|i| (0..=n).map(move |j| (i, j))) {
+                let mut origin = [0.0; 3];
+                (origin[a], origin[b], origin[c]) = (lo[a] - 1.0, at(b, i), at(c, j));
+                let mut direction = [0.0; 3];
+                direction[a] = 1.0;
+                probes.push((origin, direction, [0.0, 3.0 * size]));
+            }
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        for _ in 0..4 * n {
+            let target: [f64; 3] = std::array::from_fn(|a| lo[a] + (hi[a] - lo[a]) * next());
+            let direction: [f64; 3] = std::array::from_fn(|_| next() - 0.5);
+            probes.push((std::array::from_fn(|a| target[a] - 2.0 * size * direction[a]), direction, [0.0, 4.0 * size]));
+        }
+        probes
+    }
+
+    fn answer(outcome: &Result<Front<usize>>) -> String {
+        // Debug prints each depth's shortest round-trip digits: equal strings are equal bits.
+        format!("{outcome:?}")
+    }
+
+    #[test]
+    fn prepared_faces_answer_every_ray_as_the_old_query() {
+        for name in ["box_with_filleted_top", "plate_with_holes_touching_at_points", "smlib_coil_lower_half", TEXT] {
+            let (mut old, new) = (scene(name), scene(name));
+            let probes = rays(&new, 6);
+            for pass in 0..2 {
+                for &probe in &probes {
+                    let (mut a, mut b) = (WORK, WORK);
+                    let before = uncached(&mut old, probe, &mut a);
+                    let after = new.front(probe.0, probe.1, probe.2, &mut b);
+                    assert_eq!(answer(&before), answer(&after), "{name}, pass {pass}, {probe:?}");
+                    assert_eq!(a, b, "{name}, pass {pass}, {probe:?}: the work left");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_short_budget_stops_where_the_old_query_stops() {
+        for name in ["box_2x3x4", "box_with_filleted_top"] {
+            let (mut old, new) = (scene(name), scene(name));
+            for probe in rays(&new, 1) {
+                let mut left = WORK;
+                let full = answer(&uncached(&mut old, probe, &mut left));
+                assert_eq!(full, answer(&new.front(probe.0, probe.1, probe.2, &mut { WORK })), "{name}, {probe:?}");
+                // Budgets up to the ray's whole cost (every one below 5,000), with the scene's
+                // faces prepared: a cached preparation meets less, as much and more work left.
+                let need = WORK - left;
+                for budget in (0..=need + 1).step_by((need / 5_000).max(1)).chain(need.saturating_sub(64)..=need + 1) {
+                    let (mut a, mut b) = (budget, budget);
+                    let before = uncached(&mut old, probe, &mut a);
+                    let after = new.front(probe.0, probe.1, probe.2, &mut b);
+                    assert_eq!(answer(&before), answer(&after), "{name}, budget {budget}, {probe:?}");
+                    assert_eq!(a, b, "{name}, budget {budget}, {probe:?}: the work left");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rays_on_one_scene_prepare_each_face_once() {
+        let (mut old, new) = (scene(TEXT), scene(TEXT));
+        let probes = rays(&new, 6);
+        let prepares = |query: &mut dyn FnMut(Probe)| {
+            PREPARES.with(|count| count.set(0));
+            for _ in 0..4 {
+                for &probe in &probes {
+                    query(probe);
+                }
+            }
+            PREPARES.with(Cell::get)
+        };
+        let before = prepares(&mut |probe| {
+            let _ = uncached(&mut old, probe, &mut { WORK });
+        });
+        let after = prepares(&mut |probe| {
+            let _ = new.front(probe.0, probe.1, probe.2, &mut { WORK });
+        });
+        let prepared = new.faces.iter().filter(|face| face.prepared.get().is_some()).count();
+        println!("{TEXT}: {} rays x 4, PreparedFace::prepare {before} -> {after} ({prepared} faces of {})", probes.len(), new.faces.len());
+        assert_eq!(after, prepared);
+        assert!(after > 0 && before >= 4 * after, "{before} -> {after}");
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --profile goldens -p solidcore-tess --lib ray::tests::bench -- --ignored --nocapture"]
+    fn bench_rays_on_a_prepared_scene() {
+        println!("| scene | faces | rays | old us/ray median (range) | new us/ray median (range) | old/new | prepares per ray old -> new |");
+        for name in [TEXT, "smlib_coil_lower_half", "plate_with_holes_touching_at_points"] {
+            let (mut old, new) = (scene(name), scene(name));
+            let probes = rays(&new, 12);
+            let per_ray = |seconds: f64| 1e6 * seconds / probes.len() as f64;
+            let mut first = 0;
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..9 {
+                for side in [round % 2, 1 - round % 2] {
+                    PREPARES.with(|count| count.set(0));
+                    let start = std::time::Instant::now();
+                    for &probe in &probes {
+                        let outcome = if side == 0 { uncached(&mut old, probe, &mut { WORK }) } else { new.front(probe.0, probe.1, probe.2, &mut { WORK }) };
+                        let _ = std::hint::black_box(outcome);
+                    }
+                    let elapsed = per_ray(start.elapsed().as_secs_f64());
+                    if round == 0 && side == 1 {
+                        first = PREPARES.with(Cell::get);
+                        println!("{name}: first pass of the new query (faces prepared once): {elapsed:.1} us/ray");
+                        continue;
+                    }
+                    times[side].push(elapsed);
+                }
+            }
+            PREPARES.with(|count| count.set(0));
+            for &probe in &probes {
+                let _ = uncached(&mut old, probe, &mut { WORK });
+            }
+            let old_prepares = PREPARES.with(Cell::get);
+            let [old_times, new_times] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[t.len() / 2], t[0], t[t.len() - 1])
+            });
+            println!(
+                "| {name} | {} | {} | {:.1} ({:.1}-{:.1}) | {:.1} ({:.1}-{:.1}) | {:.2} | {:.2} -> 0 (first pass {:.2}) |",
+                new.faces.len(),
+                probes.len(),
+                old_times.0,
+                old_times.1,
+                old_times.2,
+                new_times.0,
+                new_times.1,
+                new_times.2,
+                old_times.0 / new_times.0,
+                old_prepares as f64 / probes.len() as f64,
+                first as f64 / probes.len() as f64,
+            );
+        }
+    }
 }

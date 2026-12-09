@@ -863,7 +863,3 @@ pub struct AppearancePasteParams {
     #[serde(default)]
     pub components: Option<StringList>,
 }
-
-#[cfg(test)]
-#[path = "appearance_tests.rs"]
-mod tests;

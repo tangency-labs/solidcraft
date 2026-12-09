@@ -273,7 +273,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
         )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -817,7 +817,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
@@ -1793,4 +1793,46 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+}
+
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
+#[test]
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
+    }
+    solidcraft_theme::set_dark(original_dark);
 }

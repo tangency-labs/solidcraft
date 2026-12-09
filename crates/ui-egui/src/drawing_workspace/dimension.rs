@@ -725,7 +725,7 @@ mod tests {
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let block = s.execute("component.create", &json!({"name": "Block"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "body_name": "Block", "operation": "new"})).unwrap();
         s.execute("solid.hole", &json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 6})).unwrap();
@@ -791,7 +791,7 @@ mod tests {
     /// edges instead of a bare point, avoiding "is a corner of more than one body" (#25108).
     #[test]
     fn touching_bodies_at_a_shared_corner_can_be_dimensioned() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}))
             .unwrap();
         s.execute("solid.hole", &json!({"position": [10, 0, 5], "direction": [0, 1, 0], "diameter": 4, "targets": ["Lower"]})).unwrap();
@@ -844,7 +844,7 @@ mod tests {
     /// Touching component occurrences sharing a world corner can also be dimensioned across (#25108).
     #[test]
     fn touching_component_occurrences_at_a_shared_corner_can_be_dimensioned() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let occ1 = s.execute("component.create", &json!({"name": "Board"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Board", "operation": "new"}))
             .unwrap();
@@ -893,7 +893,7 @@ mod tests {
     /// perpendicular edge (90° angle), and a face-on hole's centre (15 mm) (#25581).
     #[test]
     fn round_edge_seen_edge_on_can_be_dimensioned_against_another_edge() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 12, "height": 12, "base": [40, 25, 6], "operation": "join", "targets": ["Plate"]})).unwrap();
         s.execute(
@@ -963,7 +963,7 @@ mod tests {
     /// with two holes, at (20, 10) and (50, 30).
     #[test]
     fn a_turned_views_picks_make_the_dimension_they_make_unturned() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
         for (x, z) in [(20, 10), (50, 30)] {
             let hole = json!({"radius": 3, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
@@ -1033,7 +1033,7 @@ mod tests {
     /// a whole cylinder, gives the distance to the boss's near side; the boss's outline alone, its Ø.
     #[test]
     fn outlines_of_rounded_corners_are_dimensioned_between() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("drawing.create", &json!({})).unwrap();
         let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
@@ -1072,7 +1072,7 @@ mod tests {
     /// shows the lines turned, while the engine measures on the view as it is before its turn.
     #[test]
     fn outlines_in_a_turned_view_read_the_same_distance() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("drawing.create", &json!({})).unwrap();
         let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()

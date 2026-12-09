@@ -28,7 +28,7 @@ fn point(s: &Session, id: &str) -> Vec2 {
 /// A fixed line along x from (0, 0) to (40, 0) (`l1`) and a circle of diameter 10 at `centre`
 /// (`c1`).
 fn line_and_circle(centre: [f64; 2]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
@@ -70,7 +70,7 @@ fn a_line_that_cuts_the_circle_dimensions_how_far_the_edge_reaches_past_it() {
 
 #[test]
 fn an_arc_dimensions_to_its_circle() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [20, 20], "start": [26, 20], "end": [14, 20]}));
@@ -85,7 +85,7 @@ fn the_dimension_undoes_and_reopens() {
     run(&mut s, "sketch.dimension", json!({"entities": ["l1", "c1"], "value": 6}));
     let saved = s.doc.to_json();
     assert!(saved.contains("\"line_circle_distance\""), "not saved");
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
     assert!(point(&reopened, "c1.center").dist(Vec2::new(20.0, 11.0)) < 1e-7, "{:?}", point(&reopened, "c1.center"));
     let kinds = |s: &Session| sketch(s).constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
@@ -108,7 +108,7 @@ fn a_gap_the_sketch_already_has_is_refused_or_driven() {
 
 #[test]
 fn a_line_and_a_curve_that_is_not_round_is_still_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
     run(&mut s, "sketch.ellipse", json!({"center": [20, 20], "major": [30, 20], "minor_radius": 4}));

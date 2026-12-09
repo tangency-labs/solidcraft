@@ -9,7 +9,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// A 100 × 4 × 50 door hinged about Z at the origin (joint `Hinge`), with a 20 × 20 block from
 /// (60, 30) in its way, as in `cmd/motion_sweep_tests.rs`.
 fn door() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, corner, size) in [("Door", [0, 0, 0], [100, 4, 50]), ("Block", [60, 30, 0], [20, 20, 50])] {
         for (id, p) in [
             ("component.activate", json!({"component": "root"})),

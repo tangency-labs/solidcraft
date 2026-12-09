@@ -2186,6 +2186,90 @@ fn slider_crank_moves_the_piston() {
     }
 }
 
+/// A motion study that turns a slider-crank's crank whole turns ends on its last step where it
+/// started: the full turn is followed to 360° (the pose of 0°) and does not stop short. The
+/// loop solver's work grows with how far the crank travels; a fixed budget ran out short of the
+/// last step on a crank whose loops cost more per turn (a radial engine stopped near 335° after
+/// a minute's search), and here, with the same budget per degree, short of a hundred turns.
+#[test]
+fn a_study_turning_a_crank_whole_turns_ends_where_it_started() {
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 12, "keys": [{"joint": "Crank", "points": [[0, 0], [12, 360]]}]}));
+    for step in [11, 12] {
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+    }
+    let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": 12}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 360.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+    // A hundred turns from 0° in one step.
+    let (mut s, p0, s0) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turns", "steps": 4, "keys": [{"joint": "Crank", "points": [[0, 0], [4, 36000]]}]}));
+    let r = run(&mut s, "motion.play", json!({"study": "Turns", "step": 4}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "{r}");
+    assert!((r["values"][0]["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - 36000.0).abs() < 1e-9, "{r}");
+    assert!(near(place(&s, "Piston", s0), s0) && near(place(&s, "Rod", p0), p0), "{:?}", place(&s, "Piston", s0));
+}
+
+/// A study's steps played one after another start from the pose the step before left
+/// (`motion_warm`), and each shows the pose the solve from the design gives, to well within the
+/// solver's tolerance: every step of a slider-crank's turn forward, a scrub back, and the jump
+/// from the last step to the first (which solves from the design, the nearer start).
+#[test]
+fn a_study_step_after_another_starts_where_it_left_and_shows_the_same_pose() {
+    let (mut s, ..) = slider_crank();
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 120, "keys": [{"joint": "Crank", "points": [[0, 0], [120, 360]]}]}));
+    type Moves = std::collections::BTreeMap<u64, solidcraft_doc::Mat>;
+    let study = json!(s.doc.assembly.studies[0].id);
+    let max_gap = |a: &Moves, b: &Moves| {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        a.iter().zip(b.values()).flat_map(|((_, x), y)| x.iter().flatten().zip(y.iter().flatten()).map(|(p, q)| (p - q).abs())).fold(0.0, f64::max)
+    };
+    // Where each part is shown: its move, else where the design has it. A part a step puts back
+    // within rounding of the design's placement may be a move on one side and none on the other.
+    let shown = |s: &Session| -> Moves {
+        let moves = s.drag_preview.as_ref().map(|d| &d.moves);
+        s.doc.occurrences.iter().map(|o| (o.id, moves.and_then(|m| m.get(&o.id)).copied().unwrap_or(o.transform))).collect()
+    };
+    let mut order: Vec<u32> = (0..=120).collect();
+    order.extend([100, 60, 61, 0, 120, 0]);
+    let mut warm_steps = 0;
+    for (n, &step) in order.iter().enumerate() {
+        let from = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
+        // Started warm (on the copy the last step left, not on the design) when the last step is
+        // nearer than the design, at 0°.
+        let start = crate::study_step_copy(&s, &study, f64::from(step), from);
+        let started_warm = !std::sync::Arc::ptr_eq(&start.doc, &s.doc);
+        let nearer = from.is_some_and(|w| (f64::from(step) - w.step()).abs() < f64::from(step));
+        assert_eq!(started_warm, nearer, "step {step} after {:?}", from.map(crate::WarmStart::step));
+        warm_steps += usize::from(started_warm);
+        let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        assert!(r["stopped_by_loop"].is_null() && r["conflicts"] == 0, "step {step}: {r}");
+        let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref()).expect("a clean step leaves a warm start");
+        assert_eq!(warm.step(), f64::from(step));
+        let mut cold = s.scratch();
+        run(&mut cold, "motion.play", json!({"study": "Turn", "step": step, "preview": true}));
+        let gap = max_gap(&shown(&s), &shown(&cold));
+        assert!(gap < 1e-7, "step {step} (#{n}) is {gap} from the pose solved from the design");
+    }
+    // All but the first two (step 1 is as near the design as step 0), step 0 after 61 and after
+    // 120, and 120 after 0 (as near the design's 0° as step 0's).
+    assert_eq!(warm_steps, order.len() - 5, "steps started warm");
+}
+
+/// The loop solver's work is capped however far a drive takes the crank: past the cap the drive
+/// fails with the budget's error, rather than running on, or searching for a stop the same
+/// budget can't reach and naming a joint whose loop never came apart.
+#[test]
+fn a_crank_driven_past_the_loop_work_cap_fails_with_the_budget() {
+    let (mut s, ..) = slider_crank();
+    let design = s.doc.clone();
+    let e = s.execute("joint.drive", &json!({"joint": "Crank", "value": 3.6e7})).expect_err("ten thousand turns");
+    assert!(e.to_string().contains("loop solver's work budget"), "{e}");
+    assert_eq!(*s.doc, *design, "a failed drive changes nothing");
+}
+
 /// A slotted-arm drive: a clamp turns about the origin (Yaw) and carries a pin 26 from it; an arm
 /// turns about a shaft 52 out on a motor fixed to the ground, and the pin slides in the arm's slot
 /// (Slot: its frame at the shaft, x along the slot towards the pin). Every joint of the loop

@@ -1,4 +1,4 @@
-//! Contracts and result types for `cmd/cam.rs`: parametric multi-stage radial lift cams (#24700).
+//! Contracts and result types for crates/engine-cam (`solid.cam`): parametric multi-stage radial lift cams (#24700).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};

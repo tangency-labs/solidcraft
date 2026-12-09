@@ -339,7 +339,7 @@ fn design_in(links: usize, anchored: &[usize], printed: Option<usize>, in_part: 
             let anchor = doc.capture_face_anchor(raw, index, &picked, &[], author, &author_path).unwrap();
             assert!(matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. })), "{:?}", anchor.target);
             assert_eq!(anchor.placement.is_some(), in_part, "an anchor in the part keeps where the source was placed");
-            let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+            let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
             let mut sketch = Sketch::new();
             let a = sketch.add_point(cad_values::Vec2::ZERO, None).unwrap();
             let b = sketch.add_point(cad_values::Vec2::new(3., 3.), None).unwrap();

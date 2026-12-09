@@ -21,8 +21,8 @@ fn error(reason: NurbsFailure) -> SolidError {
     SolidError::nurbs(OP, reason)
 }
 fn dimensions(degree: [usize; 2], knots: &[Vec<f64>; 2], len: usize) -> Result<[usize; 2]> {
-    use cad_nurbs::tensor::Refusal;
-    cad_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
+    use solidcore_nurbs::tensor::Refusal;
+    solidcore_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
         error(match refusal {
             Refusal::Degree => NurbsFailure::Degree,
             Refusal::Storage => NurbsFailure::Storage,
@@ -59,7 +59,7 @@ fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
 
 /// Read a validated positive tensor at its original parameter, preserving the
 /// local-basis and homogeneous accumulation order of the authoring evaluator
-/// (`cad_nurbs::tensor::point`, in the kernel's vector).
+/// (`solidcore_nurbs::tensor::point`, in the kernel's vector).
 pub fn point<C>(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -68,7 +68,7 @@ pub fn point<C>(
     uv: [f64; 2],
     components: impl Fn(&C) -> [f64; 4],
 ) -> Option<Vec3> {
-    cad_nurbs::tensor::point(degree, knots, count, controls, uv, components)
+    solidcore_nurbs::tensor::point(degree, knots, count, controls, uv, components)
         .map(|[x, y, z]| Vec3::new(x, y, z))
 }
 
@@ -335,11 +335,11 @@ impl Source {
     /// Validate before copying into the existing kernel evaluator.
     pub fn new(tensor: Tensor) -> Result<Self> {
         let count = validate(&tensor)?;
-        if tensor.controls.len() > cad_nurbs::MAX_EVAL_POINTS
+        if tensor.controls.len() > solidcore_nurbs::MAX_EVAL_POINTS
             || tensor
                 .knots
                 .iter()
-                .any(|k| k.len() > cad_nurbs::MAX_EVAL_KNOTS)
+                .any(|k| k.len() > solidcore_nurbs::MAX_EVAL_KNOTS)
         {
             return Err(error(NurbsFailure::Storage));
         }

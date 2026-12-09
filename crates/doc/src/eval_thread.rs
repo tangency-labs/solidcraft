@@ -365,8 +365,12 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
                 return Err(DocError::Invalid(forms::CUSTOM_NEEDS_DESIGNATION.into()));
             }
             let rule = if ask.old_auto_size { forms::FitRule::DrillOnly } else { forms::FitRule::Nominal };
-            forms::fit(series, dia, cyl.internal, rule)
-                .ok_or_else(|| DocError::Invalid(format!("no {} thread fits a {dia:.2} mm {place}", forms::series_name(series))))?
+            let size = if ask.face_as_drawn && series == forms::ThreadItem::IsoMetricCoarse {
+                forms::fit_saved_metric(dia, cyl.internal, rule)
+            } else {
+                forms::fit(series, dia, cyl.internal, rule)
+            };
+            size.ok_or_else(|| DocError::Invalid(format!("no {} thread fits a {dia:.2} mm {place}", forms::series_name(series))))?
         }
     };
     let text = ask.designation.map_or_else(|| thread.designation.clone(), |t| t.trim().to_string());
@@ -1111,6 +1115,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         offset,
         modeled,
         continuous_flanks,
+        cone_tip,
         from,
         up_to,
         series,
@@ -1229,7 +1234,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.
             if *tip != ThreadTip::None {
-                cut_tip(st, &on, (*tip, angle, depth))?;
+                cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?;
             }
             st.threads.push(on.info);
             continue;
@@ -1248,7 +1253,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => note,
             });
         }
-        if let Some(note) = cut_with_flanks(st, on, (*tip, angle, depth), *continuous_flanks)? {
+        if let Some(note) = cut_with_flanks(st, on, (*tip, angle, depth), *continuous_flanks, *cone_tip)? {
             *warning = Some(match warning.take() {
                 Some(w) => format!("{w}; {note}"),
                 None => note,
@@ -1449,7 +1454,7 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
 /// Cut a modelled thread with its historical half-turn faces and groove-before-chamfer
 /// order. Existing hole features use this layout; Thread features keep their saved choice.
 pub(super) fn cut(st: &mut ModelState, on: ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<Option<String>> {
-    cut_with_flanks(st, on, (tip, angle, depth), false)
+    cut_with_flanks(st, on, (tip, angle, depth), false, false)
 }
 
 /// The groove a modelled thread is cut with, the thread service's: [`thread_on`] refuses a
@@ -1642,6 +1647,7 @@ fn cut_with_flanks(
     on: ThreadOn,
     (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
     continuous_flanks: bool,
+    cone_tip: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
     let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shoulder_unchecked } = on;
@@ -1662,21 +1668,18 @@ fn cut_with_flanks(
     // ([`thread_on`]): an internal one's gauge (reference) diameter at its face, an external
     // one's small end's.
     let taper = taper_start.map(|d0| (d0, from_side));
-    // Preserve historical construction order when rebuilding an older feature.
-    let chamfer = |mut input: Traced| -> Result<Traced> {
-        if tip != ThreadTip::None {
-            for cone in tip_cones(&t, &groove, (radius, (cyl.start, cyl.end)), ends, (tip, from_side), angle, depth, taper)? {
-                let cut =
-                    kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
-                let unnamed = crate::lineage::Lineage::unnamed(&cone);
-                let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
-                input = Traced { body: cut, lineage, recipe: None };
-            }
-        }
-        Ok(input)
-    };
-    if continuous_flanks {
-        input = chamfer(input)?;
+    // The chamfered ends: the cut a Chamfer of the threaded rim after the Thread makes
+    // ([`chamfer_ends`]). The cut and the groove's commute, so a parallel thread's ends are cut
+    // first, on the face as it was set to size, and the groove's check (at a shoulder) holds the
+    // finished result; a taper thread's after its groove has trimmed its crests to the taper. A
+    // thread of an older design (no `cone_tip`) keeps the ring it cut its ends with
+    // ([`legacy_chamfer_ends`]): before the groove with continuous flanks, after it without, so
+    // its faces and the names saved on them stay as they were.
+    let tips =
+        if tip == ThreadTip::None { Vec::new() } else { tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper)? };
+    let first = continuous_flanks && (taper.is_none() || !cone_tip);
+    if first {
+        input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
         let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks)?;
@@ -1714,10 +1717,16 @@ fn cut_with_flanks(
     let (nb, groove_tool, checked) = made?;
     let nb = nb.ok_or_else(|| DocError::Invalid("the thread removed everything".into()))?;
     // The groove's ends are its sweep's caps; its walls have no role to name them by.
-    let groove = crate::lineage::Lineage::groove(&groove_tool);
-    let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &groove]));
+    let named = crate::lineage::Lineage::groove(&groove_tool);
+    let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &named]));
     let nb = Traced { body: nb, lineage, recipe: None };
-    let nb = if continuous_flanks { nb } else { chamfer(nb)? };
+    let nb = if first {
+        nb
+    } else if cone_tip {
+        chamfer_ends(nb, &t, radius, true, &tips)?
+    } else {
+        legacy_chamfer_ends(nb, &t, &groove, radius, &tips)?
+    };
     if let Some(slot) = st.bodies.get_mut(i) {
         // A later tip boolean needs its own check; the unmodified shoulder cut already passed.
         if checked.as_ref().is_some_and(|body| body.same_shape(&nb.body)) {
@@ -1728,10 +1737,10 @@ fn cut_with_flanks(
     Ok(note)
 }
 
-/// The chamfered ends of a cosmetic thread ([`tip_cones`]), cut into the stock as a modelled
+/// The chamfered ends of a cosmetic thread ([`tip_ends`]), cut into the stock as a modelled
 /// thread's are, the default depth from the thread's basic groove: the thread is only listed, but
 /// the part's ends are what a threaded part has.
-fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<()> {
+fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>), cone_tip: bool) -> Result<()> {
     let t = &on.info;
     let groove = match on.groove {
         Some(g) => g,
@@ -1740,13 +1749,12 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
-    let mut input = mb.traced();
-    for cone in tip_cones(t, &groove, (on.cyl.radius, (on.cyl.start, on.cyl.end)), on.ends, (tip, on.from), angle, depth, taper)? {
-        let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
-        let unnamed = crate::lineage::Lineage::unnamed(&cone);
-        let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
-        input = Traced { body: cut, lineage, recipe: None };
-    }
+    let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper)?;
+    let input = if cone_tip {
+        chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
+    } else {
+        legacy_chamfer_ends(mb.traced(), t, &groove, on.cyl.radius, &tips)?
+    };
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(input);
     }
@@ -1759,9 +1767,33 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
 /// √3/2 P; ISO 724 prints the factors rounded, 1.226869 P and 1.082532 P): 17/15 of the depth.
 const TIP_DEPTH_PER_THREAD_DEPTH: f64 = 17.0 / 15.0;
 
+/// `input` with each of `tips` chamfered, in turn: the cut by the end's cone that a Chamfer of a
+/// threaded rim builds ([`kernel::chamfer_end`]), the one construction of a thread's chamfered end
+/// and of a chamfer of its rim after it, on a modelled thread's groove and a cosmetic thread's
+/// plain stock alike.
+fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, tips: &[TipEnd]) -> Result<Traced> {
+    for end in tips.iter().filter_map(|e| e.shared(t, radius, modelled)) {
+        let cut = kernel::chamfer_end(&input.body, &end)?;
+        input = input.then(cut);
+    }
+    Ok(input)
+}
+
+/// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread of an older
+/// design, saved without `cone_tip`.
+fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Traced> {
+    for cone in tip_cones(t, groove, radius, tips)? {
+        let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
+        let unnamed = crate::lineage::Lineage::unnamed(&cone);
+        let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&cut, &[&l, &unnamed]));
+        input = Traced { body: cut, lineage, recipe: None };
+    }
+    Ok(input)
+}
+
 /// The chamfered ends of a thread at the free ends `tip` names (`Start`: the end of the axis
-/// `from`, which must be free; `Both`: each free end), each a ring to cut from the stock with its
-/// cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
+/// `from`, which must be free; `Both`: each free end), each the chamfer of the end's rim
+/// ([`chamfer_ends`]) with its cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
 /// outside the cone that reaches the diameter d_f = d - 2 `depth` at the face's end, so the last
 /// teeth taper into it. In a hole: the entry's countersink, the material inside the cone that
 /// opens to the minor diameter plus 2 `depth` at the face, so the first teeth taper out of it.
@@ -1776,7 +1808,8 @@ const TIP_DEPTH_PER_THREAD_DEPTH: f64 = 17.0 / 15.0;
 /// a shaft's below its root, a hole's countersink past its major diameter. A taper thread's
 /// `taper` (its major diameter where it starts, the end it starts from) puts each end's diameters
 /// where the groove's taper has them there, and `depth` is measured from those. `groove` is the
-/// thread's groove on its side; a shaft's ring reaches past the face into the air by its reach.
+/// thread's groove on its side. A hole's countersink that stays inside its wall (its foot on the
+/// face inside the wall's radius) takes nothing and is left out.
 /// A hole's minor radius at an end of its thread where the nominal major diameter is `major_here`
 /// (a taper thread's changes along it): the internal groove's crest (`crest_r`, at the nominal
 /// major diameter `nominal`), moved with the major. It is measured from the crest, not from the
@@ -1787,16 +1820,16 @@ fn internal_minor_r(groove: &ThreadGroove, nominal: f64, major_here: f64) -> f64
     groove.crest_r + (major_here - nominal) / 2.0
 }
 
-fn tip_cones(
+fn tip_ends(
     t: &ThreadInfo,
     groove: &ThreadGroove,
-    (radius, span): (f64, (f64, f64)),
+    span: (f64, f64),
     ends: [End; 2],
     (tip, from): (ThreadTip, usize),
     angle: Option<f64>,
     depth: Option<f64>,
     taper: Option<(f64, usize)>,
-) -> Result<Vec<Body>> {
+) -> Result<Vec<TipEnd>> {
     let a = angle.unwrap_or(std::f64::consts::FRAC_PI_4);
     if !(a > 1f64.to_radians() && a < 89f64.to_radians()) {
         return Err(DocError::Invalid("the chamfer's angle to the axis must be between 1° and 89°".into()));
@@ -1827,13 +1860,7 @@ fn tip_cones(
         }));
     }
     let k = *t.axis;
-    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
-    let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let slope = a.tan();
-    // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
-    // nothing past a free end beyond the thread is touched.
-    let e = 0.5 * t.pitch;
-    let reach = kernel::threads::groove_reach(groove);
+    let length = t.end - t.start;
     let mut out = Vec::new();
     let mut any_free = false;
     let free = |side: usize| ends.get(side) == Some(&End::Free);
@@ -1845,19 +1872,110 @@ fn tip_cones(
             continue;
         }
         any_free = true;
-        // Axial room along the threaded cylindrical face from this free end to its far end.
-        let room = if side == 0 { (span.1 - at).max(0.0) } else { (at - span.0).max(0.0) };
+        let here = major(side);
+        // A hole's countersink opens from its minor diameter here to `depth` past it; a shaft's
+        // tip reaches in to d_f = d - 2 `depth` from its major diameter here.
+        let minor = internal_minor_r(groove, t.major_diameter, here);
+        out.push(TipEnd {
+            at,
+            out_dir,
+            // Axial room along the threaded cylindrical face from this free end to its far end.
+            room: if side == 0 { (span.1 - at).max(0.0) } else { (at - span.0).max(0.0) },
+            foot: if t.internal { minor + depth } else { here / 2.0 - depth },
+            major: here,
+            minor,
+            // How the crest's radius changes going in from this end: a taper's, half its
+            // diameter's change along the thread.
+            crest_slope: if length > 0.0 { (major(1 - side) - here) / (2.0 * length) } else { 0.0 },
+            slope: a.tan(),
+        });
+    }
+    if !any_free {
+        return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
+    }
+    Ok(out)
+}
+
+/// One chamfered end of a thread ([`tip_ends`]): where it is and the chamfer's cone there.
+struct TipEnd {
+    /// The end's place along the thread's axis.
+    at: f64,
+    /// The way out of the part along the axis there.
+    out_dir: Vec3,
+    /// How far the threaded face runs on from the end.
+    room: f64,
+    /// The radius of the chamfer's foot on the end face: d_f / 2 on a shaft, the countersink's
+    /// radius in a hole.
+    foot: f64,
+    /// The thread's major diameter at the end.
+    major: f64,
+    /// A hole's minor radius at the end.
+    minor: f64,
+    /// How fast the crest's radius changes going in from the end (a taper's; 0 for a parallel
+    /// thread).
+    crest_slope: f64,
+    /// The tangent of the cone's angle to the axis.
+    slope: f64,
+}
+
+impl TipEnd {
+    /// The end's chamfer as the chamfer of its rim ([`kernel::EndChamfer`]): the crest the
+    /// threaded part has at the end (`radius` the face as the thread left it; a modelled
+    /// thread's crest is its major or minor diameter there, following its taper, a cosmetic
+    /// thread's the face's own), and the chamfer down to where its cone meets that crest.
+    /// `None` where the cone misses the part: a countersink inside the hole's wall, a tip
+    /// outside the shaft.
+    fn shared(&self, t: &ThreadInfo, radius: f64, modelled: bool) -> Option<kernel::EndChamfer> {
+        let crest_slope = if modelled { self.crest_slope } else { 0.0 };
+        let (gap, closing) = if t.internal {
+            let crest = if modelled { radius.max(self.minor) } else { radius };
+            (self.foot - crest, self.slope + crest_slope)
+        } else {
+            let crest = if modelled { radius.min(self.major / 2.0) } else { radius };
+            (crest - self.foot, self.slope - crest_slope)
+        };
+        if !(gap > 0.0 && closing > 0.0) {
+            return None;
+        }
+        // where the cone meets the crest, going in from the end
+        let depth = gap / closing;
+        let distance = depth * self.slope;
+        let k = *t.axis;
+        Some(kernel::EndChamfer {
+            centre: t.axis_point + k * self.at,
+            axis: self.out_dir,
+            radius: if t.internal { self.foot - distance } else { self.foot + distance },
+            distance,
+            depth,
+            bore: t.internal,
+            wall: self.room,
+        })
+    }
+}
+
+/// The rings a thread of an older design (saved without `cone_tip`) cuts its ends with: kept so
+/// those designs keep their faces and the names saved on them. `radius` is the threaded face's, `groove` the thread's. A countersink
+/// inside the hole's wall takes nothing and has none.
+fn tip_cones(t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Vec<Body>> {
+    let k = *t.axis;
+    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
+    let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
+    // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
+    // nothing past a free end beyond the thread is touched.
+    let e = 0.5 * t.pitch;
+    let reach = kernel::threads::groove_reach(groove);
+    let mut out = Vec::new();
+    for end in tips {
+        if t.internal && end.foot <= radius {
+            continue;
+        }
+        let (slope, room, r_f) = (end.slope, end.room, end.foot);
         // In the plane: x radial, y outward along the axis from the end.
-        let plane = Plane { origin: t.axis_point + k * at, x: u, y: out_dir };
+        let plane = Plane { origin: t.axis_point + k * end.at, x: u, y: end.out_dir };
         let pts = if t.internal {
-            // A hole's countersink: from the hole's minor diameter at this end out to `depth` past
-            // it at the face, stepping only `reach` inside the bore wall (and less when needed so
-            // the tool stays strictly clear of a shallow hole's bottom or far end, #25509).
-            let minor = internal_minor_r(groove, t.major_diameter, major(side));
-            let r_f = minor + depth;
-            if r_f <= radius {
-                continue;
-            }
+            // A hole's countersink, stepping only `reach` inside the bore wall (and less when
+            // needed so the tool stays strictly clear of a shallow hole's bottom or far end,
+            // #25509).
             let h_chamfer = (r_f - radius) / slope;
             let mut dr = reach.min(0.5 * radius);
             if h_chamfer < room {
@@ -1869,8 +1987,7 @@ fn tip_cones(
             let r_in = radius - dr;
             [Vec2::new(r_f, 0.0), Vec2::new(r_in, -(r_f - r_in) / slope), Vec2::new(r_in, e), Vec2::new(r_f, e)]
         } else {
-            let r_f = major(side) / 2.0 - depth;
-            let r_wall = radius.max(major(side) / 2.0);
+            let r_wall = radius.max(end.major / 2.0);
             let h_chamfer = (r_wall - r_f).max(0.0) / slope;
             let mut dr = reach;
             if h_chamfer < room {
@@ -1885,9 +2002,6 @@ fn tip_cones(
         let region = Region2 { outer: cad_values::Loop2::polygon(&pts), holes: Vec::new() };
         let mut ring = kernel::revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU)?;
         out.push(ring.pop().ok_or_else(|| DocError::Invalid("chamfer".into()))?);
-    }
-    if !any_free {
-        return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)
 }

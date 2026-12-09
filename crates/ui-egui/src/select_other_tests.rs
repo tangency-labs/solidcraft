@@ -379,7 +379,7 @@ fn origin_planes_are_listed_by_the_names_the_preferences_give_them() {
     let row = rows.iter().position(|r| r == "Top Plane").unwrap_or_else(|| panic!("{rows:?}"));
     assert!(!rows.iter().any(|r| r == "XY Plane"), "{rows:?}");
     h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into(), feature: None }]);
 }
 
 #[test]
@@ -1966,14 +1966,14 @@ fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
         let at = crate::scenario::handle_at("area_filter:Edges").expect("held box's chips");
         h.frame_with_input(
             vec![touch(2, egui::TouchPhase::Start, at)],
-            pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Down, at),
+            pointer_input(crate::input_sources::Source::Touch, 102, crate::input_sources::Phase::Down, at),
         );
         let next = to + egui::vec2(4.0, 4.0);
         let mut moving = vec![egui::Event::PointerMoved(next), touch(2, egui::TouchPhase::End, at)];
         if !pen {
             moving.push(touch(1, egui::TouchPhase::Move, next));
         }
-        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Up, at));
+        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 102, crate::input_sources::Phase::Up, at));
         assert!(h.app.viewport.boxsel.is_some(), "the first contact is still dragging");
         assert_eq!(super::area_accept(&h.app), Some(crate::selection::EDGES));
         assert_eq!(h.app.cam, cam);
@@ -1990,6 +1990,12 @@ fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
         assert!(h.app.viewport.boxsel.is_none());
         assert!(h.app.viewport.select_other.chip_rects.is_empty());
         assert!(h.app.session.selection.is_empty(), "Edges excludes sketch geometry on release");
+        let mut mouse = egui::RawInput { events: vec![button(next, true)], ..Default::default() };
+        h.app.raw_input_hook_with_input(&h.ctx, &mut mouse, Default::default());
+        assert!(
+            mouse.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. })),
+            "a chip finger must not leave Pencil mode holding the next mouse press"
+        );
     }
 }
 
@@ -2021,6 +2027,47 @@ fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
 }
 
 #[test]
+fn a_chip_contact_from_an_ended_box_cannot_change_the_next_box_filter() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos: at, force: None };
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    let mut raw = egui::RawInput { time: Some(10.0), events: vec![touch(egui::TouchPhase::Start)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(raw.events.is_empty());
+    assert!(h.app.viewport.boxsel.is_none());
+    super::show_area_chips(&mut h.app, &h.ctx);
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    // The next 0.5-second hold can arm before egui's 0.8-second click window ends.
+    raw.time = Some(10.65);
+    raw.events = vec![touch(egui::TouchPhase::End)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(raw.events.is_empty(), "the old contact stays consumed through its lift");
+    assert!(h.app.viewport.select_other.chip_touch.is_none());
+    assert!(h.app.ui.pick_off.is_empty(), "the ended box's pending choice is invalid");
+}
+
+#[test]
+fn a_lost_chip_contact_does_not_block_a_new_chip_tap() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+    let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None };
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    let mut raw = egui::RawInput { events: vec![touch(2, egui::TouchPhase::Start)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    h.app.raw_input_hook_with_input(&h.ctx, &mut egui::RawInput::default(), crate::input_sources::PointerFrame { lost: true, ..Default::default() });
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Bodies, rect)];
+    raw.events = vec![touch(3, egui::TouchPhase::Start), touch(3, egui::TouchPhase::End)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(crate::selection_mode::picks(&h.app).whole(), "a contact with no lift after focus loss must not block the next chip");
+}
+
+#[test]
 fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     let (mut h, at) = two_lines();
@@ -2046,4 +2093,39 @@ fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
     assert!(super::holding(&h.app));
     assert!(!crate::pen_wheel::is_open(&h.app), "a synthetic right-click cannot open a second owner");
     assert!(h.app.viewport.context_menu.is_none());
+}
+
+#[test]
+fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
+    for hook in 0..3 {
+        for end in [false, true] {
+            let (mut h, _) = two_lines();
+            let at = egui::pos2(100.0, 100.0);
+            let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+            let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None };
+            h.app.viewport.select_other.area_chips = true;
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+            let mut held = egui::RawInput { events: vec![touch(1, egui::TouchPhase::Start)], ..Default::default() };
+            super::area_chip_input(&mut h.app, &mut held);
+            let mut raw = egui::RawInput { events: vec![touch(1, egui::TouchPhase::End), touch(2, egui::TouchPhase::Start)], ..Default::default() };
+            if end {
+                raw.events.push(touch(2, egui::TouchPhase::End));
+            }
+            match hook {
+                0 => h.app.raw_input_hook_with_input(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                1 => h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                _ => h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, crate::pencil::PlatformTaps { lost: true, ..Default::default() }),
+            }
+            assert!(h.app.viewport.select_other.chip_touch.is_none(), "lost-frame Start must not keep the chip reserved");
+            assert!(h.app.ui.pick_off.is_empty(), "lost-frame Start/End must not apply a filter");
+            assert!(
+                !raw.events.iter().any(|event| matches!(event, egui::Event::Touch { id: egui::TouchId(2), .. })),
+                "nested hooks must not see lost chip events"
+            );
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Bodies, rect)];
+            raw.events = vec![touch(3, egui::TouchPhase::Start), touch(3, egui::TouchPhase::End)];
+            super::area_chip_input(&mut h.app, &mut raw);
+            assert!(crate::selection_mode::picks(&h.app).whole(), "the next contact can choose a filter");
+        }
+    }
 }

@@ -193,15 +193,31 @@ fn optical(a: f64) -> R<Vec<ProductMesh>> {
     for y in [-9., 15.] {
         out.push(solid("Machined linear rail", block([0., y, 1.5], [170., 3.2, 2.4]), [98, 126, 150], 1.0, 0.29, 1.5)?);
     }
-    for (x, z) in [(-55., 26.), (0., 26.), (53., 26. + 3. * a.sin())] {
-        out.push(solid("Indexed carriage", block([x, 3., 4.], [36., 34., 2.8]), [38, 69, 87], 1.0, 0.34, 1.5)?);
-        out.push(solid("Floating witness mount", block([x, 3., (z - 19. + 5.4) * 0.5], [13., 11., z - 24.4]), [90, 111, 135], 1.0, 0.33, 1.5)?);
+    const CARRIAGE_CENTER: f64 = 4.;
+    const CARRIAGE_HEIGHT: f64 = 2.8;
+    const FILTER_HEIGHT: f64 = 29.;
+    const FILTER_GAP: f64 = 1.;
+    let filter_z = 26. + 3. * a.sin();
+    let carriage_top = CARRIAGE_CENTER + CARRIAGE_HEIGHT / 2.;
+    // Model a deliberate gap at the moving optical interface instead of
+    // extrapolating the fixed prism/lens mount dimensions to the filter.
+    let filter_mount_top = filter_z - FILTER_HEIGHT / 2. - FILTER_GAP;
+    for (x, mount_top) in [(-55., 7.), (0., 7.), (53., filter_mount_top)] {
+        out.push(solid("Indexed carriage", block([x, 3., CARRIAGE_CENTER], [36., 34., CARRIAGE_HEIGHT]), [38, 69, 87], 1.0, 0.34, 1.5)?);
+        out.push(solid(
+            "Floating witness mount",
+            block([x, 3., (mount_top + carriage_top) / 2.], [13., 11., mount_top - carriage_top]),
+            [90, 111, 135],
+            1.0,
+            0.33,
+            1.5,
+        )?);
     }
     out.push(glass("Flint-like triangular prism · IOR 1.62", prism(-55., 26., 0.25 + 0.47 * a.sin()), 1.62, [0.0012, 0.0007, 0.0003])?);
     out.push(glass("35 mm radius biconvex crown lens", lens(0., 26.), 1.52, [0.0009, 0.0004, 0.0003])?);
     out.push(glass(
         "3.4 mm absorptive cyan filter",
-        block([53., 1. + 5. * a.cos(), 26. + 3. * a.sin()], [35., 3.4, 29.]),
+        block([53., 1. + 5. * a.cos(), filter_z], [35., 3.4, FILTER_HEIGHT]),
         1.50,
         [0.34, 0.038, 0.019],
     )?);
@@ -438,6 +454,27 @@ mod tests {
                 }
                 assert!(edges.values().all(|&(degree, winding)| degree == 2 && winding == 0), "{}", item.name);
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn moving_filter_mount_stays_above_carriage_and_below_filter() -> R<()> {
+        let mut phases: Vec<f64> = (0..=20).map(|i| i as f64 / 20.).collect();
+        phases.extend([0.75, 0.9104695760124941]);
+        for phase in phases {
+            let (scene, ..) = station("optical", phase)?;
+            let mount = scene.meshes.iter().find(|p| p.name == "Floating witness mount" && p.mesh.bounds().min.x > 40.).unwrap();
+            let filter = scene.meshes.iter().find(|p| p.name == "3.4 mm absorptive cyan filter").unwrap();
+            let (mount, filter) = (mount.mesh.bounds(), filter.mesh.bounds());
+            assert!((mount.min.z - 5.4).abs() < 1e-9);
+            assert!((filter.min.z - mount.max.z - 1.).abs() < 1e-9);
+            assert!(mount.max.z - mount.min.z >= 2.1 - 1e-9, "{phase}");
         }
         Ok(())
     }

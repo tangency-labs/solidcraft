@@ -44,7 +44,7 @@ fn candidates(r: &Value) -> Vec<&Value> {
 
 #[test]
 fn an_empty_design_has_no_skus() {
-    let r = run(&mut Session::default(), "inspect.fastener_rationalize", json!({}));
+    let r = run(&mut crate::session(), "inspect.fastener_rationalize", json!({}));
     assert_eq!((r["total_fasteners"].as_u64(), r["unique_skus"].as_u64(), r["potential_sku_reduction"].as_u64()), (Some(0), Some(0), Some(0)), "{r}");
     assert_eq!((r["skus"].as_array().map(Vec::len), candidates(&r).len()), (Some(0), 0), "{r}");
 }
@@ -53,7 +53,7 @@ fn an_empty_design_has_no_skus() {
 /// it, so the rare SKU folds into the common one.
 #[test]
 fn a_rare_length_folds_into_the_common_one_through_a_hole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rims = plate(&mut s);
     screws(&mut s, 20, json!(rims[..6]));
     screws(&mut s, 16, rims[6].clone());
@@ -89,7 +89,7 @@ fn a_rare_length_folds_into_the_common_one_through_a_hole() {
 /// consolidation is proposed. In a hole 25 mm deep it fits and is.
 #[test]
 fn a_blind_hole_floor_blocks_the_longer_screw() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rims = plate(&mut s);
     screws(&mut s, 20, json!(rims[..6]));
     let rim = block(&mut s, 30.0, 18.0);
@@ -98,7 +98,7 @@ fn a_blind_hole_floor_blocks_the_longer_screw() {
     assert_eq!(r["unique_skus"].as_u64(), Some(2), "{r}");
     assert!(candidates(&r).is_empty() && r["potential_sku_reduction"] == 0, "{r}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rims = plate(&mut s);
     screws(&mut s, 20, json!(rims[..6]));
     let rim = block(&mut s, 30.0, 25.0);
@@ -114,7 +114,7 @@ fn a_blind_hole_floor_blocks_the_longer_screw() {
 /// body or radial sample beyond it is asked for and the fold is safe.
 #[test]
 fn an_extension_inside_a_tapped_through_bore_is_safe() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rims = plate(&mut s);
     screws(&mut s, 20, json!(rims[..6]));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 50, 0], "operation": "new", "body_name": "Block"}));

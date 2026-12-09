@@ -127,7 +127,7 @@ fn always(id: &str, parameter: &str, expression: &str) -> Value {
 fn strict_keeps_the_rule_moves_errors() {
     for p in [json!({"id": "r1"}), json!({"id": "r1", "index": -1}), json!({"id": "r1", "index": "0"}), json!({"id": "r1", "index": 5})] {
         let error = |level: ParamCheck| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             configured(&mut s);
             run(&mut s, "config.rule", json!({"rule": always("r1", "W", "15 mm")}));
             s.param_check = level;
@@ -187,7 +187,7 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
 /// key it did not recognise.
 #[test]
 fn a_column_without_a_target_names_the_targets_and_the_unknown_key() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "a", "expression": "5 mm"}));
     let refused = |s: &mut Session, p: Value| s.execute("config.column", &p).unwrap_err().to_string();
     let message = refused(&mut s, json!({"parameter": "a"}));

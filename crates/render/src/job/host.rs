@@ -1181,7 +1181,41 @@ fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
     }
 }
 
+fn checkpoint_encoded_limit(max_pixels: Option<u64>, final_limit: u64) -> u64 {
+    max_pixels.map_or(final_limit, |pixels| final_limit.min(pixels.saturating_mul(8).saturating_add(65_536)))
+}
+
+fn checkpoint_dimensions(png: &[u8], final_size: [u32; 2], max_pixels: u64) -> Result<[u32; 2]> {
+    let Some([137, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', w0, w1, w2, w3, h0, h1, h2, h3]) = png.first_chunk::<24>()
+    else {
+        return Err(JobError::new(ErrorCode::Internal, "invalid registered checkpoint PNG header"));
+    };
+    let dimensions = [u32::from_be_bytes([*w0, *w1, *w2, *w3]), u32::from_be_bytes([*h0, *h1, *h2, *h3])];
+    if dimensions.contains(&0)
+        || dimensions[0] > final_size[0]
+        || dimensions[1] > final_size[1]
+        || u64::from(dimensions[0]) * u64::from(dimensions[1]) > max_pixels
+    {
+        return Err(JobError::new(ErrorCode::LimitExceeded, "registered checkpoint exceeds its admitted raster"));
+    }
+    Ok(dimensions)
+}
+
+#[cfg(test)]
+#[test]
+fn registered_checkpoint_declares_actual_bounded_dimensions() {
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..]);
+    png.extend_from_slice(&240_u32.to_be_bytes());
+    png.extend_from_slice(&135_u32.to_be_bytes());
+    assert_eq!(checkpoint_dimensions(&png, [3840, 2160], 32_768).unwrap(), [240, 135]);
+    assert!(checkpoint_dimensions(&png, [239, 2160], 32_768).is_err());
+    assert!(checkpoint_dimensions(&png, [3840, 2160], 32_399).is_err());
+    assert!(checkpoint_dimensions(b"not a PNG", [3840, 2160], 32_768).is_err());
+    assert_eq!(checkpoint_encoded_limit(Some(32_768), 33_243_136), 327_680);
+}
+
 struct Running {
+    preview_max_pixels: Option<u64>,
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
     pending_png: Option<PendingPng>,
@@ -1398,13 +1432,13 @@ impl Running {
         };
         let sparse_checkpoint_passes =
             if work.regrade.is_none() { work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options)) } else { None };
+        let preview_max_pixels = work.executor.as_ref().and_then(|executor| executor.preview_max_pixels());
         let checkpoints = (|| {
             let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
-            let slot_bytes = work
-                .encoded_limit
+            let slot_bytes = checkpoint_encoded_limit(preview_max_pixels, work.encoded_limit)
                 .checked_add(FRAME_METADATA_BYTES)
                 .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint slot overflow"))?;
             CheckpointCredits::new(&mut work.reservation, slot_bytes, slots).map(Some)
@@ -1459,6 +1493,7 @@ impl Running {
                 next_checkpoint_pass: 1,
                 checkpoint_target,
                 sparse_checkpoint_passes,
+                preview_max_pixels,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1562,13 +1597,18 @@ impl Running {
         }
         let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
+        let final_size = [self.handle.0.request.width, self.handle.0.request.height];
+        let [width, height] = match (preview_samples, self.preview_max_pixels) {
+            (Some(_), Some(max_pixels)) => checkpoint_dimensions(&png, final_size, max_pixels)?,
+            _ => final_size,
+        };
         let info = FrameInfo {
             job: self.handle.0.id,
             scene_generation: self.handle.0.scene_generation,
             backend: self.handle.0.resolved.backend.clone(),
             executor: self.handle.0.resolved.executor.clone(),
-            width: self.handle.0.request.width,
-            height: self.handle.0.request.height,
+            width,
+            height,
             encoding: ColourEncoding::Srgb,
             alpha: AlphaConvention::Straight,
             png_bytes: png.len() as u64,
@@ -2186,8 +2226,7 @@ impl ImageHost {
                 }
                 let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
-                    let previews = admission
-                        .encoded_limit
+                    let previews = checkpoint_encoded_limit(executor.preview_max_pixels(), admission.encoded_limit)
                         .checked_add(FRAME_METADATA_BYTES)
                         .and_then(|bytes| bytes.checked_mul(u64::from(slots)))
                         .and_then(|bytes| bytes.checked_add(FRAME_METADATA_BYTES))

@@ -147,11 +147,15 @@ parsing in every parameter-check mode: 64 bands, 2,000 segments, 2,000 picks and
 
 ## Supported views
 
-Use an unrotated base view with visible edges and parallel cuts. Circular
-edges on a retained end, such as a hole in a rail, keep their original radius.
-A hole entirely inside the removed span disappears from the drawing.
-Linear dimensions between points and straight-edge length dimensions can
-span a break when their anchors lie on retained geometry. Each cut must meet
-exactly two distinct straight profile boundaries. A cut through separated
-pieces or through a circular edge is refused. Other curves, hidden or shaded
-styles and mixed-angle cuts need further work.
+Use an unrotated base view with visible edges, or visible and hidden edges, and
+parallel cuts. Round parts break like flat ones: on a shaft, tube or stepped
+shaft seen side on, the cut lines cross its two silhouettes, and a tube's
+hidden bore is cut at the same lines. The break marks span the visible outline.
+Circular edges on a retained end, such as a hole in a rail, keep their original
+radius. A hole entirely inside the removed span disappears from the drawing.
+Linear dimensions between points, straight-edge length dimensions, dimensions
+between faces (a shaft's length between its end faces) and diameters between
+a cylinder's silhouettes can span a break when their anchors lie on retained
+geometry. Each cut must meet exactly two distinct straight profile boundaries.
+A cut through separated pieces or through a circular edge is refused. Other
+curves, shaded styles and mixed-angle cuts need further work.

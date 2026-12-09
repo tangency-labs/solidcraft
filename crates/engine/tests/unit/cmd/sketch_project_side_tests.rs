@@ -70,7 +70,7 @@ fn assert_p(s: &Session, y: f64, when: &str) {
 /// is dimensioned 5 from the projection.
 #[test]
 fn a_distance_from_a_projected_line_keeps_its_side_when_the_source_moves_past() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rail = point_by_the_rail(&mut s, "sketch.project", 45.0);
     five_from(&mut s, &rail);
     run(&mut s, "sketch.finish", json!({}));
@@ -97,7 +97,7 @@ fn a_distance_from_a_projected_line_keeps_its_side_when_the_source_moves_past() 
 /// rectangle follows and keeps its side.
 #[test]
 fn a_label_follows_its_source_far_after_a_text_parameter_gave_it_other_words() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "x", "expression": "100 mm"}));
     run(&mut s, "parameters.add", json!({"name": "y", "expression": "200 mm"}));
     run(&mut s, "parameters.add", json!({"name": "Label", "expression": "A1", "unit": "text"}));
@@ -164,7 +164,7 @@ fn a_label_follows_its_source_far_after_a_text_parameter_gave_it_other_words() {
 #[test]
 fn a_point_above_the_line_stays_above_when_the_source_rises_past_and_returns() {
     for command in ["sketch.project", "sketch.include_3d"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let rail = point_by_the_rail(&mut s, command, 55.0);
         five_from(&mut s, &rail);
         run(&mut s, "sketch.finish", json!({}));
@@ -190,7 +190,7 @@ fn a_distance_from_model_geometry_keeps_its_side_when_the_model_moves_past() {
         ("sketch.intersect", json!({"body": "Body1"}), -20.0, large),
     ];
     for (command, link, front, heights) in cases {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name": "height", "expression": "50 mm"}));
         run(&mut s, "solid.box", json!({"corner": [0, front, 0], "length": 100, "width": 40, "height": "height"}));
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
@@ -214,7 +214,7 @@ fn a_distance_from_model_geometry_keeps_its_side_when_the_model_moves_past() {
 /// sketch it stores is the one the model shows.
 #[test]
 fn a_projection_added_after_the_source_moved_leaves_the_side() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rail = point_by_the_rail(&mut s, "sketch.project", 45.0);
     five_from(&mut s, &rail);
     run(&mut s, "sketch.finish", json!({}));
@@ -232,7 +232,7 @@ fn a_projection_added_after_the_source_moved_leaves_the_side() {
 /// then on, and through an edit of the dimension's value.
 #[test]
 fn a_dimension_added_after_the_source_moved_takes_the_side_its_point_is_on() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let rail = point_by_the_rail(&mut s, "sketch.project", 45.0);
     run(&mut s, "sketch.finish", json!({}));
     // Drawn below the line; the line drops below it.
@@ -259,7 +259,7 @@ fn a_dimension_added_after_the_source_moved_takes_the_side_its_point_is_on() {
 /// before), and comes back.
 #[test]
 fn a_label_on_a_path_follows_its_source_far() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "x", "expression": "100 mm"}));
     run(&mut s, "parameters.add", json!({"name": "y", "expression": "120 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
@@ -326,7 +326,7 @@ fn a_label_on_a_path_follows_its_source_far() {
 #[test]
 fn a_circle_held_from_a_projected_face_border_keeps_its_side_when_the_border_grows() {
     for (drawn, side) in [(44.0, 1.0), (12.0, -1.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
         run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "dim1 = 50", "text_at": [30, 30]}));

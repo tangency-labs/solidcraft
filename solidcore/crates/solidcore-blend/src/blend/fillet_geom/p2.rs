@@ -22,6 +22,12 @@
 //! | [`FilletBrep::destroy_geom`]                      | `SmFilletGeom::~SmFilletGeom`                |
 //!
 //! Deviations:
+//! - **A rollover's piece ends at a Join on the shared ball (solidcore-native).**
+//!   `CalcRailIntEdgeuse` of a piece of a rollover partway along
+//!   (`FilletGeomType::TangentRollover`), at a Join, takes the other blend's ball there where
+//!   it is one of the piece's offsets and touches the side edge (`joined_rollover_end`): the
+//!   piece's rail end parameters name its replaced offset, and its rollover guesses its first
+//!   rail crossing, which can lie far along it.
 //! - **A blend's net to the intersection's tolerance (#2510).** `SrfSrfIntersection`
 //!   evaluates a blend by its definition as its certified net where the net's bound is
 //!   within its approximation tolerance
@@ -216,7 +222,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{approx_tol3d, zone_tol3d, ANG_TOL_RAD};
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
-use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -742,6 +748,237 @@ fn rolls_only_at_mate(
 fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -> Result<bool> {
     let solver = solvers.solver(RailSolvers::geom_solver(fb, g)?)?;
     Ok(solver.rolled_faces.iter().any(Option::is_some))
+}
+
+/// Not upstream: the start of geometry `g`'s solve at vertex `v` taken from the ball of `other`,
+/// the other blend at the same Join vertex, where `start` (`g`'s rail end there) is no ball of
+/// `g`'s own offsets and `other`'s is one of both blends'. A rollover partway along `g`'s rail
+/// replaces one of its offsets (`FilletGeomType::TangentRollover`) and keeps the rail end's
+/// parameters, which name a point of the replaced offset, not of its new one; at a Join the
+/// two blends share one section, so the other blend's ball centre, dropped on each of `g`'s
+/// offsets' surfaces, gives parameters on both. `None` where `start` is a ball of `g`'s offsets
+/// already (each offset's point at its parameters the same, within `tol`), where `other` has no
+/// such ball at `v`, or where its centre is not on both of `g`'s offsets: nothing is changed.
+///
+/// # Errors
+/// Those of the lookups, evaluations and drops.
+#[allow(clippy::too_many_arguments)] // the vertex, the two geometries, their solvers and tolerances
+fn seed_from_joined_ball(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    v: VertexId,
+    g: FilletGeomId,
+    other: FilletGeomId,
+    start: &TsectPnt,
+    tol: f64,
+) -> Result<Option<TsectPnt>> {
+    let centre_of = |geom: FilletGeomId, tsect: &TsectPnt| -> Result<Option<Point3>> {
+        let mut points = [Point3::default(); 2];
+        for (j, slot) in points.iter_mut().enumerate() {
+            let Some(offset) = solvers.offset_surface(fb, geom, j)? else {
+                return Ok(None);
+            };
+            *slot = offset.evaluate_point(k, tsect.uv_pos(srf(j, OP_RAIL_EU)?))?;
+        }
+        let [a, b] = points;
+        Ok((a.distance(b) <= tol).then(|| a + (b - a) * 0.5))
+    };
+    if centre_of(g, start)?.is_some() {
+        return Ok(None);
+    }
+    let Some(vu) = fb.vu_at_rail_end(v, Some(other), None, None)? else {
+        return Ok(None);
+    };
+    let Some(centre) = centre_of(other, fb.fillet_vertexuse(vu)?.tsect_pnt())? else {
+        return Ok(None);
+    };
+    let mut seeded = start.clone();
+    for j in 0..2 {
+        let Some(offset) = solvers.offset_surface(fb, g, j)? else {
+            return Ok(None);
+        };
+        let base = offset.base_surface();
+        let domain = base.natural_uv_domain_with_nurb(k)?;
+        let dropped =
+            base.drop_point::<NoObject>(k, centre, &domain, &DropPointOptions::default())?;
+        if !dropped.success
+            || offset
+                .evaluate_point(k, dropped.result_uv)?
+                .distance(centre)
+                > tol
+        {
+            return Ok(None);
+        }
+        *seeded.uv_pos_mut(srf(j, OP_RAIL_EU)?) = dropped.result_uv;
+    }
+    Ok(Some(seeded))
+}
+
+/// Not upstream: the side edge's parameter where the ball `seeded` (on geometry `g`'s offsets,
+/// [`seed_from_joined_ball`]) touches rail `rail_index`'s face, where that contact lies on the
+/// side edge of `side_eu` within `tol`. `None` where it lies off the edge.
+///
+/// # Errors
+/// Those of the lookups, evaluations and the point solve.
+#[allow(clippy::too_many_arguments)] // the geometry, its rail, the side edge and the ball
+fn joined_ball_on_side_edge(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    target: &Brep,
+    g: FilletGeomId,
+    rail_index: usize,
+    side_eu: EdgeuseId,
+    seeded: &TsectPnt,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let Some(offset) = solvers.offset_surface(fb, g, rail_index)? else {
+        return Ok(None);
+    };
+    let contact = offset
+        .base_surface()
+        .evaluate_point(k, seeded.uv_pos(srf(rail_index, OP_RAIL_EU)?))?;
+    let Some(side_edge) = eu1::edge(target, side_eu)? else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(target, side_edge)? else {
+        return Ok(None);
+    };
+    foot_within(k, curve, &edge::interval(target, side_edge)?, contact, tol)
+}
+
+/// Not upstream: the parameter of `p`'s foot on `curve` over `ivl`, where the foot lies within
+/// `tol` of `p` ([`joined_ball_on_side_edge`]'s test that the shared ball touches the side
+/// edge). `None` where the foot is farther, or the solve finds no single foot.
+///
+/// # Errors
+/// Those of the point solve and the evaluation.
+fn foot_within(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let sols = curve.global_point_solve(
+        k,
+        ivl,
+        SolverOperation::Minimize,
+        p,
+        tol,
+        SolutionRequested::Single,
+        &GlobalPointSolveOptions::<ObjectHandle>::default(),
+    )?;
+    let [sol] = sols.as_slice() else {
+        return Ok(None);
+    };
+    let t = sol.start.param(0)?;
+    Ok((curve.evaluate_point(k, t)?.distance(p) <= tol).then_some(t))
+}
+
+/// Not upstream: the tolerance [`joined_rollover_end`] accepts a Join's shared ball at, the one
+/// the ordinary search accepts its rail end at (`FilletSolver::rail_edgeuse_intersect`): the
+/// solver's approximation tolerance and the side edge's.
+fn joined_end_tolerance(approx_tol_3d: f64, side_edge_tol: f64) -> f64 {
+    approx_tol_3d + side_edge_tol
+}
+
+/// Not upstream: the end at vertex `v` of rail `rail_index` of `g`, a piece of a rollover
+/// partway along (`FilletGeomType::TangentRollover`: its offset on one side replaced), where
+/// `v` is a Join's section end on side edge use `side_eu` and `joined` its two blends. The piece
+/// ends on the blends' shared ball, which neither its rail end's parameters (on the replaced
+/// offset) nor its rollover guesses (its first rail crossing, the rollover's, which can lie far
+/// along it) start the search from. Where the other blend's ball at `v` is one of the piece's
+/// offsets and its contact on the piece's rail lies on the side edge
+/// ([`seed_from_joined_ball`], [`joined_ball_on_side_edge`]), both within the tolerance the
+/// ordinary search accepts its end at (the solver's approximation tolerance and the side
+/// edge's), `tsect` becomes that ball and the side edge's parameter there is returned. `None`
+/// otherwise: `tsect` is left as it is and the search runs as before.
+///
+/// # Errors
+/// Those of the lookups, evaluations, drops and the point solve.
+#[allow(clippy::too_many_arguments)] // the vertex, the Join, the piece, its rail and its end
+fn joined_rollover_end(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    target: &Brep,
+    v: VertexId,
+    joined: (Option<FilletGeomId>, Option<FilletGeomId>),
+    g: FilletGeomId,
+    rail_index: usize,
+    side_eu: EdgeuseId,
+    tsect: &mut TsectPnt,
+) -> Result<Option<f64>> {
+    let (Some(a), Some(b)) = joined else {
+        return Ok(None);
+    };
+    let other = if a == g { b } else { a };
+    if other == g || fb.geom(g)?.fillet_geom_type() != super::p1::FilletGeomType::TangentRollover {
+        return Ok(None);
+    }
+    // the tolerance the ordinary search accepts its rail end at
+    // (`FilletSolver::rail_edgeuse_intersect`): the solver's and the side edge's
+    let fs = solvers.solver(RailSolvers::geom_solver(fb, g)?)?;
+    let Some(side_edge) = eu1::edge(target, side_eu)? else {
+        return Ok(None);
+    };
+    let tol = joined_end_tolerance(fs.approx_tol_3d, edge::tolerance(target, side_edge)?);
+    let Some(seeded) = seed_from_joined_ball(fb, k, solvers, v, g, other, tsect, tol)? else {
+        return Ok(None);
+    };
+    let Some(t) =
+        joined_ball_on_side_edge(fb, k, solvers, target, g, rail_index, side_eu, &seeded, tol)?
+    else {
+        return Ok(None);
+    };
+    *tsect = seeded;
+    tsect.curve_parameter = t;
+    if matches!(
+        tsect.point_type,
+        IntersectionPointType::Undefined | IntersectionPointType::Unknown
+    ) {
+        tsect.point_type = IntersectionPointType::Crossing;
+    }
+    Ok(Some(t))
+}
+
+/// Not upstream: whether geometry `g`'s rail on the far side from side edge use `side_eu` (its
+/// mate's side at a Join) lies on the face of vertex `v`'s mate: its own face there, or the face
+/// it rolled onto the whole length. `None` where `v` has no mate classified on a face or `g` has
+/// no rail on `side_eu`'s face.
+///
+/// # Errors
+/// Those of the lookups.
+fn mate_on_own_face(
+    fb: &FilletBrep,
+    solvers: &RailSolvers<'_>,
+    target: &Brep,
+    v: VertexId,
+    g: FilletGeomId,
+    side_eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    let Some(mate) = fb.fillet_vertex(v)?.mate(0) else {
+        return Ok(None);
+    };
+    let Some(mate_face) = as_face(fb.fillet_vertex(mate)?.point_class_object(), OP_RAIL_EU)? else {
+        return Ok(None);
+    };
+    let Some(rail) = ignore_status(
+        fb.rail_index_of_side_eu_resolved(g, side_eu, target, &|id| solvers.solver(id)),
+    )?
+    else {
+        return Ok(None);
+    };
+    let other = other_srf(rail, OP_RAIL_EU)?.index();
+    let face = if let Some(rolled) = rolled_face_of(fb, solvers, g, other)? {
+        Some(rolled)
+    } else {
+        let fs = solvers.solver(RailSolvers::geom_solver(fb, g)?)?;
+        eu1::face(target, solver_edgeuse(fs, other, OP_RAIL_EU)?)?
+    };
+    Ok(Some(face == Some(mate_face)))
 }
 
 /// `FindParameterAtArcLength` under `SER`: `SM_ERR_NOT_CONVERGING` is an error.
@@ -3785,6 +4022,33 @@ impl FilletBrep {
             }
         }
 
+        // Not upstream: at a Join of blends neither of which rolled over a smooth edge the whole
+        // length, whose mate lies on one blend's own face and not on the other's (a side where
+        // the other blend's face comes to a point at the vertex, `cusp_sides`), the blend on the
+        // mate's face places the vertex and its mate: the other's section at the vertex, on its
+        // own face's offset, names no point of the mate's face (`mate_on_own_face`)
+        if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
+            // a blend rolled over the whole length is placed by the rule above
+            if g1 != g2
+                && !rolls_anywhere(self, solvers, g1)?
+                && !rolls_anywhere(self, solvers, g2)?
+            {
+                if let Some(side_eu2) = eu1::radial(target, side_eu1)? {
+                    if mate_on_own_face(self, solvers, target, v, g1, side_eu1)? == Some(false)
+                        && mate_on_own_face(self, solvers, target, v, g2, side_eu2)? == Some(true)
+                    {
+                        fillet_geom1 = Some(g2);
+                        fillet_geom2 = Some(g1);
+                        side_eu1 = side_eu2;
+                        vu1 = self.vu_at_rail_end(v, Some(g2), None, None)?;
+                    }
+                }
+            }
+        }
+
+        // the Join's two blends, before one side may be dropped below
+        let joined = (fillet_geom1, fillet_geom2);
+
         // Sometimes, we may just need to do one side
         if let Some(fg) = opt_fg {
             if Some(fg) == fillet_geom1 {
@@ -3898,7 +4162,25 @@ impl FilletBrep {
             let at_corner = section_vertex == cp_vertex;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
+            if let Some(t) = joined_rollover_end(
+                self,
+                k,
+                solvers,
+                target,
+                v,
+                joined,
+                g1,
+                rail_index,
+                side_eu1,
+                &mut tsect1,
+            )? {
+                found = true;
+                edgeuse_parameter = t;
+            }
             for guess in rail_end_guesses(corner_guess, at_corner, &guess_edge_parameters) {
+                if found {
+                    break;
+                }
                 // Temporarily change this to a constant-radius function.
                 let temp_si = if corners.corner(corner)?.is_calc_as_const_rad() {
                     let si = RailSolvers::geom_solver(self, g1)?;
@@ -4212,7 +4494,25 @@ impl FilletBrep {
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
+            if let Some(t) = joined_rollover_end(
+                self,
+                k,
+                solvers,
+                target,
+                v,
+                joined,
+                g2,
+                other_rail_index,
+                side_eu2,
+                &mut tsect2,
+            )? {
+                found = true;
+                edgeuse_parameter2 = t;
+            }
             for &guess in &guess_edge_parameters {
+                if found {
+                    break;
+                }
                 // Temporarily change this to a constant-radius function.
                 let si = RailSolvers::geom_solver(self, g2)?;
                 let _ = solvers.solver(si)?;
@@ -4898,20 +5198,24 @@ impl FilletBrep {
             // the section's two faces, a rolled rail on the face beyond (`join::rolled_sides`
             // puts the section's end there when only the other blend rolls over); a blend
             // still on its own face there has its feet on that face's surface, not the face
-            // beyond's
-            let first = if !any_rolled {
-                (gg == 0).then_some(usize::from(eu1::face(target, eu)? != Some(first_face)))
+            // beyond's. Not the fork's either: where the first blend has no rail on the
+            // section's first face (a side where its face comes to a point at the vertex, which
+            // `join::cusp_sides` ends on the other blend's face), those of the blend whose rails
+            // lie on the section's two faces, so each foot's parameters are on its face's
+            // surface
+            let fs = solvers.solver(sid)?;
+            let mut rolls_on = [None; 2];
+            for (rail, slot) in rolls_on.iter_mut().enumerate() {
+                *slot = match fs.rolled_faces.get(rail).copied().flatten() {
+                    Some(face) => Some(face),
+                    None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
+                };
+            }
+            let first = if !any_rolled && gg == 0 && rolls_on.contains(&Some(first_face)) {
+                Some(usize::from(eu1::face(target, eu)? != Some(first_face)))
             } else if ends.is_some() {
                 None
             } else {
-                let fs = solvers.solver(sid)?;
-                let mut rolls_on = [None; 2];
-                for (rail, slot) in rolls_on.iter_mut().enumerate() {
-                    *slot = match fs.rolled_faces.get(rail).copied().flatten() {
-                        Some(face) => Some(face),
-                        None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
-                    };
-                }
                 match rolls_on {
                     [a, b] if a == Some(first_face) && b == Some(other_face) => Some(0),
                     [a, b] if b == Some(first_face) && a == Some(other_face) => Some(1),
@@ -4938,8 +5242,10 @@ impl FilletBrep {
         if let Some((uv_first, p_first, uv_other, p_other)) = ends {
             self.set_processed(v, uv_first, p_first)?;
             self.set_processed(mate, uv_other, p_other)?;
-        } else if any_rolled {
-            // no blend of the join rolls on the two faces its shared section ends on
+        } else {
+            // no blend of the join rolls on the two faces its shared section ends on (before
+            // the cusp's case, only a rolled blend could leave none: the first blend's rail on
+            // the first face always placed the ends)
             return Err(SolidError::blend(
                 OP,
                 BlendFailure::JoinBlendsRollOffSection,
@@ -5775,6 +6081,45 @@ mod tests {
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
+
+    /// A Join's shared ball is taken as a rollover piece's end only where its contact lies on
+    /// the side edge within the ordinary end search's tolerance (the solver's approximation
+    /// tolerance and the side edge's, 4e-5 + 1e-5 here): a contact half that far off is taken,
+    /// at the foot's parameter; one 1.5 times that far off is not, though the tolerance this
+    /// replaced (ten times the larger of the solver's and the body's, 4e-4) took it. The side
+    /// edge is the wall's upright seam of the rim tests, x = -18, y = 40, z in [0, 20].
+    #[test]
+    fn a_shared_ball_off_its_side_edge_past_the_ordinary_tolerance_is_not_an_end() {
+        let k = Kernel::default();
+        let seam = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(-18.0, 40.0, 0.0),
+                Point3::new(-18.0, 40.0, 20.0),
+            )
+            .unwrap(),
+        );
+        let ivl = seam.natural_interval();
+        let (approx, side, body) = (4e-5, 1e-5, 1e-5);
+        let tol = joined_end_tolerance(approx, side);
+        assert_eq!(tol, approx + side);
+        let z = 10.0 + 60.0_f64.sqrt(); // the rim's ball's contact on the wall
+        let foot = Point3::new(-18.0, 40.0, z);
+        let off = |d: f64| Point3::new(-18.0, 40.0 - d, z);
+        let near = foot_within(&k, &seam, &ivl, off(0.5 * tol), tol)
+            .unwrap()
+            .expect("a contact within the tolerance is the end");
+        assert!(seam.evaluate_point(&k, near).unwrap().distance(foot) < 1e-12);
+        assert_eq!(
+            foot_within(&k, &seam, &ivl, off(1.5 * tol), tol).unwrap(),
+            None
+        );
+        // the replaced tolerance took it
+        let widened = 10.0 * f64::max(approx, body);
+        assert!(foot_within(&k, &seam, &ivl, off(1.5 * tol), widened)
+            .unwrap()
+            .is_some());
+    }
 
     /// Two straight rails in the plane z = 0 beside a vertex at the origin. Rail 0's edge
     /// leaves along -x and its rail is the line y = d0. Rail 1's edge leaves along

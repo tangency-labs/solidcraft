@@ -44,14 +44,13 @@
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
 pub mod assembly_stability;
-mod check;
+#[doc(hidden)]
+pub mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
 #[doc(hidden)]
 pub mod types;
 
-#[cfg(test)]
-mod coverage_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

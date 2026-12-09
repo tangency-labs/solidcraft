@@ -1899,6 +1899,8 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
     // The commit and build date, stamped by this crate's build script, not the library crates'.
     solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
     solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));

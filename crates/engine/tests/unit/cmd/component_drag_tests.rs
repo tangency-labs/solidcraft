@@ -38,7 +38,7 @@ fn near(a: [f64; 3], b: [f64; 3]) {
 
 #[test]
 fn the_first_top_level_part_is_grounded_and_later_parts_and_copies_are_free() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (a, first) = part(&mut s, "A", [0.0, 0.0, 0.0]);
     let created = s.doc.occurrences.iter().find(|o| o.id == first).cloned().unwrap();
     assert!(created.grounded, "the first part is grounded");
@@ -64,7 +64,7 @@ fn the_first_top_level_part_is_grounded_and_later_parts_and_copies_are_free() {
 
 #[test]
 fn components_from_bodies_ground_only_the_first_part() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "One"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Two", "operation": "new"}));
     let made = run(&mut s, "component.from_bodies", json!({"bodies": ["One", "Two"]}));
@@ -75,7 +75,7 @@ fn components_from_bodies_ground_only_the_first_part() {
 
 #[test]
 fn ungrounded_designs_stay_ungrounded_through_new_parts_and_reopening() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, first) = part(&mut s, "A", [0.0, 0.0, 0.0]);
     run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": false}));
     let (_, second) = part(&mut s, "B", [20.0, 0.0, 0.0]);
@@ -95,7 +95,7 @@ fn ungrounded_designs_stay_ungrounded_through_new_parts_and_reopening() {
 /// leaves it and keeps the parts where they went. Create Sketch and a sheet sketch leave it too.
 #[test]
 fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "A", [0.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
     assert!(s.execute("assemble.finish", &json!({})).is_err(), "Finish needs the mode");
@@ -132,7 +132,7 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
 /// and restoring one taken in it comes back to it.
 #[test]
 fn restoring_a_checkpoint_restores_assemble_mode() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "A", [0.0, 0.0, 0.0]);
     let outside = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
     run(&mut s, "assemble.begin", json!({}));
@@ -146,7 +146,7 @@ fn restoring_a_checkpoint_restores_assemble_mode() {
 
 #[test]
 fn rotate_turns_a_free_part_about_a_world_line_and_refuses_bad_turns() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, first) = part(&mut s, "A", [0.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
     // A quarter turn about the vertical line through B's centre (25, 5, 5): its origin (0, 0, 0)
@@ -182,7 +182,7 @@ fn rotate_turns_a_free_part_about_a_world_line_and_refuses_bad_turns() {
 
 #[test]
 fn rotate_in_a_turned_subassembly_turns_about_the_world_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Ground", [0.0, 0.0, 0.0]);
     // A subassembly turned a quarter about X, holding free part P.
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -211,7 +211,7 @@ fn rotate_in_a_turned_subassembly_turns_about_the_world_line() {
 
 #[test]
 fn dragging_moves_a_free_part_by_the_grabbed_point_in_one_undo_step() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, free) = part(&mut s, "Free", [20.0, 0.0, 0.0]);
     let undo = s.undo.len();
@@ -234,7 +234,7 @@ fn dragging_moves_a_free_part_by_the_grabbed_point_in_one_undo_step() {
 
 #[test]
 fn a_drag_captures_its_part_and_leaves_other_pending_moves_pending() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, a) = part(&mut s, "A", [20.0, 0.0, 0.0]);
     let (_, b) = part(&mut s, "B", [40.0, 0.0, 0.0]);
@@ -253,7 +253,7 @@ fn a_drag_captures_its_part_and_leaves_other_pending_moves_pending() {
 
 #[test]
 fn dragging_uses_the_exact_path_of_a_repeated_placement() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (asm, first) = part(&mut s, "Asm", [0.0, 0.0, 0.0]);
     run(&mut s, "occurrence.move", json!({"occurrence": first, "axis": [0, 0, 1], "angle": "90 deg"}));
@@ -279,7 +279,7 @@ fn dragging_uses_the_exact_path_of_a_repeated_placement() {
 
 #[test]
 fn joints_hold_a_part_to_something_grounded_and_carry_a_free_chain_along() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, arm) = part(&mut s, "Arm", [0.0, 0.0, 10.0]);
     let at = |o: u64, z: f64| json!({"occurrence": o, "point": [0, 0, z], "z": [0, 0, 1]});
@@ -304,7 +304,7 @@ fn joints_hold_a_part_to_something_grounded_and_carry_a_free_chain_along() {
 fn a_drag_and_a_world_move_leave_the_same_design() {
     // Whatever follows a moved part (projections, joints, Properties) follows a dragged one.
     let build = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         part(&mut s, "Base", [0.0, 0.0, 0.0]);
         let (_, free) = part(&mut s, "Free", [20.0, 0.0, 0.0]);
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -323,7 +323,7 @@ fn a_drag_and_a_world_move_leave_the_same_design() {
 
 #[test]
 fn bad_drag_parameters_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, free) = part(&mut s, "Free", [20.0, 0.0, 0.0]);
     for p in [
@@ -344,7 +344,7 @@ fn bad_drag_parameters_are_refused() {
 
 #[test]
 fn moving_a_grounded_part_needs_saying_so_and_it_stays_grounded() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let e = s.execute("occurrence.move", &json!({"occurrence": base, "translate": [5, 0, 0]})).unwrap_err().to_string();
     assert!(e.contains("is grounded") && e.contains("occurrence.ground"), "{e}");
@@ -357,7 +357,7 @@ fn moving_a_grounded_part_needs_saying_so_and_it_stays_grounded() {
 /// that local change to its jointed peers, including peers that are themselves shared.
 #[test]
 fn shared_joint_chains_follow_the_selected_frame_and_survive_solving() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let asm = run(&mut s, "component.create", json!({"name": "Assembly"}));
     let first = asm["occurrence"].as_u64().unwrap();
@@ -393,7 +393,7 @@ fn shared_joint_chains_follow_the_selected_frame_and_survive_solving() {
 
 #[test]
 fn a_unique_part_can_drag_a_chain_through_a_shared_peer() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, free) = part(&mut s, "Free", [20.0, 0.0, 0.0]);
     let asm = run(&mut s, "component.create", json!({"name": "Assembly"}));
@@ -431,7 +431,7 @@ fn a_move_its_joints_undo_says_so() {
         }),
     ];
     for (case, setup) in setups {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
         let (_, plate) = part(&mut s, "Plate", [20.0, 0.0, 0.0]);
         let (_, motor) = part(&mut s, "Motor", [20.0, 0.0, 10.0]);
@@ -459,7 +459,7 @@ fn a_move_its_joints_undo_says_so() {
 /// back, the warning still names the joint that holds it.
 #[test]
 fn a_move_its_joints_undo_names_the_joint_in_a_repeated_assembly() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let arm = run(&mut s, "component.create", json!({"name": "Arm"}));
     let (arm_component, arm_at) = (arm["component"].as_u64().unwrap(), arm["occurrence"].as_u64().unwrap());
@@ -479,7 +479,7 @@ fn a_move_its_joints_undo_names_the_joint_in_a_repeated_assembly() {
 /// gives the component's name to an occurrence command gets that one occurrence.
 #[test]
 fn an_occurrence_command_takes_the_name_of_a_component_with_one_occurrence() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (_, cap) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
     run(&mut s, "occurrence.move", json!({"occurrence": "cap", "translate": [0, 10, 0]}));
@@ -488,7 +488,7 @@ fn an_occurrence_command_takes_the_name_of_a_component_with_one_occurrence() {
 
 #[test]
 fn a_component_with_several_occurrences_is_refused_by_name_and_the_error_lists_them() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (component, first) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
     run(&mut s, "occurrence.copy", json!({"component": "cap", "translate": [0, 30, 0]}));
@@ -501,7 +501,7 @@ fn a_component_with_several_occurrences_is_refused_by_name_and_the_error_lists_t
 
 #[test]
 fn an_unknown_name_or_a_number_that_is_no_occurrence_stays_a_plain_refusal() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (component, _) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
     let missing = 90_000 + component;
@@ -516,7 +516,7 @@ fn an_unknown_name_or_a_number_that_is_no_occurrence_stays_a_plain_refusal() {
 /// grandchild inside the parent's subtree rather than emitting a separate move for it (2x move).
 #[test]
 fn moving_parent_with_reparented_jointed_nested_child_and_capture_position_moves_once() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     let (parent_comp, parent_occ) = part(&mut s, "OuterParent", [0.0, 0.0, 0.0]);
 

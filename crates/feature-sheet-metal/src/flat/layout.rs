@@ -17,7 +17,7 @@ use super::{
 };
 use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
-use solidcore_record::brep::{Curve, Frame};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::developables as hermite;
 use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::Box2;

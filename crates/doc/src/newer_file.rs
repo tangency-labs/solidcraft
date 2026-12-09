@@ -102,7 +102,7 @@ pub(crate) fn read(
                 for curve in repaired {
                     let mut value = curve.get("id").and_then(Value::as_str).and_then(|id| original.remove(id)).unwrap_or_else(|| curve.clone());
                     if let Some(object) = value.as_object_mut() {
-                        for key in ["handles", "spline_handle_of", "spline_control_polygon_of", "construction"] {
+                        for key in ["handles", "spline_handle_of", "spline_control_polygon_of", "cut_from", "construction"] {
                             if let Some(v) = curve.get(key) {
                                 object.insert(key.into(), v.clone());
                             } else {

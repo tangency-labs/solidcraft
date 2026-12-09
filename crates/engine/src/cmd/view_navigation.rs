@@ -272,7 +272,8 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// A view command's `camera` as its handler reads it: a [`Camera`] with finite fields, a positive
 /// distance and a field of view in [0, π). None for anything else, which the handlers refuse as
 /// "invalid camera" (and `CameraParam`, its contract type, too).
-pub(crate) fn camera_form(v: &Value) -> Option<Camera> {
+#[doc(hidden)]
+pub fn camera_form(v: &Value) -> Option<Camera> {
     serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
@@ -312,13 +313,17 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
             // design's XY plane before a construction plane of the same name answers (an older
             // design can hold one named `XY`) (#7313 review). A component origin key follows
             // its placement, with a construction plane of the same name still winning over it.
-            let feature = || crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, plane)| plane);
-            let plane = if crate::origins::datum(name).is_some() {
+            let feature = || {
+                crate::view::construction_planes(s).into_iter().find(|(f, n, _)| picked.map_or(n == name, |id| *f == id)).map(|(_, _, plane)| plane)
+            };
+            let plane = if picked.is_some() {
+                feature()
+            } else if crate::origins::datum(name).is_some() {
                 feature().or_else(|| s.origin_plane(name))
             } else {
                 cad_values::Plane::named(name).or_else(feature)
@@ -988,7 +993,11 @@ mod tests {
     fn look_at_planes_uses_the_first_supported_selection_and_flips_on_repeat() {
         let original = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
         let mut s = Session {
-            selection: vec![Sel::Plane { name: "missing".into() }, Sel::Plane { name: "XY".into() }, Sel::Plane { name: "YZ".into() }],
+            selection: vec![
+                Sel::Plane { name: "missing".into(), feature: None },
+                Sel::Plane { name: "XY".into(), feature: None },
+                Sel::Plane { name: "YZ".into(), feature: None },
+            ],
             camera: Some(original),
             ..Default::default()
         };

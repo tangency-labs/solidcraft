@@ -31,6 +31,7 @@ fn refuse(s: &mut Session, params: &Value, expected: &str) -> Result<(), Box<dyn
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("usage: penumbra_closed_mesh_cad NEW_OUTPUT_DIR")?;
     fs::create_dir(&output)?;
     let out = fs::canonicalize(output)?;

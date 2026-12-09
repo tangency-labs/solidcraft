@@ -79,6 +79,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
 
 #[test]
 fn app_elements_have_geometry_and_stay_in_their_allocation_in_both_themes() {
+    solidcraft_engine_app::install();
     check_elements(APP_ELEMENTS, crate::fonts::test_context);
 }
 

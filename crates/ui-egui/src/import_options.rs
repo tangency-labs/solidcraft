@@ -503,7 +503,7 @@ mod tests {
         let asked = app.docs.current_tab();
         let held = app.import_options.take().expect("asked");
         assert_eq!(held.tab, Some(asked));
-        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         assert_ne!(app.docs.current_tab(), asked, "another tab is shown");
         assert_eq!(request(&app, &held).tab, Some(asked), "the insert is for the tab that asked");
 
@@ -614,7 +614,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{name}.step"));
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         src.execute("file.export", &json!({"path": path.to_string_lossy()})).unwrap();
         path
@@ -708,13 +708,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-gltf", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("slab.glb").to_string_lossy().to_string();
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
         src.execute("file.export", &json!({"path": path})).unwrap();
         // What the command makes of the file by itself, and with its axes kept.
-        let mut by_default = solidcraft_engine::Session::default();
+        let mut by_default = solidcraft_engine_app::session();
         by_default.execute("doc.open", &json!({"path": path})).unwrap();
-        let mut kept = solidcraft_engine::Session::default();
+        let mut kept = solidcraft_engine_app::session();
         kept.execute("doc.open", &json!({"path": path, "up": "z"})).unwrap();
         let (stood, axes) = (size(&by_default), size(&kept));
         assert!((stood[1] - axes[1]).abs() > 1.0, "the two imports differ: {stood:?} {axes:?}");
@@ -958,7 +958,7 @@ mod tests {
         h.settle();
         assert!(h.app.import_options.is_none() && !h.app.file_load.busy());
 
-        let mut direct = solidcraft_engine::Session::default();
+        let mut direct = solidcraft_engine_app::session();
         let mut with_path = params.clone();
         with_path.insert("path".into(), json!(p));
         direct.execute("doc.open", &Value::Object(with_path)).unwrap();

@@ -338,6 +338,8 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
 /// ordinals once assigned by Align (see [`recover_align_projected_edge`]). Other edge references
 /// still require the stored name as picked.
 pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    #[cfg(test)]
+    crate::eval::cost_tests::count(|c| c.edge_lookups += 1);
     locate_projected_edge_from(b, &b.name, name, near)
 }
 

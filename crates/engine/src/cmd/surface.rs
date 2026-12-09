@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
+use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); name?, body_name?"),
+        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); name?, body_name?"),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -209,8 +209,11 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sketch = feature_sketch(s, p, cmd)?;
         // With only 3D loops asked for, the sketch's own-plane profiles stay untouched.
-        let profiles =
-            if !profiles_3d.is_empty() && p.get("profiles").is_none() { ProfileSel::Indices { indices: Vec::new() } } else { profiles(p, cmd)? };
+        let profiles = if !profiles_3d.is_empty() && p.get("profiles").is_none() {
+            ProfileSel::Indices { indices: Vec::new() }
+        } else {
+            super::feature_sketch_profiles(s, p, sketch, cmd)?
+        };
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
@@ -282,7 +285,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
             Ok(PatchContinuity { all, edges })
         }
         Some(_) => {
-            let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+            let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
             Err(bad(cmd, format!("`continuity` must be {}, or a list of {{edge, g}}", Continuity::words(levels.lowest, levels.highest))))
         }
     }
@@ -363,7 +366,7 @@ fn point_pair(p: &Value, cmd: &str, key: &str, which: &str) -> Result<Option<[Po
 fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.extrude";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let to_next = bool_(p, "to_next").unwrap_or(false);
     let extent = if to_next {
         // To Next takes no length: each wall runs on until it meets a body.
@@ -452,19 +455,19 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
 /// neither is given).
-fn sheet_inputs(p: &Value, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
+fn sheet_inputs(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
     let curves = string_list(cmd, p, "curves")?;
     if curves.len() > 1000 {
         return Err(bad(cmd, "at most 1000 curves"));
     }
-    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(profiles(p, cmd)?) } else { None };
+    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, p, sketch, cmd)?) } else { None };
     Ok((profiles, curves))
 }
 
 fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.revolve";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let axis = axis_param(s, sketch, p, cmd)?;
     let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
@@ -518,7 +521,7 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let (path_sketch, path, path_body, path_edges) = super::features::sweep_path(s, p, cmd)?;
     // A surface sweep's path is the curves of one sketch (its own format keeps plain ids);
     // a curve of another sketch is refused.
@@ -597,7 +600,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         if curves.len() > 1000 {
             return Err(bad(cmd, "at most 1000 curves a section"));
         }
-        let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
+        let profiles = if sec.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, sec, sketch, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
     let continuity = super::features::loft_continuity_param(p, cmd)?;
@@ -1078,7 +1081,8 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies = bodies_param(s, p, cmd)?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
-    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, form_seam: None })
+    let allow_open = bool_(p, "allow_open").unwrap_or(false);
+    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, allow_open, form_seam: None })
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2245,6 +2249,35 @@ mod tests {
         // Refused: a taper that is no angle, and a corner rule that is none of the three.
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "5 mm"})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "10 deg", "corner": "sharp"})).is_err());
+    }
+
+    #[test]
+    fn stitch_accepts_an_intentionally_open_sheet() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        let bad = json!({"bodies": ["A", "Missing"], "allow_open": true});
+        assert!(s.execute("surface.stitch", &bad).is_err());
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Join", "allow_open": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let id = s.doc.features.last().unwrap().id;
+        let check = |s: &Session| {
+            let state = s.world_state().unwrap();
+            assert_eq!(state.bodies.len(), 1);
+            let body = &state.body("A").unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count(), body.open_edge_count().unwrap()), (2, 7, 6));
+            assert!((area(s, "A") - 200.0).abs() < 1e-9);
+            assert!(s.model.result(id).unwrap().warning.is_none());
+        };
+        check(&s);
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"]}}));
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"], "allow_open":false}}));
+        assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
     }
 
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
@@ -3467,7 +3500,7 @@ mod tests {
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
         use solidcraft_geom::prelude::*;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3513,7 +3546,7 @@ mod tests {
                 .faces
                 .iter()
                 .filter_map(|f| {
-                    let ev = SurfaceEval::new(&f.surface).ok()?;
+                    let ev = solidcraft_kernel::record_surface(&f.surface).ok()?;
                     let uv = ev.project(p, None, f64::INFINITY)?;
                     Some(ev.point(uv)?.dist(p))
                 })

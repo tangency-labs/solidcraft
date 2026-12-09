@@ -1,14 +1,14 @@
 //! Clamped spline operators and deterministic confluent interpolation, moved to
-//! [`cad_nurbs::spline_space`]. The kernel keeps its types as thin wrappers so that their errors
+//! [`solidcore_nurbs::spline_space`]. The kernel keeps its types as thin wrappers so that their errors
 //! stay the kernel's: each [`Refusal`] becomes the [`NurbsFailure`] of the same name under
 //! operation `geom::spline_space`, as before. `Debug` prints the moved type, so it reads as it
 //! did. Points ([`Vec3`]) are carried here.
 use crate::error::nurbs::NurbsFailure;
 use crate::math::Vec3;
 use crate::{Result, SolidError};
-use cad_nurbs::spline_space as moved;
+use solidcore_nurbs::spline_space as moved;
 
-pub use cad_nurbs::spline_space::{
+pub use solidcore_nurbs::spline_space::{
     contract, Cond, Linear, Refusal, MAX_END_FACTOR, MAX_SPACE_DIMENSION,
 };
 

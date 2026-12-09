@@ -5,7 +5,6 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::brep::eval::CurveEval;
 
 use crate::Session;
 
@@ -18,6 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// The exact pieces of the wire the reply names: their points, `n` steps each.
 fn wire_points(s: &Session, reply: &Value, n: usize) -> Vec<Vec<Vec3>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let st = s.model.state();
     let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
     let wires = reply["wires"].as_array().unwrap();
@@ -27,7 +27,7 @@ fn wire_points(s: &Session, reply: &Value, n: usize) -> Vec<Vec<Vec3>> {
         let w = &sk.wires[sk.wire_index(id.as_str().unwrap()).unwrap()];
         assert!(!w.exact.is_empty(), "the wire keeps its exact curve");
         for piece in &w.exact {
-            let e = CurveEval::new(&piece.curve).unwrap();
+            let e = solidcraft_kernel::record_curve(&piece.curve).unwrap();
             let [a, b] = piece.interval;
             out.push((0..=n).map(|k| e.point(a + (b - a) * k as f64 / n as f64).unwrap()).collect());
         }
@@ -49,7 +49,7 @@ fn scratch_sheet(s: &mut Session) {
 
 #[test]
 fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     scratch_sheet(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
     let r = run(&mut s, "surface.offset_curve", json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 10}));
@@ -76,7 +76,7 @@ fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
 
 #[test]
 fn offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -102,7 +102,7 @@ fn offset_curve_on_a_plate_from_an_edge_and_from_a_sketch_line() {
 
 #[test]
 fn offset_curve_in_an_earlier_sketch_reports_the_model_before_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -123,7 +123,7 @@ fn offset_curve_in_an_earlier_sketch_reports_the_model_before_it() {
 
 #[test]
 fn offset_curve_up_a_cylinder_is_its_circle() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": 20}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let rim = [6.0 * 2f64.cos(), 6.0 * 2f64.sin()];
@@ -143,7 +143,7 @@ fn offset_curve_up_a_cylinder_is_its_circle() {
 
 #[test]
 fn offset_curve_refusals() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     scratch_sheet(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Off"}));
     let off = run(&mut s, "sketch.line", json!({"points": [[10, -10], [30, -10]]}))["curves"][0].as_str().unwrap().to_string();

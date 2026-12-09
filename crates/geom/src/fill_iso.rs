@@ -601,7 +601,7 @@ fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
 struct Patch {
     spaces: [Space; 2],
     net: Vec<Vec3>,
-    basis: cad_nurbs::form_fill::basis::TensorBasis,
+    basis: solidcore_nurbs::form_fill::basis::TensorBasis,
     rational: bool,
     /// The patch collapses along `u = 0` (a three-sided patch).
     pole: bool,
@@ -1147,9 +1147,9 @@ impl Quilt {
 fn coons(spaces: [Space; 2], c0: &[HPoint], c1: &[HPoint], d0: &[HPoint], d1: &[HPoint], pole: bool) -> SplineResult<Patch> {
     let sides = [c0, c1, d0, d1].map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect::<Vec<_>>());
     let [c0, c1, d0, d1] = &sides;
-    let net = cad_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
+    let net = solidcore_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
         .map_err(|e| SplineError::Unsupported(e.to_string()))?;
-    let basis = cad_nurbs::form_fill::basis::TensorBasis::new(
+    let basis = solidcore_nurbs::form_fill::basis::TensorBasis::new(
         [spaces[0].degree(), spaces[1].degree()],
         [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()],
         net.weights,
@@ -1678,7 +1678,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     // tighter tolerances; refining the same biased problem cannot fix that bias.
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
     let regularization =
-        cad_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
+        solidcore_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
     for round in 0..rounds {
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {

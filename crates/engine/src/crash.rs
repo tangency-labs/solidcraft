@@ -14,7 +14,7 @@
 //!   are found at the next start: every running app keeps a small, locked command journal; a
 //!   journal nobody holds any more belongs to an app that died. Its report carries the design
 //!   from the last autosave (or the saved file) and the commands run since, ending with the one
-//!   in flight.
+//!   in flight. Work on a copy keeps its commands separately from the design's recovery journal.
 //! - **Cost**: nothing until [`install`] is called (tests, the CLI and the web build never do);
 //!   after that, two small unbuffered appends per top-level command of the app's own design, and
 //!   work only when something panics.
@@ -135,6 +135,8 @@ static IN_HOOK: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    /// The crash trace for the copy is already held by the outer operation on this thread.
+    static COMPUTING_COPY: Cell<bool> = const { Cell::new(false) };
     /// Commands running on this thread (their panics are reported when the outermost ends).
     static IN_COMMAND: Cell<u32> = const { Cell::new(0) };
     /// Panics caught inside the running command, waiting for it to end.
@@ -359,7 +361,7 @@ pub fn install(dir: PathBuf, build: Build) -> Vec<Summary> {
         unclean_exit(&dir, &build, &path);
         let _ = fs::remove_file(&path);
     }
-    remove_stray_native_files(&dir);
+    remove_stray_crash_files(&dir);
     prune(&dir, started);
     // Reports the user has been told about (by id).
     let seen_file = dir.join(".seen");
@@ -435,6 +437,16 @@ pub fn phase(step: &str) {
     }
 }
 
+/// The window has been in one frame for `ms` milliseconds, doing `what` (#29140): a line in the
+/// journal while the frame runs, so a window closed because it stopped responding is reported
+/// at the next start with what it was doing. `None`: that frame ended after `ms`.
+pub fn window_stuck(what: Option<&str>, ms: u64) {
+    let Some(s) = STATE.get() else { return };
+    if let Ok(mut j) = s.journal.lock() {
+        j.record(&json!({ "stuck": what.map(|w| limited(w, 300)), "ms": ms }));
+    }
+}
+
 /// A step of getting a window's graphics up (egui-wgpu's `window surface`, `surface configure`,
 /// …): the [`phase`] until the app is [`RUNNING`], ignored after. A window opened later (the
 /// agent chat on its own, say) goes through the same steps, and must not make a crash an hour
@@ -461,11 +473,15 @@ fn native_paths_for(journal: &Path) -> (PathBuf, PathBuf) {
     (journal.with_extension("native.json"), journal.with_extension("dmp"))
 }
 
-/// Native crash files whose journal is gone (their report was written, or never will be).
-fn remove_stray_native_files(dir: &Path) {
+/// Crash details whose journal is gone (their report was written, or never will be).
+fn remove_stray_crash_files(dir: &Path) {
     for path in fs::read_dir(dir.join("sessions")).into_iter().flatten().flatten().map(|e| e.path()).take(200) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let stem = name.strip_suffix(".native.json").or_else(|| name.strip_suffix(".dmp"));
+        let stem = name
+            .strip_suffix(".native.json")
+            .or_else(|| name.strip_suffix(".dmp"))
+            .or_else(|| name.strip_suffix(".exit.json"))
+            .or_else(|| name.rsplit_once(".compute-").filter(|(_, seq)| seq.parse::<u64>().is_ok()).map(|(stem, _)| stem));
         if let Some(stem) = stem
             && !path.with_file_name(format!("{stem}.jsonl")).exists()
         {
@@ -843,7 +859,14 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
-    unwrapped || released
+    // wgpu-hal's Vulkan swap chain destroyed with a frame still taken, on the same thread as it
+    // drops the lost device's surfaces (#28986): that thread survives it too
+    // (`window-gpu`'s `survive_lost_release`).
+    let dropped = thread == Some(LOST_DEVICE_THREAD)
+        && location.contains("wgpu-hal")
+        && location.contains("swapchain")
+        && message.starts_with("Trying to destroy a SwapchainAcquireSemaphore that is still in use");
+    unwrapped || released || dropped
 }
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
@@ -998,6 +1021,130 @@ pub(crate) fn rebased(s: &Session, file: Option<&Path>, autosave: bool) {
     j.rebase(&base, std::sync::Arc::as_ptr(&s.doc) as usize, Some(s.ids.seed()));
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum ComputeBase {
+    Fresh { ids: u64 },
+    Journal { generation: u64, bytes: u64 },
+}
+
+/// A separate replay for commands that run on a copy. Nothing reaches the live journal until
+/// the application accepts the result through `accepted_command`.
+#[derive(Default)]
+pub(crate) struct Compute {
+    fresh: bool,
+    trace: Option<Box<ComputeTrace>>,
+}
+
+impl Compute {
+    pub(crate) fn fresh() -> Self {
+        Self { fresh: true, trace: None }
+    }
+}
+
+struct ComputeTrace {
+    base: Option<ComputeBase>,
+    doc: std::sync::Weak<Document>,
+    commands: Vec<Value>,
+    bytes: u64,
+}
+
+impl ComputeTrace {
+    fn forget_replay(&mut self) {
+        self.base = None;
+        self.commands.clear();
+    }
+}
+
+pub(crate) struct ComputeCommand {
+    path: PathBuf,
+    command: Value,
+    bytes: u64,
+}
+
+impl Drop for ComputeCommand {
+    fn drop(&mut self) {
+        COMPUTING_COPY.set(false);
+        if fs::remove_file(&self.path).is_err() {
+            let _ = OpenOptions::new().write(true).truncate(true).open(&self.path);
+        }
+    }
+}
+
+pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option<ComputeCommand> {
+    if s.crash_journal {
+        return None;
+    }
+    let detached = s.crash_compute.as_ref()?.fresh;
+    if COMPUTING_COPY.get() {
+        return None;
+    }
+    let id = crate::find_command(id)?.id;
+    let state = STATE.get()?;
+    let (path, base) = {
+        let j = state.journal.lock().ok()?;
+        let fresh = j.last_doc == 0 && !s.is_dirty() && s.path.is_none() && s.doc.features.is_empty();
+        let base = if detached || fresh {
+            Some(ComputeBase::Fresh { ids: s.ids.seed() })
+        } else if !j.full && j.last_doc == std::sync::Arc::as_ptr(&s.doc) as usize {
+            Some(ComputeBase::Journal { generation: j.generation, bytes: j.running_at.unwrap_or(j.bytes) })
+        } else {
+            None
+        };
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        (j.path.as_ref()?.with_extension(format!("compute-{seq}")), base)
+    };
+    let doc = std::sync::Arc::downgrade(&s.doc);
+    let compute = s.crash_compute.as_mut()?;
+    let trace = compute.trace.get_or_insert_with(|| Box::new(ComputeTrace { base, doc: doc.clone(), commands: Vec::new(), bytes: 0 }));
+    if !trace.doc.ptr_eq(&doc) {
+        trace.forget_replay();
+    }
+    // History copied from the window is not part of a saved design or autosave.
+    if matches!(id, "edit.undo" | "edit.redo") {
+        trace.forget_replay();
+    }
+    let command = if bounded_json(params, MAX_PARAMS_BYTES).is_some() {
+        json!({"command": id, "params": params})
+    } else {
+        trace.forget_replay();
+        json!({"command": id, "params_omitted": true})
+    };
+    let bytes = command.to_string().len() as u64 + 1;
+    if trace.bytes + bytes > MAX_JOURNAL_BYTES {
+        trace.forget_replay();
+    }
+    let thread = std::thread::current().name().map(|name| limited(name, 63));
+    let record = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread}).to_string();
+    // One small file per active command keeps concurrent copies separate. A file cut short
+    // during the write does not name a command that had yet to start.
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
+        trace.forget_replay();
+        return None;
+    };
+    let run = ComputeCommand { path, command, bytes };
+    COMPUTING_COPY.set(true);
+    if file.write_all(record.as_bytes()).is_err() {
+        trace.forget_replay();
+    }
+    Some(run)
+}
+
+pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, succeeded: bool) {
+    if let Some(trace) = s.crash_compute.as_mut().and_then(|compute| compute.trace.as_mut()) {
+        let doc = std::sync::Arc::downgrade(&s.doc);
+        if !succeeded && !trace.doc.ptr_eq(&doc) {
+            trace.forget_replay();
+        }
+        trace.doc = doc;
+        // A successful command can affect the next one without changing the document, for
+        // example by filling the clipboard. Keep it in the copy's bounded local replay.
+        if succeeded && trace.base.is_some() {
+            trace.commands.push(std::mem::take(&mut run.command));
+            trace.bytes += run.bytes;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The journal
 
@@ -1006,6 +1153,7 @@ struct Journal {
     file: Option<File>,
     bytes: u64,
     full: bool,
+    generation: u64,
     last_doc: usize,
     header: String,
     /// Where the running command's line starts (to take it back when it changed nothing).
@@ -1037,6 +1185,7 @@ impl Journal {
             file,
             bytes: 0,
             full: false,
+            generation: 0,
             last_doc: 0,
             header,
             running_at: None,
@@ -1071,11 +1220,12 @@ impl Journal {
         }
         self.bytes = 0;
         self.full = false;
+        self.generation = SEQ.fetch_add(1, Ordering::Relaxed);
         self.running_at = None;
         self.last_doc = doc;
         let h = self.header.clone();
         self.write(&h);
-        let mut line = json!({ "base": base });
+        let mut line = json!({ "base": base, "generation": self.generation });
         if let Some(ids) = ids {
             line["ids"] = json!(ids);
         }
@@ -1130,22 +1280,88 @@ impl Journal {
 struct JournalRead {
     header: Value,
     base: Value,
+    generation: Option<u64>,
     /// The session's id seed at the base, when it was kept.
     ids: Option<u64>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
     /// The command that was running, if one was.
     in_flight: Option<Value>,
+    computing: bool,
     recent: Vec<Value>,
     complete: bool,
+    full: bool,
     reported: bool,
     /// The latest startup step and how many milliseconds after the start it began.
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// The frame the window was stuck in when the journal ended ([`window_stuck`]): what it was
+    /// doing and how many milliseconds it had run then.
+    stuck: Option<(String, u64)>,
     /// A line did not read (cut off as the app died while writing it, or damaged), or the file
     /// did not: what follows the last good line is not known.
     torn: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct UnfinishedCompute {
+    base: Option<ComputeBase>,
+    commands: Vec<Value>,
+    running: Value,
+    thread: Option<String>,
+}
+
+impl JournalRead {
+    fn use_compute(&mut self, journal: &Path, native_thread: Option<&str>) {
+        let Some((dir, stem)) = journal.parent().zip(journal.file_stem().and_then(|s| s.to_str())) else { return };
+        let prefix = format!("{stem}.compute-");
+        let latest = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let seq: u64 = entry.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?;
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                File::open(entry.path()).ok()?.take(MAX_JOURNAL_BYTES + (8 << 10)).read_to_end(&mut bytes).ok()?;
+                let work: UnfinishedCompute = serde_json::from_slice(&bytes).ok()?;
+                if native_thread.is_some_and(|thread| work.thread.as_deref() != Some(thread)) {
+                    return None;
+                }
+                crate::find_command(work.running.get("command")?.as_str()?)?;
+                Some((seq, work))
+            })
+            .max_by_key(|(seq, _)| *seq);
+        let Some((_, work)) = latest else { return };
+        self.in_flight = Some(work.running);
+        self.computing = true;
+        self.replay.clear();
+        self.ids = None;
+        self.base = json!("unknown");
+        self.complete = false;
+        match work.base {
+            Some(ComputeBase::Fresh { ids }) => {
+                self.base = json!("new");
+                self.ids = Some(ids);
+            }
+            Some(ComputeBase::Journal { generation, bytes }) if self.generation == Some(generation) && bytes <= MAX_JOURNAL_BYTES => {
+                let Ok(file) = File::open(journal) else { return };
+                let prefix = read_journal_prefix(file, bytes);
+                if prefix.torn || !prefix.complete || prefix.generation != Some(generation) || prefix.in_flight.is_some() {
+                    return;
+                }
+                self.base = prefix.base;
+                self.ids = prefix.ids;
+                self.replay = prefix.replay;
+            }
+            _ => return,
+        }
+        self.replay.extend(work.commands);
+        self.complete = true;
+    }
 }
 
 // Read through the lock-owning file object. On Windows an independently opened
@@ -1158,9 +1374,13 @@ fn read_journal(path: &Path) -> JournalRead {
     File::open(path).ok().map(read_journal_file).unwrap_or_default()
 }
 
-fn read_journal_file(mut file: File) -> JournalRead {
+fn read_journal_file(file: File) -> JournalRead {
+    read_journal_prefix(file, MAX_JOURNAL_BYTES + (64 << 10))
+}
+
+fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
     let mut text = String::new();
-    let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text).is_ok();
+    let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(bytes).read_to_string(&mut text).is_ok();
     let mut r = JournalRead { complete: true, torn: !read || !(text.is_empty() || text.ends_with('\n')), ..Default::default() };
     let mut running: Option<Value> = None;
     for (i, line) in text.lines().enumerate() {
@@ -1172,12 +1392,14 @@ fn read_journal_file(mut file: File) -> JournalRead {
             r.header = v;
             continue;
         }
-        // Startup steps and the renderer say nothing about whether the run was reported.
-        if v.get("phase").is_none() && v.get("environment").is_none() {
+        // Startup steps, the renderer and a stuck frame say nothing about whether the run was
+        // reported.
+        if v.get("phase").is_none() && v.get("environment").is_none() && v.get("stuck").is_none() {
             r.reported = v.get("reported").is_some();
         }
         if let Some(b) = v.get("base") {
             r.base = b.clone();
+            r.generation = v.get("generation").and_then(Value::as_u64);
             r.ids = v.get("ids").and_then(Value::as_u64);
             r.replay.clear();
             r.recent.clear();
@@ -1205,10 +1427,13 @@ fn read_journal_file(mut file: File) -> JournalRead {
             }
         } else if v.get("full").is_some() {
             r.complete = false;
+            r.full = true;
         } else if let Some(p) = v.get("phase").and_then(Value::as_str) {
             r.phase = Some((p.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         } else if let Some(e) = v.get("environment").and_then(Value::as_str) {
             r.environment = Some(e.to_string());
+        } else if let Some(stuck) = v.get("stuck") {
+            r.stuck = stuck.as_str().map(|what| (what.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         }
     }
     r.in_flight = running;
@@ -1242,18 +1467,7 @@ pub struct DeadSession {
 /// its process id, last written while the run lasted. `None` when there is none, or when it says
 /// the run ended cleanly or was reported already.
 pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
-    let written = |p: &Path| {
-        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
-    };
-    // This run's journal by its name and time first, then whether anybody holds it.
-    let path = fs::read_dir(dir.join("sessions"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
-        .take(100)
-        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))?;
+    let path = journal_for_run(dir, run)?;
     let j = read_journal(&path);
     if j.reported {
         return None;
@@ -1279,6 +1493,59 @@ pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSessio
         graphics,
         native: native.is_some(),
     })
+}
+
+/// Find the unlocked journal for this process and time range. A later process can reuse the pid.
+fn journal_for_run(dir: &Path, run: &crate::recovery::Run) -> Option<PathBuf> {
+    let written = |p: &Path| {
+        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+    };
+    // This run's journal by its name and time first, then whether anybody holds it.
+    fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
+        .take(100)
+        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))
+}
+
+/// How the operating system reports a process ending. A Unix signal is distinct from a
+/// process exiting with the shell's corresponding 128 + signal code.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessExit {
+    Code(i32),
+    Signal(i32),
+}
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            // Windows exception codes have their high bit set.
+            Self::Code(n) if n < 0 => write!(f, "exit code 0x{:08X}", n.cast_unsigned()),
+            Self::Code(n) => write!(f, "exit code {n}"),
+            Self::Signal(n) => write!(f, "signal {n}"),
+        }
+    }
+}
+
+/// Keep the watchdog's observation beside the child's journal, even when it won't restart the app.
+/// Clean sessions remove their journal. Without one there is no unclean exit to report.
+pub fn record_exit(dir: &Path, run: &crate::recovery::Run, status: std::process::ExitStatus) {
+    let exit = status.code().map(ProcessExit::Code);
+    #[cfg(unix)]
+    let exit = {
+        use std::os::unix::process::ExitStatusExt;
+        exit.or_else(|| status.signal().map(ProcessExit::Signal))
+    };
+    if let Some(exit) = exit
+        && let Some(path) = journal_for_run(dir, run)
+        && let Ok(bytes) = serde_json::to_vec(&exit)
+    {
+        let _ = solidcraft_io::write_atomic(&path.with_extension("exit.json"), &bytes, false);
+    }
 }
 
 /// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
@@ -1307,28 +1574,42 @@ fn dead_journals(dir: &Path) -> Vec<PathBuf> {
 /// crash was reported; a crash already on file only has its count raised. The native crash
 /// record and minidump next to the journal are attached when the crash handler left them.
 fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
-    let j = read_journal(journal);
+    let mut j = read_journal(journal);
     let (native_file, dump_file) = native_paths_for(journal);
     let native = fs::read(&native_file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
     if j.reported {
         return;
     }
+    // A full journal could have missed a foreground command. With a native thread name,
+    // restrict copy candidates to that thread. Otherwise we only know what work was active.
+    if j.in_flight.is_none() && !j.full {
+        let native_thread = native.as_ref().and_then(|n| n.get("thread_name")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        j.use_compute(journal, native_thread);
+    }
     let was = j.header.get("version").and_then(Value::as_str).unwrap_or("?");
     let when = j.header.get("start").and_then(Value::as_str).unwrap_or("?");
     let doing = j.in_flight.as_ref().and_then(|c| c.get("command")).and_then(Value::as_str);
+    let signature_command = doing.map(|c| if j.computing { format!("copy {c}") } else { c.to_string() });
     // A run that never got to drawing died while starting up: say at which step.
     let starting = j.phase.as_ref().filter(|(p, _)| p != RUNNING).map(|(p, ms)| (p.clone(), *ms));
+    let startup_signature = starting.as_ref().filter(|_| !j.computing);
     let during = match (&starting, doing) {
+        (_, Some(c)) if j.computing => format!("while computing `{c}` beside the window"),
         (Some((p, ms)), _) => format!("during startup ({p}, {:.1} s after launch)", *ms as f64 / 1000.0),
         (None, Some(c)) => format!("while running `{c}`"),
         (None, None) => "between commands".to_string(),
+    };
+    // The window had stopped responding: closed then, most likely (#29140).
+    let during = match &j.stuck {
+        Some((what, ms)) => format!("{during}, the window not responding ({:.1} s in one frame, {what})", *ms as f64 / 1000.0),
+        None => during,
     };
     // Another version that was up and idle, with nothing a crash handler caught: an update or an
     // installer most likely closed it, which skips the clean exit (#17890). Not a crash to offer.
     // Only when the journal shows it: a run that never recorded getting up, or whose journal
     // stopped recording (it may have been in a command), is still reported.
     let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
-    if up && j.complete && native.is_none() && doing.is_none() && was != "?" && was != build.version {
+    if up && j.complete && native.is_none() && doing.is_none() && j.stuck.is_none() && was != "?" && was != build.version {
         solidcraft_geom::note!(
             "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
             build.version
@@ -1359,7 +1640,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             (
                 format!("SolidCraft {was} (started {when}) crashed with {name} ({code}) in {at} {during}"),
                 format!("native exception in {at}"),
-                format!("{code} {short} {}", starting.as_ref().map_or(doing.unwrap_or("idle"), |(p, _)| p.as_str())),
+                format!("{code} {short} {}", startup_signature.map_or(signature_command.as_deref().unwrap_or("idle"), |(p, _)| p.as_str())),
                 frames,
             )
         }
@@ -1369,12 +1650,26 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
                 (Some((p, _)), _) => format!("unclean exit during startup: {p}"),
                 (None, c) => format!("unclean exit in {}", c.unwrap_or("(between commands)")),
             },
-            match &starting {
+            match startup_signature {
                 Some((p, _)) => format!("startup: {p}"),
-                None => doing.unwrap_or("idle").to_string(),
+                None => signature_command.unwrap_or_else(|| "idle".to_string()),
             },
             Vec::new(),
         ),
+    };
+    let exit: Option<ProcessExit> =
+        File::open(journal.with_extension("exit.json")).ok().and_then(|f| serde_json::from_reader(f.take(128)).ok()).or_else(|| {
+            // The macOS helper cannot wait on its parent. The native signal handler records the number.
+            let n = native.as_ref()?;
+            n.get("signal")?.as_str()?;
+            Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
+        });
+    let class = if native.is_some() { "native exception" } else { "unclean exit" };
+    let (message, sig) = match exit {
+        // The signature ignores digits in its second argument. Keep the status in the first
+        // so two different exits in the same command do not get counted as the same report.
+        Some(status) => (format!("{message} ({status})"), signature(&format!("{class} {status}"), &signature_text)),
+        None => (message, signature(class, &signature_text)),
     };
     // A temporary state just for this report (the app's own is not set up yet).
     let state = State {
@@ -1386,6 +1681,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             file: None,
             bytes: 0,
             full: true,
+            generation: 0,
             last_doc: 0,
             header: String::new(),
             running_at: None,
@@ -1399,15 +1695,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         started: now(),
         started_ms: now_ms(),
     };
-    let p = Panic {
-        message,
-        location,
-        thread: "(unknown)".into(),
-        backtrace,
-        recovered: false,
-        on_pool: false,
-        signature: signature(if native.is_some() { "native exception" } else { "unclean exit" }, &signature_text),
-    };
+    let p = Panic { message, location, thread: "(unknown)".into(), backtrace, recovered: false, on_pool: false, signature: sig };
     if let Ok(mut k) = state.known.lock()
         && let Some(e) = k.get_mut(&p.signature)
     {
@@ -1418,6 +1706,9 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         return;
     }
     let mut extra = from_journal(j);
+    if let Some(status) = exit {
+        extra.fields.insert("exit_status".into(), json!(status));
+    }
     if let Some(n) = native {
         extra.fields.insert("native".into(), n);
         if dump_file.is_file() {
@@ -1467,11 +1758,16 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some(c) = &j.in_flight {
         commands.push(c.clone());
     }
-    if !j.complete {
+    if j.computing && !j.complete {
+        notes.push("the work on the design copy could not be reconstructed from the journal".into());
+    } else if !j.complete {
         notes.push("the journal was cut short (too many or too large commands): the replay is incomplete".into());
     }
+    if j.computing {
+        notes.push("this command was active on a design copy when the process stopped".into());
+    }
     let replay = (design.is_some() || fresh) && j.complete && !commands.is_empty();
-    if j.base.as_str() == Some("unknown") {
+    if !j.computing && j.base.as_str() == Some("unknown") {
         notes.push("the design changed outside commands before this; it cannot be rebuilt from the journal".into());
     }
     let mut fields = serde_json::Map::new();
@@ -1484,12 +1780,17 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
     }
+    if let Some((what, ms)) = j.stuck {
+        fields.insert("window_stuck".into(), json!({ "in": what, "ms": ms }));
+    }
     // The kernel the run that crashed had, not this run's.
     if let Some(kernel) = j.header.get("kernel") {
         fields.insert("kernel".into(), kernel.clone());
     }
     Extra {
-        command: j.in_flight,
+        // A copy may have opened a file the live design never knew about. Its exact command
+        // is available in the local replay; the report that can be shared needs only the ID.
+        command: if j.computing { j.in_flight.map(|c| json!({"command": c.get("command")})) } else { j.in_flight },
         design,
         replay: replay.then(|| match j.ids {
             Some(ids) => json!({ "commands": commands, "ids": ids }),

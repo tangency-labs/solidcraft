@@ -1,5 +1,5 @@
 //! Compatible rational boundary rows blended into a bounded Coons tensor net, moved to
-//! [`cad_nurbs::form_fill`] with the guided fit's tensor basis ([`basis`]). The kernel keeps
+//! [`solidcore_nurbs::form_fill`] with the guided fit's tensor basis ([`basis`]). The kernel keeps
 //! thin wrappers in its vectors, and [`error`] gives back the error each refusal gave before.
 use crate::error::nurbs::NurbsFailure;
 use crate::{Result, SolidError, Vec3};
@@ -10,9 +10,9 @@ pub mod quad_cap;
 pub mod rechart;
 pub mod regularity;
 
-pub use cad_nurbs::form_fill::Refusal;
+pub use solidcore_nurbs::form_fill::Refusal;
 // the Coons corner join, which quad_cap qualifies its corners with
-use cad_nurbs::form_fill::{compatible_corner, CORNER_JOIN_MM};
+use solidcore_nurbs::form_fill::{compatible_corner, CORNER_JOIN_MM};
 
 /// The kernel's error for a fill refusal: invalid input or a NURBS memory failure under the
 /// operation the refusal names, as before the move.
@@ -24,13 +24,13 @@ pub fn error(refusal: Refusal) -> SolidError {
 }
 
 /// Scale the fairing weight by the tolerance relative to the extent of all
-/// control and guide points ([`cad_nurbs::form_fill::guide_regularization`]).
+/// control and guide points ([`solidcore_nurbs::form_fill::guide_regularization`]).
 pub fn guide_regularization(
     controls: impl Iterator<Item = Vec3>,
     guides: impl Iterator<Item = Vec3>,
     tolerance: f64,
 ) -> f64 {
-    cad_nurbs::form_fill::guide_regularization(
+    solidcore_nurbs::form_fill::guide_regularization(
         controls.map(Vec3::to_array),
         guides.map(Vec3::to_array),
         tolerance,
@@ -48,9 +48,9 @@ pub struct CoonsNet {
 }
 
 /// Blend bottom, top, left, right rows running with their normalized parameters
-/// ([`cad_nurbs::form_fill::coons`]).
+/// ([`solidcore_nurbs::form_fill::coons`]).
 pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) -> Result<CoonsNet> {
-    let net = cad_nurbs::form_fill::coons(degree, knots, sides).map_err(error)?;
+    let net = solidcore_nurbs::form_fill::coons(degree, knots, sides).map_err(error)?;
     Ok(CoonsNet {
         points: net
             .points

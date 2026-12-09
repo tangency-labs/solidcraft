@@ -17,7 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 #[test]
 fn pure_dwell_roller_cam_matches_exact_cylinder_and_bore_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(
         &mut s,
         "solid.cam",
@@ -52,7 +52,7 @@ fn pure_dwell_roller_cam_matches_exact_cylinder_and_bore_volume() {
 
 #[test]
 fn harmonic_cam_extrude_matches_analytical_polar_area_and_kinematics() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r0 = 25.0_f64;
     let h = 10.0_f64;
     let t = 8.0_f64;
@@ -92,7 +92,7 @@ fn harmonic_cam_extrude_matches_analytical_polar_area_and_kinematics() {
 
 #[test]
 fn cycloidal_roller_cam_on_xz_plane_with_bore_succeeds_and_reports_kinematics() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(
         &mut s,
         "solid.cam",
@@ -125,7 +125,7 @@ fn cycloidal_roller_cam_on_xz_plane_with_bore_succeeds_and_reports_kinematics() 
 
 #[test]
 fn linear_spiral_cam_keeps_sharp_corners_and_matches_analytical_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r0 = 20.0_f64;
     let h = 10.0_f64;
     let t = 6.0_f64;
@@ -161,7 +161,7 @@ fn linear_spiral_cam_keeps_sharp_corners_and_matches_analytical_volume() {
 
 #[test]
 fn sketch_only_mode_creates_profile_without_extruding() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(
         &mut s,
         "solid.cam",
@@ -182,7 +182,7 @@ fn sketch_only_mode_creates_profile_without_extruding() {
 
 #[test]
 fn hostile_and_undercutting_params_refuse_atomically() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let bad_calls = [
         // Missing stages
         json!({"base_radius": 20.0}),

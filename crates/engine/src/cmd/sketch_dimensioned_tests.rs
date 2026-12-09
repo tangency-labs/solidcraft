@@ -789,3 +789,30 @@ fn the_reply_sketch_counts_what_locate_placed() {
     assert_eq!(out["located"], json!([]), "{out}");
     assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
 }
+
+/// #26227: an arc by centre, or through three points, takes a typed diameter as its size.
+#[test]
+fn an_arc_takes_a_typed_diameter_as_its_size() {
+    let is_diameter = |k: &ConstraintKind| matches!(k, ConstraintKind::Diameter { .. });
+    let mut s = session();
+    let out = draw(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,10]}), json!({"diameter":"24","sweep":"90 deg"}));
+    assert_eq!(out["dimensions"].as_object().unwrap().keys().collect::<Vec<_>>(), ["diameter", "sweep"]);
+    close(measure(&s, is_diameter), 24.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })));
+
+    let mut s = session();
+    let params = json!({"start":[0,50],"end":[50,0],"through":[50.0 - 50.0 * 0.5f64.sqrt(), 50.0 - 50.0 * 0.5f64.sqrt()]});
+    draw(&mut s, "sketch.arc.three_point", params, json!({"diameter":100}));
+    close(measure(&s, is_diameter), 100.0);
+
+    let mut s = session();
+    let both =
+        json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"radius":5,"diameter":10}});
+    assert!(s.execute("sketch.draw.dimensioned", &both).is_err(), "radius and diameter are one size");
+
+    let mut s = session();
+    let asked = json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"diameter":30},"as_drawn":true});
+    run(&mut s, "sketch.draw.dimensioned", asked);
+    close(measure(&s, is_diameter), 30.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
+}

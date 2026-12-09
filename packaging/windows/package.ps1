@@ -81,11 +81,12 @@ if (-not $SkipBuild -and $Phase -ne 'package') {
   # proc-macros are unaffected.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
   [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
-  # Two invocations: cargo unifies features per invocation, and the app's eframe turns on wgpu's
-  # GL backend, which would link opengl32.dll into the CLI too (see the import check below). The
-  # second builds the real CLI and its launcher (solidcraft-cli-bundle).
-  Invoke-Native "cargo build app ($Target)" { cargo build --release --locked -p solidcraft --target $Target }
-  Invoke-Native "cargo build CLI and launcher ($Target)" { cargo build --release --locked -p solidcraft-cli --bins --target $Target }
+  # One invocation for the app, the real CLI and its launcher (solidcraft-cli-bundle). Cargo unifies
+  # features per invocation, so the app's eframe turns on wgpu's GL backend in the CLI too; both
+  # delay-load opengl32.dll (their build.rs), which the import check below holds them to. Building
+  # the CLI in a second invocation without the app compiled most of the workspace again: 20 of the
+  # x64 release job's 53 minutes (0.59).
+  Invoke-Native "cargo build app, CLI and launcher ($Target)" { cargo build --release --locked -p solidcraft -p solidcraft-cli --bins --target $Target }
 }
 $Bin = Join-Path $TargetDir "$Target\release"
 $Stage = Join-Path $TargetDir "windows-package\$Arch"
@@ -124,9 +125,9 @@ foreach ($check in @(@('solidcraft.exe', 2), @('solidcraft-cli.exe', 3), @('soli
 & (Join-Path $PSScriptRoot 'check-icon.ps1') -Path (Join-Path $CheckDir 'solidcraft.exe')
 
 # Nothing that runs the CLI may import opengl32.dll at load time: Windows Server Core has none, and
-# the loader then refuses to start the program at all (0xC0000135, no output; #14971). The real CLI
-# has no GL; the app delay-loads it (apps/solidcraft/build.rs), so it loads only when the window
-# draws with OpenGL, and the launcher starts the app as the CLI.
+# the loader then refuses to start the program at all (0xC0000135, no output; #14971). The app and
+# the real CLI delay-load it (apps/solidcraft/build.rs, apps/solidcraft-cli/build.rs), so it loads
+# only when a window draws with OpenGL, and the launcher starts the app as the CLI.
 function Get-DllImports([string] $Path) {
   # Load-time imports only: the listing stops where the delay-loaded ones begin.
   $objdump = Get-Command llvm-objdump -ErrorAction SilentlyContinue
@@ -150,7 +151,7 @@ foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe', 'solidcraft-cli-full.ex
   $imports = @(Get-DllImports (Join-Path $CheckDir $exe))
   if ($imports.Count -eq 0) { throw "could not read the DLL imports of $exe" }
   if ($imports -contains 'opengl32.dll') {
-    throw "$exe imports opengl32.dll at load time, so it will not start on Windows Server Core (0xC0000135). The CLI must be built in its own cargo invocation, without the app (wgpu's `"gles`" feature), and the app must keep /DELAYLOAD:opengl32.dll (apps/solidcraft/build.rs)."
+    throw "$exe imports opengl32.dll at load time, so it will not start on Windows Server Core (0xC0000135). The app and the CLI must keep /DELAYLOAD:opengl32.dll (apps/solidcraft/build.rs, apps/solidcraft-cli/build.rs)."
   }
   Write-Output "ok ${exe}: no load-time opengl32.dll import ($($imports.Count) DLLs)"
 }

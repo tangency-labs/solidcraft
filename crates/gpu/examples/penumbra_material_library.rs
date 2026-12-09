@@ -325,6 +325,7 @@ fn demo(assets: &Path, out: &Path, quick: bool) -> R<()> {
     Ok(())
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
     match a.get(1).and_then(|x| x.to_str()) {
         Some("demo") if a.len() == 5 => {

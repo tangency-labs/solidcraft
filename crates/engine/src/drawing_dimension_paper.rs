@@ -760,12 +760,13 @@ fn ordinate(
     let (origin, targets) = points.split_first()?;
     let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
     let mut places = vec![(*origin, set(Some("0")))];
-    // The origin's 0 also covers targets at the same distance along the measured axis.
+    // The origin's 0 also covers targets at the same distance along the measured axis; a target on
+    // either side of it keeps its own number (#15539).
     places.extend(
         targets
             .iter()
             .zip(&resolved.members)
-            .filter(|(_, member)| member.measured.value > EPS)
+            .filter(|(_, member)| member.measured.value.abs() > EPS)
             .map(|(&target, member)| (target, set(Some(&member.text)))),
     );
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));

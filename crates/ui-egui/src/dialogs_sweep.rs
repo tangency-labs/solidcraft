@@ -70,7 +70,7 @@ impl SweepOpts {
                 o.orientation = DIRECTION;
                 let world = solidcraft_engine::doc::apply_vector(frame, d.0);
                 match world.normalized().and_then(world_axis) {
-                    Some(name) => pick = Some(Sel::Axis { name: name.into() }),
+                    Some(name) => pick = Some(Sel::Axis { name: name.into(), feature: None }),
                     None => o.direction = Some(world),
                 }
             }

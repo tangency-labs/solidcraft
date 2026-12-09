@@ -45,7 +45,7 @@ fn edit_with_a_later_removal(s: &mut Session) {
 
 #[test]
 fn a_body_deleted_later_is_not_shown_while_a_sketch_is_edited() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     edit_with_a_later_removal(&mut s);
     // The rolled-back history still has the body: commands and measurements see it.
     assert!(s.model.state().body("Gone").is_some());
@@ -63,7 +63,7 @@ fn a_body_deleted_later_is_not_shown_while_a_sketch_is_edited() {
 
 #[test]
 fn the_body_is_shown_again_when_the_sketch_is_finished() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     edit_with_a_later_removal(&mut s);
     run(&mut s, "sketch.finish", json!({}));
     // Rolled back and not editing: the history as it was, which has the body.
@@ -76,7 +76,7 @@ fn the_body_is_shown_again_when_the_sketch_is_finished() {
 
 #[test]
 fn rolling_back_by_hand_shows_the_history() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s, "Gone", 0.0);
     run(&mut s, "solid.remove", json!({"bodies": ["Gone"]}));
     run(&mut s, "timeline.roll_to", json!({"position": 2}));
@@ -85,7 +85,7 @@ fn rolling_back_by_hand_shows_the_history() {
 
 #[test]
 fn a_suppressed_removal_does_not_hide_the_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     edit_with_a_later_removal(&mut s);
     run(&mut s, "sketch.finish", json!({}));
     let removal = s.doc.features.iter().find(|f| f.kind.type_name() == "RemoveFeature").map(|f| f.id).unwrap_or(0);
@@ -96,7 +96,7 @@ fn a_suppressed_removal_does_not_hide_the_body() {
 
 #[test]
 fn a_body_the_sketch_projects_stays_shown() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s, "Gone", 0.0);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "5 mm", "name": "Edited"}));
     run(&mut s, "sketch.project", json!({"refs": [{"edge": [10, 5, 5], "body": "Gone"}]}));
@@ -109,7 +109,7 @@ fn a_body_the_sketch_projects_stays_shown() {
 
 #[test]
 fn a_body_the_sketch_sits_on_stays_shown() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s, "Gone", 0.0);
     let top = {
         let world = s.world_state().unwrap();
@@ -135,7 +135,7 @@ fn a_body_the_sketch_sits_on_stays_shown() {
 
 #[test]
 fn every_placement_of_a_component_body_is_left_out() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let component = run(&mut s, "component.create", json!({"name": "Block"}))["component"].as_u64().unwrap_or(0);
     block(&mut s, "Gone", 0.0);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));

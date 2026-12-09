@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::super::sketch::{design_copies, edit, solve_counts};
 use super::super::sketch_project::refresh_count;
-use super::{MAX_PATH_TRIMS, next_crossing, release_trim_offsets, remove_piece, trim_path_counts, trim_path_reply};
+use super::{MAX_PATH_TRIMS, detach_linked, next_crossing, release_trim_offsets, remove_piece, trim_path_counts, trim_path_reply};
 use crate::Result;
 use crate::Session;
 use crate::params::{bad, bool_, vec2_list};
@@ -48,8 +48,10 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
             let cut = super::super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(
                 |released| {
+                    let ci = detach_linked(sk, ci, cmd)?;
+                    let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
                     let (out, gone) = remove_piece(sk, ci, q, cmd)?;
-                    Ok((out.released(released), gone))
+                    Ok((out.released(released).following(follows), gone))
                 },
             );
             match cut {

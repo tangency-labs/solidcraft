@@ -91,7 +91,7 @@ fn a_flange_and_a_hem_main_saved_rebuild_on_their_edges() {
     // rims are named from the bend's anchor, which runs it the other way, `end0` at its start (x =
     // 100). So `side0` is `end1` and `side1` is `end0`.
     assert_eq!(names(5), ["F3:end1:F2:side:l1|F3:top:F2:side:l1", "F3:bottom:F2:side:l1|F3:end0:F2:side:l1"]);
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
     // The flange's bend has its inside, radius R = 1, on the base's top, and its outer face lies on
     // the front edge (inside: 20 high from the outer virtual sharp, at y = z = 0): the base is cut
@@ -161,7 +161,7 @@ fn holes_main_saved_on_a_sheets_numbered_faces_open_on_those_faces() {
     }
     design["next_id"] = json!(10);
     let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
     assert!(errors.len() == 1 && errors[0].1.contains("`F2:face:0`"), "{errors:?}");
     let want = mains_part() - PI * (2.5 * 2.5 + 0.3 * 0.3 * 10.0 + 2.0 * 2.0);
@@ -193,7 +193,7 @@ fn a_fillet_main_saved_on_a_flanges_numbered_faces_rounds_those_edges() {
     }
     design["next_id"] = json!(8);
     let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
     assert!(errors.len() == 1 && errors[0].0 == "Fillet2" && errors[0].1.contains("`F3:face:1|F3:face:2`"), "{errors:?}");
     let want = 5800.0 + 1800.0 + 75.0 * PI - 2.0 * 64.0 * (1.0 - PI / 4.0);
@@ -217,7 +217,7 @@ fn a_part_main_mirrored_after_its_flanges_rebuilds_both_copies() {
     design["next_id"] = json!(7);
     let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
     assert_eq!(doc.feature(3).map(|f| f.edge_names.clone()).unwrap_or_default(), ["F2:side:l1|F2:top"]);
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
     assert_eq!(s.model.state().bodies.len(), 2);
     let want = 2.0 * mains_part();
@@ -234,7 +234,7 @@ fn a_flange_main_saved_without_the_upgrade_asks_for_its_edge() {
     }
     let doc = solidcraft_doc::Document::from_json(&design.to_string()).unwrap();
     assert_eq!(doc.feature(3).map(|f| f.edge_names.clone()).unwrap_or_default(), ["base:l1:top"]);
-    let s = Session::new(doc);
+    let s = crate::session_new(doc);
     let error = s.model.result(3).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("`base:l1:top`"), "{error}");
 }
@@ -325,7 +325,7 @@ fn multi_component_sheet_flanges_rebuild_for_every_component() {
         assert_eq!(names(11), ["F10:side:l1|F10:top"], "reversed={reversed}");
         assert_eq!(names(12), ["F10:side:l3|F10:top"], "reversed={reversed}");
         assert_eq!(names(13), ["F5:far:F4:side:l1|F5:top:F4:side:l1"], "reversed={reversed}");
-        let mut s = Session::new(doc);
+        let mut s = crate::session_new(doc);
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
         assert!(errors.is_empty(), "reversed={reversed}: {errors:?}");
         assert_eq!(s.model.state().bodies.len(), 2);

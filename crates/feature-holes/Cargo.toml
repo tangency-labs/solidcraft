@@ -17,7 +17,6 @@ solidcraft-kernel = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

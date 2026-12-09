@@ -56,8 +56,8 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::nurbs::b_spline_surface::SurfParamType;
 
 /// A bounded ordered linear solve refusal, preserving its numerical stage (the neutral
-/// `cad-nurbs`' ordered solve refuses with it; the kernel wraps it as `NurbsFailure::LinearSolve`).
-pub use cad_nurbs::ordered_solve::LinearSolveFailure;
+/// `solidcore-nurbs`' ordered solve refuses with it; the kernel wraps it as `NurbsFailure::LinearSolve`).
+pub use solidcore_nurbs::ordered_solve::LinearSolveFailure;
 
 /// Why a NURBS routine fails.
 #[derive(Debug, Clone, Copy, PartialEq)]

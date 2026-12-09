@@ -255,7 +255,7 @@ fn an_incomplete_link_check_reply_matches_the_output_schema() {
 /// is written unsigned and the warning says signing is only available from the app's Save (#18686).
 #[test]
 fn a_script_or_agent_cannot_sign_a_save() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
     let path = std::env::temp_dir().join(format!("solidcraft-script-sign-{}.sc", std::process::id()));
     let saved = s.execute("file.save", &json!({"path": path, "sign": true})).expect("the save is written, unsigned");
@@ -276,7 +276,7 @@ fn a_script_or_agent_cannot_sign_a_save() {
 #[test]
 fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
     let dir = folder("cache-level");
-    let mut s = Session::default();
+    let mut s = crate::session();
     for i in 0..12 {
         s.execute("solid.box", &json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"}))
             .unwrap_or_else(|e| panic!("{e}"));

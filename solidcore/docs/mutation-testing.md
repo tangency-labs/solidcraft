@@ -6,8 +6,8 @@ assertion, an unexercised branch, or an equivalent or unreachable mutation to tr
 
 solidcore's correctness is proved directly, by closed forms, geometric checks and invariants
 (AGENTS.md §1), so its own tests are the check that counts. `scripts/mutants.sh` also checks
-the unit's cases against its golden; a golden only shows a result changed, and a mutant the
-tests miss is a missing test whatever the golden says.
+the unit's cases against their results on the unmutated tree; that only shows a result
+changed, and a mutant the tests miss is a missing test whatever the cases say.
 
 ## Quick start
 
@@ -22,9 +22,11 @@ scripts/mutants.sh --in-diff-base origin/main --no-goldens
 scripts/mutants.sh --module crates/solidcore-kernel/src/geom/vector2d.rs --list-only
 ```
 
-Tier 1 is `cargo-mutants` with the package's unit tests as the oracle. Tier 2 patches
-each unit-test survivor into the working tree, runs
-`goldens --unit <id> --goldens` against the unit's golden, and reverts. The script patches the
+Tier 1 is `cargo-mutants` with the package's unit tests as the oracle. Tier 2 first records
+the unit's results on the unmutated tree (`goldens --unit <id> --bless --goldens-dir
+<out>/base-results`; nothing is committed under `expected/`), then patches each unit-test
+survivor into the working tree, runs `goldens --unit <id> --goldens --goldens-dir
+<out>/base-results` against them, and reverts. The script patches the
 tree, so the mutated files must be clean; it checks and refuses otherwise.
 
 Output goes to `reports/mutants/<utc-stamp>/` (ignored by git): `mutants.out/`
@@ -68,14 +70,15 @@ module, a shard, or a PR diff. Shard a module across jobs when going wide, and k
 Tier 1 writes `caught`, `missed`, `timeout` and `unviable` lists. Tier 2 classifies
 each survivor as:
 
-- **caught-by-goldens** — the goldens catch it. The unit tests are the weak layer; adding
+- **caught-by-goldens** — the unit's cases catch it (a result moved from the unmutated
+  run). The unit tests are the weak layer; adding
   a unit test with an input that distinguishes the mutation keeps tier 1 meaningful and CI
   fast. Check the margin in the summary line: a mutation that changes 2 of 4,000 cases is
   barely covered.
 - **both-tier-missed** — the interesting case. Triage it:
   1. add the missing unit assertion;
-  2. extend the unit's record so the state it changes is in the golden (the runner work),
-     and bless it with that justification;
+  2. extend the unit's record so the state it changes is in each case's result (the runner
+     work);
   3. if it is equivalent or unreachable in the exercised configurations, record why
      and exclude it (`--exclude-re` or a `mutants.toml`) rather than leaving it on the
      list.
@@ -99,7 +102,7 @@ Report the survivors in the job summary. This catches weak unit tests in new cod
 without gating the merge.
 
 **Nightly (deeper).** One module and unit per job or matrix entry, tier 2 included, with
-upstream's TestFiles from the same composite action as the goldens job:
+upstream's TestFiles from the same composite action the SolidCore checks use:
 
 ```yaml
 name: mutants-nightly
@@ -123,9 +126,9 @@ jobs:
 ```
 
 A matrix of `(module, unit, shard)` entries is maintainer-owned: start with the modules
-whose golden records the fewest values and with units that have recent deferral
+whose unit records the fewest values and with units that have recent deferral
 reductions. Track **both-tier-missed per module** over time, not the unit mutation score
-alone — the score rewards assertions the goldens already provide.
+alone — the score rewards assertions the unit's cases already provide.
 
 ## Pilot findings (2026-10-23)
 

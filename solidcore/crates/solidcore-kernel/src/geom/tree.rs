@@ -567,7 +567,11 @@ impl<O> Tree<O> {
         if self.owner_surface.is_some() || self.lists.iter().any(|l| l.object.is_some()) {
             return None;
         }
+        // sized up front: a memo hit copies every node, and growing the vector by
+        // doubling cost more than the copy itself (T-5008); a size past the
+        // allocation limit just grows as it goes
         let mut nodes = Vec::new();
+        let _ = crate::limits::try_reserve_total(&mut nodes, self.nodes.len());
         for n in &self.nodes {
             let data = match &n.data {
                 NodeData::None => NodeData::None,

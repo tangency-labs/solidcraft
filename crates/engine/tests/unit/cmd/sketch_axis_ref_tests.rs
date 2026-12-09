@@ -22,7 +22,7 @@ fn sketch(s: &Session) -> Sketch {
 }
 
 fn on(plane: Value) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({ "plane": plane }));
     s
 }
@@ -256,7 +256,7 @@ fn dimension_measures_a_line_to_an_origin_axis() {
 #[test]
 fn a_line_dimensioned_to_a_projected_edge_gets_no_parallel() {
     for entities in [json!(["l", {"edge": [5, 0, 0]}]), json!([{"edge": [5, 0, 0]}, "l"])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.line", json!({"points": [[-4, 7], [10, 7]], "ids": ["l"]}));

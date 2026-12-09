@@ -5,7 +5,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
-use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{DetailBoundary, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
@@ -1024,6 +1024,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -2683,6 +2684,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3080,6 +3082,7 @@ fn a_views_box_is_what_it_draws() {
             owners: None,
             why: None,
             chord_mm: None,
+            fonts: Vec::new(),
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3334,6 +3337,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             why: None,
             hatches: Vec::new(),
             chord_mm: None,
+            fonts: Vec::new(),
         },
     )
 }
@@ -3677,6 +3681,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -3731,6 +3736,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -3845,6 +3851,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -7511,6 +7518,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         why: None,
         hatches: Vec::new(),
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -7688,6 +7696,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         owners: None,
         why: None,
         chord_mm: None,
+        fonts: Vec::new(),
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -9288,6 +9297,7 @@ fn next_kind(s: &mut Session) -> Option<&'static str> {
         Next::Dimensions(_) => "dimensions",
         Next::Fills => "fills",
         Next::Sketches => "sketches",
+        Next::Images => "images",
         Next::PictureSetup(_) => "picture setup",
         Next::Bands => "bands",
     })
@@ -9301,12 +9311,16 @@ fn taken(s: &mut Session) -> Vec<&'static str> {
         let Some(kind) = next_kind(s) else { return kinds };
         match begin(s) {
             Some(job) => {
-                let handed = if matches!(job.0, Work::View(_)) { "view" } else { "picture setup" };
+                let handed = match job.0 {
+                    Work::View(_) => "view",
+                    Work::Picture(_) => "picture setup",
+                    Work::Image(_) => "images",
+                };
                 assert_eq!(handed, kind, "begin hands out the next work");
                 assert!(finish(s, job.run()));
             }
             None => {
-                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "bands"), "begin hands out no {kind} work");
+                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "images" | "bands"), "begin hands out no {kind} work");
                 step(s);
             }
         }
@@ -9342,6 +9356,20 @@ fn begin_and_step_take_the_work_in_one_order() {
     assert!(answer.stale.is_empty() && !answer.stale_dimensions.is_empty() && answer.drawing_pictures, "a dimension and the picture wait");
     assert!(!answer.stale_fills.is_empty() && !answer.stale_sketches.is_empty(), "a fill and a sketch wait");
     assert_eq!(taken(&mut s), ["dimensions", "fills", "sketches", "picture setup", "bands"]);
+}
+
+/// An image placed beside a shaded view takes its turn before the view's picture ([`Next::Images`],
+/// #18413): its decode is [`begin`]'s job and its rows are [`step`]'s, then the picture is set up.
+#[test]
+fn an_image_takes_its_turn_before_the_pictures() {
+    let folder = crate::tests::Folder::new("page-image-order");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["view", "picture setup", "bands"]);
+    place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["images", "picture setup", "bands"]);
 }
 
 /// A view of lines hands no picture, nothing waits for one, and no bodies are read for pictures.
@@ -9408,6 +9436,252 @@ fn only_the_drawing_closed_last_keeps_its_pictures_pixels() {
     extract(&mut s, second).unwrap();
     run(&mut s, "drawing.close", json!({}));
     assert_eq!(pixels(&s), Some(0), "its lines are kept, its pixels aren't");
+}
+
+/// Places `bytes` on sheet `sheet` over `rect_mm` through `drawing.image.add`: the placement's id.
+fn place_image(s: &mut Session, folder: &crate::tests::Folder, bytes: &[u8], sheet: u64, rect_mm: [f64; 4]) -> u64 {
+    let file = folder.path("image.png");
+    std::fs::write(&file, bytes).unwrap();
+    let reply = run(s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect_mm}));
+    ids::decode(reply["image"].as_str().unwrap()).unwrap()
+}
+
+/// Shows `bytes` in the legal owner's cell of every sheet's title block, the built-in block set on
+/// sheet `sheet` first.
+fn show_logo(s: &mut Session, folder: &crate::tests::Folder, bytes: &[u8], sheet: u64) {
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    let file = folder.path("logo.png");
+    std::fs::write(&file, bytes).unwrap();
+    run(s, "drawing.title_block.logo", json!({"cell": "legal_owner", "file": file}));
+}
+
+/// The page's picture `source` of a sheet's answer.
+fn picture_of(answer: &SheetView, source: u64) -> &SheetPicture {
+    answer.pictures.iter().find(|p| p.source == source).unwrap_or_else(|| panic!("no picture {source}: {:?}", brief(&answer.pictures)))
+}
+
+/// What each picture is, without its rows.
+fn brief(pictures: &[SheetPicture]) -> Vec<String> {
+    let one = |p: &SheetPicture| format!("{} {:?} rows {:?} stale {} why {:?}", p.source, p.grid, p.rows.as_ref().map(|r| r.len()), p.stale, p.why);
+    pictures.iter().map(one).collect()
+}
+
+/// A whole PNG of two by two green pixels.
+fn green_png() -> Vec<u8> {
+    let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 160, 0, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+/// A placed image and a title block's logo are handed to the page as pixels, as a shaded view's
+/// pictures are (#18413): waiting at first, then whole, on the grid the sheet's dpi gives each, and
+/// the export's own rows on that grid, byte for byte. No bodies are read for them.
+#[test]
+fn a_placed_image_and_a_logo_hand_the_page_their_pixels() {
+    use crate::drawing_pictures::tests::red_blue;
+    let folder = crate::tests::Folder::new("page-image-pixels");
+    let (mut s, sheet, _) = front_and_top();
+    show_logo(&mut s, &folder, &red_blue(), sheet);
+    let placed = place_image(&mut s, &folder, &red_blue(), sheet, [10.0, 20.0, 35.4, 32.7]);
+    let first = extract(&mut s, sheet).unwrap();
+    assert!(first.drawing_pictures && first.pictures.len() == 2, "{:?}", brief(&first.pictures));
+    assert!(first.pictures.iter().all(|p| p.rows.is_none() && p.stale && p.why.is_none()), "{:?}", brief(&first.pictures));
+    let done = settled(&mut s, sheet);
+    assert!(!done.drawing_pictures && done.pictures.len() == 2, "{:?}", brief(&done.pictures));
+    let d = s.drawing("test").unwrap().clone();
+    let provider = crate::drawing_pictures::Provider::new(&d, sheet).unwrap();
+    for picture in done.pictures.iter() {
+        assert!(!picture.stale && picture.why.is_none() && picture.grid.pitch == 25.4 / DEFAULT_DPI, "{:?}", brief(std::slice::from_ref(picture)));
+        let grid = picture.grid;
+        let whole = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
+        let export = solidcraft_geom::paper::Pictures::rows(&provider, picture.source, &grid, whole).unwrap();
+        assert!(**picture.rows.as_ref().unwrap() == export[..], "the page's pixels are the export's");
+    }
+    assert!(picture_of(&done, placed).grid.width >= 300, "{:?}", picture_of(&done, placed).grid);
+    assert!(s.drawing_scenes.bodies.is_none(), "no bodies read for an image");
+}
+
+/// An image's pixels are made once: settled again, after a view moves and a sheet is added, they are
+/// the same rows. A new dpi, rectangle or file makes them again, the last ones shown stale until then.
+#[test]
+fn a_sheet_images_pixels_are_made_once_until_its_file_rect_or_dpi_changes() {
+    let folder = crate::tests::Folder::new("page-image-once");
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    let rows_of = |answer: &SheetView| picture_of(answer, placed).rows.clone().unwrap();
+    let first = rows_of(&settled(&mut s, sheet));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [160.0, 150.0]}}}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    let same = settled(&mut s, sheet);
+    assert!(Arc::ptr_eq(&rows_of(&same), &first) && !picture_of(&same, placed).stale, "made once");
+
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    let answer = extract(&mut s, sheet).unwrap();
+    let picture = picture_of(&answer, placed);
+    assert!(answer.drawing_pictures && picture.stale && Arc::ptr_eq(picture.rows.as_ref().unwrap(), &first), "the last pixels, stale");
+    let half = settled(&mut s, sheet);
+    let at_half = rows_of(&half);
+    assert!(!Arc::ptr_eq(&at_half, &first) && picture_of(&half, placed).grid.pitch == 25.4 / (DEFAULT_DPI / 2.0));
+
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.sheet_images.index_of(placed).unwrap();
+    Arc::make_mut(&mut d.sheet_images[at]).rect_mm = [10.0, 20.0, 110.0, 70.0];
+    s.doc_mut().put_drawing(Arc::new(d));
+    let wider = settled(&mut s, sheet);
+    assert!(!Arc::ptr_eq(&rows_of(&wider), &at_half) && picture_of(&wider, placed).grid.width > picture_of(&half, placed).grid.width);
+
+    let other = place_image(&mut s, &folder, &green_png(), sheet, [200.0, 20.0, 220.0, 40.0]);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let green = d.sheet_images.by_id(other).unwrap().image;
+    let at = d.sheet_images.index_of(placed).unwrap();
+    Arc::make_mut(&mut d.sheet_images[at]).image = green;
+    d.drop_unused_images();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let swapped = settled(&mut s, sheet);
+    assert_eq!(rows_of(&swapped)[..4], [0, 160, 0, 255], "the new file's pixels");
+}
+
+/// The page's pixels of a sheet's images are capped together, before any file decodes: five 300 mm
+/// squares at 300 dpi are 62.8 million pixels, each tried, so each says its file won't decode; the
+/// sixth would make 75.4 million, over 67,108,864, so it says that instead.
+#[test]
+fn a_sheets_image_pixels_are_capped_together() {
+    let folder = crate::tests::Folder::new("page-image-cap");
+    let (mut s, sheet, _) = front_and_top();
+    let header = crate::drawing_pictures::tests::png(2, 1);
+    let mut placed: Vec<u64> =
+        (0..6).map(|i| place_image(&mut s, &folder, &header, sheet, [f64::from(i), 0.0, 300.0 + f64::from(i), 300.0])).collect();
+    placed.sort_unstable();
+    let answer = settled(&mut s, sheet);
+    let why = |id: u64| picture_of(&answer, id).why.clone().unwrap_or_default();
+    for id in &placed[..5] {
+        assert!(why(*id).contains("not a whole PNG or JPEG"), "{}", why(*id));
+    }
+    let capped = why(placed[5]);
+    assert!(capped.contains("67108864") && capped.contains(&ids::encode(placed[5])), "{capped}");
+    assert!(answer.pictures.iter().all(|p| p.rows.is_none()) && !answer.drawing_pictures);
+}
+
+/// An image refused its pixels keeps none from before either: once the sheet's files are over the
+/// export's limit together, the pixels made for an image while they were under it are let go, so
+/// what the page keeps never stands outside its limits.
+#[test]
+fn an_image_refused_its_pixels_keeps_none_from_before() {
+    let folder = crate::tests::Folder::new("page-image-refused");
+    let (mut s, sheet, _) = front_and_top();
+    let first = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    assert!(picture_of(&settled(&mut s, sheet), first).rows.is_some() && !s.drawing_scenes.images.is_empty());
+    // Two more files whose headers take the sheet's files past the limit together.
+    let more = [6000, 6001].map(|width| {
+        let header = crate::drawing_pictures::tests::png(width, 6000);
+        place_image(&mut s, &folder, &header, sheet, [100.0, 20.0, 150.0, 45.0])
+    });
+    let answer = settled(&mut s, sheet);
+    for id in [first, more[0], more[1]] {
+        let picture = picture_of(&answer, id);
+        assert!(picture.rows.is_none() && picture.why.as_deref().is_some_and(|why| why.contains("pixels between them")), "{:?}", picture.why);
+    }
+    assert!(s.drawing_scenes.images.is_empty(), "the first image's pixels are let go");
+}
+
+/// A file that won't decode hands the page why, naming the placement, and isn't tried again.
+#[test]
+fn an_image_that_wont_decode_hands_the_page_why() {
+    let folder = crate::tests::Folder::new("page-image-why");
+    let (mut s, sheet, _) = front_and_top();
+    let id = place_image(&mut s, &folder, &crate::drawing_pictures::tests::png(2, 1), sheet, [10.0, 20.0, 60.0, 45.0]);
+    let answer = settled(&mut s, sheet);
+    let picture = picture_of(&answer, id);
+    let why = picture.why.clone().unwrap_or_default();
+    assert!(
+        picture.rows.is_none() && !picture.stale && why.contains(&ids::encode(id)) && why.contains("not a whole PNG or JPEG"),
+        "{:?}",
+        brief(std::slice::from_ref(picture))
+    );
+    assert!(!answer.drawing_pictures && !step(&mut s), "not tried again");
+}
+
+/// A logo's source is never a view picture's, even when the view's id is the small number a logo
+/// would take: the page has both, each with its own pixels.
+#[test]
+fn a_logo_never_takes_a_views_picture_source() {
+    let folder = crate::tests::Folder::new("page-logo-source");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    d.views[0] = Arc::new(View { id: 1, ..(*d.views[0]).clone() });
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    show_logo(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet);
+    let answer = settled(&mut s, sheet);
+    assert_eq!(answer.pictures.len(), 2, "{:?}", brief(&answer.pictures));
+    assert!(answer.pictures.iter().all(|p| p.rows.is_some() && !p.stale), "{:?}", brief(&answer.pictures));
+    let view = picture_of(&answer, 1);
+    let logo = answer.pictures.iter().find(|p| p.source != 1).unwrap();
+    assert!(view.grid != logo.grid, "{:?}", brief(&answer.pictures));
+}
+
+/// Drives the provider as the window does, with each job [`begin`] hands out run on another thread
+/// and taken, and a [`step`] when it has none, until nothing waits: how many jobs had no view.
+fn jobs_without_a_view(s: &mut Session) -> usize {
+    let started = std::time::Instant::now();
+    let mut count = 0;
+    loop {
+        if let Some(job) = begin(s) {
+            count += usize::from(job.view().is_none());
+            let done = std::thread::spawn(move || job.run()).join().unwrap();
+            assert!(finish(s, done), "the job asked for last is taken");
+        } else if !step(s) {
+            return count;
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    }
+}
+
+/// An image's decode is a job beside the window in its turn of the provider's work, after the views'
+/// lines: [`begin`] hands it out once, a job of no view, and [`finish`] takes it; its rows are then
+/// [`step`]'s. Once they are made, nothing is asked for.
+#[test]
+fn an_images_decode_is_a_job_beside_the_window() {
+    let folder = crate::tests::Folder::new("page-image-job");
+    let (mut s, sheet, _) = front_and_top();
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, sheet).unwrap();
+    // The views are lines only, so the one job of no view is the image's decode.
+    assert_eq!(jobs_without_a_view(&mut s), 1);
+    let answer = extract(&mut s, sheet).unwrap();
+    let picture = picture_of(&answer, placed);
+    assert!(picture.rows.is_some() && !picture.stale && picture.why.is_none(), "{:?}", brief(std::slice::from_ref(picture)));
+    assert!(!answer.drawing_pictures && begin(&mut s).is_none() && !step(&mut s), "nothing waits");
+}
+
+/// An image's decode asked for on one live drawing is taken into that drawing's pixels after another
+/// drawing's page has been shown, as its views' jobs are, and the drawing open stays the other one.
+#[test]
+fn an_images_decode_finishes_in_its_own_drawings_cache() {
+    let folder = crate::tests::Folder::new("page-image-two-drawings");
+    let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+    s.open_drawing = Some(first);
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), first_sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, first_sheet).unwrap();
+    let started = std::time::Instant::now();
+    let decode = loop {
+        match begin(&mut s) {
+            Some(job) if job.view().is_none() => break job,
+            Some(job) => assert!(finish(&mut s, job.run())),
+            None => assert!(step(&mut s), "the image's decode is asked for before the sheet settles"),
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    };
+    let done = decode.run();
+    s.open_drawing = Some(second);
+    extract(&mut s, second_sheet).unwrap();
+    assert!(finish(&mut s, done), "the other drawing's page keeps this request");
+    assert_eq!(s.open_drawing, Some(second), "taking it leaves the drawing open as it was");
+    s.open_drawing = Some(first);
+    let answer = settled(&mut s, first_sheet);
+    assert!(picture_of(&answer, placed).rows.is_some(), "{:?}", brief(&answer.pictures));
 }
 
 /// Shaded with its edges, a view draws its picture and over it the exact lines its line style
@@ -9716,6 +9990,92 @@ fn a_detail_views_region_and_what_it_refuses() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(first), "set": {"visual_style": "shaded"}}));
     let status = built(&s, sheet).views.into_iter().find(|v| v.view == first).map(|v| v.status);
     assert_eq!(status, Some(Status::Failed("not supported yet: a shaded detail view".into())));
+}
+
+/// A placed detail view's region and border change with `drawing.view.edit` (#25423). The front's
+/// region (80, 10) to (100, 20) on its plane is (165, 150) to (175, 155) on the sheet, so `boundary`
+/// and `boundary_mm` give the same region. Each edit is one undo step and names what it changed;
+/// `drawing.view.inspect` reads both back; the detail draws from its new region and, with its border,
+/// a thin closed outline round itself. A view that isn't a detail, and a region that isn't one, are
+/// refused with nothing changed.
+#[test]
+fn a_detail_views_region_and_border_are_edited() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let kind = |s: &Session| s.drawing("test").unwrap().view(detail).unwrap().kind.clone();
+    let edit = |s: &mut Session, set: Value| run(s, "drawing.view.edit", json!({"view": ids::encode(detail), "set": set}));
+    let on_plane = json!({"rectangle": {"min": [80.0, 10.0], "max": [100.0, 20.0]}});
+    let reply = edit(&mut s, json!({"boundary": on_plane, "border": true}));
+    assert_eq!(reply["changed"], json!(["boundary", "border"]), "{reply}");
+    let rectangle = DetailBoundary::Rectangle { min: [80.0, 10.0], max: [100.0, 20.0] };
+    assert_eq!(kind(&s), ViewKind::Detail { parent: front, boundary: rectangle, border: true });
+    let inspected = run(&mut s, "drawing.view.inspect", json!({"view": ids::encode(detail)}));
+    assert_eq!(inspected["boundary"], json!({"rectangle": {"min": [80.0, 10.0], "max": [100.0, 20.0]}}), "{inspected}");
+    assert_eq!(inspected["border"], json!(true), "{inspected}");
+    // Its border: a thin closed outline of its window, 20 by 10 mm at 1:1 round (300, 100).
+    let scene = built(&s, sheet);
+    let border =
+        scene.scene.groups.iter().filter(|g| g.object == detail && g.kind == ObjectKind::View).flat_map(|g| &g.items).find_map(|item| match item {
+            Item::Stroke { path, closed: true, width_mm, .. } => Some((path.clone(), *width_mm)),
+            _ => None,
+        });
+    let (path, width_mm) = border.expect("its border");
+    assert_eq!(width_mm, LineKind::Thin.width_mm(LineGroup::DEFAULT));
+    let ends: Vec<Vec2> = path.iter().map(|seg| seg.start()).collect();
+    let corners = [Vec2::new(290.0, 95.0), Vec2::new(310.0, 95.0), Vec2::new(310.0, 105.0), Vec2::new(290.0, 105.0)];
+    assert!(corners.iter().all(|c| ends.iter().any(|e| (*e - *c).len() < 1e-9)), "{ends:?}");
+    // One undo step puts the circle back with no border; the region on the sheet makes the same edit.
+    run(&mut s, "edit.undo", json!({}));
+    let circle = DetailBoundary::Circle { centre: [100.0, 20.0], radius: 10.0 };
+    assert_eq!(kind(&s), ViewKind::Detail { parent: front, boundary: circle, border: false });
+    let reply = edit(&mut s, json!({"boundary_mm": {"rectangle": {"min": [165.0, 150.0], "max": [175.0, 155.0]}}}));
+    assert_eq!(reply["changed"], json!(["boundary"]), "{reply}");
+    let ViewKind::Detail { boundary: DetailBoundary::Rectangle { min, max }, .. } = kind(&s) else { panic!("a rectangle") };
+    assert!([min[0] - 80.0, min[1] - 10.0, max[0] - 100.0, max[1] - 20.0].iter().all(|d| d.abs() < 1e-9), "{min:?} {max:?}");
+    // Refused, nothing changed.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (view, set, why) in [
+        (top, json!({"border": true}), "only a detail view"),
+        (top, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}}), "only a detail view"),
+        (detail, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 0}}}), "radius"),
+        // A region too small for the sheet to draw at the detail's scale: its outline would vanish.
+        (detail, json!({"boundary": {"circle": {"centre": [100, 20], "radius": 1e-4}}}), "0.01 mm across"),
+        (
+            detail,
+            json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}, "boundary_mm": {"circle": {"centre": [0, 0], "radius": 1}}}),
+            "not both",
+        ),
+        (detail, json!({"boundary": {"circle": {"centre": [1e300, 0], "radius": 1}}}), "boundary"),
+    ] {
+        let why_not = s.execute("drawing.view.edit", &json!({"view": ids::encode(view), "set": set})).unwrap_err().to_string();
+        assert!(why_not.contains(why), "{set}: {why_not}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail's outline on its parent is a sheet object of the detail's (#25423), its boundary the
+/// outline's box, (170, 150) to (180, 160) round the circle of 5 mm at (175, 155): a click on it picks
+/// the detail, not the parent round it, and the handles that reshape it sit on that box.
+#[test]
+fn a_detail_views_outline_on_its_parent_picks_the_detail() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let outline = scene.objects.iter().find(|o| o.object == detail && o.kind == ObjectKind::ViewLabel && o.boundary_mm.is_some());
+    let b = outline.and_then(|o| o.boundary_mm).expect("the outline's object");
+    assert!((b.min - Vec2::new(170.0, 150.0)).len() < 1e-9 && (b.max - Vec2::new(180.0, 160.0)).len() < 1e-9, "{b:?}");
+    let picked = hit(&scene.objects, Vec2::new(179.0, 155.0), 0.5).map(|hit| (hit.object, hit.kind));
+    assert_eq!(picked, Some((detail, ObjectKind::ViewLabel)));
 }
 
 /// One part with two bodies (#22107), the way woodwork makes a cabinet's boards: Carcass, 100 x 50 x
@@ -10394,6 +10754,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             why: None,
             hatches: Vec::new(),
             chord_mm: Some(CHORD_MM),
+            fonts: Vec::new(),
         }
     };
     let centre = Vec2::new(150.0, 150.0);

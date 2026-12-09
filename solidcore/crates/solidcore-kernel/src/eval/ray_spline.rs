@@ -6,10 +6,10 @@
 
 use super::ray_tensor::{Control, Interval as I, ProofError, MAX_DEGREE};
 
-pub use cad_nurbs::clamped::MAX_CONTROLS;
-use cad_nurbs::clamped::MAX_KNOTS;
+pub use solidcore_nurbs::clamped::MAX_CONTROLS;
+use solidcore_nurbs::clamped::MAX_KNOTS;
 // The clamped-knot check's degree bound is this module's (and the ray tiles').
-const _: () = assert!(cad_nurbs::MAX_SPLINE_DEGREE == MAX_DEGREE);
+const _: () = assert!(solidcore_nurbs::MAX_SPLINE_DEGREE == MAX_DEGREE);
 pub const MAX_SPANS: usize = 4_096;
 const MAX_TRIM_DEPTH: usize = 24;
 
@@ -30,11 +30,11 @@ impl From<ProofError> for SplineError {
 type Result<T> = std::result::Result<T, SplineError>;
 
 /// A refusal of the neutral clamped-knot check, as this module's error.
-fn refusal(refusal: cad_nurbs::clamped::Refusal) -> SplineError {
+fn refusal(refusal: solidcore_nurbs::clamped::Refusal) -> SplineError {
     match refusal {
-        cad_nurbs::clamped::Refusal::Budget => SplineError::Budget,
-        cad_nurbs::clamped::Refusal::Invalid => SplineError::InvalidSpline,
-        cad_nurbs::clamped::Refusal::WorkExhausted => ProofError::WorkExhausted.into(),
+        solidcore_nurbs::clamped::Refusal::Budget => SplineError::Budget,
+        solidcore_nurbs::clamped::Refusal::Invalid => SplineError::InvalidSpline,
+        solidcore_nurbs::clamped::Refusal::WorkExhausted => ProofError::WorkExhausted.into(),
     }
 }
 
@@ -80,11 +80,11 @@ impl Axis {
     }
 
     fn basis(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
-        cad_nurbs::clamped::basis(knots, count, work).map_err(refusal)
+        solidcore_nurbs::clamped::basis(knots, count, work).map_err(refusal)
     }
 
     pub fn validate(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
-        cad_nurbs::clamped::validate(knots, count, work).map_err(refusal)
+        solidcore_nurbs::clamped::validate(knots, count, work).map_err(refusal)
     }
 
     pub fn domain(&self) -> Result<[f64; 2]> {

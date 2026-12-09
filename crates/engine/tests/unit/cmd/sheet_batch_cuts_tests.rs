@@ -123,7 +123,7 @@ fn hole_grid(n: usize, columns: usize, at: [f64; 2], pitch: f64) -> Vec<[f64; 2]
 #[test]
 fn a_hole_feature_drills_a_sheet_in_one_pass_like_holes_one_by_one() {
     let points = hole_grid(12, 6, [15.0, 20.0], 15.0);
-    let (mut once, mut each) = (Session::default(), Session::default());
+    let (mut once, mut each) = (crate::session(), crate::session());
     tray(&mut once, 120.0, 80.0);
     tray(&mut each, 120.0, 80.0);
     let before = volume(&mut once);
@@ -141,7 +141,7 @@ fn a_hole_feature_drills_a_sheet_in_one_pass_like_holes_one_by_one() {
 /// rebuilt with the letters' cut-outs.
 #[test]
 fn a_cut_after_a_text_cut_still_cuts() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     tray(&mut s, 120.0, 80.0);
     label_cut(&mut s, "Label", "AB", [15.0, 50.0]);
     let before = volume(&mut s);
@@ -163,7 +163,7 @@ fn a_cut_after_a_text_cut_still_cuts() {
 fn labels_in_one_sketch_and_holes_in_one_feature_match_cutting_them_one_by_one() {
     let labels: Vec<(String, [f64; 2])> = (0..3).map(|i| (format!("A{i}"), [15.0 + 30.0 * i as f64, 55.0])).collect();
     let points = hole_grid(6, 6, [15.0, 20.0], 15.0);
-    let (mut once, mut each) = (Session::default(), Session::default());
+    let (mut once, mut each) = (crate::session(), crate::session());
     tray(&mut once, 120.0, 80.0);
     tray(&mut each, 120.0, 80.0);
     labels_cut(&mut once, &labels);
@@ -188,7 +188,7 @@ fn sheet_many_cuts_benchmark() {
         f();
         t.elapsed().as_secs_f64() * 1000.0
     };
-    let (mut once, mut each) = (Session::default(), Session::default());
+    let (mut once, mut each) = (crate::session(), crate::session());
     tray(&mut once, 300.0, 200.0);
     tray(&mut each, 300.0, 200.0);
     let labels_once = time(&mut || labels_cut(&mut once, &labels));

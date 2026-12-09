@@ -343,6 +343,10 @@ impl Modelling for Occt {
         unsupported("a chamfer")
     }
 
+    fn chamfer_end(&self, _body: &Shape, _end: &solidcraft_kernel_api::EndChamfer) -> Result<Shape, BackendError> {
+        unsupported("a chamfer")
+    }
+
     fn shell(&self, body: &Shape, open: &[Vec3], thickness: f64) -> Result<Shape, BackendError> {
         // A closed hollow (no open face) is one solid inside another: OCCT makes it, the record
         // takes it, but solidcore's shell is what the app's checks expect, so it stays there.

@@ -2976,6 +2976,9 @@ pub fn face_intersect_breps_cached(
     let mut uv_curves2: Vec<Option<Curve>> = Vec::new();
     let mut curve_types: Vec<TsectCurveType> = Vec::new();
     let mut curve_own_edges: Vec<Option<(usize, EdgeId)>> = Vec::new();
+    // (not upstream, #13645) each edge copy's side and its edge's tolerance, as
+    // `curve_own_edges`
+    let mut curve_edge_tols: Vec<Option<(usize, f64)>> = Vec::new();
 
     let (are_coincident, coinc_dist) = if let Some(c) = options.coincidence {
         (c, 0.0)
@@ -3031,6 +3034,7 @@ pub fn face_intersect_breps_cached(
                 uv_curves2.push(None);
                 curve_types.push(TsectCurveType::RegionBoundary);
                 curve_own_edges.push(distinct_faces.then_some((side_idx, e)));
+                curve_edge_tols.push(distinct_faces.then_some((side_idx, edge::tolerance(fb, e)?)));
                 k.work_counters.add_coincident_curve_classified();
             }
         }
@@ -3109,6 +3113,7 @@ pub fn face_intersect_breps_cached(
         uv_curves2 = r.surface2_uv_curves;
         curve_types = r.curve_types;
         curve_own_edges.clear();
+        curve_edge_tols.clear();
 
         // A crossing curve that bounds a cap within the tolerance is a touch at the
         // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
@@ -3248,6 +3253,16 @@ pub fn face_intersect_breps_cached(
         let ivl = curve.natural_interval();
         let mut cc1 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv1, zone_tol)?;
         let mut cc2 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv2, zone_tol)?;
+        // (not upstream, #13645) a tolerant edge copied from one face lies off the other
+        // face's surface as far as its tolerance allows: it meets that face's edges within
+        // both edges' tolerances, as two edges do, or its crossings there are missed
+        if let Some((side, tol)) = curve_edge_tols.get(ii).copied().flatten() {
+            if side == 1 {
+                cc1.set_source_edge_zone(Some(tol));
+            } else {
+                cc2.set_source_edge_zone(Some(tol));
+            }
+        }
         if seams.is_none() {
             // the other face's caches are its own B-rep's, or this one's for one B-rep
             let [this_caches, other_caches] = &mut face_caches;

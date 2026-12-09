@@ -16,7 +16,7 @@ use crate::test_support::{click, key};
 use crate::viewport::Hit;
 
 fn xy() -> Hit {
-    Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0) }
+    Hit::Plane { name: "XY".into(), point: Vec3::new(5.0, 5.0, 0.0), feature: None }
 }
 
 fn sketches(h: &Harness) -> usize {
@@ -45,7 +45,7 @@ fn extrude_open() -> Harness {
 fn sketch_two_squares(h: &mut Harness) {
     click(h, "dialog:new_sketch");
     assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Sketch)), "Create Sketch asks for the plane");
-    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into() });
+    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
     h.frames(3);
     assert!(h.app.session.active_sketch.is_some(), "the sketch opened on XY");
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
@@ -137,8 +137,12 @@ fn cancel_sketch_goes_back_to_the_dialog_without_it() {
 fn a_plane_clicked_into_empty_profiles_starts_the_sketch_on_it() {
     let mut h = extrude_open();
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.candidate(&h.app.session, &xy()), Some(Sel::Plane { name: "XY".into() }), "the plane is offered while Profiles is empty");
-    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into() });
+    assert_eq!(
+        d.candidate(&h.app.session, &xy()),
+        Some(Sel::Plane { name: "XY".into(), feature: None }),
+        "the plane is offered while Profiles is empty"
+    );
+    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
     h.frames(2);
     assert!(h.app.session.active_sketch.is_some(), "the sketch opened on the plane at once");
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
@@ -223,7 +227,7 @@ fn the_extrude_view_waits_while_its_sketch_is_drawn() {
             assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Sketch)), "Create Sketch asks for the plane");
             assert!(h.app.pre_extrude_cam.is_some(), "Extrude waits while the plane is picked");
         }
-        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into() });
+        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
         h.frames(3);
         assert!(h.app.session.active_sketch.is_some());
         assert!(h.app.pre_extrude_cam.is_some(), "Extrude still waits to turn the view back (button: {button})");
@@ -238,7 +242,7 @@ fn the_waiting_extrude_stays_with_its_design_across_a_tab_switch() {
     h.app.home.open = false;
     h.app.preferences.keep_work_on_tab_switch = true;
     let doc = h.app.session.doc.clone();
-    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into() });
+    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
     h.frames(2);
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     crate::documents::new_design(&mut h.app);

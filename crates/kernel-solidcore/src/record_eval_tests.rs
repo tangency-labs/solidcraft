@@ -637,7 +637,7 @@ fn a_point_beside_a_pole_is_one_within_its_reach() {
 /// derivatives and are each the derivative of the order below (central differences).
 #[test]
 fn analytic_partials_are_the_derivatives_of_the_order_below() {
-    use solidcraft_geom::tess::partials::MAX_PARTIAL_ORDER;
+    use crate::services::tess::partials::MAX_PARTIAL_ORDER;
     let f = Frame { origin: [1., 2., 3.], x_axis: [0.6, 0.8, 0.], y_axis: [0., 0., 1.] };
     let surfaces = [
         Surface::Cylinder { frame: f.clone(), radius: 3. },

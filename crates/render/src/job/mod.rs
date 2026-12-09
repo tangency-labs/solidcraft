@@ -413,6 +413,11 @@ pub trait ImageExecutor: Send + Sync {
     fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
         None
     }
+    /// Optional upper bound for registered checkpoints whose raster may be
+    /// smaller than the final image. The final output admission is unchanged.
+    fn preview_max_pixels(&self) -> Option<u64> {
+        None
+    }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {
         None
     }

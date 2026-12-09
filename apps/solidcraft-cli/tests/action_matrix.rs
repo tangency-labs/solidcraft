@@ -108,7 +108,7 @@ fn designs() -> Vec<(String, PathBuf)> {
 
 /// Build a design from its file.
 fn load(path: &Path) -> Result<Session, String> {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     if solidcraft_engine::io::is_design_container_path(path) {
         s.execute("doc.open", &json!({"path": path.to_string_lossy()})).map_err(|e| e.to_string())?;
         return Ok(s);
@@ -1343,7 +1343,7 @@ fn write_costs(timings: &[Value]) {
 fn reproduces(design: Option<&str>, commands: Value) {
     let mut s = match design {
         Some(d) => load(&root().join(d)).unwrap(),
-        None => Session::default(),
+        None => solidcraft_engine_app::session(),
     };
     for (i, c) in commands.as_array().unwrap().iter().enumerate() {
         let id = c["command"].as_str().unwrap();
@@ -1365,7 +1365,7 @@ fn rectangle(plane: Value, p0: [f64; 2], p1: [f64; 2]) -> [Value; 3] {
 #[test]
 fn edge_round_actions_keep_the_picked_body() {
     for (corner, length) in [([10, 0, 20], 4), ([0, 0, 0], 20)] {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Plate"})).unwrap();
         s.execute(
             "solid.box",
@@ -1748,7 +1748,7 @@ impl TipConstruction {
 
 /// Replays the script and returns its last construction.
 fn drill_tip_construction(commands: Vec<Value>) -> TipConstruction {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for c in &commands {
         let id = c["command"].as_str().unwrap();
         s.execute(id, &c["params"]).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -1838,7 +1838,7 @@ fn the_ribbed_lid_builds_the_same_body_every_time() {
 // tolerance, and the check refused the result ("Face Near missing Seam").
 #[test]
 fn a_circle_cut_from_a_slanted_plane_through_a_step_edge_beside_a_hole() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let (y0, z1, yc, z2) = (16.423877938511588, 13.06859205815335, 12.527075811882755, 19.566787029154483);
     let p = [[0.0, 0.0], [y0, 0.0], [y0, z1], [yc, z1], [yc, z2], [0.0, z2]];
     s.execute("sketch.create", &json!({"plane": "YZ"})).unwrap();

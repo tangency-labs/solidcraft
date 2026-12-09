@@ -49,7 +49,7 @@ fn top_and_hole_names(s: &mut Session) -> (String, Vec<String>) {
 /// whole cylinder (SMLib's, closed on its seam), whose centroid is on its axis, halfway up.
 #[test]
 fn model_faces_gives_a_point_on_each_face_and_the_hole_axis_and_radius() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s, 60.0, 40.0, 10.0);
     let all = faces(&mut s, "Plate");
     let st = s.model.state();
@@ -91,7 +91,7 @@ fn model_faces_gives_a_point_on_each_face_and_the_hole_axis_and_radius() {
 
 #[test]
 fn delete_face_takes_the_faces_of_the_hole_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s, 60.0, 40.0, 10.0);
     // The hole takes π·5²·10 = 785.4 mm³ out of the 24000.
     assert!((volume(&mut s, "Plate") - (24000.0 - 25.0 * PI * 10.0)).abs() < 1.0, "{}", volume(&mut s, "Plate"));
@@ -108,7 +108,7 @@ fn delete_face_takes_the_faces_of_the_hole_by_name() {
 fn convert_to_sheet_metal_takes_the_plates_face_by_name() {
     // A 100 x 60 x 2.5 plate with a hole in the middle: the centroid of its large face is in the
     // hole, where no point of the face is.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s, 100.0, 60.0, 2.5);
     let (top, _) = top_and_hole_names(&mut s);
     run(&mut s, "sheet.convert", json!({"body": "Plate", "face": top}));
@@ -134,7 +134,7 @@ fn convert_to_sheet_metal_takes_the_plates_face_by_name() {
 /// Shell, draft and offset face share the parser of Delete Face.
 #[test]
 fn shell_takes_the_face_to_open_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"}));
     let all = faces(&mut s, "Tray");
     let top = all.iter().find(|f| f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99)).unwrap();
@@ -145,7 +145,7 @@ fn shell_takes_the_face_to_open_by_name() {
 
 #[test]
 fn split_face_takes_the_face_to_split_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"}));
     let all = faces(&mut s, "Tray");
     let top = all.iter().find(|f| f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99)).unwrap();
@@ -159,7 +159,7 @@ fn split_face_takes_the_face_to_split_by_name() {
 
 #[test]
 fn a_name_that_finds_no_face_is_refused_and_the_design_is_unchanged() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s, 60.0, 40.0, 10.0);
     let (_, walls) = top_and_hole_names(&mut s);
     let n = s.doc.features.len();
@@ -176,7 +176,7 @@ fn a_name_that_finds_no_face_is_refused_and_the_design_is_unchanged() {
 /// speaks the world, and a name finds its face where the component is shown.
 #[test]
 fn names_find_the_faces_of_a_moved_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
     run(&mut s, "solid.cylinder", json!({"base": [15, 10, -1], "radius": 3, "height": 12, "operation": "cut"}));
@@ -202,7 +202,7 @@ fn top_name(all: &[Value]) -> Value {
 
 #[test]
 fn offset_face_takes_the_face_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"}));
     let top = top_name(&faces(&mut s, "Tray"));
     run(&mut s, "solid.offset_face", json!({"faces": [top], "distance": 5, "body": "Tray"}));
@@ -215,7 +215,7 @@ fn offset_face_takes_the_face_by_name() {
 /// a frustum of radius 10 at the base and 10 - 20 tan 5 degrees at the top.
 #[test]
 fn draft_takes_a_cylinders_side_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Pin"}));
     let all = faces(&mut s, "Pin");
     let sides: Vec<&Value> = all.iter().filter(|f| f.get("cylinder").is_some()).collect();
@@ -234,7 +234,7 @@ fn draft_takes_a_cylinders_side_by_name() {
 /// `model.faces` gives picks that body's face.
 #[test]
 fn replace_face_takes_the_face_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 15, "corner": [20, 0, 0], "body_name": "B"}));
     let (top_a, top_b) = (top_name(&faces(&mut s, "A")), top_name(&faces(&mut s, "B")));
@@ -252,7 +252,7 @@ fn a_face_name_on_two_bodies_is_no_split_face() {
         let r = s.model.result(s.doc.find_feature(feature).unwrap().id).unwrap();
         format!("{}{}", r.error.clone().unwrap_or_default(), r.warning.clone().unwrap_or_default())
     };
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [14, 0], "p1": [24, 10]}));
@@ -262,7 +262,7 @@ fn a_face_name_on_two_bodies_is_no_split_face() {
     assert_eq!(said(&s, "Hole1"), "");
     assert!((volume(&mut s, "Body1") - (1000.0 - PI * 2.5 * 2.5 * 5.0)).abs() < 0.1);
     assert!((volume(&mut s, "Body2") - 1000.0).abs() < 1e-6);
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
     run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
     run(&mut s, "solid.hole", json!({"position": [30, 10, 10], "diameter": 5, "name": "Hole1", "targets": ["Body1"]}));
@@ -292,7 +292,7 @@ fn plate_and_notched_tab(s: &mut Session) -> (Option<u64>, Option<u64>) {
 /// The round walls stay the plate's whole, and an edge picked on one stores no trace of the tab.
 #[test]
 fn a_join_that_makes_the_body_bigger_leaves_round_walls_it_never_touched_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (plate, tab) = plate_and_notched_tab(&mut s);
     let tab_name = format!("F{}", tab.unwrap_or_default());
     let made_by = |face: &Value| face["name"].as_str().and_then(solidcraft_doc::persistent_name::made_by);
@@ -317,7 +317,7 @@ fn a_join_that_makes_the_body_bigger_leaves_round_walls_it_never_touched_alone()
     // A design saved while the wall was named after the tab still finds its edge.
     let mut saved = (*s.doc).clone();
     saved.features[round_id].edge_names = vec![format!("F2:top|{tab_name}:side:l4#[F2:side:l1]")];
-    let mut reopened = Session::opened_at(saved.clone(), None, None);
+    let mut reopened = crate::session_opened_at(saved.clone(), None, None);
     let result = reopened.model.result(reopened.doc.features[round_id].id).unwrap();
     assert!(!result.skipped && result.error.is_none(), "{:?}", result.error);
     assert!((volume(&mut reopened, "Body1") - filleted).abs() < 1e-6);
@@ -346,7 +346,7 @@ fn a_join_that_makes_the_body_bigger_leaves_round_walls_it_never_touched_alone()
         if let solidcraft_doc::FeatureKind::Fillet { edges, .. } = &mut off.features[round_id].kind {
             edges[0].0 = at;
         }
-        let reopened = Session::opened_at(off, None, None);
+        let reopened = crate::session_opened_at(off, None, None);
         let result = reopened.model.result(reopened.doc.features[round_id].id).unwrap();
         assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{name} at {at:?}: {:?}", result.error);
     }
@@ -374,7 +374,7 @@ fn plate_split_by_a_bar(s: &mut Session, x0: f64, x1: f64) -> usize {
 /// between the front side and a top face whose exact curve it lies on.
 #[test]
 fn a_chamfer_saved_under_a_top_faces_old_neighbours_is_found_at_its_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let bevel = plate_split_by_a_bar(&mut s, 15.0, 25.0);
     let tops: Vec<String> =
         faces(&mut s, "Body1").iter().filter_map(|f| f["name"].as_str().map(str::to_string)).filter(|n| n.starts_with("F2:top#[")).collect();
@@ -387,7 +387,7 @@ fn a_chamfer_saved_under_a_top_faces_old_neighbours_is_found_at_its_pick() {
     let stale = "F2:side:l1|F2:top#[F2:side:l4,F4:side:l1]";
     let mut saved = (*s.doc).clone();
     saved.features[bevel].edge_names = vec![stale.to_string()];
-    let mut reopened = Session::opened_at(saved.clone(), None, None);
+    let mut reopened = crate::session_opened_at(saved.clone(), None, None);
     let result = reopened.model.result(reopened.doc.features[bevel].id).unwrap();
     assert!(!result.skipped && result.error.is_none(), "{:?}", result.error);
     assert!((volume(&mut reopened, "Body1") - chamfered).abs() < 1e-6);
@@ -405,7 +405,7 @@ fn a_chamfer_saved_under_a_top_faces_old_neighbours_is_found_at_its_pick() {
         if let solidcraft_doc::FeatureKind::Chamfer { edges, .. } = &mut off.features[bevel].kind {
             edges[0].0 = at;
         }
-        let reopened = Session::opened_at(off, None, None);
+        let reopened = crate::session_opened_at(off, None, None);
         let result = reopened.model.result(reopened.doc.features[bevel].id).unwrap();
         if finds {
             assert!(result.error.is_none(), "{at:?}: {:?}", result.error);
@@ -419,14 +419,14 @@ fn a_chamfer_saved_under_a_top_faces_old_neighbours_is_found_at_its_pick() {
 /// pick's reach of one point between them: the point lies on both, and the name asks again.
 #[test]
 fn a_chamfer_whose_old_name_and_pick_fit_two_edges_asks_again() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let bevel = plate_split_by_a_bar(&mut s, 20.0, 20.1);
     let mut saved = (*s.doc).clone();
     saved.features[bevel].edge_names = vec!["F2:side:l1|F2:top#[F2:side:l4,F4:side:l1]".to_string()];
     if let solidcraft_doc::FeatureKind::Chamfer { edges, .. } = &mut saved.features[bevel].kind {
         edges[0].0 = Vec3::new(20.05, 0.0, 10.0);
     }
-    let reopened = Session::opened_at(saved, None, None);
+    let reopened = crate::session_opened_at(saved, None, None);
     let result = reopened.model.result(reopened.doc.features[bevel].id).unwrap();
     assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }
@@ -436,7 +436,7 @@ fn a_chamfer_whose_old_name_and_pick_fit_two_edges_asks_again() {
 /// pick lies on it (#16602), for either piece number, and a pick off the face asks again.
 #[test]
 fn a_thread_saved_under_a_numbered_side_piece_of_a_cylinder_is_found_at_its_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [0, 0, 0], "body_name": "Shaft"}));
     run(&mut s, "solid.thread", json!({"face": [0, 5, 15], "designation": "M10", "modeled": false, "name": "Thread1"}));
     let thread = s.doc.features.iter().position(|f| f.name == "Thread1").unwrap();
@@ -445,7 +445,7 @@ fn a_thread_saved_under_a_numbered_side_piece_of_a_cylinder_is_found_at_its_pick
     for piece in ["F1:side#1", "F1:side#2"] {
         let mut saved = (*s.doc).clone();
         saved.features[thread].face_names = vec![piece.to_string()];
-        let reopened = Session::opened_at(saved, None, None);
+        let reopened = crate::session_opened_at(saved, None, None);
         let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
         assert!(result.error.is_none(), "{piece}: {:?}", result.error);
         assert_eq!(reopened.model.state().threads.len(), 1, "{piece}");
@@ -456,7 +456,7 @@ fn a_thread_saved_under_a_numbered_side_piece_of_a_cylinder_is_found_at_its_pick
     if let solidcraft_doc::FeatureKind::Thread { face, .. } = &mut off.features[thread].kind {
         face.0 = Vec3::new(0.0, 5.0, 45.0);
     }
-    let reopened = Session::opened_at(off, None, None);
+    let reopened = crate::session_opened_at(off, None, None);
     let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
     assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }
@@ -465,7 +465,7 @@ fn a_thread_saved_under_a_numbered_side_piece_of_a_cylinder_is_found_at_its_pick
 /// (`F4:bore:side:0#1`) or by a later index (`F4:bore:side:1`); it is one face now (#16602).
 #[test]
 fn a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [40, 0, 0], "body_name": "Boss"}));
     run(&mut s, "solid.hole", json!({"position": [40, 0, 40], "diameter": 8.5, "depth": 25, "body_name": "Boss"}));
     run(&mut s, "solid.thread", json!({"face": [44.25, 0, 20], "designation": "M10", "modeled": true, "name": "Tapped"}));
@@ -478,7 +478,7 @@ fn a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick() {
     for piece in [format!("{}#1", whole[0]), old_index.clone()] {
         let mut saved = (*s.doc).clone();
         saved.features[thread].face_names = vec![piece.clone()];
-        let mut reopened = Session::opened_at(saved, None, None);
+        let mut reopened = crate::session_opened_at(saved, None, None);
         let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
         assert!(result.error.is_none(), "{piece}: {:?}", result.error);
         assert!((volume(&mut reopened, "Boss") - volume_whole).abs() < 1e-6, "{piece}");
@@ -489,7 +489,7 @@ fn a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick() {
     if let solidcraft_doc::FeatureKind::Thread { face, .. } = &mut off.features[thread].kind {
         face.0 = Vec3::new(50.0, 0.0, 20.0);
     }
-    let reopened = Session::opened_at(off, None, None);
+    let reopened = crate::session_opened_at(off, None, None);
     let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
     assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }
@@ -499,7 +499,7 @@ fn a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick() {
 /// the face to be picked again.
 #[test]
 fn a_shell_saved_under_a_numbered_side_piece_of_a_cylinder_still_asks_to_reselect() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [0, 0, 0], "body_name": "Shaft"}));
     run(&mut s, "solid.shell", json!({"faces": [[0, 5, 15]], "thickness": 1, "body": "Shaft", "name": "Shell1"}));
     let shell = s.doc.features.iter().position(|f| f.name == "Shell1").unwrap();
@@ -507,7 +507,7 @@ fn a_shell_saved_under_a_numbered_side_piece_of_a_cylinder_still_asks_to_reselec
 
     let mut saved = (*s.doc).clone();
     saved.features[shell].face_names = vec!["F1:side#2".to_string()];
-    let reopened = Session::opened_at(saved, None, None);
+    let reopened = crate::session_opened_at(saved, None, None);
     let result = reopened.model.result(reopened.doc.features[shell].id).unwrap();
     assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }
@@ -540,7 +540,7 @@ fn replace_first_side(s: &mut Session, line: [[f64; 2]; 2]) {
 /// shell's saved face still finds the face on it.
 #[test]
 fn a_side_line_deleted_and_drawn_again_keeps_the_shells_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let shell = block_shelled_at_its_first_side(&mut s);
     replace_first_side(&mut s, [[0.0, 0.0], [40.0, 0.0]]);
     assert_eq!(shell_error(&s, shell), None);
@@ -550,7 +550,7 @@ fn a_side_line_deleted_and_drawn_again_keeps_the_shells_face() {
 /// point pick through `timeline.edit` repairs the reference.
 #[test]
 fn a_different_line_in_its_place_asks_to_reselect_and_a_point_pick_repairs_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let shell = block_shelled_at_its_first_side(&mut s);
     replace_first_side(&mut s, [[0.0, 0.0], [40.0, 6.0]]);
     let error = shell_error(&s, shell).unwrap_or_default();
@@ -563,7 +563,7 @@ fn a_different_line_in_its_place_asks_to_reselect_and_a_point_pick_repairs_it() 
     run(&mut s, "timeline.edit", json!({"feature": shell, "set": {"faces": [[20, 3, 5]]}}));
     assert_eq!(shell_error(&s, shell), None);
     // ... and the stored name is the new face's, so a reopened design finds it too.
-    let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     assert_eq!(shell_error(&reopened, shell), None);
 }
 
@@ -571,7 +571,7 @@ fn a_different_line_in_its_place_asks_to_reselect_and_a_point_pick_repairs_it() 
 /// face point, so its stored face names stay; sending the `extent.to` point stores them fresh.
 #[test]
 fn an_extrude_to_a_face_keeps_its_names_when_only_the_distance_is_edited() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-10, -10, 20], "length": 20, "width": 20, "height": 5, "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]}));
@@ -602,7 +602,7 @@ fn an_extrude_to_a_face_keeps_its_names_when_only_the_distance_is_edited() {
 #[test]
 fn fillet_and_chamfer_reselect_broken_edges_when_timeline_edit_sends_edges() {
     for (cmd, size_key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -636,7 +636,7 @@ fn fillet_and_chamfer_reselect_broken_edges_when_timeline_edit_sends_edges() {
         assert_eq!(s.doc.feature(id).map(|f| f.edge_refs.clone()), Some(real_refs));
         assert_eq!(shell_error(&s, id), None);
 
-        let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
         assert_eq!(shell_error(&reopened, id), None);
     }
 }
@@ -647,7 +647,7 @@ fn fillet_and_chamfer_reselect_broken_edges_when_timeline_edit_sends_edges() {
 /// and a pick on the other peg is not that name's edge, so it asks again.
 #[test]
 fn a_chamfer_saved_under_numbered_side_pieces_of_a_peg_is_found_at_its_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.cylinder", json!({"base": [10, 10, 10], "radius": 2, "height": 6, "operation": "join", "name": "PegW"}));
     run(&mut s, "solid.cylinder", json!({"base": [30, 10, 10], "radius": 2, "height": 6, "operation": "join", "name": "PegE"}));
@@ -660,7 +660,7 @@ fn a_chamfer_saved_under_numbered_side_pieces_of_a_peg_is_found_at_its_pick() {
 
     let mut saved = (*s.doc).clone();
     saved.features[lead_in].edge_names = vec![format!("F{west}:side#1|F{west}:top"), format!("F{east}:side#2|F{east}:top")];
-    let mut reopened = Session::opened_at(saved.clone(), None, None);
+    let mut reopened = crate::session_opened_at(saved.clone(), None, None);
     let result = reopened.model.result(reopened.doc.features[lead_in].id).unwrap();
     assert!(!result.skipped && result.error.is_none(), "{:?}", result.error);
     assert!((volume(&mut reopened, "Plate") - chamfered).abs() < 1e-6);
@@ -677,7 +677,7 @@ fn a_chamfer_saved_under_numbered_side_pieces_of_a_peg_is_found_at_its_pick() {
     if let solidcraft_doc::FeatureKind::Chamfer { edges, .. } = &mut off.features[lead_in].kind {
         edges[0].0 = Vec3::new(32.0, 10.0, 16.0);
     }
-    let reopened = Session::opened_at(off, None, None);
+    let reopened = crate::session_opened_at(off, None, None);
     let result = reopened.model.result(reopened.doc.features[lead_in].id).unwrap();
     assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }
@@ -691,7 +691,7 @@ fn a_chamfer_saved_under_numbered_side_pieces_of_a_peg_is_found_at_its_pick() {
 /// another edge is not that round's edge: it asks again.
 #[test]
 fn a_chamfer_saved_on_a_rounds_edge_with_its_number_at_the_end_is_found_at_its_pick() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
     run(&mut s, "sketch.line", json!({"points": [[-20, -3], [20, -3]]}));
@@ -710,7 +710,7 @@ fn a_chamfer_saved_on_a_rounds_edge_with_its_number_at_the_end_is_found_at_its_p
     let mut saved = (*s.doc).clone();
     saved.features[bevel].edge_names[1] = format!("F2:top|F{round_id}:blend:{}", rounded[0]);
     saved.features[bevel].edge_names[2] = format!("F2:top|F{round_id}:blend:{}", rounded[1]);
-    let mut reopened = Session::opened_at(saved.clone(), None, None);
+    let mut reopened = crate::session_opened_at(saved.clone(), None, None);
     let result = reopened.model.result(reopened.doc.features[bevel].id).unwrap();
     assert!(!result.skipped && result.error.is_none(), "{:?}", result.error);
     assert!((volume(&mut reopened, "Part") - chamfered).abs() < 1e-6);
@@ -728,7 +728,7 @@ fn a_chamfer_saved_on_a_rounds_edge_with_its_number_at_the_end_is_found_at_its_p
         if let solidcraft_doc::FeatureKind::Chamfer { edges, .. } = &mut off.features[bevel].kind {
             edges[1].0 = at;
         }
-        let reopened = Session::opened_at(off, None, None);
+        let reopened = crate::session_opened_at(off, None, None);
         let result = reopened.model.result(reopened.doc.features[bevel].id).unwrap();
         assert!(result.error.as_deref().is_some_and(|e| e.contains(&asked)), "{at:?}: {:?}", result.error);
     }
@@ -739,7 +739,7 @@ fn a_chamfer_saved_on_a_rounds_edge_with_its_number_at_the_end_is_found_at_its_p
 /// and lost the face when names started using parentheses (#20186).
 #[test]
 fn a_sketch_saved_on_a_chamfer_in_either_name_form_reopens_on_its_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -777,7 +777,7 @@ fn a_sketch_saved_on_a_chamfer_in_either_name_form_reopens_on_its_face() {
         anchor.target.name = name.clone();
 
         // No saved model cache: reading the document must rebuild the chamfer and its sketch.
-        let mut reopened = Session::opened_at(solidcraft_doc::format::read(&saved.to_json()).unwrap(), None, None);
+        let mut reopened = crate::session_opened_at(solidcraft_doc::format::read(&saved.to_json()).unwrap(), None, None);
         for feature in [chamfer, sketch, boss] {
             let result = reopened.model.result(feature).unwrap();
             assert!(!result.skipped && result.error.is_none(), "{name}: {result:?}");
@@ -805,7 +805,7 @@ fn a_sketch_saved_on_a_chamfer_in_either_name_form_reopens_on_its_face() {
         panic!("a sketch attached to the chamfer face")
     };
     anchor.as_mut().unwrap().target.name = format!("F{chamfer}:blend:F2:side:l2|F2:top");
-    let reopened = Session::opened_at(solidcraft_doc::format::read(&missing.to_json()).unwrap(), None, None);
+    let reopened = crate::session_opened_at(solidcraft_doc::format::read(&missing.to_json()).unwrap(), None, None);
     assert!(reopened.model.result(sketch).unwrap().error.as_deref().is_some_and(|error| error.contains("no longer exists")));
 }
 
@@ -815,7 +815,7 @@ fn a_sketch_saved_on_a_chamfer_in_either_name_form_reopens_on_its_face() {
 /// ([T-93](https://tickets.solidcraft.io/t/93), #17588).
 #[test]
 fn faces_marked_exact_report_their_exact_area() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_with_hole(&mut s, 30.0, 30.0, 5.0);
     let mut checked = 0;
     for f in faces(&mut s, "Plate") {
@@ -841,7 +841,7 @@ fn faces_marked_exact_report_their_exact_area() {
 /// which a later feature then stored and a full evaluation no longer found.
 #[test]
 fn renaming_a_body_opened_from_its_saved_model_keeps_its_face_names() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20, "body_name": "Block"}));
     let name = |f: &Value| f["name"].as_str().unwrap_or_default().to_string();
     let before: Vec<String> = faces(&mut s, "Block").iter().map(name).collect();
@@ -866,7 +866,7 @@ fn renaming_a_body_opened_from_its_saved_model_keeps_its_face_names() {
 #[test]
 fn a_fillet_survives_deleting_an_unrelated_cut_listed_only_in_its_edge_qualifier() {
     let build = |with_slot: bool| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseSketch"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 40]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -909,7 +909,7 @@ fn a_fillet_survives_deleting_an_unrelated_cut_listed_only_in_its_edge_qualifier
     assert!((volume(&mut s, "Body1") - expected_volume).abs() < 1e-3, "{} vs {expected_volume}", volume(&mut s, "Body1"));
 
     // Cold reopen of the saved document must also rebuild cleanly.
-    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     let reopened_res = reopened.model.result(rounds_id).unwrap();
     assert_eq!(reopened_res.error, None);
     assert_eq!(reopened_res.warning, None);
@@ -928,7 +928,7 @@ fn a_fillet_survives_deleting_an_unrelated_cut_listed_only_in_its_edge_qualifier
 /// the corner to a new position.
 #[test]
 fn a_fillet_on_a_pocket_corner_survives_upstream_edit_changing_its_face_qualifier() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "pocket_x", "expression": "70 mm"}));
     run(&mut s, "parameters.add", json!({"name": "cut_x", "expression": "65 mm"}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 20, "body_name": "Body1"}));
@@ -985,7 +985,7 @@ fn a_fillet_on_a_pocket_corner_survives_upstream_edit_changing_its_face_qualifie
     assert!((volume(&mut s, "Body1") - expected_moved).abs() < 0.05, "{} vs {expected_moved}", volume(&mut s, "Body1"));
 
     // Cold reopen must preserve the moved corner fillet too.
-    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     assert_eq!(shell_error(&reopened, fillet_id), None);
     assert!((volume(&mut reopened, "Body1") - expected_moved).abs() < 0.05);
 }
@@ -995,12 +995,12 @@ fn a_fillet_on_a_pocket_corner_survives_upstream_edit_changing_its_face_qualifie
 /// fillet on an untouched edge of one piece resolve cleanly at its pick point.
 #[test]
 fn a_fillet_survives_when_a_still_split_face_loses_its_distinguishing_neighbour() {
-    let mut sharp = Session::default();
+    let mut sharp = crate::session();
     run(&mut sharp, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 30, "height": 20, "body_name": "Body1"}));
     run(&mut sharp, "solid.cylinder", json!({"base": [0, -35, 22], "axis": "Y", "radius": 6, "height": 70, "operation": "cut", "name": "Groove"}));
     let sharp_volume = volume(&mut sharp, "Body1");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 30, "height": 20, "body_name": "Body1"}));
     // Place TagHole on the -X side BEFORE Groove splits F1:top, so when Groove splits F1:top into
     // two halves (-X and +X), only the -X half touches TagHole and gets qualified as
@@ -1038,7 +1038,7 @@ fn a_fillet_survives_when_a_still_split_face_loses_its_distinguishing_neighbour(
 /// when the design is reopened. It cuts 4 x 4 x 2 from the 10 x 10 x 10 block.
 #[test]
 fn an_extrude_from_where_a_kept_tool_cut_left_two_faces_of_one_name_names_a_face_it_finds_again() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
     run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
@@ -1057,7 +1057,7 @@ fn an_extrude_from_where_a_kept_tool_cut_left_two_faces_of_one_name_names_a_face
         .and_then(|f| f["name"].as_str().map(str::to_string));
     let stored = s.doc.find_feature("Cut").map(|f| f.face_names.clone()).unwrap_or_default();
     assert_eq!(Some(stored), block_face.map(|n| vec![n]), "the From is named after the block's face");
-    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     for s in [&mut s, &mut reopened] {
         let id = s.doc.find_feature("Cut").unwrap().id;
         assert_eq!(s.model.result(id).unwrap().error, None, "the cut finds its From face");
@@ -1073,7 +1073,7 @@ fn an_extrude_from_where_a_kept_tool_cut_left_two_faces_of_one_name_names_a_face
 /// again, also when the design is reopened.
 #[test]
 fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
     run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
@@ -1092,7 +1092,7 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
     let (into_bar, small) = (PI * 4.0 * 10.0, PI * 3.0);
     // The default hole drills the bar when its direction enters the bar's face (-x), else the clip.
     let (bar_want, clip_want) = if default_x < 0.0 { (3000.0 - into_bar - small, 8000.0) } else { (3000.0 - into_bar, 8000.0 - small) };
-    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     for s in [&mut s, &mut reopened] {
         for name in ["IntoBar", "Default"] {
             let id = s.doc.find_feature(name).unwrap().id;
@@ -1109,7 +1109,7 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
 /// must not inherit the old body's cache. No wall-clock threshold is needed.
 #[test]
 fn model_faces_reuses_exact_areas_until_a_blind_hole_changes_the_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 600, "width": 560, "height": 18, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [37, 37, 18], "diameter": 5, "depth": 12}));
     let original = s.model.state().body("Plate").unwrap().body.clone();
