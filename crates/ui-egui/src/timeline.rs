@@ -2365,7 +2365,7 @@ mod tests {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));
         }
         for (id, feature) in cases {
-            let command = solidcraft_engine::find_command(&id).unwrap();
+            let command = solidcraft_engine_app::find_command(&id).unwrap();
             let icon = super::icon_of(&feature);
             assert_eq!(icon, command.icon, "{id}: history and toolbar disagree");
             assert!(!crate::icon_svg::resolve(icon).placeholder, "{id}");
@@ -2390,7 +2390,7 @@ mod tests {
         ];
         for (id, definition) in cases {
             let feature: solidcraft_engine::doc::FeatureKind = serde_json::from_value(definition).unwrap();
-            let command = solidcraft_engine::find_command(id).unwrap();
+            let command = solidcraft_engine_app::find_command(id).unwrap();
             assert_eq!(super::icon_of(&feature), command.icon, "{id}: history and toolbar disagree");
         }
     }
@@ -2425,7 +2425,7 @@ mod tests {
                 skip_members: Vec::new(),
             },
         };
-        assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+        assert_eq!(super::icon_of(&feature), solidcraft_engine_app::find_command("solid.pattern.path").unwrap().icon);
     }
 
     /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
@@ -2440,7 +2440,7 @@ mod tests {
             h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
         }
         let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
-        let extrude = solidcraft_engine::find_command("solid.extrude").unwrap().icon;
+        let extrude = solidcraft_engine_app::find_command("solid.extrude").unwrap().icon;
         assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
         // The History bar reads the same icon for the row it draws.
         assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
@@ -2452,7 +2452,7 @@ mod tests {
         crate::i18n::install();
         use solidcraft_engine::doc::FeatureKind;
         let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new() };
-        let cmd = solidcraft_engine::find_command("component.capture_position").unwrap();
+        let cmd = solidcraft_engine_app::find_command("component.capture_position").unwrap();
         let icon = super::icon_of(&feature);
         assert_eq!(icon, "capture");
         assert_eq!(icon, cmd.icon);
@@ -2537,7 +2537,7 @@ mod tests {
         h.app.ui.tab = "INSPECT".into();
         h.frames(3);
         assert!(crate::scenario::handle_at("history:play").is_some(), "Play sits in the History controls by default");
-        let command = solidcraft_engine::find_command("timeline.play").unwrap();
+        let command = solidcraft_engine_app::find_command("timeline.play").unwrap();
         let info = crate::render_workspace::interactive_command_info(&h.app, command);
         assert!(info.enabled);
         assert_eq!((info.label, info.icon), ("Play History", "timeline_play"));

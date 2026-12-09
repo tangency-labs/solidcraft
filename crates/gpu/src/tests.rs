@@ -512,7 +512,7 @@ fn a_spheres_pole_normal_is_the_surfaces_normal_on_the_gpu() {
 #[test]
 fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let Some(gpu) = gpu() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     ok(session.execute("solid.cone", &serde_json::json!({"radius": 10, "height": 20})));
     let state = session.model.state();
     let body = ok(state.bodies.first().ok_or("no cone"));

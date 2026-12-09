@@ -35,7 +35,7 @@ fn pixels(img: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
 }
 
 fn session(script: &[(&str, serde_json::Value)]) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (c, p) in script {
         s.execute(c, p).unwrap();
     }
@@ -111,7 +111,7 @@ fn the_renderer_counts_what_it_draws() {
         let (_, stats) = c.rgba_with_stats(&scene, &cam, 160, 100).unwrap();
         (stats, triangles as u64)
     };
-    let (empty, _) = drawn(&Session::default());
+    let (empty, _) = drawn(&solidcraft_engine_app::session());
     assert_eq!((empty.triangles, empty.line_segments), (0, 0), "{empty:?}");
     let (one, one_mesh) = drawn(&session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]));
     assert!(one_mesh >= 12 && one.triangles >= one_mesh, "{one:?} for {one_mesh} mesh triangles");
@@ -135,7 +135,7 @@ fn pictures_drawn_at_once_each_count_their_own() {
         let cam = view::home_camera(s).unwrap();
         (view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), cam)
     };
-    let empty = scene(&Session::default());
+    let empty = scene(&solidcraft_engine_app::session());
     let solid = scene(&session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]));
     std::thread::scope(|t| {
         for k in 0..8 {

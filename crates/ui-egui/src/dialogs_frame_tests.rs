@@ -1,14 +1,13 @@
 use crate::test_support::run_all;
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
 use crate::dialogs::{Dialog, apply_commands, for_feature as edit_dialog};
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in cmds {
         s.execute(id, p).unwrap();
     }
@@ -3633,7 +3632,7 @@ fn gusset_placement_icons_select_both_sides_and_center_with_exact_bounds() {
         let d = h.app.dialog.as_ref().unwrap();
         let commands = crate::dialogs::preview_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["placement"], placement);
-        let mut preview = Session::new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
+        let mut preview = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap());
         let result = preview.execute(&commands[0].0, &commands[0].1).unwrap();
         let state = preview.model.state();
         let body = state.bodies.iter().find(|b| b.feature == result["feature"].as_u64().unwrap()).unwrap();

@@ -6334,6 +6334,7 @@ dependencies = [
  "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-gpu",
  "solidcraft-look",
  "solidcraft-mcp",
@@ -6396,6 +6397,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
@@ -6530,7 +6532,7 @@ dependencies = [
  "solidcraft-derive",
  "solidcraft-doc",
  "solidcraft-dynamics",
- "solidcraft-feature-cam",
+ "solidcraft-engine-app",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
@@ -6564,6 +6566,25 @@ dependencies = [
  "wat",
  "web-time",
  "zip",
+]
+
+[[package]]
+name = "solidcraft-engine-app"
+version = "0.59.0"
+dependencies = [
+ "solidcraft-engine",
+ "solidcraft-engine-cam",
+]
+
+[[package]]
+name = "solidcraft-engine-cam"
+version = "0.59.0"
+dependencies = [
+ "serde_json",
+ "solidcraft-engine",
+ "solidcraft-feature-cam",
+ "solidcraft-kernel",
+ "solidcraft-sketch",
 ]
 
 [[package]]
@@ -6717,7 +6738,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
@@ -6731,7 +6751,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6794,6 +6813,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-geom",
  "solidcraft-io",
  "solidcraft-kernel",
@@ -6984,6 +7004,7 @@ dependencies = [
  "serde_json",
  "solidcraft-control",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-gpu",
  "solidcraft-mcp-server",
  "solidcraft-viewport",
@@ -7148,6 +7169,7 @@ dependencies = [
  "solidcraft-control",
  "solidcraft-control-egui",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-forms",
@@ -7311,6 +7333,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-control",
  "solidcraft-engine",
+ "solidcraft-engine-app",
  "solidcraft-look",
  "solidcraft-ui-egui",
  "solidcraft-ui-text",

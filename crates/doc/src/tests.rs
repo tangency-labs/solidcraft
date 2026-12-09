@@ -970,7 +970,7 @@ fn a_sketch_whose_face_point_is_on_no_face_warns() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: None, anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, None).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -1007,7 +1007,7 @@ fn a_sketch_on_a_face_saved_by_a_guessed_name_stays_on_the_same_plane() {
         let a = sk.add_point(Vec2::new(1.0, 1.0), None).unwrap();
         let b = sk.add_point(Vec2::new(3.0, 3.0), None).unwrap();
         sk.add_line_pts(a, b, None).unwrap();
-        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None };
+        let plane = PlaneRef::Face { plane: top, at, name: Some(name.into()), anchor: None, centred: false };
         let id = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("On top")).unwrap();
         let mut m = Model::new();
         m.evaluate(&doc);
@@ -4686,7 +4686,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
-                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None },
+                plane: PlaneRef::Face { plane, at: spot.point, name: Some(faces[face].clone()), anchor: None, centred: false },
                 sketch: Sketch::new(),
             },
             None,
@@ -6622,6 +6622,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(25.0, 5.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlanePre"),
@@ -6705,6 +6706,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     at: Vec3::new(5.0, 45.0, 10.0),
                     name: None,
                     anchor: None,
+                    centred: false,
                 },
             },
             Some("PlaneJPre"),
