@@ -1052,3 +1052,30 @@ fn walls_come_in_the_order_the_union_alone_gives_them() {
         }
     }
 }
+
+/// Only a closed chain that no other curve meets is told as one (a tapered Thin Extrude leans
+/// both of its sides the same way, #7016): a circle and a rectangle are; an open arc, and a
+/// rectangle with a line across it (walls the union builds), are not.
+#[test]
+fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
+    let flags = |curves: &[Vec<Seg2>]| -> Vec<bool> {
+        crate::thin_wall_regions_closed(curves, 1.0, 1.0).unwrap_or_else(|e| panic!("wall: {e}")).into_iter().map(|(_, closed)| closed).collect()
+    };
+    let circle = [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start, sweep: PI }]);
+    assert_eq!(flags(&circle), [true]);
+    assert_eq!(flags(&rectangle()), [true]);
+    assert_eq!(flags(&[vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI }]]), [false]);
+    let mut divided = rectangle();
+    divided.push(line([20.0, 0.0], [20.0, 20.0]));
+    assert!(flags(&divided).iter().all(|closed| !closed), "{:?}", flags(&divided));
+    // Two closed chains apart are each one; the regions are the ones `thin_wall_regions` gives.
+    let mut two = rectangle();
+    two.extend([0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::new(100.0, 0.0), radius: 20.0, start, sweep: PI }]));
+    assert_eq!(flags(&two), [true, true]);
+    let plain = thin_wall_regions(&two, 1.0, 1.0).unwrap();
+    let marked = crate::thin_wall_regions_closed(&two, 1.0, 1.0).unwrap();
+    assert_eq!(plain.len(), marked.len());
+    for (a, (b, _)) in plain.iter().zip(&marked) {
+        close(a.area(), b.area());
+    }
+}

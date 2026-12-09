@@ -78,7 +78,7 @@ fn a_construction_plane_seen_from_below_gets_a_sketch_facing_down() {
     h.app.run("construct.plane.offset", json!({"base":"XY","offset":"5 mm","name":"P"})).unwrap();
     h.app.cam.yaw = -0.6;
     h.app.cam.pitch = -0.5;
-    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "P".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "P".into(), feature: None }];
     h.step(&json!({"key":"L"})).unwrap();
     h.settle();
     let sketch = h.app.session.active_sketch.expect("a sketch on P");

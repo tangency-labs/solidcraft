@@ -3,11 +3,13 @@
 //! maps the kernel's refusals; it computes no geometry.
 
 use solidcore::sweep::loft_rails::centerline::{
-    loft_centerline as kernel_loft_centerline, straightened, SectionPlane as KernelPlane,
+    loft_centerline as kernel_loft_centerline, rail_through_middles as kernel_rail_through_middles,
+    straightened, OutlinedPlane, SectionPlane as KernelPlane,
 };
 use solidcore::sweep::loft_rails::{RailSection as KernelSection, MAX_SECTIONS};
 use solidcore::sweep::stations::Path;
-use solidcore_record::{Plane, Vec3 as RecordVec3};
+use solidcore_convert as convert;
+use solidcore_record::{Loop2, Plane, Vec3 as RecordVec3};
 
 use super::controlled::{kernel_piece, p3, v3, Piece};
 use super::railed::RailSection;
@@ -149,4 +151,26 @@ pub fn straightened_planes(
             })
         },
     )?
+}
+
+/// Whether the polyline `rail` runs through the middle of every one of `sections` (each a plane
+/// and its outline on it, in the loft's order) rather than along their outlines
+/// ([`solidcore::sweep::loft_rails::centerline::rail_through_middles`]): it crosses each plane in
+/// turn inside the outline and away from it. Such a rail cannot guide a loft, as it
+/// touches no section; it is the loft's centerline.
+#[must_use]
+pub fn rail_through_middles(sections: &[(Plane, Loop2)], rail: &[[f64; 3]]) -> bool {
+    let outlines: Vec<_> = sections.iter().map(|(_, l)| convert::loop2(l)).collect();
+    let planes: Vec<OutlinedPlane> = sections
+        .iter()
+        .zip(&outlines)
+        .map(|((p, _), outline)| OutlinedPlane {
+            origin: convert::vec3(p.origin),
+            x: convert::vec3(p.x),
+            y: convert::vec3(p.y),
+            outline,
+        })
+        .collect();
+    let rail: Vec<_> = rail.iter().map(|q| v3(*q)).collect();
+    kernel_rail_through_middles(&planes, &rail)
 }

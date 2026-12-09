@@ -502,6 +502,11 @@ fn pdf_layers_share_object_kinds_and_keep_noncontiguous_paint_order() {
     assert!(file.contains("/Order [6 0 R 7 0 R]"), "the visible layers are ordered");
     assert!(file.contains("/ON [6 0 R 7 0 R]"), "both are visible by default");
     assert!(file.contains("/BaseState /ON"), "the default state is ON");
+    // PDF/A-2 and -3 (ISO 19005-2/-3, 6.9) require a name on every optional-content
+    // configuration, the default one included (#21837).
+    let default = &file[file.find("/D <<").unwrap()..];
+    let default = &default[..default.find(">>").unwrap()];
+    assert!(default.contains("/Name (Layers)"), "the default configuration must be named: {default}");
     assert!(file.contains("/Name (TITLE_BLOCK)") && file.contains("/Name (DRAWING_BORDER)"));
     assert!(!file.contains("/Name (SHEET_BORDER)"), "an empty group has no painted layer");
     assert!(file.contains("/Properties") && file.contains("/L0 6 0 R") && file.contains("/L1 7 0 R"));
@@ -593,7 +598,7 @@ fn pdf_layers_skip_groups_with_nothing_this_writer_draws() {
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::Picture;
     let line = |y: f64| stroke(vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }], false, 0.35, None);
-    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0 });
+    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0, clip: None });
     let sheet = Scene::new(
         p(210.0, 297.0),
         vec![
@@ -1024,7 +1029,7 @@ fn a_page_lists_no_layer_for_a_kind_it_only_has_pictures_of() {
     use ObjectKind::{SheetImage, View};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::Picture;
-    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0 });
+    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0, clip: None });
     let first = sheet_of(p(210.0, 297.0), &[View, SheetImage]);
     let mut second = sheet_of(p(210.0, 297.0), &[View]);
     second.groups.push(Group { object: 2, kind: SheetImage, items: vec![picture] });
@@ -1074,7 +1079,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     use crate::paper::png::tests::Provider;
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Clip, Picture};
-    let picture = |source, min: Vec2, max: Vec2, opacity| Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity });
+    let picture = |source, min: Vec2, max: Vec2, opacity| Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None });
     let sheet = Scene {
         clips: vec![(2, Clip::Circle { center: p(110.0, 20.0), radius: 5.0 })],
         ..Scene::new(

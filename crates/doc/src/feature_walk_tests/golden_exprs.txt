@@ -19,10 +19,10 @@ frame_end_plate
     Hole Diameter = ep.hole (Length)
     Hole Edge Limit = ep.edge_limit (Length)
     Corner Chamfer = ep.corner (Length)
-    Top Chamfer = ep.top (Length)
-    Bottom Chamfer = ep.bottom (Length)
-    Hole Top Chamfer = ep.hole_top (Length)
-    Hole Bottom Chamfer = ep.hole_bottom (Length)
+    Bottom Chamfer = ep.top (Length)
+    Top Chamfer = ep.bottom (Length)
+    Hole Bottom Chamfer = ep.hole_top (Length)
+    Hole Top Chamfer = ep.hole_bottom (Length)
     Hole X = ep.hole1.x (Length)
     Hole Y = ep.hole1.y (Length)
     Hole X = ep.hole2.x (Length)
@@ -37,10 +37,10 @@ frame_end_plate
     Hole Diameter = fp.hole (Length)
     Hole Edge Limit = fp.edge_limit (Length)
     Corner Chamfer = fp.corner (Length)
-    Top Chamfer = fp.top (Length)
-    Bottom Chamfer = fp.bottom (Length)
-    Hole Top Chamfer = fp.hole_top (Length)
-    Hole Bottom Chamfer = fp.hole_bottom (Length)
+    Bottom Chamfer = fp.top (Length)
+    Top Chamfer = fp.bottom (Length)
+    Hole Bottom Chamfer = fp.hole_top (Length)
+    Hole Top Chamfer = fp.hole_bottom (Length)
     Slot = fp.slot (Length)
   expressions: ep1.angle, ep1.offset, ep.x0, ep.x1, ep.y0, ep.y1, ep.thickness, ep.hole, ep.edge_limit, ep.corner, ep.top, ep.bottom, ep.hole_top, ep.hole_bottom, ep.hole1.x, ep.hole1.y, ep.hole2.x, ep.hole2.y, ep.bolt, ep.slot, fp.x0, fp.x1, fp.y0, fp.y1, fp.thickness, fp.hole, fp.edge_limit, fp.corner, fp.top, fp.bottom, fp.hole_top, fp.hole_bottom, fp.slot, 0, 0, 0
 frame_member_turn
@@ -389,6 +389,7 @@ pipe
     Diameter = pipe.diameter (Length)
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
+cable_body
 frame_member
   inputs:
     Height = 40 (Length)

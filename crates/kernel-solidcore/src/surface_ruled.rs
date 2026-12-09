@@ -23,10 +23,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
@@ -245,7 +245,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             *count.entry(*i).or_default() += 1;
         }
     }
-    let surfaces: Vec<Option<SurfaceEval>> = rec.faces.iter().map(|f| SurfaceEval::new(f.parameters()).ok()).collect();
+    let surfaces: Vec<Option<ExactSurface>> = rec.faces.iter().map(|f| ExactSurface::new(f.parameters()).ok()).collect();
     let normal = |face: usize, p: Vec3| normal_at(surfaces.get(face)?.as_ref()?, body.face_forward(face), p);
     // The face each edge takes its directions from: the picked face where it borders the edge,
     // carried on along the chain to the faces meeting it smoothly (a cylinder's halves); with no
@@ -303,7 +303,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
         let forward = body.face_forward(face);
         sides.push((surface, forward, along == forward));
     }
-    fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[(&'a SurfaceEval, bool, bool)], field: &'a Field) -> Vec<Rulings<'a>> {
+    fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[(&'a ExactSurface, bool, bool)], field: &'a Field) -> Vec<Rulings<'a>> {
         bases.iter().zip(sides).map(|(base, &(face, forward, face_left))| Rulings { base, face, forward, face_left, field }).collect()
     }
     let sampled: Vec<Sampled> = rulings_on(&bases, &sides, &field).iter().map(|r| Sampled::of(r, eps)).collect::<Result<_>>()?;
@@ -436,7 +436,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
 
 /// The unit normal of a face (its surface, used along its natural normal when `forward`) at its
 /// surface's point nearest `p`.
-fn normal_at(surface: &SurfaceEval, forward: bool, p: Vec3) -> Option<Vec3> {
+fn normal_at(surface: &ExactSurface, forward: bool, p: Vec3) -> Option<Vec3> {
     let [u, v] = surface.project(p, None, f64::INFINITY)?;
     let (_, su, sv) = surface.derivs(u, v)?;
     let n = su.cross(sv).normalized()?;
@@ -617,7 +617,7 @@ type Reading = (Vec3, Vec3, Vec3, Vec3);
 /// whether it is used along its natural normal, whether it lies left of the edge) and the field.
 struct Rulings<'a> {
     base: &'a CurveN<4>,
-    face: &'a SurfaceEval,
+    face: &'a ExactSurface,
     forward: bool,
     face_left: bool,
     field: &'a Field,
@@ -1524,7 +1524,7 @@ mod tests {
             .edges
             .iter()
             .filter(|e| {
-                let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+                let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
                 on(c.point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
             })
             .count()

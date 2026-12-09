@@ -1,0 +1,53 @@
+{
+  "area": "booleans",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": ["b1"],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [0, 1, 0],
+        "origin": [0, 0, 0],
+        "profile": [{"arc": {"axis": [1, 0, 0], "center": [0, 0, 200], "end": 6.283185307179586, "radius": 30, "reference": [0, 1, 0], "start": 0}}]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": ["b2"],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [1, 0, 0],
+        "distance": 300,
+        "draft": 0,
+        "profile": [{"arc": {"axis": [1, 0, 0], "center": [0, 0, 200], "end": 6.283185307179586, "radius": 30, "reference": [0, 1, 0], "start": 0}}]
+      }
+    },
+    {
+      "inputs": ["b2", "b1"],
+      "op": "boolean",
+      "outputs": ["b3"],
+      "params": {"op": "union"}
+    }
+  ],
+  "case": "3437-revolved-ring-and-extruded-profile",
+  "expected": {
+    "body_count": 1,
+    "method": "At y = 30 sin(t), the ring has an annular section of outer radius b = 200 + 30 cos(t). The extrusion covers the positive-x half of the segment above z = 200 - 30 cos(t). Its far cap lies beyond the segment since 300^2 > 4 * 200 * 30. Integrating the half segment over both signs of y gives integral_0^(pi/2) b^2 * (a - sin(a) cos(a)) * 30 cos(t) dt, where a = acos((200 - 30 cos(t)) / b). Subtract this overlap from the sum of the two analytic volumes.",
+    "source": "analytic",
+    "tolerance": {"rel": 1e-7},
+    "valid_after_reimport": true,
+    "volume_mm3": 4127166.2170418
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "result": [{"made": "b3"}],
+  "sources": ["tangency-labs/solidcore#3437"],
+  "ungraded": [],
+  "what": "Join a full ring of major radius 200 mm to a 300 mm extrude of the same 30 mm profile. The cylinder seam starts at the top of the profile circle on the ring.",
+  "why_not": []
+}

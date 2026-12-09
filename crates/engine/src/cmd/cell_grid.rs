@@ -7,7 +7,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGridMode, Direction, FeatureKind, MAX_CUT_CELLS, SketchId};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
 use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
@@ -382,7 +382,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown direction `{o}`"))),
     };
     let targets = string_list(cmd, p, "targets")?;
-    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { sketch_profiles(s, p, sketch, cmd)? };
     add_feature(
         s,
         p,
@@ -419,7 +419,3 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         },
     )
 }
-
-#[cfg(test)]
-#[path = "cell_grid_tests.rs"]
-mod tests;

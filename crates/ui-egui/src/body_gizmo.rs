@@ -797,4 +797,38 @@ mod tests {
         assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
         assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
     }
+
+    /// #27674: with the view panned so the camera looks past the model, Turn Around on the custom
+    /// Navigator turns the model in place: its middle stays where it is on screen in every frame
+    /// of the animated turn. It used to swing to one side and back.
+    #[test]
+    fn custom_navigator_turn_around_keeps_the_model_in_place_while_the_view_turns() {
+        let mut h = boxed();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        h.call("ui.prefs", json!({"navigator_fit": false, "look_at_anim": true}));
+        // The camera looks at a point beside and behind the box.
+        let (right, _, back) = h.app.cam.basis();
+        h.app.cam.target = h.app.cam.target + right * 30.0 - back * 60.0;
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let pivot = crate::viewport::navigator_controls::custom_pivot(&h.app).unwrap();
+        let screen_pos = |h: &crate::scenario::Harness| crate::viewport::projection(&h.app, rect).to_screen(pivot).unwrap();
+        let (before, before_screen) = (h.app.cam, screen_pos(&h));
+        let at = crate::scenario::rect_of("axis_view:turn_around").unwrap().center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        let mut frames = 0;
+        while h.app.cam_anim.is_some() {
+            h.frame();
+            frames += 1;
+            assert!(frames < 2000, "the turn ends");
+            let moved = screen_pos(&h).distance(before_screen);
+            assert!(moved < 1.0, "frame {frames}: the model's middle moved {moved} px on screen");
+        }
+        assert!(frames > 3, "the turn was animated: {frames} frames");
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-6 && h.app.cam.basis().1.dist(before.basis().1) < 1e-6);
+    }
 }

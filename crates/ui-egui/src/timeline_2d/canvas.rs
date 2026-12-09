@@ -513,6 +513,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     // 8. Paint Multi-Component Dotted Connectors & Action Chips
     let mut action_to_edit: Option<u64> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    // The suppressed features as the design has them now; rebuilt after a chip's command runs.
+    let mut suppressed_ids = DependencyGraph::suppressed_ids(&app.session.doc);
 
     for (col_idx, col) in visual_columns.iter().enumerate() {
         if !m_is_open {
@@ -626,7 +628,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             }
                         }
 
-                        let is_suppressed = dep_graph.is_suppressed(&app.session.doc, fid);
+                        let is_suppressed = dep_graph.is_suppressed_in(&suppressed_ids, fid);
 
                         // Attach rich hover tooltip showing action name, kind, status
                         let resp = if state.drag.is_none() {
@@ -759,6 +761,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     }
                                     _ => {}
                                 }
+                                // The command may have changed the design already: the next chips read it as it is.
+                                suppressed_ids = DependencyGraph::suppressed_ids(&app.session.doc);
                             }
                         }
                     }

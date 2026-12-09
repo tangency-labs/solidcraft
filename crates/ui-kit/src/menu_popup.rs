@@ -506,6 +506,11 @@ impl Menu {
             .data(|data| data.get_temp::<Vec<(Id, u64)>>(key))
             .is_some_and(|rows| rows.iter().any(|(id, seen)| *id == response.id && *seen == frame))
     }
+    /// Register a custom menu presentation with the shared menu input and hit-test state.
+    pub fn record_open(ctx: &Context, id: Id, rect: Rect, layer: egui::LayerId) {
+        record_presentation(ctx, id, true, Some(rect), Some(layer), None);
+    }
+
     pub fn any_open(ctx: &Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("shared_menus", ctx.viewport_id()));

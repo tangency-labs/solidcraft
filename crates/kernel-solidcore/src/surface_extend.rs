@@ -41,10 +41,10 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::ruled_strip::{Reach, far_tolerance, ruling_angle};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;
@@ -185,11 +185,11 @@ fn plain_planar(record: &brep::Brep) -> bool {
 /// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
 fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves: Vec<CurveEval> = record
+    let curves: Vec<ExactCurve> = record
         .edges
         .iter()
         .enumerate()
-        .map(|(i, e)| CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
+        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
         .collect::<Result<_>>()?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
@@ -232,7 +232,7 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
         return Ok((one_face(body, at, distance, mode)?, vec![0]));
     }
     let r = body.record();
-    let grow = grown(r, picked)?;
+    let grow = grown(body, r, picked)?;
     let mut shells = Vec::new();
     for faces in connected_faces(r) {
         let mut pieces = Vec::new();
@@ -300,11 +300,11 @@ fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
 
 /// The boundary edges each face grows past (by face): the `picked` ones (edge, face), and those
 /// that continue a grown edge across a side it lengthens onto a face meeting its own tangent
-/// there. A side lengthening along a crease onto a face that does not grow past the edge
-/// continuing the grown one is refused: the extension would run past that face.
-fn grown(r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTreeMap<usize, BTreeSet<usize>>> {
-    let sides = crate::surfaces::face_sides(r);
-    let sign = |f: usize| sides.get(f).map(|forward| if *forward { 1.0 } else { -1.0 });
+/// there (solidcore's exact test, [`crate::blend::smooth_joins`]). A side lengthening along a
+/// crease onto a face that does not grow past the edge continuing the grown one is refused: the
+/// extension would run past that face.
+fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTreeMap<usize, BTreeSet<usize>>> {
+    let mut smooth: BTreeMap<usize, bool> = BTreeMap::new();
     let mut grow: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut todo = picked.to_vec();
     // (face, its edge that must grow, the creased side between): checked once all have grown.
@@ -333,7 +333,14 @@ fn grown(r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTreeMap<usize, BT
                     "not supported yet: extending past edge {e}, whose side {side} runs on into the inside of the face next to it"
                 )));
             }
-            if crate::tangent_edge::tangent_all_along(r, sign, side, crate::smooth_edges::ANGLE)? {
+            let is_smooth = match smooth.get(&side) {
+                Some(&known) => known,
+                None => {
+                    let known = crate::blend::smooth_joins(body, &[side])?.first().copied().unwrap_or(false);
+                    *smooth.entry(side).or_insert(known)
+                }
+            };
+            if is_smooth {
                 todo.push((cont, g));
             } else {
                 creased.push((g, cont, side));
@@ -406,7 +413,7 @@ fn continuing(r: &brep::Brep, g: usize, side: usize, at: u32) -> Result<usize> {
 /// The point halfway along record edge `e`.
 fn edge_middle(r: &brep::Brep, e: usize) -> Result<Vec3> {
     let edge = record_edge(r, e)?;
-    let c = CurveEval::new(edge.parameters()).map_err(|err| failed("edge", format!("edge {e}'s curve: {err}")))?;
+    let c = ExactCurve::read(edge.parameters()).map_err(|err| failed("edge", format!("edge {e}'s curve: {err}")))?;
     c.point(0.5 * (edge.interval[0] + edge.interval[1])).ok_or_else(|| failed("edge", format!("edge {e} has no middle")))
 }
 
@@ -688,7 +695,7 @@ fn keeps_far_edge(body: &Body, long: &Body, cut: &Body, tol: f64) -> Result<bool
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib extend: {what}"), e)
+    crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
 
 #[cfg(test)]

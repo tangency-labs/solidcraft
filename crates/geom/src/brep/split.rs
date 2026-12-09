@@ -4,15 +4,16 @@
 //! ([`crate::bspline::segment`]: the same points at the same parameters). What a sheet needs so
 //! that another sheet's vertex on one of its edges is a vertex of both (no T-junction).
 use crate::bspline::{HPoint, segment};
-use solidcore_record::brep::part::Part;
-use solidcore_record::brep::{Brep, Curve2, Edge, Invalid, Loop, OrientedEdge, Result, Shell, Vertex};
-use solidcraft_kernel_services::brep::eval::CurveEval;
+use solidcraft_kernel_api::eval::{CurveEval, RecordEval};
+use solidcraft_kernel_api::record::brep::part::Part;
+use solidcraft_kernel_api::record::brep::{Brep, Curve2, Edge, Invalid, Loop, OrientedEdge, Result, Shell, Vertex};
 
 /// The record with edge `e` split at each `t` of `at` (`(e, t)`, `t` strictly inside the edge's
 /// interval), in canonical order. The part's `edges` name, for each edge, the source edge it is
 /// (a piece of); its `vertices` the source vertex, or for a vertex made at a split
 /// `brep.vertices.len()` plus its number among the splits (sorted by edge, then parameter).
-pub fn split_edges(brep: &Brep, at: &[(u32, f64)]) -> Result<Part> {
+/// `eval` is the kernel's evaluation of the record, which places the new vertices.
+pub fn split_edges(brep: &Brep, at: &[(u32, f64)], eval: &impl RecordEval) -> Result<Part> {
     let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); brep.edges.len()];
     for &(e, t) in at {
         let edge = brep.edges.get(e as usize).ok_or(Invalid("split edge reference"))?;
@@ -30,7 +31,7 @@ pub fn split_edges(brep: &Brep, at: &[(u32, f64)]) -> Result<Part> {
     for (e, (edge, ts)) in brep.edges.iter().zip(cuts.iter_mut()).enumerate() {
         ts.sort_by(f64::total_cmp);
         ts.dedup();
-        let curve = if ts.is_empty() { None } else { Some(CurveEval::new(edge.parameters()).map_err(|_| Invalid("a split edge's curve"))?) };
+        let curve = if ts.is_empty() { None } else { Some(eval.curve(edge.parameters()).map_err(|_| Invalid("a split edge's curve"))?) };
         let [a, b] = edge.interval;
         let mut ends = vec![edge.vertices[0]];
         for &t in ts.iter() {
