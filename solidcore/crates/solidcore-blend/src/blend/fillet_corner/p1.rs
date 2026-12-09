@@ -3293,7 +3293,9 @@ impl FilletCorner {
                 return Err(miss(CornerPatchMiss::ConstantRadiusLinearGenerator))
             }
             // no solver is made: pNewFS->SetFilletExecutive on NULL
-            FilletSurfaceGeneratorType::Unknown => return Err(deref()),
+            FilletSurfaceGeneratorType::Unknown | FilletSurfaceGeneratorType::Conic => {
+                return Err(deref())
+            }
         };
         // the temporary solver's identity: past the solver table
         let new_fs_id = FilletSolverId(
@@ -3979,11 +3981,7 @@ mod tests {
         );
         assert_eq!(e.sm_status(), Some(SM_ERR), "{e:?}");
         assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
-        assert_eq!(
-            e.kind(),
-            crate::error::ErrorKind::of_status(SM_ERR),
-            "{e:?}"
-        );
+        assert_eq!(e.kind(), crate::error::kind_of_status(SM_ERR), "{e:?}");
         assert_eq!(e.cause(), Some(cause), "{e:?}");
         let source = std::error::Error::source(e.failure().unwrap()).map(ToString::to_string);
         assert_eq!(source, Some(cause.to_string()));

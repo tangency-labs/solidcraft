@@ -16,7 +16,7 @@ use crate::outline::{arc_steps, break_rounding, curve_tolerance, distance, less_
 use crate::pair::{MAX_STEPS, MOST_TURNING_WORK};
 use crate::teeth_error::{CHORD, TeethFailure, Why};
 use crate::{MAX_CURVE_POINTS, Material, Motion, Outline, Pair, Part, Piece, Point, Role, bspline};
-use solidcraft_math::interval::{Ivl, UNIT, next_up};
+use cad_geom::interval::{Ivl, UNIT, next_up};
 
 /// Today's `outline::sampled`, kept as the oracle of steps 4 and 5: three probes per stretch,
 /// `START = 8`, a stretch that cannot be halved accepted. Copied letter for letter from

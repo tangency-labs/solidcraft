@@ -306,8 +306,15 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         h.step(&json!({"choose_file": "plate.solidcraft"})).unwrap();
         h.app.start("component.insert_design");
         h.frames(2);
-        // OK in its options panel inserts it.
-        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        // OK in its options panel inserts it, clicked frame by frame as the overlay's Cancel is
+        // below. A control call's click settles, and settling waits up to 120 s for a file load
+        // to end: the held load ends only on Cancel, so that click took 120 s (#25666).
+        let at = crate::scenario::handle_at("dialog:ok").expect("the options panel's OK");
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for event in [Event::PointerMoved(at), button(true), button(false)] {
+            h.frame_with(vec![event]);
+        }
+        h.frames(2);
     };
 
     // Held before the plate's third feature: the window draws, saying what it reads.
@@ -468,6 +475,34 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The row's Update Links asks only about its own component's server, and after Allow once
+/// starts a worker scoped to that component.
+#[cfg(unix)]
+#[test]
+fn scoped_update_links_asks_only_for_its_components_host() {
+    use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
+    let mut h = crate::scenario::Harness::new();
+    let mut ids = Vec::new();
+    for host in ["selected.example", "other.example"] {
+        let id = h.app.run("component.create", json!({"name": host})).unwrap()["component"].as_u64().unwrap();
+        h.app
+            .session
+            .doc_mut()
+            .links
+            .insert(id, solidcraft_engine::doc::DesignLink { path: format!(r"\\{host}\share\part.solidcraft"), ..Default::default() });
+        ids.push(id);
+    }
+    crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
+    assert_eq!(h.app.network_prompt, Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])) }));
+    assert!(h.app.file_load.idle());
+    answer(&mut h.app, Answer::Once);
+    let request = h.app.file_load.current_request().expect("scoped worker after consent");
+    assert_eq!(request.kind, crate::file_load::Kind::UpdateLinks);
+    assert_eq!(request.options.get("components"), Some(&json!([ids[0]])));
+    assert_eq!(request.allow_hosts, vec!["selected.example"]);
+    h.app.file_load.cancel();
+}
+
 /// A design may link to a file on another computer (`\\host\share\…`); on Windows reading it, or
 /// only asking whether it is there, connects to that computer and may send it the user's sign-in.
 /// Update Links and Open Linked Design ask first, naming the server: Cancel reads nothing, Allow
@@ -510,7 +545,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None) });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -543,6 +578,22 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     h.app.preferences.network_hosts.clear();
     crate::prefs::apply_network(&h.app.preferences);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pending network question belongs to the design it was asked for: switching designs drops it,
+/// so its component ids are never applied to another design.
+#[test]
+fn switching_designs_drops_a_pending_network_question() {
+    use crate::network_prompt::{NetworkPrompt, Then};
+    let mut h = crate::scenario::Harness::new();
+    crate::documents::new_tab(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.docs.active, 1, "a second design is open");
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])) });
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.docs.active, 0);
+    assert_eq!(h.app.network_prompt, None);
+    assert!(h.app.file_load.idle());
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming
@@ -1094,7 +1145,7 @@ fn an_opened_design_comes_up_at_the_home_view() {
     // The view the design before it was left at: straight down, zoomed right in.
     w.app.cam.set_view(StandardView::Top);
     w.app.cam.distance = 12.0;
-    w.app.cam.target = solidcore_record::Vec3::new(50.0, -70.0, 3.0);
+    w.app.cam.target = cad_values::Vec3::new(50.0, -70.0, 3.0);
     // Opened from the Home screen, which covers the viewport while the design goes in: the
     // viewport is not drawn, so the layout a fit would be framed into is the one left over from
     // what was there before, which cannot frame anything.
@@ -2481,4 +2532,223 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn insert_routing_uses_an_installed_importer() {
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 1, "width": 2, "height": 3})).unwrap();
+    let bytes = solidcraft_engine::io::write_design(&source.doc).unwrap();
+    let (mut h, path) = importer_window("insert-routing", &bytes, "unused");
+    let command = crate::file_load::insert_command(&path);
+    assert_eq!(command, "file.insert_step");
+    let result = h.app.session.execute(command, &json!({"path": path})).unwrap();
+    let component = result["component"].as_u64().unwrap();
+    assert_eq!(h.app.session.doc.links[&component].importer.as_ref().unwrap().format, "sample.convert");
+}
+
+#[test]
+fn mcp_doc_open_new_tab_completes_when_tab_switches_or_ui_is_busy() {
+    let dir = scratch("mcp-doc-open-new-tab");
+    let path = large_design(&dir, 2);
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+
+    w.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab_behind(&mut w.app, Session::default()).unwrap();
+    crate::documents::switch(&mut w.app, 0);
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0));
+
+    let (started, release) = hold_next(&mut w);
+    let (open_req, open_reply) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": path, "new_tab": true}}));
+    tx.send(open_req).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        w.frame(vec![]);
+        if started.try_recv().is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "MCP doc.open worker did not start");
+        std::thread::yield_now();
+    }
+
+    // Switch away from the originating tab and start a sketch (making the UI non-quiet).
+    crate::documents::switch(&mut w.app, 1);
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(w.app.session.active_sketch.is_some());
+
+    release.send(()).unwrap();
+    let reply = loop {
+        w.frame(vec![]);
+        if let Ok(reply) = open_reply.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "MCP doc.open new_tab stalled instead of landing");
+        std::thread::yield_now();
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(w.app.file_load.idle());
+    assert_eq!(w.app.docs.count(), 3, "new_tab opened in its own tab behind the active sketch");
+    assert!(w.app.session.active_sketch.is_some(), "active sketch on Tab 1 stayed open");
+    w.app.finish_sketch();
+    crate::documents::switch(&mut w.app, 2);
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &path)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_mcp_update_links_and_assistant_requests_serialize_in_fifo_order() {
+    let dir = scratch("mcp-update-links-fifo");
+    let part_path = large_design(&dir, 1);
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+    w.app.run("component.insert_design", json!({"path": part_path})).unwrap();
+
+    let (started, release) = hold_next(&mut w);
+    let (update_req, update_reply) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "component.update_links", "params": {}}));
+    tx.send(update_req).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        w.frame(vec![]);
+        if started.try_recv().is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "component.update_links worker did not start");
+        std::thread::yield_now();
+    }
+
+    // Open an Extrude dialog (without mutating the session) so UpdateLinks enters `waiting` when its worker finishes.
+    w.app.start("solid.extrude");
+    w.frame(vec![]);
+    assert!(w.app.dialog.is_some(), "Extrude dialog holds landing");
+
+    // Enqueue interleaved Assistant and external MCP design mutations with known serial order.
+    let turn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (mut chat1, chat1_reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "ChatBox1"}}),
+    );
+    chat1.chat_turn = Some(turn.clone());
+    let (mcp2, mcp2_reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "McpBox2"}}),
+    );
+    let (mut chat3, chat3_reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10, "corner": [100, 0, 0], "operation": "new", "body_name": "ChatBox3"}}),
+    );
+    chat3.chat_turn = Some(turn.clone());
+    assert!(chat1.serial < mcp2.serial && mcp2.serial < chat3.serial);
+
+    w.app.chat_jobs.held.push_back(chat1);
+    tx.send(mcp2).unwrap();
+    w.app.chat_jobs.held.push_back(chat3);
+
+    release.send(()).unwrap();
+    frames_until(&mut w, "UpdateLinks finished worker and parked in waiting", |app| !app.file_load.busy() && !app.file_load.idle());
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+
+    // Waiting UpdateLinks must hold its tab cleanly without discarding itself or letting held requests sneak past.
+    assert!(update_reply.try_recv().is_err());
+    assert!(chat1_reply.try_recv().is_err());
+    assert!(mcp2_reply.try_recv().is_err());
+    assert!(chat3_reply.try_recv().is_err());
+
+    crate::dialogs::cancel(&mut w.app);
+    let recv_with_frames = |w: &mut Win, rx: &std::sync::mpsc::Receiver<serde_json::Value>, label: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            w.frame(vec![]);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::yield_now();
+        }
+    };
+
+    let update_res = recv_with_frames(&mut w, &update_reply, "UpdateLinks");
+    let chat1_res = recv_with_frames(&mut w, &chat1_reply, "ChatBox1");
+    let mcp2_res = recv_with_frames(&mut w, &mcp2_reply, "McpBox2");
+    let chat3_res = recv_with_frames(&mut w, &chat3_reply, "ChatBox3");
+
+    assert_eq!(update_res["ok"], true, "UpdateLinks must not be discarded: {update_res}");
+    assert_eq!(chat1_res["ok"], true, "{chat1_res}");
+    assert_eq!(mcp2_res["ok"], true, "{mcp2_res}");
+    assert_eq!(chat3_res["ok"], true, "{chat3_res}");
+    assert!(w.app.file_load.idle());
+
+    let ordered: Vec<&str> = w
+        .app
+        .session
+        .doc
+        .features
+        .iter()
+        .flat_map(|f| f.body_names.iter().map(String::as_str))
+        .filter(|n| matches!(*n, "ChatBox1" | "McpBox2" | "ChatBox3"))
+        .collect();
+    assert_eq!(ordered, vec!["ChatBox1", "McpBox2", "ChatBox3"], "interleaved requests executed in FIFO serial order");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
+    let w = Win::new();
+    let (inspect_exec, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.inspect", "params": {}}));
+    let (inspect_direct, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
+    let (bodies_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "body.list", "params": {}}));
+    let (comp_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.list", "params": {}}));
+    let (doc_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+    let (measure_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+    let (joint_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.list", "params": {}}));
+    let (comp_links, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.links", "params": {}}));
+    let (edges_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+    let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+    let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
+    let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
+    let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+    let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
+    let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
+
+    assert!(crate::control_job::is_read_only_request(&inspect_exec));
+    assert!(crate::control_job::is_read_only_request(&inspect_direct));
+    assert!(crate::control_job::is_read_only_request(&bodies_list));
+    assert!(crate::control_job::is_read_only_request(&comp_list));
+    assert!(crate::control_job::is_read_only_request(&doc_list));
+    assert!(crate::control_job::is_read_only_request(&measure_req));
+    assert!(crate::control_job::is_read_only_request(&joint_list));
+    assert!(crate::control_job::is_read_only_request(&comp_links));
+    assert!(crate::control_job::is_read_only_request(&edges_req));
+    assert!(crate::control_job::is_read_only_request(&faces_req));
+    assert!(crate::control_job::is_read_only_request(&sketch_inspect));
+    assert!(crate::control_job::is_read_only_request(&joint_inspect));
+    assert!(!crate::control_job::is_read_only_request(&mutate_box));
+    assert!(!crate::control_job::is_read_only_request(&open_req));
+    // A plugin command may change the design: it waits for the load like any change.
+    assert!(!crate::control_job::is_read_only_request(&plugin_cmd));
+    assert!(w.app.request_must_hold(&plugin_cmd, true, false));
+
+    assert!(!w.app.request_must_hold(&inspect_exec, true, false));
+    assert!(!w.app.request_must_hold(&bodies_list, true, false));
+    assert!(!w.app.request_must_hold(&comp_list, true, false));
+    assert!(!w.app.request_must_hold(&measure_req, true, false));
+    assert!(!w.app.request_must_hold(&joint_list, true, false));
+    assert!(!w.app.request_must_hold(&comp_links, true, false));
+    assert!(w.app.request_must_hold(&mutate_box, true, false));
+    assert!(w.app.request_must_hold(&open_req, true, false));
 }

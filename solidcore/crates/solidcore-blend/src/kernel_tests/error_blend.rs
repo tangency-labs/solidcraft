@@ -87,9 +87,10 @@ fn typed_causes_are_worded_from_their_numbers() {
     // the site and the fit, when known, follow the cause
     let sited = Failure::new("blend::op", BlendFailure::NoRoom(R::BallDoesNotFit))
         .or_at(crate::error::Site::edge(target_edge(4)))
-        .with_fit(crate::error::Fit::new(
+        .with_fit(crate::error::Fit::closed(
             2.5,
             crate::error::FitMeasure::Radius,
+            crate::error::Bound::AtMost,
             Some(target_edge(4)),
         ))
         .into_error();
@@ -99,6 +100,48 @@ fn typed_causes_are_worded_from_their_numbers() {
     );
     assert_eq!(sited.fit().map(|f| f.size), Some(2.5));
     assert!(sited.sized());
+}
+
+/// A refusing check that finds no size builds gives no fit: a fit's size is finite and
+/// positive (`docs/rfcs/0024-error-model.md` §5.4). The weld bead's leg check finds no leg
+/// that builds on a face narrower than the smallest leg the body builds; its failure keeps its
+/// class and its message, and has no remedy: no size builds, and the kind names nothing else
+/// to change. A size that is not finite names no size either.
+#[test]
+fn a_fit_that_names_no_size_is_no_fit() {
+    use crate::error::blend::NoRoomReason as R;
+    use crate::error::{Bound, Fit, FitMeasure};
+    for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let e = Failure::new("blend::op", BlendFailure::NoRoom(R::LegPastFace))
+            .with_fit(Fit::closed(
+                size,
+                FitMeasure::Leg,
+                Bound::AtMost,
+                Some(target_edge(4)),
+            ))
+            .into_error();
+        assert_eq!(e.fit(), None, "{size}");
+        assert_eq!(e.none_builds(), Some(FitMeasure::Leg), "{size}");
+        assert!(e.sized(), "{size}");
+        assert_eq!(e.failure().and_then(Failure::remedy), None, "{size}");
+    }
+    let none = Failure::new("blend::op", BlendFailure::NoRoom(R::LegPastFace))
+        .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
+        .into_error();
+    assert!(
+        none.to_string().ends_with("; the leg that builds is 0"),
+        "{none}"
+    );
+    // a stage failure kept over it has its remedy, as over any refusal
+    let stage = Failure::new("blend::op", BlendFailure::StageFailed).caused_by(none.clone());
+    assert_eq!(stage.remedy(), None);
+    // a fit that names a size, set after, replaces it
+    let Some(mut failure) = none.failure().cloned() else {
+        panic!("{none:?}")
+    };
+    let fit = Fit::closed(2.0, FitMeasure::Leg, Bound::AtMost, None);
+    failure.set_fit(fit);
+    assert_eq!((failure.fit, failure.none_builds), (Some(fit), None));
 }
 
 #[test]
