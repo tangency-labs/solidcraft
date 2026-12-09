@@ -2226,8 +2226,9 @@ impl FootBlend {
     /// [`FootBlend::toes_on_faces`] classifies them (a foot past a periodic support's seam
     /// moved into the domain first; a toe off its face but on a face that continues its
     /// surface past a split holds there, [`FootBlend::onward`]). A station where a support
-    /// gives no foot at its leg is off; a support with no face holds. `target` is left as it
-    /// came in.
+    /// gives no toe at its leg is off; one not made otherwise (a solve that does not converge
+    /// from the root alone) holds, left to the build as [`FootBlend::toes_on_faces`] leaves
+    /// it; a support with no face holds. `target` is left as it came in.
     ///
     /// (not upstream, #24180 W20: a fillet weld round a tube on a tube stops where its leg
     /// runs off its face, `solidcore_blend::blend::weld_bead::bead_stretches`.)
@@ -2244,8 +2245,15 @@ impl FootBlend {
         t: f64,
     ) -> Result<bool> {
         check_legs(legs)?;
-        let Ok(s) = self.try_station(k, t, legs, None)? else {
-            return Ok(false);
+        // no toe at the leg is off; a station not made otherwise (a solve that does not
+        // converge from the root alone) is left to the build, as `toes_held` leaves it
+        let s = match self.try_station(k, t, legs, None)? {
+            Ok(s) => s,
+            Err(Miss::Foot {
+                kind: MissKind::NoToe,
+                ..
+            }) => return Ok(false),
+            Err(_) => return Ok(true),
         };
         for (i, side) in self.sides.iter().enumerate() {
             let (Some(face), Some(&uv), Some(&foot)) = (side.face, s.uv.get(i), s.feet.get(i))

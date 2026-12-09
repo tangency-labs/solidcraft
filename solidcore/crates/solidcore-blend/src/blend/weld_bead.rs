@@ -991,9 +991,10 @@ pub fn bead_body_with_notices(
 /// a closed edge whose angle passes the limit twice has two). An edge's spans are the weld's
 /// (none named: the whole edge) cut to each of its stretches in turn: a span wholly outside
 /// them is dropped, and a span a stretch cuts ends there in `ends`, as any span's end does.
-/// An edge whose stretches hold none of the weld builds nothing. Corners are joined only by the beads whose own spans reach the vertex,
-/// so a bead stopped short of a vertex takes no part in a corner there. The planar bead is
-/// taken, as [`bead_body`] says, only where no edge's spans are cut.
+/// An edge whose stretches hold none of the weld builds nothing. Corners are joined only by
+/// the beads whose own spans reach the vertex, so a bead stopped short of a vertex takes no
+/// part in a corner there. The planar bead is taken, as [`bead_body`] says, only where no
+/// edge's spans are cut (an edge dropped whole leaves the others on it).
 ///
 /// # Errors
 ///
@@ -1057,7 +1058,8 @@ pub fn bead_body_within(
             "no edge's stretch holds any of the weld",
         ));
     }
-    let clipped = kept.len() != edges.len() || kept_spans.iter().any(|s| *s != along);
+    // only a bead cut short leaves the planar bead; an edge dropped whole changes no other
+    let clipped = kept_spans.iter().any(|s| *s != along);
     let (edges, sizes, pairs, spans_each) =
         (&kept[..], &kept_sizes[..], &kept_pairs[..], &kept_spans[..]);
     // beads meeting at a vertex: built one by one and joined at their corners

@@ -633,7 +633,8 @@ pub struct MeetRead {
     /// along several stretches (an opening in a plate under a web), or along several edges.
     pub joints: usize,
     /// The least and the greatest angle between the faces over all the joints: round a tube on
-    /// a tube (a saddle) it changes all the way round.
+    /// a tube (a saddle) it changes all the way round. A joint whose angle is not read at every
+    /// station adds nothing; the first joint's middle angle is always within it.
     pub range: AngleRange,
 }
 
@@ -701,16 +702,24 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
         let read = angle_and_middle(k, &refs, first).and_then(|(angle, middle)| {
             joint_ends(k, first).map(|(ends, length)| (angle, middle, ends, length))
         });
+        // each joint's range where it is read at every station; one that is not adds nothing
+        // (the build reads those places itself), the first joint's middle angle the range's
+        // least where none is read
         let read = read.and_then(|r| {
-            let mut range: Option<AngleRange> = None;
-            for (joint, _) in &found {
-                let next = range_of(k, &refs, joint)?;
-                range = Some(range.map_or(next, |r| r.and(next)));
-            }
+            let at_middle = AngleRange {
+                least: (r.0, r.1),
+                most: (r.0, r.1),
+            };
+            let range = found
+                .iter()
+                .filter_map(|(joint, _)| range_of(k, &refs, joint).ok())
+                .fold(at_middle, AngleRange::and);
+            // a read cut short by a cancel is not a joint that is not read
+            k.check_cancelled("meet_read")?;
             Ok((r, range))
         });
         match read {
-            Ok(((angle, middle, ends, length), Some(range))) => Ok(Ok(Some(MeetRead {
+            Ok(((angle, middle, ends, length), range)) => Ok(Ok(Some(MeetRead {
                 angle,
                 middle,
                 cut_short,
@@ -719,7 +728,6 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
                 joints: found.len(),
                 range,
             }))),
-            Ok((_, None)) => Ok(Ok(None)),
             Err(e) => first_refused(k, &refs, e),
         }
     })?
