@@ -7290,6 +7290,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut bestp: Option<(f64, f64, Hit)> = None;
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
+        // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
+        if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
+            continue;
+        }
         let Some(ss) = st.sketch(sid) else { continue };
         let n = ss.plane.normal();
         let den = n.dot(d);

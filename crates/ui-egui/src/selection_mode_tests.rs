@@ -429,3 +429,28 @@ fn pick_only_in_this_sketch_lets_include_3d_reach_out_and_keeps_the_own_point() 
     h.app.preferences.sketch_picks_inside_only = true;
     assert_eq!(first(&h), Some((own_sketch, own)), "on: the sketch's own point");
 }
+
+/// Pick only in this sketch (#29459): a click inside the edited sketch's profile takes it, though
+/// another sketch's smaller profile there would otherwise win.
+#[test]
+fn pick_only_in_this_sketch_takes_its_own_profile_under_a_smaller_one() {
+    let mut h = Harness::new();
+    let other = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 15], "radius": 3})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 15], "radius": 10})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    let at = h.at(&json!({"world": [26.5, 15, 0]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let profile = |h: &Harness| {
+        crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32)).into_iter().find_map(|hit| match hit {
+            Hit::Profile { sketch, .. } => Some(sketch),
+            _ => None,
+        })
+    };
+    assert_eq!(profile(&h), Some(other), "off: the smaller profile of the other sketch");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(profile(&h), Some(own), "on: the sketch's own profile");
+}
