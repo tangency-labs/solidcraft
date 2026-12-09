@@ -484,7 +484,7 @@ impl State<'_> {
         }
         let bits = pts
             .iter()
-            .chain(handles)
+            .chain(handles.iter().flatten())
             .flat_map(|i| {
                 let q = self.p(*i);
                 [q.x.to_bits(), q.y.to_bits()]
