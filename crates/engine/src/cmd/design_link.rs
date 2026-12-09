@@ -458,6 +458,20 @@ impl CycleWalkCache {
     }
 }
 
+fn canonicalize_with_missing_parents(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        if let Ok(real) = cur.canonicalize() {
+            return Some(missing.into_iter().rev().fold(real, |p, seg| p.join(seg)));
+        }
+        missing.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+    cur.canonicalize().ok().map(|real| missing.into_iter().rev().fold(real, |p, seg| p.join(seg)))
+}
+
 fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
     let identity = file.canonicalize().unwrap_or_else(|_| {
         // A missing destination already has a name in its real directory. A dangling
@@ -466,10 +480,7 @@ fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
             .ok()
             .filter(|target| target != file && solidcraft_io::vfs::check_design_path(&target.to_string_lossy(), root).is_ok())
             .unwrap_or_else(|| file.to_path_buf());
-        std::path::absolute(&target)
-            .ok()
-            .and_then(|target| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
-            .unwrap_or_else(|| absolute(&target))
+        canonicalize_with_missing_parents(&target).unwrap_or_else(|| absolute(&target))
     });
     (identity, parent_dir(file))
 }
@@ -593,7 +604,14 @@ fn walk_component_cycles_with_limits(
             absolute(&resolve(Some(&from), path))
         };
         let shown = file.to_string_lossy();
-        if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
+        if let Err(err) = solidcraft_io::vfs::check_design_path(&shown, root) {
+            if err.kind() == std::io::ErrorKind::NotFound && destination.is_some() && solidcraft_io::vfs::design_path_refusal(&shown, root).is_none()
+            {
+                let location = resolve_location(&file);
+                if destination.as_ref() == Some(&location.0) {
+                    return Err(component_cycle_error(stack.iter().map(|frame| frame.file.clone()).chain([file])));
+                }
+            }
             continue;
         }
         let location = resolve_location(&file);
@@ -1221,5 +1239,25 @@ mod tests {
         assert_eq!(cached_c, expected_c);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_cycle_check_catches_self_link_with_missing_parent_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let existing_sub = allowed.join("sub.sc");
+        let missing_dest = allowed.join("New").join("Sub").join("part.sc");
+        std::fs::create_dir_all(&allowed).unwrap();
+        write_links_design(&existing_sub, &[missing_dest.to_string_lossy().as_ref()]);
+
+        let dest_str = missing_dest.to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([allowed.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            let direct = check_written_component_cycles(&dest_str, vec![dest_str.clone()], None).unwrap_err();
+            assert!(matches!(direct, crate::EngineError::LinkCycle { .. }), "{direct}");
+
+            let indirect = check_written_component_cycles(&dest_str, vec![existing_sub.to_string_lossy().into_owned()], None).unwrap_err();
+            assert!(matches!(indirect, crate::EngineError::LinkCycle { .. }), "{indirect}");
+        });
     }
 }

@@ -463,6 +463,7 @@ fn input_only_command(id: &str) -> bool {
             | "file.insert_mesh"
             | "file.insert_gerber"
             | "file.gerber_files"
+            | "file.list"
             | "sketch.insert_dxf"
             | "sketch.insert_svg"
     )
@@ -1292,7 +1293,11 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                (solidcraft_io::vfs::PathScope::new(folders.iter().cloned()), Some(resolved))
+                let mut scope = solidcraft_io::vfs::PathScope::new(folders.iter().cloned());
+                if name == "file.list" {
+                    scope = scope.without_hidden();
+                }
+                (scope, Some(resolved))
             }
             _ => (Default::default(), None),
         };

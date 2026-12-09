@@ -1022,6 +1022,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "file.insert_mesh",
         "file.insert_gerber",
         "file.gerber_files",
+        "file.list",
         "sketch.insert_dxf",
         "sketch.insert_svg",
     ] {
@@ -8081,4 +8082,42 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
+}
+
+#[test]
+fn file_list_excludes_hidden_entries_and_is_marked_read_only() {
+    let spec = crate::cmd::find_command("file.list").expect("file.list registered");
+    assert_eq!(spec.effect, craft_plugin::Effect::Read, "file.list must be advertised as read-only");
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let data = root_dir.path().join("data");
+    let hidden_dir = data.join(".private");
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::write(data.join(".env"), b"SECRET=1").unwrap();
+    std::fs::write(hidden_dir.join("secret.sc"), b"hidden").unwrap();
+    std::fs::write(data.join("plate.sc"), b"visible").unwrap();
+
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: Vec::new(),
+        file_read_folders: vec![data.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+
+    host.begin_transaction().unwrap();
+    let listed = host.run_command("file.list", &json!({"path": data})).unwrap();
+    let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["plate.sc"]);
+    assert!(host.run_command("file.list", &json!({"path": hidden_dir})).is_err());
+    host.commit_transaction().unwrap();
 }

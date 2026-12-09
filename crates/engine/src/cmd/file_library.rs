@@ -2,8 +2,8 @@
 use super::CommandSpec;
 use crate::{
     EngineError, Result, Session,
-    params::{bad, str_},
-    schema::file_library::{FileTransferParams, FileTransferResult, FileTrashParams, FileTrashResult},
+    params::{bad, bool_, str_},
+    schema::file_library::{FileListEntry, FileListParams, FileListResult, FileTransferParams, FileTransferResult, FileTrashParams, FileTrashResult},
     schema::{TypedContract, output_schema_for},
 };
 use serde_json::Value;
@@ -12,22 +12,32 @@ use std::path::Path;
 
 const TRANSFER_CONTRACT: TypedContract<FileTransferParams> = TypedContract::new();
 const TRASH_CONTRACT: TypedContract<FileTrashParams> = TypedContract::new();
+const LIST_CONTRACT: TypedContract<FileListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("file.list", "List Folder", crate::checked!("file.list", list))
+        .any_part()
+        .icon("open")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&LIST_CONTRACT)
+        .output(output_schema_for::<FileListResult>)
+        .params("path: folder inside allowed paths; pattern?: wildcard filter (* and ?); limit?: 1..1000 (default 200) → {path, entries: [{name, kind, size?, modified?}], total, truncated}"),
     CommandSpec::new("file.copy", "Copy Design File", crate::checked!("file.copy", copy))
         .icon("copy")
         .noundo()
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; copies the saved design without replacing an existing file; rebases linked designs → {path, destination, warnings?}: warnings reports an incomplete link check"),
+        .params("path, destination, create_folders?: bool (default false: refuse missing folders; true: create missing parent folders inside allowed paths); copies the saved design without replacing an existing file; rebases linked designs → {path, destination, warnings?}: warnings reports an incomplete link check"),
     CommandSpec::new("file.move", "Move Design File", crate::checked!("file.move", move_file))
         .icon("move")
         .noundo()
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings names each design in the file's old folder, or the folder above it, whose link to the file is now missing, and reports an incomplete link check"),
+        .params("path, destination, create_folders?: bool (default false: refuse missing folders; true: create missing parent folders inside allowed paths); also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings names each design in the file's old folder, or the folder above it, whose link to the file is now missing, and reports an incomplete link check"),
     CommandSpec::new("file.trash", "Move Design File to Trash", crate::checked!("file.trash", trash))
         .icon("delete")
         .noundo()
@@ -154,6 +164,7 @@ fn broken_link_warnings(linking: Linking, path: &str) -> Vec<String> {
 fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     let path = arg(p, "path")?;
     let destination = arg(p, "destination")?;
+    let create_folders = bool_(p, "create_folders").unwrap_or(false);
     if moving {
         guard(s, path)?;
     }
@@ -161,7 +172,11 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         let extensions = solidcraft_io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
         return Err(bad("", format!("Keep a supported design extension ({extensions})")));
     }
-    solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
+    if create_folders {
+        solidcraft_io::vfs::check_new(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
+    } else {
+        solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
+    }
     let original = solidcraft_io::vfs::read(path, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(e.to_string()))?;
     // Validate before a filesystem mutation, and keep external component links pointing
     // to the same originals when moving a saved assembly to another folder.
@@ -177,7 +192,7 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         original.clone()
     };
     let linking = moving.then(|| designs_linking(path));
-    solidcraft_io::library_files::transfer(path, destination, &original, &contents, moving)
+    solidcraft_io::library_files::transfer_with_options(path, destination, &original, &contents, moving, create_folders)
         .map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
     let mut warnings = if complete {
         Vec::new()
@@ -205,6 +220,92 @@ fn trash(s: &mut Session, p: &Value) -> Result<Value> {
     }
     solidcraft_io::library_files::trash(path).map_err(|e| EngineError::Other(e.to_string()))?;
     let reply = FileTrashResult { path: path.into(), trashed: true, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+const DEFAULT_LIST_LIMIT: usize = 200;
+const MAX_LIST_LIMIT: usize = 1000;
+const MAX_LIST_SCAN: usize = 10_000;
+
+/// Case-insensitive glob matcher supporting `*` and `?` in linear time.
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Format Unix epoch seconds into `YYYY-MM-DDTHH:MM:SSZ` without external date crates.
+fn format_utc_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn list(_s: &mut Session, p: &Value) -> Result<Value> {
+    let path = arg(p, "path")?;
+    let pattern: Option<Vec<char>> = match p.get("pattern") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 256 && !s.contains('\0') => Some(s.to_lowercase().chars().collect()),
+        _ => return Err(bad("", "A valid pattern must be a non-empty string under 257 bytes")),
+    };
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => DEFAULT_LIST_LIMIT,
+        Some(v) => {
+            let n = v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=MAX_LIST_LIMIT).contains(n));
+            n.ok_or_else(|| bad("", "`limit` must be an integer between 1 and 1000"))?
+        }
+    };
+    let (scanned, scan_truncated) =
+        solidcraft_io::vfs::list_dir(path, MAX_LIST_SCAN).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
+    let mut entries: Vec<FileListEntry> = scanned
+        .into_iter()
+        .filter(|entry| pattern.as_deref().is_none_or(|pat| glob_match(pat, &entry.name.to_lowercase().chars().collect::<Vec<_>>())))
+        .map(|entry| FileListEntry {
+            name: entry.name,
+            kind: match entry.kind {
+                solidcraft_io::vfs::DirEntryKind::Folder => "folder".to_owned(),
+                solidcraft_io::vfs::DirEntryKind::File => "file".to_owned(),
+            },
+            size: entry.size,
+            modified: entry.modified_secs.map(format_utc_secs),
+        })
+        .collect();
+    let total = entries.len();
+    let truncated = scan_truncated || total > limit;
+    entries.truncate(limit);
+    let reply = FileListResult { path: path.into(), entries, total, truncated, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -492,5 +593,86 @@ mod tests {
         std::fs::rename(&trashed, &path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(info).unwrap();
+    }
+
+    #[test]
+    fn list_lists_scoped_entries_with_pattern_and_limit() {
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.0.join("SubFolder")).unwrap();
+        f.design("PartA.sc");
+        std::fs::write(f.0.join("PartB.step"), b"STEPDATA").unwrap();
+        let outside = Fixture::new();
+        outside.design("Secret.sc");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.0.join("Secret.sc"), f.0.join("Link.sc")).unwrap();
+
+        let scope = solidcraft_io::vfs::PathScope::new([f.0.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            let mut s = session();
+            let all = s.execute("file.list", &json!({"path": f.0})).unwrap();
+            assert_eq!(all["total"], 3);
+            assert_eq!(all["truncated"], false);
+            assert_eq!(all["entries"][0]["name"], "SubFolder");
+            assert_eq!(all["entries"][0]["kind"], "folder");
+            assert!(all["entries"][0].get("size").is_none());
+            assert_eq!(all["entries"][1]["name"], "PartA.sc");
+            assert_eq!(all["entries"][1]["kind"], "file");
+            assert_eq!(all["entries"][2]["name"], "PartB.step");
+            assert_eq!(all["entries"][2]["size"], 8);
+            assert!(all["entries"][2]["modified"].as_str().is_some_and(|m| m.ends_with('Z')));
+
+            let filtered = s.execute("file.list", &json!({"path": f.0, "pattern": "*PARTB*"})).unwrap();
+            assert_eq!(filtered["total"], 1);
+            assert_eq!(filtered["entries"][0]["name"], "PartB.step");
+
+            let capped = s.execute("file.list", &json!({"path": f.0, "limit": 2})).unwrap();
+            assert_eq!(capped["total"], 3);
+            assert_eq!(capped["truncated"], true);
+            assert_eq!(capped["entries"].as_array().unwrap().len(), 2);
+
+            assert!(s.execute("file.list", &json!({"path": outside.0})).is_err());
+            assert!(s.execute("file.list", &json!({"path": f.0.join("PartB.step")})).is_err());
+        });
+        let _ = std::fs::remove_dir_all(&f.0);
+        let _ = std::fs::remove_dir_all(&outside.0);
+    }
+
+    #[test]
+    fn copy_and_move_create_folders_is_opt_in_and_scoped() {
+        let base = Fixture::new();
+        let allowed = base.0.join("allowed");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let bytes = solidcraft_io::write_design(&solidcraft_doc::Document::new("Part")).unwrap();
+        let src = allowed.join("Part.sc");
+        std::fs::write(&src, &bytes).unwrap();
+        let copy_dest = allowed.join("NewVendor").join("Series").join("Copy.sc");
+        let move_dest = allowed.join("MovedVendor").join("Series").join("Moved.sc");
+
+        let scope = solidcraft_io::vfs::PathScope::new([allowed.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            let mut s = session();
+            let err = s.execute("file.copy", &json!({"path": src, "destination": copy_dest})).unwrap_err().to_string();
+            assert!(err.contains("its folder does not exist"), "{err}");
+            assert!(!allowed.join("NewVendor").exists());
+
+            assert!(s.execute("file.copy", &json!({"path": allowed.join("Missing.sc"), "destination": copy_dest, "create_folders": true})).is_err());
+            assert!(!allowed.join("NewVendor").exists(), "missing source must not create destination folder");
+
+            assert!(
+                s.execute("file.copy", &json!({"path": src, "destination": outside.join("Esc").join("Out.sc"), "create_folders": true})).is_err()
+            );
+            assert!(!outside.join("Esc").exists());
+
+            s.execute("file.copy", &json!({"path": src, "destination": copy_dest, "create_folders": true})).unwrap();
+            assert!(copy_dest.is_file());
+
+            s.execute("file.move", &json!({"path": copy_dest, "destination": move_dest, "create_folders": true})).unwrap();
+            assert!(!copy_dest.exists() && move_dest.is_file());
+        });
+        assert_eq!(format_utc_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_secs(1_700_000_000), "2023-11-14T22:13:20Z");
+        let _ = std::fs::remove_dir_all(&base.0);
     }
 }

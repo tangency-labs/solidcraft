@@ -94,6 +94,9 @@ pub struct SaveParams {
     /// design's own file. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// Create any missing parent folders under `path`, inside the allowed folders. Default: false.
+    #[serde(default)]
+    pub create_folders: Option<bool>,
     /// Sign the saved design with GnuPG, appending one record to its provenance. Default: false.
     /// Accepted only from the app's own Save (the user chose the key); a script or agent is
     /// refused.
@@ -152,6 +155,9 @@ pub struct SaveAsParams {
     /// program or computer changed it. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// Create any missing parent folders under `path`, inside the allowed folders. Default: false.
+    #[serde(default)]
+    pub create_folders: Option<bool>,
     /// Sign the saved design with GnuPG, appending one record to its provenance. Default: false.
     /// Accepted only from the app's own Save (the user chose the key); a script or agent is
     /// refused.
