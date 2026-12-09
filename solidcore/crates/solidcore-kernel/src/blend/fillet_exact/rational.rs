@@ -943,7 +943,7 @@ impl AnchoredSection {
                 },
             )
         };
-        if !(disc >= 0.0) {
+        if disc.is_nan() || disc < 0.0 {
             return Err(empty());
         }
         let root = disc.sqrt();
@@ -982,9 +982,9 @@ impl AnchoredSection {
             .map(|x| self.onto(self.coords(*x)))
             .collect::<Result<Vec<_>>>()?;
         let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
-        let mut segments = Vec::with_capacity(points.len().saturating_sub(1));
+        let mut segments = Vec::new();
         for pair in points.windows(2) {
-            let [p0, p2] = [pair[0], pair[1]];
+            let &[p0, p2] = pair else { continue };
             let (t0, t2) = (self.tangent(p0), self.tangent(p2));
             let den = cross(t0, t2);
             let alpha = cross([p2[0] - p0[0], p2[1] - p0[1]], t2) / den;
