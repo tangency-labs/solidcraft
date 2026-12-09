@@ -2704,8 +2704,9 @@ fn piece_geometry(
                 (a0, a0 + dir * turn)
             };
             // A circle or ellipse seen edge-on projects to an exact straight line on the
-            // orthographic screen (`u2` and `v2` collinear). Emit exact monotone line segments
-            // split at any interior extrema along that line instead of degenerate collinear
+            // orthographic screen (`u2` and `v2` collinear). Emit the exact interval `[s_min, s_max]`
+            // covered along that line (bounded by `a0`, `a1`, and any interior extrema `phi + kπ`)
+            // as one analytic segment instead of folded overlapping pieces or degenerate collinear
             // conics (which downstream would chord and downgrade from `CurveAccuracy::Analytic`).
             let o2 = s(o);
             let u2 = Vec2::from(view.screen(p.world_dir(u)));
@@ -2726,38 +2727,18 @@ fn piece_geometry(
                     let cv = v2.x * dir.x + v2.y * dir.y;
                     let amp = det::hypot(cu, cv);
                     let phi = det::atan2(cv, cu);
-                    let pt = |a: f64| {
-                        let along = cu * det::cos(a) + cv * det::sin(a);
-                        Vec2::new(o2.x + dir.x * along, o2.y + dir.y * along)
-                    };
+                    let along = |a: f64| cu * det::cos(a) + cv * det::sin(a);
+                    let at = |t: f64| Vec2::new(o2.x + dir.x * t, o2.y + dir.y * t);
                     let (lo, hi) = if a0 <= a1 { (a0, a1) } else { (a1, a0) };
-                    let mut out = Vec::new();
-                    let mut prev = pt(a0);
-                    let end = pt(a1);
+                    let s0 = along(a0);
+                    let s1 = along(a1);
+                    let (mut s_min, mut s_max) = if s0 <= s1 { (s0, s1) } else { (s1, s0) };
                     if hi - lo >= std::f64::consts::TAU {
                         // A span of one full turn or more (e.g. `[0, 20π]`) covers the entire
-                        // projected diameter `[-amp, +amp]`. Emit at most three exact segments
-                        // across both extrema so multi-turn circular edges never lose span.
-                        let ext_plus = Vec2::new(o2.x + dir.x * amp, o2.y + dir.y * amp);
-                        let ext_minus = Vec2::new(o2.x - dir.x * amp, o2.y - dir.y * amp);
-                        if det::hypot(prev.x - ext_plus.x, prev.y - ext_plus.y) > 1e-12 * amp {
-                            out.push(Seg2::Line {
-                                a: prev,
-                                b: ext_plus,
-                            });
-                            prev = ext_plus;
-                        }
-                        out.push(Seg2::Line {
-                            a: prev,
-                            b: ext_minus,
-                        });
-                        prev = ext_minus;
-                        if det::hypot(prev.x - end.x, prev.y - end.y) > 1e-12 * amp {
-                            out.push(Seg2::Line { a: prev, b: end });
-                        }
-                        return (out, CurveAccuracy::Analytic);
-                    }
-                    if hi - lo > 2e-12 {
+                        // projected diameter `[-amp, +amp]`.
+                        s_min = -amp;
+                        s_max = amp;
+                    } else if hi - lo > 2e-12 {
                         let pi = std::f64::consts::PI;
                         let lo_k = ((lo - phi) / pi).floor();
                         let hi_k = ((hi - phi) / pi).ceil();
@@ -2770,21 +2751,23 @@ fn piece_geometry(
                         }
                         let count = (hi_k - lo_k) as u32;
                         for step in 0..=count {
-                            let k = if a0 <= a1 {
-                                lo_k + f64::from(step)
-                            } else {
-                                hi_k - f64::from(step)
-                            };
-                            let e = phi + k * pi;
-                            if e > lo + 1e-12 && e < hi - 1e-12 {
-                                let cur = pt(e);
-                                out.push(Seg2::Line { a: prev, b: cur });
-                                prev = cur;
+                            let e = phi + (lo_k + f64::from(step)) * pi;
+                            if e > lo && e < hi {
+                                let se = along(e);
+                                s_min = s_min.min(se);
+                                s_max = s_max.max(se);
                             }
                         }
                     }
-                    out.push(Seg2::Line { a: prev, b: end });
-                    return (out, CurveAccuracy::Analytic);
+                    let (a, b) = if s0 <= s1 {
+                        (at(s_min), at(s_max))
+                    } else {
+                        (at(s_max), at(s_min))
+                    };
+                    if s_max - s_min <= 1e-12 * amp {
+                        return (vec![Seg2::Line { a, b: a }], CurveAccuracy::Analytic);
+                    }
+                    return (vec![Seg2::Line { a, b }], CurveAccuracy::Analytic);
                 }
             }
             let pieces = ((a1 - a0).abs() / std::f64::consts::FRAC_PI_2)

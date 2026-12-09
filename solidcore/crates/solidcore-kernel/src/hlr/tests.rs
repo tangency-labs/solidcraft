@@ -8437,4 +8437,59 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         (mx0 + 15.).abs() < 1e-9 && (mx1 - 15.).abs() < 1e-9,
         "multi-turn edge-on circle span: {mx0}..{mx1}"
     );
+    assert_eq!(
+        segs.len(),
+        1,
+        "full-turn edge-on circle emits one exact span"
+    );
+
+    // A full circle or partial arc whose endpoint starts `1e-5` rad before an extremum must emit
+    // one clean segment covering its exact projected interval, with no sub-nanometre turning stub.
+    for [t0, t1, want_lo, want_hi] in [
+        [-1e-5, std::f64::consts::TAU - 1e-5, -15., 15.],
+        [-1e-5, std::f64::consts::FRAC_PI_2, 0., 15.],
+    ] {
+        let curve = C3::Arc {
+            o: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Y,
+            r: [15., 15.],
+            range: [t0, t1],
+        };
+        let track = Track {
+            placement: 0,
+            curve: &curve,
+            range: [t0, t1],
+            source: Source::Edge {
+                edge: 0,
+                tangent: false,
+            },
+            acc: CurveAccuracy::Analytic,
+            own: Vec::new(),
+            bound: 0.,
+            own_eps: 1e-6,
+            samples: Vec::new(),
+            sags: Vec::new(),
+            splits: Vec::new(),
+        };
+        let piece = Piece {
+            t: [t0, t1],
+            visibility: Visibility::Visible,
+            covered: false,
+            points: Vec::new(),
+            sag: 0.,
+            geometry: Vec::new(),
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let (segs, acc) = piece_geometry(&track, &piece, &identity(0, [0.; 3]), &side);
+        assert_eq!(acc, CurveAccuracy::Analytic);
+        let [Seg2::Line { a, b }] = segs.as_slice() else {
+            panic!("expected one exact line for [{t0}, {t1}], got {segs:?}");
+        };
+        let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+        assert!(
+            (lo - want_lo).abs() < 1e-9 && (hi - want_hi).abs() < 1e-9,
+            "[{t0}, {t1}]: got {lo}..{hi}, want {want_lo}..{want_hi}"
+        );
+    }
 }
