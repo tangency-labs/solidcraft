@@ -119,7 +119,11 @@ fn assert_same(mesh: &Mesh, tree: &InsideIndex<'_>, p: Vec3, dir: Vec3, what: &s
     {
         let want = scan_crossings(mesh, p, dir, &mut tested);
         assert_eq!(mesh.ray_crossings(p, dir), want, "{what}: the scan copy is `Mesh::ray_crossings`, from {p:?} along {dir:?}");
-        assert_eq!(tree.crossings(t, p, dir), want, "{what}: crossings from {p:?} along {dir:?}");
+        assert_eq!(tree.crossings(t, p, &[dir]), [want], "{what}: crossings from {p:?} along {dir:?}");
+        // Several rays in one walk: each counts as it does alone.
+        let dirs = [dir, RAY_DIRS[1], -dir];
+        let want = dirs.map(|d| scan_crossings(mesh, p, d, &mut tested));
+        assert_eq!(tree.crossings(t, p, &dirs), want, "{what}: crossings in one walk from {p:?} along {dirs:?}");
     }
 }
 

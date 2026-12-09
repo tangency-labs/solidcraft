@@ -916,6 +916,11 @@ pub(crate) use cad_geom::ray_frame::RayFrame;
 
 const RAY_DIRS: [Vec3; 3] = [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)];
 
+thread_local! {
+    /// The walk stack of [`InsideIndex::contains`] on this thread, kept between calls.
+    static INSIDE_STACK: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// The triangles [`InsideIndex::contains`] tested against a ray, on this thread (#28136).
@@ -978,20 +983,39 @@ impl<'a> InsideIndex<'a> {
     /// [`MeshGeom::contains`]: whether `p` is inside the mesh.
     pub fn contains(&self, p: Vec3) -> bool {
         let Some(tree) = self.tree.as_ref().filter(|_| p.is_finite()) else { return self.mesh.contains(p) };
-        RAY_DIRS.iter().filter(|d| self.crossings(tree, p, **d) % 2 == 1).count() >= 2
+        self.crossings(tree, p, &RAY_DIRS).iter().filter(|n| *n % 2 == 1).count() >= 2
     }
 
-    /// [`MeshGeom::ray_crossings`] from `o` along `dir`, both finite, through the hierarchy.
-    fn crossings(&self, tree: &crate::Bvh, o: Vec3, dir: Vec3) -> usize {
+    /// [`MeshGeom::ray_crossings`] from `o` along each of `dirs`, all finite, in one walk of the
+    /// hierarchy: a box carries the rays that may meet it and every box above it, so each ray
+    /// tests the boxes and triangles its own walk would, on a stack kept between calls.
+    fn crossings<const N: usize>(&self, tree: &crate::Bvh, o: Vec3, dirs: &[Vec3; N]) -> [usize; N] {
+        const { assert!(N <= 32, "the rays of a walk are the bits of a u32") };
         let triangles = self.mesh.triangle_indices();
-        let crosses = |i: u32| {
+        let crosses = |i: u32, dir: Vec3| {
             #[cfg(test)]
             TREE_TRIANGLES.with(|n| n.set(n.get() + 1));
             triangles.get(i as usize).and_then(|t| self.mesh.tri(t)).is_some_and(|[a, b, c]| ray_crosses(a, b, c, o, dir))
         };
-        let mut count = self.loose.iter().filter(|&&i| crosses(i)).count();
-        tree.visit(|bounds| ray_may_meet(bounds, o, dir), |i| count += usize::from(crosses(i)));
-        count
+        let mut counts = dirs.map(|dir| self.loose.iter().filter(|&&i| crosses(i, dir)).count());
+        let all = (0..N).fold(0u32, |m, k| m | (1 << k));
+        let enter = |bounds: &Aabb3, mask: u32| {
+            let kept = dirs
+                .iter()
+                .enumerate()
+                .filter(|&(k, dir)| mask & (1 << k) != 0 && ray_may_meet(bounds, o, *dir))
+                .fold(0u32, |m, (k, _)| m | (1 << k));
+            (kept != 0).then_some(kept)
+        };
+        let item = |i: u32, mask: u32| {
+            for (k, (dir, n)) in dirs.iter().zip(counts.iter_mut()).enumerate() {
+                if mask & (1 << k) != 0 {
+                    *n += usize::from(crosses(i, *dir));
+                }
+            }
+        };
+        INSIDE_STACK.with_borrow_mut(|stack| tree.visit_with(stack, all, enter, item));
+        counts
     }
 }
 
