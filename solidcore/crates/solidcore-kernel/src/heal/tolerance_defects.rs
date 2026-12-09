@@ -2731,14 +2731,15 @@ fn clean_non_c0_internal_pole(
 }
 
 /// Whether `nurb` turns by no more than [`COSINE_TOL`] at its C0 join at knot `join` (a knot of
-/// multiplicity at least the degree), comparing the directions from the join's control point to
-/// the nearest control point on each side that is not within [`PIECE_POLE_TOL`] of it (mapped
-/// by `metric` for 2D UV trims).
+/// multiplicity at least the degree), comparing the one-sided tangent directions there (control
+/// points mapped by `metric` for 2D UV trims).
 ///
-/// At a C0 join the curve passes through that control point, and its tangent on each side is
-/// the first such leg of the control polygon. The one-sided derivatives at the join are not
-/// used: next to a collapsed span they come from pieces whose control points nearly coincide,
-/// so they are near zero and point anywhere. `false` (refuse) when a side has no such point.
+/// At a C0 join the curve passes through the join's control point, and its tangent on each side
+/// points along the leg of the control polygon to the adjacent control point, however short:
+/// next to a collapsed span that leg can be ~1e-8 long and still sets the direction. Only a leg
+/// no longer than rounding noise is skipped: the tangent then points along the next leg, the
+/// limit direction of a piece whose first control points coincide. `false` (refuse) when a side
+/// has no leg longer than the noise.
 fn join_is_smooth(nurb: &Nurbs, join: f64, metric: Option<[f64; 3]>) -> Result<bool> {
     let (p, u, pw) = (nurb.degree(), nurb.knots(), nurb.cpts());
     let Some(k) = u.iter().position(|&t| t == join) else {
@@ -2760,9 +2761,11 @@ fn join_is_smooth(nurb: &Nurbs, join: f64, metric: Option<[f64; 3]>) -> Result<b
     let Some(at) = pw.get(idx).map(|q| apply_metric(cpoint_euclid(q), metric)) else {
         return Ok(false);
     };
+    // rounding noise at the join's magnitude: a leg this short has no direction
+    let noise = 64.0 * f64::EPSILON * at.x.abs().max(at.y.abs()).max(at.z.abs()).max(1.0);
     let leg = |q: &CPoint| -> Result<Option<Point3>> {
         let pt = apply_metric(cpoint_euclid(q), metric);
-        Ok((bounds::points(at, pt)? > PIECE_POLE_TOL).then_some(pt))
+        Ok((bounds::points(at, pt)? > noise).then_some(pt))
     };
     let mut before = None;
     for q in pw.get(..idx).unwrap_or(&[]).iter().rev() {
@@ -4817,17 +4820,47 @@ mod tests {
         };
         assert!(!healed_bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
 
-        // Sharp kink across a collapsed span is refused even with large budget when Strategy 2
-        // detects a C0 tangent flip across the join.
-        let kinked = Nurbs::new(
+        // Tangent across the join after the cut comes from the short legs next to it, not from
+        // distant control points: the legs stay along x here, so the join is G1 and heals
+        // although the next control point bends away.
+        let bent_far = Nurbs::new(
             vec![
                 c3(0.0, 0.0, 0.0, 1.0),
                 c3(0.5, 0.0, 0.0, 1.0),
                 c3(1.0 + 0.5e-8, 0.0, 0.0, 1.0),
                 c3(1.0 + 1.5e-8, 0.0, 0.0, 1.0),
                 c3(1.0 + 2.5e-8, 0.0, 0.0, 1.0),
-                c3(1.0, 0.5, 0.0, 1.0),
-                c3(1.0, 1.0, 0.0, 1.0),
+                c3(1.5, 0.5, 0.0, 1.0),
+                c3(2.0, 0.0, 0.0, 1.0),
+            ],
+            2,
+            knots.clone(),
+        )
+        .unwrap();
+        let bent_bs = BSplineCurve::from_nurb(bent_far, 3, false);
+        assert!(bent_bs.has_internal_pole(&k, ZONE_TOL_3D / 10.0).unwrap());
+        let (bent_healed, _) = clean_non_c0_internal_pole(&k, &bent_bs, 1e-4, 3, None, None)
+            .unwrap()
+            .expect("a G1 join heals even when a control point past it bends away");
+        let CurveKind::BSpline(bent_healed_bs) = bent_healed.kind() else {
+            panic!("expected BSpline");
+        };
+        assert!(!bent_healed_bs
+            .has_internal_pole(&k, ZONE_TOL_3D / 10.0)
+            .unwrap());
+
+        // Sharp kink across a collapsed span is refused even with large budget when Strategy 2
+        // detects a C0 tangent flip across the join: the ~1e-8 legs on either side of it turn
+        // by 90 degrees while every control point farther away lies on the x axis.
+        let kinked = Nurbs::new(
+            vec![
+                c3(0.0, 0.0, 0.0, 1.0),
+                c3(0.5, 0.0, 0.0, 1.0),
+                c3(1.0 + 0.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 1.5e-8, 0.0, 0.0, 1.0),
+                c3(1.0 + 1e-8, 1.5e-8, 0.0, 1.0),
+                c3(1.5 + 1.5e-8, 0.0, 0.0, 1.0),
+                c3(2.0, 0.0, 0.0, 1.0),
             ],
             2,
             knots,
