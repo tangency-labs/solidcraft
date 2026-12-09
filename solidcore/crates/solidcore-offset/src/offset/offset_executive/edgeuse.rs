@@ -1336,6 +1336,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn refines_thread_corners(&self) -> bool {
+        self.inner.has_thread_reach()
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),

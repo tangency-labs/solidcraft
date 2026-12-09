@@ -1107,7 +1107,13 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
     use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
 
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
     // The readable origin and the unknown sketch entities together use the full budget.
@@ -1977,6 +1983,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             owner: Owner::Sheet(d.sheets[0].id),
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
+            format: false,
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -2026,7 +2033,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();
