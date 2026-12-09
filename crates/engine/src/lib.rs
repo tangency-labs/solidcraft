@@ -6727,6 +6727,15 @@ impl Session {
             }
             entry.undo_len = entry.undo_len.saturating_sub(trimmed);
         }
+        // A mode the worker entered starts in its empty history too: bind it the same way.
+        if let Some(entry) = computed.mode.as_mut()
+            && !self.is_live_mode(entry)
+        {
+            if entry.undo_len == 0 && entry.undo_top.is_none() {
+                entry.undo_top = self.undo.last().map(|step| step.doc.clone());
+            }
+            entry.undo_len = entry.undo_len.saturating_add(self.undo.len()).saturating_sub(trimmed);
+        }
         self.redo.append(&mut computed.redo);
         self.undo.append(&mut computed.undo);
         self.undo.drain(..trimmed);

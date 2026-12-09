@@ -145,6 +145,23 @@ pub(crate) struct Entry {
     pub(crate) undo_len: usize,
     /// Annotate mode's active annotation plane, the one its tools put annotations on.
     pub(crate) plane: Option<u64>,
+    /// The placements not captured yet then (moved but not written to the design), for Cancel.
+    pub(crate) pending: Pending,
+}
+
+/// The placements not captured yet, kept beside the design (`Session::pending_moves` and its
+/// records).
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Pending {
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    records: Vec<crate::PendingMoveRecord>,
+    joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+}
+
+impl Pending {
+    fn of(s: &Session) -> Pending {
+        Pending { moves: s.pending_moves.clone(), records: s.pending_move_records.clone(), joint_bases: s.pending_joint_bases.clone() }
+    }
 }
 
 impl Session {
@@ -167,6 +184,7 @@ impl Session {
             undo_top: self.undo.last().map(|step| step.doc.clone()),
             undo_len: self.undo.len(),
             plane,
+            pending: Pending::of(self),
         });
         self.revision += 1;
     }
@@ -182,15 +200,20 @@ impl Session {
         }
     }
 
-    /// A computed session's mode, adopted with its result: an entry the worker began binds to
-    /// the live history it follows; one it ended ends here too.
+    /// Whether `entry` (a computed session's) is the live session's own mode entry, copied.
+    pub(crate) fn is_live_mode(&self, entry: &Entry) -> bool {
+        self.mode.as_ref().is_some_and(|live| live.mode == entry.mode && live.document_id == entry.document_id)
+    }
+
+    /// A computed session's mode, adopted with its result. An entry the worker began was bound
+    /// to the live history before its steps were appended (`accept_computed`); one it ended ends
+    /// here too.
     pub(crate) fn adopt_mode(&mut self, computed: Option<Entry>) {
         self.mode = match (self.mode.take(), computed) {
             (Some(live), Some(worker)) if live.mode == worker.mode && live.document_id == worker.document_id => {
                 Some(Entry { plane: worker.plane, ..live })
             }
-            (_, Some(worker)) => Some(Entry { undo_top: self.undo.last().map(|step| step.doc.clone()), undo_len: self.undo.len(), ..worker }),
-            (_, None) => None,
+            (_, worker) => worker,
         };
     }
 }
@@ -222,23 +245,31 @@ pub(crate) fn fold(s: &mut Session, label: &str) -> usize {
     let Some(start) = steps_start(s, &entry) else { return 0 };
     let steps = s.undo.len().saturating_sub(start);
     if steps > 0 {
+        // A Section Analysis turned on or off in the mode keeps its undo: the folded step puts
+        // back the section from before the first change to it.
+        let section = s.undo.get(start..).and_then(|since| since.iter().find_map(|step| step.section.clone()));
         s.undo.truncate(start + 1);
         if let Some(step) = s.undo.get_mut(start) {
             step.label = label.to_string();
+            if step.section.is_none() {
+                step.section = section;
+            }
         }
     }
     steps
 }
 
-/// Leave the mode without keeping what changed in it: the design goes back to how it was when
-/// the mode began, as one step labelled `label` that Undo brings back. `None` when the undo
-/// history no longer leads back there; otherwise how many steps were dropped.
+/// Leave the mode without keeping what changed in it: the design, and the placements not
+/// captured yet, go back to how they were when the mode began, as one step labelled `label` that
+/// Undo brings back. `None` when the undo history no longer leads back there; otherwise how many
+/// steps were dropped.
 pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
     let entry = s.mode_entry().cloned()?;
     let start = steps_start(s, &entry)?;
     let steps = s.undo.len().saturating_sub(start);
     s.mode = None;
-    if steps > 0 {
+    let moved = Pending::of(s) != entry.pending;
+    if steps > 0 || moved {
         // One step that Undo brings back: the design as the mode left it.
         let left = Snapshot::of(s, label);
         s.undo.truncate(start);
@@ -246,6 +277,9 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         // A drawing's undone steps stay; the model's are replaced, as by any model change.
         s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
+        s.pending_moves = entry.pending.moves;
+        s.pending_move_records = entry.pending.records;
+        s.pending_joint_bases = entry.pending.joint_bases;
         s.selection.clear();
     }
     s.revision += 1;

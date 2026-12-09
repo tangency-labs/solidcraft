@@ -64,13 +64,33 @@ fn assemble_mode_blocks_geometry_commands_until_it_is_finished() {
     run(&mut s, "assemble.begin", json!({}));
     let why = refused(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-40, -40, 0]}));
     assert!(why.contains("Finish Assemble first"), "{why}");
-    for id in ["solid.box", "solid.extrude", "solid.fillet", "construct.plane_offset", "sheet.flange", "form.prototype.create"] {
+    for id in [
+        "solid.box",
+        "solid.extrude",
+        "solid.fillet",
+        "construct.plane_offset",
+        "sheet.flange",
+        "form.prototype.create",
+        "timeline.edit",
+        "timeline.suppress",
+    ] {
         if let Some(spec) = crate::find_command(id) {
             assert_eq!(verdict(&s, spec), Verdict::Blocked, "{id}");
             assert_eq!(spec.info(&s).disabled_reason.as_deref(), Some("Finish Assemble first"), "{id}");
         }
     }
-    for id in ["occurrence.drag", "component.create", "joint.create", "edit.undo", "view.fit", "file.save", "assemble.finish", "assemble.cancel"] {
+    for id in [
+        "occurrence.drag",
+        "component.create",
+        "joint.create",
+        "edit.undo",
+        "view.fit",
+        "file.save",
+        "assemble.finish",
+        "assemble.cancel",
+        "timeline.roll_to",
+        "timeline.rename",
+    ] {
         if let Some(spec) = crate::find_command(id) {
             assert_ne!(verdict(&s, spec), Verdict::Blocked, "{id}");
         }
@@ -162,4 +182,17 @@ fn another_mode_finishes_assemble_mode_first() {
     assert!(!s.assembling() && s.annotating());
     run(&mut s, "assemble.begin", json!({}));
     assert!(s.assembling() && !s.annotating());
+}
+
+/// Cancel also puts back the placements not captured yet: a part moved without capture in the
+/// mode goes back to where it was shown when the mode began.
+#[test]
+fn assemble_cancel_puts_back_moves_not_captured() {
+    let (mut s, free) = two_parts();
+    run(&mut s, "assemble.begin", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 0, 9], "capture": false}));
+    assert_eq!(origin(&s, free), [0.0, 0.0, 9.0], "the move is shown");
+    run(&mut s, "assemble.cancel", json!({}));
+    assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
+    assert!(s.pending_moves.is_empty());
 }

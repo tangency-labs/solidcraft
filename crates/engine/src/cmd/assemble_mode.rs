@@ -60,6 +60,20 @@ const GEOMETRY: &[&str] = &[
     "shaft_spline",
 ];
 
+/// The timeline commands that change what the features build: refused while Assemble mode is
+/// open, as the geometry commands are. Rolling the timeline, renaming and grouping still work.
+const TIMELINE_EDITS: &[&str] = &[
+    "timeline.add",
+    "timeline.delete",
+    "timeline.edit",
+    "timeline.move_many",
+    "timeline.paste",
+    "timeline.redefine",
+    "timeline.reorder",
+    "timeline.reorder_many",
+    "timeline.suppress",
+];
+
 /// The commands that enter another mode: Assemble mode is finished first.
 const OTHER_MODES: &[&str] = &["sketch.create", "sketch.create3d", "sketch.edit", "drawing.sketch.create", "drawing.sketch.edit", "annotation.begin"];
 
@@ -72,7 +86,7 @@ pub(super) fn verdict(spec: &CommandSpec) -> Verdict {
     }
     let family = spec.id.split('.').next().unwrap_or_default();
     let changes = spec.undoable || !matches!(spec.edit_start, crate::EditStart::Preserve);
-    if GEOMETRY.contains(&family) && changes && spec.effect == craft_plugin::Effect::Edit {
+    if (GEOMETRY.contains(&family) && changes && spec.effect == craft_plugin::Effect::Edit) || TIMELINE_EDITS.contains(&spec.id) {
         return Verdict::Blocked;
     }
     Verdict::Inside
