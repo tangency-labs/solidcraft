@@ -138,6 +138,43 @@ fn tacks_on_a_t_joint_are_quarter_domes_and_leave_the_parts_alone() {
     same(&before, &[&plate, &stem]);
 }
 
+/// The dome turned in one step ([`wedge`]) is the ellipsoid cut by the planes and the parts: a T
+/// joint's quarter and a butt joint's half, the same volume and box either way.
+#[test]
+fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
+    let (plate, stem, path) = tee(8.0);
+    let tee_joint = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let a = bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]);
+    let b = bx([0.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
+    let butt = TackJoint {
+        path: vec![line([0.0, -30.0, 0.0], [0.0, 30.0, 0.0])],
+        faces: [(&a, face_at(&a, [-10.0, 0.0, 0.0])), (&b, face_at(&b, [10.0, 0.0, 0.0]))],
+    };
+    let tol = profiles::zone_tolerance().unwrap();
+    for (joint, s) in [(&tee_joint, 30.0), (&butt, 20.0)] {
+        let path = Path::new(&joint.path, tol).unwrap();
+        let built = |quick: bool| dome(joint, &path, 0, s, L, L / LENGTH_OVER_RADIUS, tol, quick).unwrap().0;
+        let (turned, cut) = (built(true), built(false));
+        near(vol(&turned), vol(&cut), "volume");
+        let (bt, bc) = (turned.exact_bounds().unwrap(), cut.exact_bounds().unwrap());
+        for (got, want) in [(bt.min, bc.min), (bt.max, bc.max)] {
+            let off = [got.x - want.x, got.y - want.y, got.z - want.z];
+            assert!(off.iter().all(|d| d.abs() <= 1e-6), "the box is off by {off:?}");
+        }
+    }
+}
+
+/// A bevelled plate lies behind its bevel's plane though its box does not: read by its vertices.
+#[test]
+fn a_bevelled_plate_lies_behind_its_bevel_by_its_vertices() {
+    let n = [FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2];
+    let bevel = Plane::from_normal([-4.0, 0.0, 0.0].into(), n).unwrap();
+    let plate = half_space(&bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]), &bevel, false).unwrap().0.unwrap();
+    let tol = profiles::zone_tolerance().unwrap();
+    assert!(vertices_behind(&plate, &[([-4.0, 0.0, 0.0], n)], tol));
+    assert!(!vertices_behind(&plate, &[([-6.0, 0.0, 0.0], n)], tol), "a plane through the plate");
+}
+
 #[test]
 fn a_thin_stem_does_not_let_the_tack_through_to_its_far_side() {
     let (plate, stem, path) = tee(2.0);
@@ -157,6 +194,23 @@ fn a_tack_on_a_butt_joint_is_half_a_dome() {
     };
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
     near(vol(&tacks.bodies[0]), 2.0 * quarter(L), "the tack across the seam");
+}
+
+/// Across a root gap the faces' planes miss the dome's axis (no `wedge`), so the ellipsoid is cut
+/// by the prism of the section between them: the tack is its slab between the two faces.
+#[test]
+fn a_tack_across_a_root_gap_is_the_slab_of_the_dome_between_the_faces() {
+    let g = 2.0;
+    let a = bx([-50.0, -30.0, -8.0], [-g / 2.0, 30.0, 0.0]);
+    let b = bx([g / 2.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
+    let joint = TackJoint {
+        path: vec![line([0.0, -30.0, 0.0], [0.0, 30.0, 0.0])],
+        faces: [(&a, face_at(&a, [-g / 2.0, 0.0, -4.0])), (&b, face_at(&b, [g / 2.0, 0.0, -4.0]))],
+    };
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
+    // the ellipsoid's section at x across the gap is an ellipse of area π (L/2) r (1 - x²/r²)
+    let r = L / LENGTH_OVER_RADIUS;
+    near(vol(&tacks.bodies[0]), PI * (L / 2.0) * r * (g - g.powi(3) / (12.0 * r * r)), "the tack in the gap");
 }
 
 #[test]

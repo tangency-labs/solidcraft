@@ -3163,6 +3163,23 @@ fn retained_bytes_charges_a_spline_wall_by_its_record() {
     assert_eq!(loft.retained_bytes(), topology + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
 }
 
+/// Distances measured in one pass ([`Body::nearest_distances`]) are each point's distance to
+/// its nearest face, as measured alone: above, in the bore, off an end and inside the block.
+#[test]
+fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let points = [Vec3::new(20.0, 5.0, 13.0), Vec3::new(20.0, 15.0, 5.0), Vec3::new(-7.0, 15.0, 5.0), Vec3::new(10.0, 10.0, 5.0)];
+    let batch = drilled.nearest_distances(&points);
+    for (p, d) in points.iter().zip(&batch) {
+        let one = drilled.nearest_face(*p).unwrap().0;
+        assert!((d - one).abs() < 1e-9, "{p:?}: {d} in one pass, {one} alone");
+    }
+    // 3 above the top, 5 from the bore on its axis, 7 off the end
+    assert!((batch[0] - 3.0).abs() < 1e-9 && (batch[1] - 5.0).abs() < 1e-9 && (batch[2] - 7.0).abs() < 1e-9, "{batch:?}");
+}
+
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
 /// measured, and the record gives each again on its next use with the same answers. Clones
 /// share the forms, so letting go through one lets go for all. A 40 x 30 x 10 block less a

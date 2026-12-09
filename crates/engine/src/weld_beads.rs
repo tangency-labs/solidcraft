@@ -4,7 +4,9 @@
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::WeldSettings;
-use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
+use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -34,10 +36,135 @@ pub struct WeldBeads {
 }
 
 struct Built {
-    world: Weak<ModelState>,
+    /// The session's model the beads were built on (held: a later model is compared with it).
+    model: Arc<ModelState>,
     settings: WeldSettings,
     name: String,
     beads: Result<Vec<ModelBody>, String>,
+    /// The boxes of the weld's parts, its fixed points and its beads on `model` ([`region`]),
+    /// measured as the beads are kept, off the window thread when they were built there; `None`:
+    /// any change builds the weld again.
+    region: Option<Vec<Aabb3>>,
+}
+
+/// How far clear of a weld, its parts and its beads a changed part must stay for the weld to be
+/// kept as built: twice the reach joints are found within, room for every part a builder looks
+/// at beside its picks.
+const CLEAR_MM: f64 = 2.0 * solidcraft_doc::weld_joints::DEFAULT_REACH_MM;
+
+/// Whether `built` still holds the beads of its weld on the model `now`: built on it, or on one
+/// where every part that changed since (moved, edited, added, removed) stands more than
+/// [`CLEAR_MM`] clear of the weld's parts, its fixed points and its beads. Moving one part then
+/// builds again only the welds near it (weld playground 4d: a move built every weld again).
+fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
+    if Arc::ptr_eq(&built.model, now) {
+        return true;
+    }
+    let before = &built.model;
+    let changed: Vec<&Body> = now
+        .bodies
+        .iter()
+        .filter(|b| before.body(&b.name).is_none_or(|old| !old.body.same_shape(&b.body)))
+        .chain(before.bodies.iter().filter(|b| now.body(&b.name).is_none_or(|new| !new.body.same_shape(&b.body))))
+        .map(|b| &b.body)
+        .collect();
+    if changed.is_empty() {
+        return true;
+    }
+    let Some(region) = &built.region else { return false };
+    changed.iter().all(|c| c.exact_bounds().ok().is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM))))
+}
+
+/// The boxes a weld of `settings` with `beads` takes on `model`: each picked part's, each fixed
+/// point, each bead's. `None` when one cannot be measured, or there is none. Measured once per
+/// build: asked on every change, the beads' exact boxes held the window thread (weld playground
+/// 4d: 560 boxes, 771 ms, after one part moved).
+fn region(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelBody>, String>) -> Option<Vec<Aabb3>> {
+    let bounds = |b: &Body| b.exact_bounds().ok();
+    let mut region = Vec::new();
+    for pick in settings.picks.values().flatten() {
+        match (&pick.body, pick.point) {
+            (Some(name), _) => region.push(model.body(name).and_then(|b| bounds(&b.body))?),
+            (None, Some(p)) => region.push(Aabb3 { min: p.into(), max: p.into() }),
+            (None, None) => return None,
+        }
+    }
+    for bead in beads.iter().flatten() {
+        region.push(bounds(&bead.body)?);
+    }
+    (!region.is_empty()).then_some(region)
+}
+
+/// Whether boxes `a` and `b` stand more than `gap` apart along some axis (false for a box that is
+/// not finite).
+fn apart(a: &Aabb3, b: &Aabb3, gap: f64) -> bool {
+    a.min.x > b.max.x + gap
+        || b.min.x > a.max.x + gap
+        || a.min.y > b.max.y + gap
+        || b.min.y > a.max.y + gap
+        || a.min.z > b.max.z + gap
+        || b.min.z > a.max.z + gap
+}
+
+/// How many bead points on a part left standing a carried weld watches, about: enough to see a gap
+/// open anywhere along a run, few enough to measure at every step of a drag.
+const TOES: usize = 32;
+
+/// How far a point lies from a part's display mesh (`Mesh::nearest`, held without naming the
+/// kernel's type: app crates add no path into solidcore).
+type Distance = Box<dyn Fn(Vec3) -> f64 + Send + Sync>;
+
+/// A shown weld that a move of some of its parts carries along (weld playground 4f): its beads as
+/// last built, drawn moved with the parts, and what tells whether they still meet the parts the
+/// move leaves standing.
+pub struct CarriedWeld {
+    pub beads: Vec<ModelBody>,
+    /// Per part left standing: how far points lie from it, and the bead points on it with how far
+    /// each lies from it before the move.
+    standing: Vec<(Distance, Vec<(Vec3, f64)>)>,
+    /// How much further from a part left standing a bead point may go: the weld's gap tolerance.
+    gap: f64,
+}
+
+impl CarriedWeld {
+    /// Whether the beads moved by `motion` still meet the parts left standing: no bead point on
+    /// one of them goes more than the weld's gap tolerance further from it (or into it).
+    /// Measured on the display meshes: a preview's colour, never the weld's build.
+    pub fn fits(&self, motion: &Mat) -> bool {
+        self.standing.iter().all(|(part, toes)| toes.iter().all(|(p, rest)| part(apply_point(motion, *p)) - rest <= self.gap))
+    }
+}
+
+/// The gap past which a weld of `settings` joining `parts` is outside its tolerance: the silent
+/// band of its standard (Q135, Q190), or the user's own; infinite where none applies.
+fn gap_tolerance(settings: &WeldSettings, parts: &[&ModelBody]) -> f64 {
+    use solidcraft_doc::weld_tolerance::{Deviation, Joint, Sizes};
+    // shortcut: a tack takes a fillet's band and a laser or beam process (ISO 4063 51, 52) a
+    // fusion weld's, whatever joint the builder finds; read the builder's joint when it reports one
+    let beam = settings.process.as_deref().is_some_and(|p| p.starts_with("51") || p.starts_with("52"));
+    let joint = match settings.weld_type.as_str() {
+        "fillet" | "tack" => Joint::Fillet,
+        "butt" => Joint::Butt,
+        "edge" => Joint::Edge,
+        "plug" => Joint::Plug,
+        "spot" | "seam" if beam => Joint::Fusion,
+        "spot" | "seam" => Joint::Resistance,
+        "stud" => Joint::Stud,
+        _ => Joint::Surfacing,
+    };
+    // shortcut: t is the thinnest part's thinnest box side, not its measured wall (a tube's
+    // diameter); read the builder's thickness when the bead build reports it
+    let t = parts
+        .iter()
+        .map(|b| {
+            let bb = b.mesh_bounds();
+            (bb.max.x - bb.min.x).min(bb.max.y - bb.min.y).min(bb.max.z - bb.min.z)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let a = settings.size.get("a").copied().or_else(|| settings.size.get("z").map(|z| z * std::f64::consts::FRAC_1_SQRT_2));
+    let sizes = Sizes { t: if t.is_finite() { t } else { 0.0 }, a, ..Sizes::default() };
+    let level = solidcraft_doc::weld_build::level(settings);
+    settings.tolerance(joint, Deviation::Gap, sizes, level).map_or(f64::INFINITY, |band| band.silent)
 }
 
 /// The bead bodies of `settings` among the model's bodies `parts` (by name), or why none.
@@ -104,7 +231,8 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     {
         beads = kept.beads;
     }
-    held.built.insert(weld.id, Built { world: Arc::downgrade(model), settings: weld.settings, name: weld.name, beads });
+    let region = region(&weld.settings, model, &beads);
+    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, region });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -132,6 +260,11 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
             let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             for weld in stale {
                 let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                // the beads' boxes measured here, kept in the bodies, not under the lock the window
+                // thread waits on ([`region`])
+                for bead in beads.iter().flatten() {
+                    let _ = bead.body.exact_bounds();
+                }
                 let Ok(mut held) = done.0.lock() else { return };
                 keep_rebuilt(&mut held, weld, beads, &model);
                 held.shown = None;
@@ -148,8 +281,10 @@ impl Session {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
         let beads = Ok(named(&name, &weld.settings.weld_type, beads));
+        let model = self.model.state();
+        let region = region(&weld.settings, &model, &beads);
         if let Ok(mut held) = self.weld_beads.lock() {
-            held.built.insert(id, Built { world: Arc::downgrade(&self.model.state()), settings: weld.settings.clone(), name, beads });
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, region });
             held.shown = None;
         }
     }
@@ -233,10 +368,7 @@ impl Session {
             .iter()
             .filter_map(|weld| {
                 let name = weld.name();
-                let current = held
-                    .built
-                    .get(&weld.id)
-                    .is_some_and(|b| b.world.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model)) && b.settings == weld.settings && b.name == name);
+                let current = held.built.get(&weld.id).is_some_and(|b| b.settings == weld.settings && b.name == name && untouched(b, &model));
                 (!current).then(|| Stale { id: weld.id, settings: weld.settings.clone(), name })
             })
             .collect();
@@ -261,7 +393,9 @@ impl Session {
             .welds
             .iter()
             .map(|weld| weld.id)
-            .filter(|id| !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty())))
+            .filter(|id| {
+                !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
+            })
             .collect();
         if live.is_empty() {
             return world;
@@ -282,6 +416,58 @@ impl Session {
         let shown = Arc::new(st);
         held.shown = Some((Arc::downgrade(&world), live, shown.clone()));
         shown
+    }
+
+    /// The shown welds with a picked part among `moved` (bodies of `world`, the model as the view
+    /// draws it), as a move of those bodies carries them (weld playground 4f). The parts left
+    /// standing are the weld's other picked parts; a weld that names one part only (a spot picked
+    /// on its top sheet) takes the parts its beads' box touches.
+    pub fn welds_carried_by(&self, world: &ModelState, moved: &[String]) -> Vec<CarriedWeld> {
+        let Ok(held) = self.weld_beads.lock() else { return Vec::new() };
+        if held.folder_hidden {
+            return Vec::new();
+        }
+        let is_moved = |name: &str| moved.iter().any(|m| m == name);
+        let mut carried = Vec::new();
+        for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id)) {
+            let Some(Ok(beads)) = held.built.get(&weld.id).map(|b| &b.beads) else { continue };
+            let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+            if beads.is_empty() || !picked.iter().any(|b| is_moved(b)) {
+                continue;
+            }
+            let mut standing: Vec<&ModelBody> = picked.iter().filter(|b| !is_moved(b)).filter_map(|b| world.body(b)).collect();
+            if picked.len() == 1 {
+                let mut around = Aabb3::EMPTY;
+                for bb in beads.iter().map(ModelBody::mesh_bounds).filter(|bb| !bb.is_empty()) {
+                    around.add(bb.min);
+                    around.add(bb.max);
+                }
+                standing = world
+                    .bodies
+                    .iter()
+                    .filter(|b| !is_moved(&b.name) && !apart(&b.mesh_bounds(), &around, solidcraft_doc::weld_tolerance::ACCURACY))
+                    .collect();
+            }
+            let parts: Vec<&ModelBody> = picked.iter().filter_map(|b| world.body(b)).collect();
+            let gap = gap_tolerance(&weld.settings, &parts);
+            let points: Vec<Vec3> = beads.iter().flat_map(|b| b.mesh().positions.clone()).collect();
+            let standing = standing
+                .into_iter()
+                .map(|part| {
+                    let nearest = cad_geom::simplify::MeshDistance::new(&part.mesh());
+                    let distance: Distance = Box::new(move |p| nearest.measure(p));
+                    let rest: Vec<(Vec3, f64)> = points.iter().map(|p| (*p, distance(*p))).collect();
+                    // the points on the part (within a built bead's accuracy of the closest), spread
+                    // along the run: a turn opens the gap at one end
+                    let closest = rest.iter().map(|t| t.1).fold(f64::INFINITY, f64::min);
+                    let on: Vec<(Vec3, f64)> = rest.into_iter().filter(|t| t.1 <= closest + solidcraft_doc::weld_tolerance::ACCURACY).collect();
+                    let step = on.len().div_ceil(TOES).max(1);
+                    (distance, on.into_iter().step_by(step).collect())
+                })
+                .collect();
+            carried.push(CarriedWeld { beads: beads.clone(), standing, gap });
+        }
+        carried
     }
 
     /// Why weld `id` has no beads on the model as last drawn, if it has none.

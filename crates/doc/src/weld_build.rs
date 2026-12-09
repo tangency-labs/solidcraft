@@ -463,7 +463,7 @@ fn size(s: &WeldSettings, key: &'static str) -> Result<f64> {
 /// The weld's quality level (`ISO 5817-B`), C when it names none (BS EN 1090-2:2008+A1:2011
 /// 4.1.2: no execution class given is EXC2; 7.6: EXC2 takes level C). The standard it names picks
 /// the rows ([`Family::of_weld`]).
-fn level(s: &WeldSettings) -> Level {
+pub fn level(s: &WeldSettings) -> Level {
     match s.quality.as_deref().and_then(|q| q.rsplit_once('-')).map(|(_, l)| l) {
         Some("B") => Level::B,
         Some("D") => Level::D,
@@ -841,6 +841,11 @@ fn on_face(body: &Body, face: usize, p: [f64; 3], reach: f64) -> Option<([f64; 3
 /// The part and the face a point naming a joint lies on, and that face's normal there.
 fn face_at(parts: &[(&str, &Body)], p: [f64; 3]) -> Option<(usize, usize, [f64; 3])> {
     for (i, (_, body)) in parts.iter().enumerate() {
+        // (a part whose box is clear of the point has no face there: not asked, on a model of
+        // many parts the asking was most of a pick's time)
+        if body.exact_bounds().is_ok_and(|b| !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], p, 0.1)) {
+            continue;
+        }
         if let Some(f) = body.face_within(p.into(), 0.05).ok().flatten()
             && let Some((_, n)) = on_face(body, f, p, 0.1)
         {
@@ -848,6 +853,12 @@ fn face_at(parts: &[(&str, &Body)], p: [f64; 3]) -> Option<(usize, usize, [f64; 
         }
     }
     None
+}
+
+/// Whether `p` lies within `reach` of the box from `lo` to `hi`. True for a box that is not
+/// finite (an empty body's), so nothing is passed over on its word.
+fn near_box(lo: [f64; 3], hi: [f64; 3], p: [f64; 3], reach: f64) -> bool {
+    !lo.iter().chain(&hi).all(|v| v.is_finite()) || (0..3).all(|k| p[k] >= lo[k] - reach && p[k] <= hi[k] + reach)
 }
 
 fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -871,6 +882,12 @@ fn vunit(a: [f64; 3]) -> Option<[f64; 3]> {
 /// edge, a little off it. `None` where the edge is not an inside corner of one part.
 fn corner_as_faces(q: [f64; 3], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
     for (_, body) in parts {
+        // (the box round a part's edges: a part clear of the pick has no edge there, and drawing
+        // every part's edges was most of an edge pick's time)
+        let b = body.outline_bounds();
+        if !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], q, 0.5) {
+            continue;
+        }
         let adjacency = body.edge_faces_and_points();
         let near = adjacency
             .iter()
@@ -1114,19 +1131,13 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     let line = picked(s, "line", parts)?;
     // the joints picked; `as_faces`: an edge where two separate parts meet (a tube's foot on a
     // plate) as the pair of faces meeting there, which is how a joint between parts is named
-    let joints = |_as_faces: bool| -> Result<Vec<FilletPick>> {
-        let (picks, _) = fillet_joints(&line, parts);
-        if picks.is_empty() {
-            return Err(WeldBuildRefusal::Picks("a fillet needs an edge, or the two faces that meet in its corner"));
-        }
-        Ok(picks)
-    };
-    // the picks that name no joint: left out, and the user is told how many
-    let mut skipped = fillet_joints(&line, parts).1;
+    // (`skipped`: the picks that name no joint, left out, and the user is told how many)
+    let (found, mut skipped) = fillet_joints(&line, parts);
     let wrapped = around.is_some();
     let picks = match around {
         Some(around) => around,
-        None => joints(false)?,
+        None if found.is_empty() => return Err(WeldBuildRefusal::Picks("a fillet needs an edge, or the two faces that meet in its corner")),
+        None => found,
     };
     let mut order = named(&[&line]);
     // one part named: the parts touching the picks are the ones it is welded to
@@ -1134,7 +1145,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         let points: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at).collect();
         let near = (0..parts.len())
             .filter(|&i| i != first)
-            .map(|i| (points.iter().map(|&q| distance(parts[i].1, q)).fold(f64::INFINITY, f64::min), i))
+            .map(|i| (points.iter().map(|&q| distance_within(parts[i].1, q, NEIGHBOUR_REACH)).fold(f64::INFINITY, f64::min), i))
             .filter(|(d, _)| *d <= NEIGHBOUR_REACH)
             .min_by(|x, y| x.0.total_cmp(&y.0));
         if !line.iter().all(|p| p.edge)
@@ -1149,7 +1160,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
         && line.iter().all(|p| p.edge)
     {
         let points: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at).collect();
-        order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance(parts[i].1, q) <= BELOW_REACH)));
+        order.extend((0..parts.len()).filter(|&i| i != first && points.iter().any(|&q| distance_within(parts[i].1, q, BELOW_REACH) <= BELOW_REACH)));
     }
     let one_pick = picks.len() == 1;
     let size = fillet_size(s)?;
@@ -1958,7 +1969,7 @@ fn joint_face(part: usize, face: usize, at: [f64; 3], parts: &[(&str, &Body)]) -
     let n = [n.x, n.y, n.z];
     let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
     for other in (0..parts.len()).filter(|&o| o != part).map(|o| parts[o].1) {
-        if distance(other, at) > NEIGHBOUR_REACH {
+        if distance_within(other, at, NEIGHBOUR_REACH) > NEIGHBOUR_REACH {
             continue;
         }
         for f in 0..other.face_count() {
@@ -2466,12 +2477,22 @@ fn looks_at(body: &Body, v: [f64; 3], n: [f64; 3]) -> bool {
 
 /// Whether `body` lies against `other`: one of its corners is on it.
 fn lies_against(body: &Body, other: &Body) -> bool {
-    body.edge_faces_and_points().iter().flat_map(|(_, pts)| pts.iter()).any(|v| distance(other, [v.x, v.y, v.z]) <= TOUCH)
+    body.edge_faces_and_points().iter().flat_map(|(_, pts)| pts.iter()).any(|v| distance_within(other, [v.x, v.y, v.z], TOUCH) <= TOUCH)
 }
 
 /// How far `p` is from `body`.
 fn distance(body: &Body, p: [f64; 3]) -> f64 {
     body.nearest_face(p.into()).map_or(f64::INFINITY, |(d, _)| d)
+}
+
+/// [`distance`] for a test against `reach`: infinite, without measuring, where the body's box
+/// lies farther from `p` than `reach` (each part of a large model asked for its exact distance
+/// was most of an edge pick's time).
+fn distance_within(body: &Body, p: [f64; 3], reach: f64) -> f64 {
+    if body.exact_bounds().is_ok_and(|b| !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], p, reach)) {
+        return f64::INFINITY;
+    }
+    distance(body, p)
 }
 
 /// The mean distance of `points` from `body`; infinite for none.
@@ -2571,7 +2592,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let top = match (points.first(), fixed.first()) {
         (Some(p), _) => p.part,
         (None, Some(&q)) => (0..parts.len())
-            .find(|&i| distance(parts[i].1, q) <= TOUCH)
+            .find(|&i| distance_within(parts[i].1, q, TOUCH) <= TOUCH)
             .ok_or(WeldBuildRefusal::Picks("the point picked for a spot is on no part"))?,
         (None, None) => return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`")),
     };
@@ -3204,7 +3225,7 @@ fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
     let (ring, base) = if base.is_none() && lone_flat { (Vec::new(), ring.first().copied()) } else { (ring, base) };
     let base = base.or_else(|| {
         let q = *fixed(s, "point").first().filter(|_| ring.is_empty())?;
-        let part = (0..parts.len()).find(|&i| distance(parts[i].1, q) <= TOUCH)?;
+        let part = (0..parts.len()).find(|&i| distance_within(parts[i].1, q, TOUCH) <= TOUCH)?;
         let index = parts[part].1.face_within(q.into(), TOUCH).ok().flatten()?;
         Some(Picked { part, index, at: Some(q), edge: false })
     });
@@ -3329,7 +3350,7 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
         [a] => {
             let at = picks.first()?.3;
             (0..parts.len())
-                .filter(|&o| o != a && distance(parts[o].1, at) <= NEIGHBOUR_REACH)
+                .filter(|&o| o != a && distance_within(parts[o].1, at, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH)
                 .find_map(|o| joint_weld_type([parts[a].1, parts[o].1], &on(a, o)))
         }
         [] => None,
@@ -3504,6 +3525,10 @@ fn from_axis(origin: [f64; 3], axis: [f64; 3], p: [f64; 3]) -> [f64; 3] {
     vsub(v, vscale(axis, dot(v, axis)))
 }
 
+/// The points of an edge [`read_plate`] measures at most: a straight edge's two ends, a curved
+/// edge's points spread along it.
+const EDGE_SAMPLES: usize = 9;
+
 /// The groove faces of plate `body` across from plate `other`, read from the two plates: the
 /// faces joined to the one nearest the other plate that look towards it, are none of the plate's
 /// two large sides and do not reach the plate's far end. `None` where the plate shows no such
@@ -3513,13 +3538,25 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
     let adjacency = body.edge_faces_and_points();
     let count = body.face_count();
     let has = |fs: &[u32], f: usize| fs.iter().any(|&g| g as usize == f);
+    // each edge's points and their distances from the other plate, measured once (an edge bounds
+    // two faces), at most EDGE_SAMPLES of them along a curved edge: each is an exact distance to
+    // the other plate, and round a tube's rims they were seconds of a pipe groove's read; all of
+    // them in one kernel pass (a pass a point was most of the read again)
+    // shortcut: a curved edge is read at EDGE_SAMPLES points spread along it, so a dip in its
+    // distance between two of them is missed; read every point if a groove is misread on a
+    // tightly curved edge
+    let picked: Vec<Vec<Vec3>> = adjacency
+        .iter()
+        .map(|(_, pts)| {
+            let n = pts.len();
+            if n <= EDGE_SAMPLES { pts.clone() } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
+        })
+        .collect();
+    let mut distances = other.nearest_distances(&picked.concat()).into_iter();
+    let measured: Vec<Vec<([f64; 3], f64)>> =
+        picked.iter().map(|pts| pts.iter().map(|v| ([v.x, v.y, v.z], distances.next().unwrap_or(f64::INFINITY))).collect()).collect();
     let points_of = |f: usize| -> Vec<([f64; 3], f64)> {
-        adjacency
-            .iter()
-            .filter(|(fs, _)| has(fs, f))
-            .flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z]))
-            .map(|p| (p, distance(other, p)))
-            .collect()
+        adjacency.iter().zip(&measured).filter(|((fs, _), _)| has(fs, f)).flat_map(|(_, m)| m.iter().copied()).collect()
     };
     let points: Vec<Vec<([f64; 3], f64)>> = (0..count).map(points_of).collect();
     let middle = |f: usize| -> Option<[f64; 3]> {
@@ -3611,10 +3648,13 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
     let along = vunit(run);
     let mut beside = Vec::new();
     for f in (0..count).filter(|f| !faces.contains(f) && !closed.contains(f)) {
+        // (the edges' points measured above: every point of a tube's rim measured again here was
+        // most of a pipe groove's read)
         let shared: Vec<f64> = adjacency
             .iter()
-            .filter(|(fs, _)| has(fs, f) && faces.iter().any(|&g| has(fs, g)))
-            .flat_map(|(_, pts)| pts.iter().map(|v| distance(other, [v.x, v.y, v.z])))
+            .zip(&measured)
+            .filter(|((fs, _), _)| has(fs, f) && faces.iter().any(|&g| has(fs, g)))
+            .flat_map(|(_, m)| m.iter().map(|(_, d)| *d))
             .collect();
         if shared.is_empty() {
             continue;
