@@ -1254,6 +1254,7 @@ fn lower_scene_profile(
             }
             triangles.push(Triangle {
                 capture_index: 0,
+                caustic_receiver_front: false,
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
@@ -2127,6 +2128,9 @@ impl ImageExecutor for Executor {
             &cancel,
             self.workload.recover_opaque_triangle(),
         )?;
+        if let Some(fixture) = &self.caustic {
+            fixture.mark_front_triangles(&scene, &mut geometry)?;
+        }
         if self.workload.ideal_contact() {
             certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }

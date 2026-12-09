@@ -4500,3 +4500,125 @@ fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// #29003: multi-body `component.relink` (`names: "sync"`) batches renames in a single pass,
+/// preserves materials, appearances, and downstream feature references, and reports live/Remove
+/// collisions without stalling on partial failures.
+#[test]
+fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
+    let dir = folder("relink-sync-batch");
+    let v1 = dir.join("v1.sc");
+    let v2 = dir.join("v2.sc");
+    named_parts(&v1, &["Alpha", "Beta", "Gamma", "Delta"]);
+    // All four source names differ from v1 (so realign keeps old slots and sync_names renames
+    // by position): SyncA / SyncB succeed, ClashBody collides with a local body, KeptRemoved
+    // is refused by a local Remove feature.
+    named_parts(&v2, &["SyncA", "SyncB", "ClashBody", "KeptRemoved"]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [180, 0, 0], "body_name": "ClashBody"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "body_name": "KeptRemoved"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["KeptRemoved"]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool"}));
+
+    let component = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Aluminum"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    let comb_id = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let out = run(&mut s, "component.relink", json!({"component": component, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, component), ["SyncA", "SyncB", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("SyncA"), "Steel");
+    assert_eq!(s.doc.body_material("SyncB"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncB"));
+    assert!(!s.doc.appearances.bodies.contains_key("Beta"));
+    let comb = s.doc.feature(comb_id).unwrap();
+    assert!(
+        matches!(&comb.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "downstream combine target should follow batched rename: {:?}",
+        comb.kind
+    );
+    assert!(s.model.result(comb_id).is_some_and(|r| r.error.is_none()), "downstream combine should remain valid");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Gamma keeps its name instead of ClashBody") && w.contains("another body is called `ClashBody`"))),
+        "expected live collision warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Delta keeps its name instead of KeptRemoved") && w.contains("still used by Remove feature"))),
+        "expected Remove feature collision warning: {warnings:?}"
+    );
+
+    // Also verify chained batch renames (SyncA -> AlphaRenamed freeing "SyncA", then SyncB -> SyncA),
+    // verifying a Combine targeting the second body ("SyncB") lands on "SyncA" rather than
+    // double-renaming to "AlphaRenamed", plus sequential collision rejection (Gamma -> Delta).
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [32, 2, 6], "body_name": "CutToolB"}));
+    let comb_b_id = run(&mut s, "solid.combine", json!({"target": "SyncB", "tools": ["CutToolB"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let link_feat = s.doc.links.get(&component).unwrap().feature;
+    let mut chain_warnings = Vec::new();
+    super::sync_names(
+        &mut s,
+        component,
+        link_feat,
+        "v2",
+        &["AlphaRenamed".into(), "SyncA".into(), "Delta".into(), "KeptRemoved".into()],
+        &mut chain_warnings,
+    );
+    assert_eq!(linked_names(&s, component), ["AlphaRenamed", "SyncA", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("AlphaRenamed"), "Steel");
+    assert_eq!(s.doc.body_material("SyncA"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncA"));
+    let comb_b = s.doc.feature(comb_b_id).unwrap();
+    assert!(
+        matches!(&comb_b.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "chained batch must not double-rename second body target to AlphaRenamed: {:?}",
+        comb_b.kind
+    );
+    assert!(s.model.result(comb_b_id).is_some_and(|r| r.error.is_none()), "chained Combine on second body should stay valid");
+    assert!(
+        chain_warnings.iter().any(|w| w.contains("body Gamma keeps its name instead of Delta")),
+        "expected chained collision warning: {chain_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #29003: batch `names: "sync"` computes placed-body `Combine` tool renames against the post-batch
+/// body set so freeing a colliding placement label (`X (K:2) -> Freed`, `B -> X`) resolves to
+/// `"X (K:2)"` instead of a stale `@occ[...]` fallback key.
+#[test]
+fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
+    let dir = folder("relink-sync-placed-combine");
+    let v1 = dir.join("K.sc");
+    let v2 = dir.join("K_v2.sc");
+    named_parts(&v1, &["X (K:2)", "B"]);
+    named_parts(&v2, &["Freed", "X"]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]}));
+
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [35, 50, 0], "body_name": "HostBox"}));
+    let comb = run(&mut s, "solid.combine", json!({"target": "HostBox", "tools": ["B (K:2)"], "operation": "cut", "keep_tools": true}))["feature"]
+        .as_u64()
+        .unwrap();
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, comp), ["Freed", "X"]);
+
+    let comb_feat = s.doc.feature(comb).unwrap();
+    let tools: Vec<&str> = match &comb_feat.kind {
+        solidcraft_doc::FeatureKind::Combine { tools, .. } => tools.iter().map(|t| t.0.as_str()).collect(),
+        other => panic!("expected Combine feature, got {other:?}"),
+    };
+    assert_eq!(tools, ["X (K:2)"], "placed Combine tool should follow post-batch world name `X (K:2)`");
+    let res = s.model.result(comb).unwrap();
+    assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

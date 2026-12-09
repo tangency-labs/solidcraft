@@ -100,7 +100,7 @@ fn rotate_handle_updates_the_angle_without_moving_the_camera() {
         d.kind = kind(ROTATE, &h.app.session.doc);
         d.inputs = inputs(ROTATE);
         d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
-        d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     }
     h.frames(5);
     let before = serde_json::to_value(&*h.app.session.doc).unwrap();
@@ -190,7 +190,7 @@ fn rotate_handle_follows_an_offset_axis_and_preserves_full_turns() {
         assert!(crate::scenario::handle_at("move_rotate").is_none(), "an axis must be selected first");
         {
             let d = h.app.dialog.as_mut().unwrap();
-            d.inputs[1].items = vec![Sel::Axis { name: "TurnAxis".into() }];
+            d.inputs[1].items = vec![Sel::Axis { name: "TurnAxis".into(), feature: None }];
             if let Kind::Move { angle, .. } = &mut d.kind {
                 *angle = initial.into();
             }
@@ -1005,7 +1005,7 @@ fn select_other_returns_crossings_in_the_move_previews_frame() {
     let mut h = translated_box();
     let mut d = h.app.dialog.take().unwrap();
     switch_type(&h.app, &mut d, ROTATE);
-    d.inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     let Kind::Move { angle, .. } = &mut d.kind else { panic!("expected Move") };
     *angle = "90 deg".into();
     h.app.dialog = Some(d);
@@ -1042,7 +1042,7 @@ fn changing_the_move_type_keeps_the_move_made_so_far() {
     assert_eq!(p["translate"], json!(["10 mm", "0 mm", "0 mm"]), "{p}");
     assert!(p.get("angle").is_none(), "{p}");
     // A quarter turn about Z, after the translation.
-    d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     if let Kind::Move { angle, .. } = &mut d.kind {
         *angle = "90 deg".into();
     }
@@ -2189,7 +2189,7 @@ fn offset_plane_through_a_snapped_middle_keeps_it_when_edited() {
     let edge = Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) };
     h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "Body1".into() })];
     let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Plane { name: "XY".into() }];
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: middle }];
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["through"]["type"], "snap", "{:?}", commands);
@@ -2677,7 +2677,7 @@ fn a_placed_body_turns_about_the_picked_axis_through_a_type_change() {
         *rz = "90 deg".into();
     }
     switch_type(&h.app, &mut d, ROTATE);
-    d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     if let Kind::Move { angle, .. } = &mut d.kind {
         *angle = "90 deg".into();
     }
@@ -2899,7 +2899,7 @@ fn component_move_forwards_single_axis_free_and_rotate_angle_expressions() {
         d.kind = kind(ROTATE, &h.app.session.doc);
         d.inputs = inputs(ROTATE);
         d.inputs[0].items = vec![Sel::Occurrence { path: vec![occurrence] }];
-        d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
         d.extra.insert("capture".into(), json!(false));
         if let Kind::Move { angle, .. } = &mut d.kind {
             *angle = "theta".into();
@@ -2953,7 +2953,7 @@ fn component_move_chained_type_switch_keeps_matrix_fallback() {
         let mut d = h.app.dialog.take().unwrap();
         switch_type(&h.app, &mut d, ROTATE);
         d.inputs[0].items = vec![Sel::Occurrence { path: vec![occurrence] }];
-        d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
         if let Kind::Move { angle, .. } = &mut d.kind {
             *angle = "90 deg".into();
         }
@@ -4088,7 +4088,7 @@ fn clearing_move_fields_defaults_to_zero_without_error() {
 
     // Rotate: cleared Angle defaults to 0 deg.
     let mut rotate = move_dialog(ROTATE);
-    rotate.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    rotate.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     if let Kind::Move { angle, .. } = &mut rotate.kind {
         angle.clear();
     }

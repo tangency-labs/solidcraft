@@ -90,6 +90,38 @@ fn join_a_cylinder_on_its_chamfered_top() {
     }
 }
 
+/// A thin tube (walls 4 to 5) with a bar joined across its top: the bar rests on the rim.
+fn tube_with_a_bar_on_top() -> Body {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let bar = box_solid(Vec3::new(-4.3, -2.4, 10.0), Vec3::new(4.3, -0.8, 14.0)).unwrap();
+    boolean(&tube, &bar, BoolOp::Union).unwrap().unwrap()
+}
+
+/// T-5609: a chamfer of the tube's outer top rim narrower than the wall builds with the bar
+/// joined on the rim kept; one as wide as the wall (or wider) leaves the bar touching the tube
+/// along a line, and is refused naming why, never built with the bar taken away.
+#[test]
+fn chamfer_never_removes_a_joined_bar() {
+    let body = tube_with_a_bar_on_top();
+    let before = measure(&body).unwrap().volume;
+    let rim = [Vec3::new(0.0, 5.0, 10.0)];
+    for d in [0.5, 0.99] {
+        let b = chamfer_carrying_face(&body, &rim, d).unwrap_or_else(|e| panic!("{d}: {e}"));
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{d}: the bar is gone: {:?}", m.bbox);
+        assert!(b.contains(Vec3::new(0.0, -1.6, 12.0)), "{d}: the bar is gone");
+        // what a chamfer of the whole rim takes at most: its triangle d²/2 round the rim
+        let most = 0.5 * d * d * 2.0 * PI * 5.0;
+        assert!(m.volume < before && m.volume > before - most, "{d}: {} of {before}", m.volume);
+    }
+    for d in [1.0, 1.2] {
+        let e = chamfer_carrying_face(&body, &rim, d).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("would take off part of the body beyond its sheet"), "{d}: {e}");
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -407,6 +439,27 @@ fn fillet_max_finds_the_largest_radius_that_works() {
     assert_eq!(fillet_max(&b, &[Vec3::new(500.0, 0.0, 5.0)], 1.0, FilletTurn::Mitre).unwrap_err().to_string(), e.to_string());
 }
 
+/// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
+/// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
+/// name the search builds it and refuses the next size up (0.501): two blends, where bisecting
+/// from 0.5 down the grid refuses 0.75, 0.625, ... 0.501 one after another, each a whole blend.
+#[test]
+fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)];
+    let Err(KernelError::TooLarge(why)) = fillet(&tube, &edges, 1.0) else { panic!("R1 on both rims of a 1 mm wall") };
+    let hint = named_fit(&why);
+    assert_eq!(hint, Some(0.5), "{why}");
+    let search = fillet_max_why(&tube, &edges, 1.0, FilletTurn::Auto, hint).unwrap();
+    assert_eq!(search.found.as_ref().map(|(r, _)| *r), Some(0.5));
+    assert_eq!(search.tried, 2);
+    let (radii, b) = fillet_max_each(&tube, &edges, 1.0, FilletTurn::Auto, hint).unwrap().unwrap();
+    assert_eq!(radii, vec![0.5, 0.5]);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 /// Edges that share no face get their own largest radius: a 2 mm fin's top edge takes at most
 /// its thickness, while a corner of the block it stands on, far from it, keeps the 4 asked for.
 /// Edges that limit each other (the post's four, sharing faces) still share one.
@@ -426,7 +479,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     // at its edge less the quarter disc about (17, 26), inside the fin (x >= 19): 2 x 4 less the
     // disc's part, in closed form; the corner's round (1 − π/4)·16 along 20.
     let both = fillet(&body, &edges, 4.0).unwrap();
-    let (radii, b) = fillet_max_each(&body, &edges, 4.0, FilletTurn::Mitre).unwrap().unwrap();
+    let (radii, b) = fillet_max_each(&body, &edges, 4.0, FilletTurn::Mitre, None).unwrap().unwrap();
     assert_eq!(radii, vec![4.0, 4.0], "{radii:?}");
     assert!(b.validity().is_empty(), "{:?}", b.validity());
     let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).asin());
@@ -437,7 +490,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     // The post's four edges limit each other: one radius, as `fillet_max`.
     let post = box_solid(Vec3::new(14.0, 0.0, 0.0), Vec3::new(28.0, 6.0, 10.0)).unwrap();
     let mids = [Vec3::new(14.0, 0.0, 5.0), Vec3::new(28.0, 0.0, 5.0), Vec3::new(14.0, 6.0, 5.0), Vec3::new(28.0, 6.0, 5.0)];
-    assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
+    assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
