@@ -1622,19 +1622,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
                 // A component's origin axis by its Browser key, or a construction axis (#29270):
                 // the command brings its line into the sketch, or says it has none there.
+                // A construction axis goes by its id, so another of the same name is never taken
+                // for it.
                 Some(sel @ Sel::Axis { name, feature }) => {
-                    // The command and the sketch's link find a construction axis by its name, so
-                    // the name must lead back to the axis picked, not to another of that name.
-                    if let Some(id) = feature
-                        && (["X", "Y", "Z"].iter().any(|a| name.eq_ignore_ascii_case(a))
-                            || app.session.doc.find_feature(name).map(|f| f.id) != Some(*id))
-                    {
-                        return Err(format!("Another item is also named {name}: rename this axis to mirror about it"));
-                    }
                     if crate::dialogs::picked_axis(app, sel).is_some() && sketch_dir(app, sel).is_none() {
                         return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
-                    json!({"axis": name})
+                    json!({"axis": Sel::pick_key(name, *feature)})
                 }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
                 None => return Err("Select the mirror line".into()),

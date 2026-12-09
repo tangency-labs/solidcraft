@@ -242,9 +242,9 @@ mod weld_tests {
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
-        use crate::weld::{WeldNdt, WeldSettings};
+        use crate::weld::{WeldNdt, WeldSettings, WeldTreatment};
         let plain = serde_json::to_value(WeldSettings::default()).unwrap();
-        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler", "treatment"] {
             assert!(plain.get(key).is_none(), "{key} is not saved while empty");
         }
         let full = WeldSettings {
@@ -255,6 +255,7 @@ mod weld_tests {
             ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
             tail_text: Some("see note 4".into()),
             filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            treatment: Some(WeldTreatment { preheat: Some("min 100 °C".into()), pwht: Some("stress relief, see WPS".into()), low_hydrogen: true }),
             ..Default::default()
         };
         full.validate().unwrap();
@@ -290,6 +291,20 @@ mod weld_tests {
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
         assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
         assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+        // a treatment needs one of its fields; its texts are plain lines (W39)
+        assert!(bad(|s| s.treatment = Some(WeldTreatment::default())));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment { preheat: Some("x".repeat(65)), ..Default::default() })));
+        assert!(bad(|s| s.treatment = Some(WeldTreatment {
+            pwht: Some(
+                "two
+lines"
+                    .into()
+            ),
+            ..Default::default()
+        })));
+        assert!(!bad(|s| s.treatment = Some(WeldTreatment { low_hydrogen: true, ..Default::default() })));
+        let only = serde_json::to_value(WeldTreatment { low_hydrogen: true, ..Default::default() }).unwrap();
+        assert_eq!(only, serde_json::json!({"low_hydrogen": true}), "unset fields are not saved");
     }
     #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
@@ -652,6 +667,7 @@ fn plate_doc() -> (Document, u64) {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -774,6 +790,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -2484,6 +2501,7 @@ fn box_fillet_cut_timeline() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -3545,6 +3563,43 @@ fn a_second_sketch_cannot_take_an_existing_sketch_name() {
     assert!(doc.add_feature(plane("XY"), Some("Angled X")).is_err());
 }
 
+/// #11258: a feature name belongs to the component that holds the feature. Two components may
+/// hold features with the same name, and a name the same component holds is refused.
+#[test]
+fn a_feature_name_is_unique_inside_its_component() {
+    let plane = || FeatureKind::ConstructionPlane { plane: PlaneRef::Origin { name: "XY".into() } };
+    let mut doc = Document::new("names");
+    let left = doc.add_component(Some("Left"), 0).unwrap();
+    let right = doc.add_component(Some("Right"), 0).unwrap();
+    let mid = doc.add_feature_in(plane(), Some("Mid"), left).unwrap();
+    // The same name in another component is free.
+    let other = doc.add_feature_in(plane(), Some("Mid"), right).unwrap();
+    assert_eq!(doc.feature(mid).unwrap().name, "Mid");
+    assert_eq!(doc.feature(other).unwrap().name, "Mid");
+    // The name is found in the component that asks for it.
+    assert_eq!(doc.resolve_feature_name_in("Mid", left).unwrap().id, mid);
+    assert_eq!(doc.resolve_feature_name_in("Mid", right).unwrap().id, other);
+    // In another letter case too, the asking component's own feature is found.
+    assert_eq!(doc.resolve_feature_name_in("mid", left).unwrap().id, mid);
+    assert_eq!(doc.seed_feature_in("Mid", left).unwrap().id, mid);
+    // From a component that holds neither, the name is refused, in any letter case: it lists
+    // both features' ids rather than taking the first.
+    for name in ["Mid", "mid"] {
+        let error = doc.resolve_feature_name_in(name, 0).unwrap_err().to_string();
+        assert!(error.contains(&format!("the features {mid}, {other} have that name")), "{error}");
+        assert!(doc.seed_feature_in(name, 0).is_err());
+    }
+    // A number written as text is the id when no feature has that name.
+    assert_eq!(doc.resolve_feature_name_in(&other.to_string(), left).unwrap().id, other);
+    // Inside the component that holds it, the name is refused.
+    let error = doc.add_feature_in(plane(), Some("Mid"), right).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+    // A plane's name is the component's: another kind of feature may not take it there.
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let error = doc.add_feature_in(sketch(), Some("Mid"), right).unwrap_err().to_string();
+    assert!(error.contains("another feature is called `Mid`"), "{error}");
+}
+
 #[test]
 fn empty_boolean_targets_name_overlapping_component() {
     for (operation, offset) in [(Operation::Cut, 0.0), (Operation::Intersect, 0.0), (Operation::Cut, 40.0)] {
@@ -3781,6 +3836,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -3951,7 +4007,7 @@ fn frame_member_pairs_default_to_none_and_round_trip() {
     assert_eq!(*next_pair, 0);
     assert_eq!(serde_json::to_value(&kind).unwrap(), old);
     let with_pairs = serde_json::json!({"type": "frame_member", "profile": profile, "pairs": [
-        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "name": "Top"}},
+        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "feature": 7}},
         {"id": "pair3", "a": {"type": "sketch_point", "sketch": 3, "point": "p1"}, "b": {"type": "origin"}}
     ], "next_pair": 4});
     let kind: FeatureKind = serde_json::from_value(with_pairs.clone()).unwrap();
@@ -4327,6 +4383,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             from_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
+            to_next: false,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -4530,6 +4587,39 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     // The part sits 10 mm up, so the plane at 25 mm is 15 mm above its sketch.
+    let body = &model.state().bodies[0];
+    assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
+}
+
+/// An extrude To Object on the construction point of another component ends where that component
+/// puts the point, not where the point's numbers fall in the extrude's own, placed component.
+#[test]
+fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it() {
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    doc.occurrences.iter_mut().find(|o| o.component == owner).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = rigid(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let at = crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::new(50.0, 50.0, 20.0) } };
+    let point = doc.add_feature(FeatureKind::ConstructionPoint { def: at }, Some("Stop")).unwrap();
+    doc.feature_mut(point).unwrap().component = owner;
+    // The point comes first in the timeline, then the sketch and the extrude of the part.
+    let at = doc.features.iter().position(|f| f.id == point).unwrap();
+    let moved = doc.features.remove(at);
+    doc.features.insert(0, moved);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = part;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(50.0, 50.0, 25.0)));
+    extent.to_ref = Some(crate::ObjectRef(crate::construct::GeoRef::ConstructPoint { feature: point.into() }));
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    // The owner puts the point at z = 20 + 5 = 25 and the part sits 10 mm up, so the point is
+    // 15 mm above the part's sketch.
     let body = &model.state().bodies[0];
     assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
 }
@@ -5919,7 +6009,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .add_feature(
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::TwoPoints {
-                    a: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() },
+                    a: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 20.0) },
                 },
             },
@@ -5948,7 +6038,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
     let pt_foreign = doc
         .add_feature(
             FeatureKind::ConstructionPoint {
-                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { name: "PointA".into() } },
+                def: crate::construct::PointDef::At { point: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() } },
             },
             Some("PtForeign"),
         )
@@ -5976,20 +6066,20 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .unwrap();
     doc.feature_mut(move_about).unwrap().component = comp_b;
 
-    // 4) Sketch in CompB projecting LinkSource::Plane { name: "PlaneA" } and LinkSource::Axis { name: "AxisA" }.
+    // 4) Sketch in CompB projecting construction plane PlaneA and construction axis AxisA.
     let mut sk = Sketch::new();
     let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(13.0, -5.0), Vec2::new(13.0, 5.0))],
     )
     .unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Axis { name: "AxisA".into() },
+        solidcraft_sketch::LinkSource::ConstructionAxis { feature: axis_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -6118,7 +6208,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -6328,7 +6418,7 @@ fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_col
         id
     };
 
-    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: "AxB".into() }, "SkSameAxis");
+    let sk_same_axis = make_sketch(&mut doc, solidcraft_sketch::LinkSource::ConstructionAxis { feature: ax_b }, "SkSameAxis");
     let sk_same_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_b}/origin/Y") }, "SkSameDatum");
     let sk_foreign_datum = make_sketch(&mut doc, solidcraft_sketch::LinkSource::Axis { name: format!("o:{occ_a}/origin/Y") }, "SkForeignDatum");
 
@@ -6546,6 +6636,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     from_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
+                    to_next: false,
                 },
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -6906,6 +6997,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         from_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
