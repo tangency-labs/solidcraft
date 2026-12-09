@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.edit": "Edit Welds" },
+  "ar": { "cmd.weld.edit": "تحرير اللحامات" },
+  "de": { "cmd.weld.edit": "Schweißnähte bearbeiten" },
+  "he": { "cmd.weld.edit": "עריכת ריתוכים" },
+  "ja": { "cmd.weld.edit": "溶接を編集" },
+  "vi": { "cmd.weld.edit": "Sửa mối hàn" },
+  "zh": { "cmd.weld.edit": "编辑焊缝" }
+}
