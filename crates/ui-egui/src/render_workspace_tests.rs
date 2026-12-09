@@ -729,6 +729,40 @@ fn render_workspace_frame_aspect_click_edits_only_selected_shot_size_once_and_un
     assert!(shot::choose_aspect(&mut h.app, "Hero", usize::MAX).is_err());
 }
 
+/// #28842: under progressive CPU ray tracing (Compact, 1,048,576 pixels), saved in the shot or
+/// chosen in the workspace, every aspect button sets the largest size of its shape the render
+/// takes, instead of a preset size it refuses.
+#[test]
+fn render_workspace_frame_aspect_fits_a_progressive_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","progressive":{"samples_per_pixel":16,"seed":0}}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"render:frame:aspect:3:2"}})).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (1254, 836));
+    for (index, expected) in [(0, (1360, 765)), (2, (1024, 1024)), (3, (864, 1080)), (4, (765, 1360))] {
+        shot::choose_aspect(&mut h.app, "Hero", index).unwrap();
+        let saved = &h.app.session.doc.render.setups["Hero"];
+        assert_eq!((saved.width, saved.height), expected, "aspect {index}");
+    }
+
+    // The shot saves no job: the method chosen in the workspace sets the limit, as for the
+    // size presets, so the size the button sets is one the Render button takes.
+    let mut h = frame_editor_fixture();
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    let view = &mut h.app.render_workspace.view;
+    view.method = super::ImageMethod::CpuRaytrace;
+    view.raytrace.budget = solidcraft_engine::render::job::CpuBudget::Compact;
+    view.raytrace.progressive = Some(solidcraft_engine::render::job::CpuProgressiveOptions { samples_per_pixel: 16, seed: 0 });
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"render:frame:aspect:16:9"}})).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert!(saved.job.is_none());
+    assert_eq!((saved.width, saved.height), (1360, 765));
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+}
+
 #[test]
 fn render_workspace_frame_shot_edits_revert_duplicate_and_rename_use_existing_commands() {
     let mut h = frame_editor_fixture();
@@ -16922,4 +16956,22 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.cam, camera);
     assert!(!h.app.ui.perspective, "the navigation toggle must reflect the restored Render lens immediately");
     assert_eq!(h.app.ui.up_axis, camera.up);
+}
+
+/// #28321: the frame size chip sat on the step bar and hid a step.
+#[test]
+fn the_frame_size_chip_stays_below_the_step_bar() {
+    use crate::ui_kit::LayoutMode;
+    for mode in [LayoutMode::Floating, LayoutMode::Docked] {
+        for (width, height) in [(1536, 930), (900, 600)] {
+            let mut h = frame_editor_fixture();
+            h.app.ui.layout = mode;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+            h.frames(6);
+            let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+            let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
+            assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+        }
+    }
 }

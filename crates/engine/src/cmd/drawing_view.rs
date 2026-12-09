@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         "scale?: \"paper:model\" such as \"1:2\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
-        "visual_style?, reference_style?: visible (default), visible_hidden or shaded (drawn as a picture, without its own lines, and not with scene; shaded_visible and shaded_visible_hidden aren't supported yet); ",
+        "visual_style?, reference_style?: visible (default), visible_hidden, shaded, shaded_visible or unlit_visible (assigned colours without lighting, with visible edges); snapshots do not support shaded_visible_hidden; ",
         "reference_hides_model?: false; ",
         "reference_shown_percent?: 0..100, how far the box grows from the model's towards holding its reference parts, each side on its own (0, the default: the model's box; 100: holds them all); ",
         "tangent_edges?: hide (default) or show; ",
@@ -775,6 +775,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = InspectResult {
         view: ids::encode(view.id),
         sheet: ids::encode(view.sheet),
+        breaks: view.breaks.as_ref().map(Into::into),
         kind: view.kind.name(),
         source: ids::encode(resolved.source),
         parent: view.kind.parent().map(ids::encode),
@@ -1646,7 +1647,8 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let place = ViewPlace::At([position.x, position.y]);
     let kind = ViewKind::Base { source, view: direction };
     let percent = request.reference_shown_percent.unwrap_or(0.0);
-    let mut view = View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, label: None, rotation: 0.0 };
+    let mut view =
+        View { id, sheet, kind, place, settings, reference_shown_percent: percent, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
     // The record's rules first, at 1:1 unless a scale is given, so a bad direction, percent or place
     // is refused as the record says; then what it shows; then the fitted scale, which is saved. With
     // nothing to measure, 1:1.
@@ -1706,6 +1708,7 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -1779,6 +1782,7 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -1855,6 +1859,7 @@ fn along_reference(
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -2014,6 +2019,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         })]);
     }
     let [main, top, right, iso] = ids;
@@ -2031,6 +2037,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let projected = |id, side: ProjectedSide, at: Vec2| View {
             id,
@@ -2042,6 +2049,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
@@ -2356,6 +2364,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -2486,19 +2495,22 @@ fn shares_area(a: &Aabb2, b: &Aabb2) -> bool {
 /// with nothing in its way, it is moved on into the room where the direction leads there, and the way
 /// is given up where it leads further out. None when no way is clear. Layout arithmetic only.
 fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -> Option<Vec2> {
+    clear_of_with_gap(ours, others, room, ways, DEFAULT_GAP_MM)
+}
+
+/// [`clear_of`] with a caller-chosen clearance `gap` in paper millimetres (used for both views and
+/// tables placed by default).
+pub(super) fn clear_of_with_gap(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)], gap: f64) -> Option<Vec2> {
     for &(start, toward) in ways {
         let mut by = start;
-        // Moved one way only, it passes each view (and the title block) once: one step for each, one
-        // into the room, and one to be taken.
+        // Moved one way only, it passes each obstacle (and the title block) once: one step for
+        // each, one into the room, and one to be taken.
         for _ in 0..others.len() + 3 {
             let at = shifted(ours, by);
             // At its default place edge contact is allowed; once moved, it keeps the gap behind it too.
-            let reach = if by == start { at } else { behind(at, toward, DEFAULT_GAP_MM) };
-            let past = others
-                .iter()
-                .chain(room.block.iter())
-                .filter(|other| shares_area(&reach, other))
-                .map(|other| past_by_gap(toward, &at, other, DEFAULT_GAP_MM));
+            let reach = if by == start { at } else { behind(at, toward, gap) };
+            let past =
+                others.iter().chain(room.block.iter()).filter(|other| shares_area(&reach, other)).map(|other| past_by_gap(toward, &at, other, gap));
             let step = past.fold(None, |far: Option<f64>, d| Some(far.map_or(d, |far| far.max(d))));
             match step {
                 None if room.holds(&at) => return Some(by),
@@ -2598,7 +2610,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(DETAIL, e.to_string()))?;
     let kind = ViewKind::Detail { parent, boundary };
     let settings = ViewOverrides { scale: Some(scale), ..ViewOverrides::default() };
-    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None, rotation: 0.0 };
+    let view = View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, breaks: None, label: None, rotation: 0.0 };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
@@ -2634,6 +2646,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         label: None,
         centre_marks: None,
         rotation: 0.0,
+        breaks: None,
     };
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);

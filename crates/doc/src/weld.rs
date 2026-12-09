@@ -4,11 +4,14 @@ use serde::{Deserialize, Serialize};
 use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
+/// The longest id or system name a point's [`PickSource`] holds, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
-/// pick, only with a backing root ([`BACKING_ROOTS`]).
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing"];
+/// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
+/// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
@@ -33,7 +36,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w", "h"],
+        "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -83,6 +86,40 @@ pub struct WeldPick {
     /// the weld follows its parts; older designs and places on curved faces have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_edges: Option<FromEdges>,
+    /// The id a spot weld's point has in the system it came from (#24180), kept for good: on the
+    /// point, so spots that share one weld keep their own ids, and apart from the weld's label,
+    /// which the user may change. On a fixed point of a spot weld only. Older designs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PickSource>,
+}
+/// Where a spot weld's point came from ([`WeldPick::source`]): its id there, and the system (the
+/// originating program or data set, as the user named it; never a file's path). The two together
+/// identify the spot: one id is used once in a system, and once among the points with no system.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickSource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+impl PickSource {
+    pub fn validate(&self) -> Result<(), String> {
+        let text = |t: &str| !t.is_empty() && t.len() <= MAX_SOURCE_BYTES && t.trim() == t && !t.chars().any(char::is_control);
+        if !text(&self.id) || self.system.as_deref().is_some_and(|system| !text(system)) {
+            return Err(format!(
+                "a point's source id and system are 1 to {MAX_SOURCE_BYTES} bytes of text, with no control characters or spaces around them"
+            ));
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Display for PickSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.system {
+            Some(system) => write!(f, "`{}` of `{system}`", self.id),
+            None => write!(f, "`{}`", self.id),
+        }
+    }
 }
 /// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +145,12 @@ impl WeldPick {
                 || self.face.is_none())
         {
             return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
+        }
+        if let Some(source) = &self.source {
+            source.validate()?;
+            if self.point.is_none() {
+                return Err("a source id belongs to a fixed point".into());
+            }
         }
         if self.point.is_some() {
             if self.body.is_some() || self.index.is_some() || self.name.is_some() {
@@ -150,6 +193,8 @@ pub struct WeldSettings {
     pub both_sides: bool,
     pub staggered: bool,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -168,6 +213,12 @@ pub struct WeldSettings {
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
@@ -235,6 +286,7 @@ impl Default for WeldSettings {
             both_sides: false,
             staggered: false,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -247,6 +299,7 @@ impl Default for WeldSettings {
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
@@ -334,6 +387,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// The source ids its points carry ([`WeldPick::source`]).
+    pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
+        self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
@@ -341,7 +399,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -355,6 +414,13 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
+            return Err("a source id belongs to a spot weld's point".into());
+        }
+        let mut sources = BTreeSet::new();
+        if let Some(twice) = self.sources().find(|source| !sources.insert(*source)) {
+            return Err(format!("the source id {twice} is on two points"));
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
@@ -377,6 +443,11 @@ impl WeldSettings {
                 || !matches!(backing.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some()))
         {
             return Err("a backing pick is one face of a butt weld with a backing strip root".into());
+        }
+        if let Some(start) = self.picks.get("start")
+            && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
+        {
+            return Err("a start pick is one face".into());
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
@@ -432,6 +503,11 @@ impl WeldSettings {
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
         }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
@@ -445,10 +521,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }
@@ -527,6 +604,15 @@ impl WeldRecord {
         self.label.clone().unwrap_or_else(|| format!("W{}", self.number))
     }
 }
+/// The weld among `welds` that already has a point with one of `settings`' source ids, and that
+/// id: a source id names one spot in the design, so a weld that repeats one is refused.
+pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<(&'a WeldRecord, &'a PickSource)> {
+    let wanted: BTreeSet<&PickSource> = settings.sources().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    welds.iter().find_map(|weld| weld.settings.sources().find(|source| wanted.contains(source)).map(|source| (weld, source)))
+}
 /// The number a new weld gets: one past the highest; None past the limit.
 pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
     welds.iter().map(|w| w.number).max().unwrap_or(0).checked_add(1).filter(|n| *n <= MAX_NUMBER)
@@ -570,11 +656,13 @@ pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Res
             let mut ids = BTreeSet::new();
             let mut numbers = BTreeSet::new();
             let mut labels = BTreeSet::new();
+            let mut sources = BTreeSet::new();
             while let Some(record) = seq.next_element::<WeldRecord>()? {
                 if records.len() >= MAX_WELDS
                     || !ids.insert(record.id)
                     || !numbers.insert(record.number)
                     || record.label.as_ref().is_some_and(|l| !labels.insert(l.clone()))
+                    || record.settings.sources().any(|source| !sources.insert(source.clone()))
                 {
                     return Err(serde::de::Error::custom("too many welds or repeated weld identity"));
                 }

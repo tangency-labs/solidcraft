@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
+use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -87,19 +87,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extrude")
         .contract(&SURFACE_EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); name?, body_name? (a surface body: walls only, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep); name?, body_name? (a surface body: walls only, no caps)"),
     CommandSpec::new("surface.revolve", "Surface Revolve", crate::checked!("surface.revolve", surface_revolve)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_revolve")
         .contract(&SURFACE_REVOLVE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
     CommandSpec::new("surface.sweep", "Surface Sweep", crate::checked!("surface.sweep", surface_sweep)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); name?, body_name? (a surface body, no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); name?, body_name? (a surface body, no caps); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation direction; false: a wall per span, as surface sweeps saved before it keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
@@ -209,8 +209,11 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sketch = feature_sketch(s, p, cmd)?;
         // With only 3D loops asked for, the sketch's own-plane profiles stay untouched.
-        let profiles =
-            if !profiles_3d.is_empty() && p.get("profiles").is_none() { ProfileSel::Indices { indices: Vec::new() } } else { profiles(p, cmd)? };
+        let profiles = if !profiles_3d.is_empty() && p.get("profiles").is_none() {
+            ProfileSel::Indices { indices: Vec::new() }
+        } else {
+            super::feature_sketch_profiles(s, p, sketch, cmd)?
+        };
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
@@ -282,7 +285,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
             Ok(PatchContinuity { all, edges })
         }
         Some(_) => {
-            let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+            let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
             Err(bad(cmd, format!("`continuity` must be {}, or a list of {{edge, g}}", Continuity::words(levels.lowest, levels.highest))))
         }
     }
@@ -363,7 +366,7 @@ fn point_pair(p: &Value, cmd: &str, key: &str, which: &str) -> Result<Option<[Po
 fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.extrude";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let to_next = bool_(p, "to_next").unwrap_or(false);
     let extent = if to_next {
         // To Next takes no length: each wall runs on until it meets a body.
@@ -390,7 +393,8 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     if to_next && extent.direction == solidcraft_doc::Direction::Symmetric {
         return Err(bad(cmd, "not supported yet: `to_next` to both sides (`direction: symmetric`)"));
     }
-    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next })
+    let whole_curves = whole_curves(p, cmd)?;
+    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next, whole_curves })
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
@@ -451,19 +455,19 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
 /// neither is given).
-fn sheet_inputs(p: &Value, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
+fn sheet_inputs(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
     let curves = string_list(cmd, p, "curves")?;
     if curves.len() > 1000 {
         return Err(bad(cmd, "at most 1000 curves"));
     }
-    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(profiles(p, cmd)?) } else { None };
+    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, p, sketch, cmd)?) } else { None };
     Ok((profiles, curves))
 }
 
 fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.revolve";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let axis = axis_param(s, sketch, p, cmd)?;
     let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
@@ -477,11 +481,32 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
+    let whole_curves = whole_curves(p, cmd)?;
     add_feature(
         s,
         p,
-        FeatureKind::SurfaceRevolve { sketch: SketchId(sketch), profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface },
+        FeatureKind::SurfaceRevolve {
+            sketch: SketchId(sketch),
+            profiles,
+            curves,
+            axis,
+            angle,
+            angle2,
+            symmetric,
+            faced,
+            stays_surface,
+            whole_curves,
+        },
     )
+}
+
+/// `whole_curves` (default true): each run of spans of one spline or ellipse is one wall; false
+/// keeps a wall per span, as features saved before it have.
+fn whole_curves(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("whole_curves") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false")),
+    }
 }
 
 /// `stays_surface` (default true): a result whose shells close stays a surface body (#21969);
@@ -496,7 +521,7 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let (path_sketch, path, path_body, path_edges) = super::features::sweep_path(s, p, cmd)?;
     // A surface sweep's path is the curves of one sketch (its own format keeps plain ids);
     // a curve of another sketch is refused.
@@ -531,6 +556,7 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             rail_fit,
             spline_as_samples: false,
             stays_surface: stays_surface(p, cmd)?,
+            whole_curves: whole_curves(p, cmd)?,
         },
     )
 }
@@ -574,7 +600,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         if curves.len() > 1000 {
             return Err(bad(cmd, "at most 1000 curves a section"));
         }
-        let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
+        let profiles = if sec.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, sec, sketch, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
     let continuity = super::features::loft_continuity_param(p, cmd)?;
@@ -1726,6 +1752,184 @@ mod tests {
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["nope"], "distance": 4})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 0})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "through_all": true})).is_err());
+    }
+
+    /// Surface Extrude of a fit spline through five points is one wall over the whole curve, as
+    /// solid.extrude's wall is, where it made one per span (four); with a line after it, two
+    /// walls. A feature saved before (no `whole_curves`) keeps a wall per span, through a save
+    /// and reopening, and an edit of it keeps that; `whole_curves: false` asks for it too.
+    #[test]
+    fn surface_extrude_sweeps_one_wall_over_a_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, -10]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Whole", "name": "WholeFeature"}));
+        assert_eq!(faces(&s, "Whole"), 1, "one wall over the spline");
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "l1"], "distance": 10, "body_name": "Two"}));
+        assert_eq!(faces(&s, "Two"), 2, "the spline's wall and the line's");
+        run(
+            &mut s,
+            "surface.extrude",
+            json!({"sketch": "S", "curves": ["s1"], "distance": 10, "whole_curves": false, "body_name": "Spans", "name": "SpansFeature"}),
+        );
+        assert_eq!(faces(&s, "Spans"), 4, "a wall per span when asked");
+        // The same area either way: the same surface.
+        assert!((area(&s, "Whole") - area(&s, "Spans")).abs() < 1e-6 * area(&s, "Whole"));
+        // A design saved before the field: its surface extrude has none, and keeps a wall per span.
+        let mut old: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            if feature["type"] == "surface_extrude" {
+                feature.as_object_mut().unwrap().remove("whole_curves");
+            }
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(faces(&reopened, "Whole"), 4, "a design saved before keeps its walls");
+        // Edit Feature (the dialog's parameters, which name no `whole_curves`) keeps the walls it has.
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "WholeFeature", "command": "surface.extrude", "params": {"sketch": "S", "curves": ["s1"], "distance": 12, "body_name": "Whole"}}),
+        );
+        assert_eq!(faces(&reopened, "Whole"), 4, "an edit keeps the walls the feature has");
+        // A new design saves the field, and reopens with one wall.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(faces(&cold, "Whole"), 1);
+        assert_eq!(faces(&cold, "Spans"), 4);
+    }
+
+    /// Surface Revolve and Surface Sweep of a fit spline through five points make one wall over the
+    /// whole curve, as Surface Extrude does, where they made one per span (four); with
+    /// `whole_curves: false`, and in a design saved before the field (none), a wall per span.
+    #[test]
+    fn surface_revolve_and_sweep_make_one_wall_over_a_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -10], [40, -10]], "ids": ["ax"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        let revolve = |s: &mut Session, name: &str, whole: Option<bool>| {
+            let mut p =
+                json!({"sketch": "S", "curves": ["s1"], "axis": "ax", "angle": "90 deg", "body_name": name, "name": format!("{name}Feature")});
+            if let Some(w) = whole {
+                p["whole_curves"] = json!(w);
+            }
+            run(s, "surface.revolve", p);
+        };
+        let sweep = |s: &mut Session, name: &str, whole: Option<bool>| {
+            let mut p =
+                json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": name, "name": format!("{name}Feature")});
+            if let Some(w) = whole {
+                p["whole_curves"] = json!(w);
+            }
+            run(s, "surface.sweep", p);
+        };
+        revolve(&mut s, "Turned", None);
+        revolve(&mut s, "TurnedSpans", Some(false));
+        sweep(&mut s, "Swept", None);
+        sweep(&mut s, "SweptSpans", Some(false));
+        for (whole, spans) in [("Turned", "TurnedSpans"), ("Swept", "SweptSpans")] {
+            assert_eq!(faces(&s, whole), 1, "{whole}: one wall over the spline");
+            assert_eq!(faces(&s, spans), 4, "{spans}: a wall per span when asked");
+            assert!((area(&s, whole) - area(&s, spans)).abs() < 1e-6 * area(&s, whole), "{whole}: the same surface");
+        }
+        // A design saved before the field: its features have none, and keep a wall per span.
+        let mut old: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            if feature["type"] == "surface_revolve" || feature["type"] == "surface_sweep" {
+                feature.as_object_mut().unwrap().remove("whole_curves");
+            }
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(faces(&reopened, "Turned"), 4, "a revolve saved before keeps its walls");
+        assert_eq!(faces(&reopened, "Swept"), 4, "a sweep saved before keeps its walls");
+        // Edit Feature (the dialog's parameters, which name no `whole_curves`) keeps the walls it has.
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "TurnedFeature", "command": "surface.revolve", "params": {"sketch": "S", "curves": ["s1"], "axis": "ax", "angle": "80 deg", "body_name": "Turned"}}),
+        );
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "SweptFeature", "command": "surface.sweep", "params": {"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": "Swept"}}),
+        );
+        assert_eq!(faces(&reopened, "Turned"), 4, "an edit keeps the walls the revolve has");
+        assert_eq!(faces(&reopened, "Swept"), 4, "an edit keeps the walls the sweep has");
+        // A new design saves the field, and reopens with one wall.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(faces(&cold, "Turned"), 1);
+        assert_eq!(faces(&cold, "Swept"), 1);
+    }
+
+    /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
+    /// offset of it) still finds that face when the spline changes shape. The path runs from the
+    /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
+    #[test]
+    fn a_face_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.sweep", json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": "Wall"}));
+        assert_eq!(s.world_state().unwrap().body("Wall").unwrap().body.face_count(), 1);
+        run(&mut s, "surface.offset", json!({"faces": [[10, 5, -10]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
+        let offset = s.doc.find_feature("Offset1").unwrap().id;
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
+        let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
+        assert!(ok(&s));
+        // Move the middle fit point: the spline changes shape, its spans with it.
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+        let middle = sk.points[pts[2]].id.clone();
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.move_point", json!({"point": middle, "to": [20, -8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(ok(&s), "the offset still finds the wall's face");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 1);
+        assert!(st.body("Off").is_some_and(|b| b.body.face_count() == 1));
+    }
+
+    /// A feature after the joined wall that picked its face (an offset of it) still finds that face
+    /// when the spline changes shape: the wall is named after its curve, not after a span, and a
+    /// moved fit point leaves it one face of that curve.
+    #[test]
+    fn a_face_picked_on_a_spline_wall_survives_a_change_of_the_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Wall"}));
+        run(&mut s, "surface.offset", json!({"faces": [[10, 5, 5]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
+        let offset = s.doc.find_feature("Offset1").unwrap().id;
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
+        let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
+        assert!(ok(&s));
+        // Move the middle fit point: the spline changes shape, its spans with it.
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+        let middle = sk.points[pts[2]].id.clone();
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.move_point", json!({"point": middle, "to": [20, -8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(ok(&s), "the offset still finds the wall's face");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 1);
+        assert!(st.body("Off").is_some_and(|b| b.body.face_count() == 1));
     }
 
     /// Surface Extrude of a profile gives its walls alone; patching both ends and stitching
@@ -3266,7 +3470,7 @@ mod tests {
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
         use solidcraft_geom::prelude::*;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3312,7 +3516,7 @@ mod tests {
                 .faces
                 .iter()
                 .filter_map(|f| {
-                    let ev = SurfaceEval::new(&f.surface).ok()?;
+                    let ev = solidcraft_kernel::record_surface(&f.surface).ok()?;
                     let uv = ev.project(p, None, f64::INFINITY)?;
                     Some(ev.point(uv)?.dist(p))
                 })

@@ -25,6 +25,9 @@ use crate::{DocError, Document, Feature, FeatureId, FeatureKind, ProfileSel, Res
 mod earlier;
 #[path = "frame_paths.rs"]
 mod paths;
+#[cfg(test)]
+#[path = "eval_frame_stock_tests.rs"]
+mod stock_tests;
 #[path = "eval_frame_trim.rs"]
 mod trimming;
 
@@ -182,9 +185,9 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     // Fit Ends to Earlier Frames (None never fits): the earlier Frame Members' tubes and their copies, as cutting
     // tools, and this frame's own tubes laid before each free end (ruling A14), whether or not an earlier one exists.
     let fits = *fit_ends && !corner.is_none();
-    let (earlier, earlier_ids, earlier_reach) = if fits { earlier::earlier_tools(doc, vals, f, st, 0.0)? } else { Default::default() };
+    let (earlier, earlier_ids, earlier_reach, earlier_open) = if fits { earlier::earlier_tools(doc, vals, f, st, 0.0)? } else { Default::default() };
     // What free ends are fitted to stands off by this frame's gap: the earlier tubes grown by it.
-    let grown_earlier = if fits && gap > 0.0 { Some(earlier::earlier_tools(doc, vals, f, st, gap)?.0) } else { None };
+    let grown_earlier = if fits && gap > 0.0 { Some(earlier::earlier_tools(doc, vals, f, st, gap)?) } else { None };
     if let Some(plan) = plan.as_mut() {
         free_corners(plan, &earlier, &placed, centre);
     }
@@ -297,14 +300,19 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let middle = |m: usize| segments.get(m).map_or(Vec3::ZERO, |(_, a, b)| placed(m, (*a + *b) * 0.5).to_world(inside));
     let near = |k: usize, p: Vec3| near_with(&own_ends, k, p);
     let tool = |k: usize| member_tool(&segments, &regions, &placed, &own_ends, k, coped, gap);
-    let fitting = grown_earlier.as_deref().unwrap_or(&earlier);
-    // An open section's end fitted to an earlier member is square to its own line, so at an angle one side trails the
-    // line's end: built on until each corner of its section box has left the far side of the room the earlier member
-    // takes ([`open_reach`]), then cut to that member's shape as any fit is.
-    let open = frame_multi_trim::is_open(&regions).then(|| frame_multi_trim::box_corners(&regions));
+    let (fitting, fitting_open) = grown_earlier.as_ref().map_or((&earlier, &earlier_open), |g| (&g.0, &g.3));
+    // An end fitted to an earlier member is square to its own line, so at an angle one side trails the line's end: built
+    // on until each corner of its section box has left the far side of the room the earlier member takes
+    // ([`open_reach`]), then cut to that member's shape as any fit is. An open section is built on into any earlier
+    // member; a closed one (a tube, a bar) only into an open one, to reach the web or leg across its open side, and only
+    // where that changes its fit ([`fit_to_earlier`]). A closed member's side is whole, so a tube meeting tubes is only
+    // cut: its end and its faces' names as they were.
+    let own_open = frame_multi_trim::is_open(&regions);
+    let section_box = frame_multi_trim::box_corners(&regions);
+    let reaching: Vec<Reach> = earlier_reach.iter().zip(&earlier_open).filter(|(_, open)| own_open || **open).map(|(r, _)| *r).collect();
     let extend = |m: usize, at_start: bool, member: &Traced| -> Result<Traced> {
-        let (Some(corners), Some((id, a, b))) = (open.as_ref(), segments.get(m)) else { return Ok(member.clone()) };
-        let reach = open_reach((*a, *b), at_start, &placed(m, if at_start { *a } else { *b }), corners, &earlier_reach)?;
+        let Some((id, a, b)) = segments.get(m).filter(|_| !reaching.is_empty()) else { return Ok(member.clone()) };
+        let reach = open_reach((*a, *b), at_start, &placed(m, if at_start { *a } else { *b }), &section_box, &reaching)?;
         if reach <= 0.0 {
             return Ok(member.clone());
         }
@@ -323,7 +331,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         &unjointed,
         fitting,
         &mut Own { laid, near: &near, tool: &tool, tools },
-        (&middle, &extend),
+        (&middle, &extend, (!own_open).then_some(fitting_open.as_slice())),
         &crossed,
         gap,
     )?;
@@ -1685,8 +1693,16 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
     if reach.is_finite() { reach.clamp(0.0, length) } else { 0.0 }
 }
 
+/// Whether two fits of one end ([`fit_to_earlier`]) are taken for the same solid: the same box and volume. That proves
+/// nothing (the two fits may cut with different tools), but a wrong match keeps the end fitted as drawn, as it was
+/// fitted before closed ends were built on, and a wrong mismatch keeps it built on, its sides' names marked.
+fn same_solid(a: &kernel::Body, b: &kernel::Body) -> bool {
+    let (Ok(p), Ok(q), Some(u), Some(v)) = (a.exact_bounds(), b.exact_bounds(), a.volume_at(0.0), b.volume_at(0.0)) else { return false };
+    p.min.dist(q.min) < 1e-6 && p.max.dist(q.max) < 1e-6 && (u - v).abs() <= 1e-7 * u.abs().max(v.abs())
+}
+
 /// How far past its line's end (`at_start`: its start) a member on `line` is built to fit the earlier members (`earlier`,
-/// each its line and the room its section takes about it) on an open section: until every point of its own section box
+/// each its line and the room its section takes about it): until every point of its own section box
 /// (`corners`, four to a box, placed square to the line at that end by `own`) has left the far side of the room of an
 /// earlier member the end lies in (a point along an edge can leave a round room later than the corners). At most the
 /// member's length; 0 where the end meets none.
@@ -2057,14 +2073,16 @@ struct Own<'a> {
 /// once. A fitted face is named for the end it finishes and the body or line it fits, `corner_start:<body>:face:<k>`
 /// (`corner_end:…`). `middle(m)`: a point in member m's material half way along. A piece cut where tubes cross
 /// (`crossed`, [`cut_pieces`]) is fitted as [`frame_multi_trim::fit_piece_end`] fits it, and has no body (`None` in `made`)
-/// when nothing of it is left. The ends it cut (each (member, at_start)).
+/// when nothing of it is left. A free end is first built on by `extend` (an open section at an angle, or a closed one
+/// into an open member); a closed one (`closed`: which `earlier` tools are open sections) is fitted as drawn unless
+/// its end as drawn meets an open one and the end built on fits differently. The ends it cut (each (member, at_start)).
 fn fit_to_earlier(
     made: &mut [Option<Traced>],
     segments: &[(String, Vec3, Vec3)],
     ends: &[(usize, bool, bool)],
     earlier: &[(String, Traced)],
     own: &mut Own,
-    (middle, extend): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync)),
+    (middle, extend, closed): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), Option<&[bool]>),
     crossed: &[bool],
     gap: f64,
 ) -> Result<Vec<(usize, bool)>> {
@@ -2117,22 +2135,56 @@ fn fit_to_earlier(
                 continue;
             }
             let against: Vec<&Traced> = against.iter().collect();
-            // A free end fitted to an earlier member reaches its far side first (an open section at an angle).
-            let reached;
-            let unextended = member;
-            let member = if free && !earlier.is_empty() {
-                reached = extend(m, at_start, member)?;
-                &reached
-            } else {
-                member
+            let fit = |member: &Traced, against: &[&Traced]| -> Result<Option<Traced>> {
+                if crossed.get(m) == Some(&true) {
+                    frame_multi_trim::fit_piece_end(member, end, toward, middle(m), against, gap, id)
+                } else {
+                    frame_multi_trim::fit_end(member, end, toward, middle(m), against, gap, id).map(Some)
+                }
             };
-            let fitted = if crossed.get(m) == Some(&true) {
-                frame_multi_trim::fit_piece_end(member, end, toward, middle(m), &against, gap, id)?
+            // A free end fitted to an earlier member reaches its far side first (an open section at an angle, or a
+            // closed one into an open member). A closed one the kernel can't build on is fitted as drawn.
+            let reached = match (free && !earlier.is_empty()).then(|| extend(m, at_start, member)) {
+                Some(Ok(reached)) => reached,
+                Some(Err(e)) if closed.is_none() => return Err(e),
+                _ => member.clone(),
+            };
+            let fitted = if reached.body.same_shape(&member.body) {
+                fit(member, &against)?
+            } else if let Some(open) = closed {
+                // A closed one is fitted as drawn, as before, unless its end as drawn meets an earlier open section (one
+                // clear of every open one is never built on, however near, whatever else it meets) and the end built on
+                // fits differently: one that comes out the same (a post on a flange, a tube square on a web) keeps its
+                // faces' names, which building on and cutting back would mark. A built-on fit the kernel refuses is
+                // passed over.
+                let plain = fit(member, &against)?;
+                let opens: Vec<&Traced> = earlier.iter().zip(open).filter(|(_, o)| **o).map(|((_, t), _)| t).collect();
+                // Changed by geometry, not by record: a cut by a tool whose box overlaps the member's gives a new record
+                // though nothing is cut (an open member beside an angled end, inside its box).
+                let changed = |fitted: Result<Option<Traced>>| match fitted {
+                    Ok(Some(t)) => !t.body.same_shape(&member.body) && !same_solid(&t.body, &member.body),
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                // Every tool open (a post onto a beam): the fit as drawn is the open-only fit.
+                let meets = changed(if opens.len() == against.len() { Ok(plain.clone()) } else { fit(member, &opens) });
+                match meets.then(|| fit(&reached, &against).ok().flatten()).flatten() {
+                    Some(built_on) if plain.as_ref().is_none_or(|p| !same_solid(&built_on.body, &p.body)) => Some(built_on),
+                    _ => plain,
+                }
             } else {
-                Some(frame_multi_trim::fit_end(member, end, toward, middle(m), &against, gap, id)?)
+                fit(&reached, &against)?
+            };
+            // An end nothing was fitted to is not built on: the reach past its line's end was for a fit. Kept, it would
+            // stick out past the member it was built through (a crossing then splits it off as a piece of its own).
+            // Whichever way it was fitted (open, or closed and built on across an open member), an end built on and then
+            // cut by nothing goes back to its body as drawn.
+            let fitted = match fitted {
+                Some(t) if !reached.body.same_shape(&member.body) && t.body.same_shape(&reached.body) => Some(member.clone()),
+                f => f,
             };
             // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
-            if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&unextended.body)) {
+            if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&member.body)) {
                 refit.push(at_start);
             }
             body = fitted;
@@ -2238,7 +2290,7 @@ pub(super) fn section(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
 /// The feature's section placed as its first group places it, and in a frame of several groups each line's profile
 /// point and turn: its group's.
 fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<(Section, BTreeMap<String, (Vec2, f64)>)> {
-    let FeatureKind::FrameMember { profile, corner, .. } = &f.kind else {
+    let FeatureKind::FrameMember { profile, corner, turns: own_turns, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let groups = frame::member_groups(&f.kind);
@@ -2287,7 +2339,16 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
         // share one section: it keeps the first group's.
         regions = regions.iter().map(|r| seamed(r, -turn)).collect();
     }
-    let turns = member_turns(doc, vals, FeatureId(f.id)).into_iter().map(|(line, (_, a))| (line, a)).collect();
+    // Each member's own turn (`turns`) and its Rotate steps' turn, added: both turn it about the profile's centre, so
+    // its corners, crossings and fits, and every later feature that lays it out, meet it turned.
+    let mut turns: BTreeMap<String, f64> = member_turns(doc, vals, FeatureId(f.id)).into_iter().map(|(line, (_, a))| (line, a)).collect();
+    for (line, degrees) in own_turns {
+        // A design file is hostile input: the command checks the turn, a file may not.
+        if !degrees.is_finite() {
+            return Err(DocError::Invalid(format!("the turn of frame member `{line}` must be a finite angle")));
+        }
+        *turns.entry(line.clone()).or_default() += degrees.rem_euclid(360.0).to_radians();
+    }
     let centre = frame::anchor_point(&regions, frame::Anchor::Center);
     Ok((Section { regions, description, at, turn, turns, centre, origin }, placing))
 }
@@ -2560,6 +2621,8 @@ fn untrimmed_member_sections(
 /// The frame `f` (one group, not laid along paths) laid out, and the untrimmed section of any of
 /// its lines from that one layout.
 fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<impl Fn(&str) -> Result<MemberSection>> {
+    #[cfg(test)]
+    SECTION_LAYOUTS.set(SECTION_LAYOUTS.get() + 1);
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
@@ -3115,6 +3178,16 @@ pub fn is_member_line(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !c.construction && !c.centerline && c.link.is_none() && matches!(c.kind, CurveKind::Line { .. }))
 }
 
+/// Whether the curve or 3D wire `id` of `sk` is straight stock as a member's path reads it: a sketch line, or a wire
+/// [`wire_line`] lays as a line (two fit points, or a retained exact line). Only straight members take a turn of their
+/// own, as Rotate Member turns only straight stock.
+pub fn is_straight_curve(sk: &Sketch, id: &str) -> bool {
+    match sk.wire_index(id).and_then(|i| sk.wires.get(i)) {
+        Some(w) => wire_line(w).is_ok_and(|line| line.is_some()),
+        None => sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })),
+    }
+}
+
 /// Whether wire `wi` of `sk` is a 3D line a frame member is laid on unless lines are picked: a
 /// straight one drawn in it (not projected or otherwise linked), as [`member_lines`] takes them.
 pub fn is_member_wire(sk: &Sketch, wi: usize) -> bool {
@@ -3333,11 +3406,38 @@ fn round_record(
     path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
+    let Some(tube) = round_tube(vals, profile)? else { return Ok(None) };
+    tube_record(tube, at, turn, path, straight_frame)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The frames [`laid_sections`] has laid out on this thread.
+    pub(crate) static SECTION_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The member profiles [`round_tube`] has resolved on this thread.
+    pub(crate) static TUBE_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The diameter and wall of `profile` when it is a library round tube; none for any other profile.
+fn round_tube(vals: &BTreeMap<String, Value>, profile: &MemberProfile) -> Result<Option<(f64, f64)>> {
+    let MemberProfile::Library { profile } = profile else { return Ok(None) };
+    #[cfg(test)]
+    TUBE_RESOLVES.set(TUBE_RESOLVES.get() + 1);
+    let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
+    Ok(Some((diameter, wall)))
+}
+
+/// [`round_record`] of a round tube of `(diameter, wall)` ([`round_tube`]).
+fn tube_record(
+    (diameter, wall): (f64, f64),
+    at: Vec2,
+    turn: f64,
+    path: &[solidcraft_feature_frames::frame_data::PieceData],
+    straight_frame: Option<(Plane, f64)>,
+) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
     use solidcraft_feature_frames::frame_data::Segment;
     use solidcraft_feature_frames::tube_cope_route as tube_cope;
-    let MemberProfile::Library { profile } = profile else { return Ok(None) };
-    let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
     // An off-centre circular profile sweeps about a different centreline at a bend.
     // Straight stock uses the actual extrusion frame, including its centre-pivot translation.
     if straight_frame.is_none() && (at.x.abs() > 1e-9 || at.y.abs() > 1e-9) {
@@ -3442,30 +3542,46 @@ fn certify_stock(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
         st.bodies.iter().enumerate().skip(emitted_from).filter(|(_, b)| b.feature == f.id).map(|(i, b)| (i, b.name.clone())).collect();
     let names: Vec<_> = produced.iter().map(|(_, name)| name.as_str()).collect();
     let Ok(ids) = members_of_bodies(doc, st, f, &names) else { return };
-    let path_records = if path_route {
+    let records: Vec<Option<crate::frame_cope::RoundMember>> = if path_route {
         let Ok(records) = paths::cope_records(doc, vals, f, st) else { return };
-        records
+        ids.into_iter().map(|id| id.and_then(|id| records.get(&id).cloned())).collect()
     } else {
-        BTreeMap::new()
+        stock_records(doc, vals, f, st, profile, &ids)
     };
-    let records: Vec<_> = produced
-        .iter()
-        .zip(ids)
-        .map(|((index, _), id)| {
-            let record = id.and_then(|id| {
-                if path_route {
-                    return path_records.get(&id).cloned();
-                }
-                let (plane, length, _, _) = member_section(doc, vals, f, st, &id).ok()?;
-                let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
-                round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
-            });
-            (*index, record)
-        })
-        .collect();
-    for (index, record) in records {
-        if let (Some(body), Some(record)) = (st.bodies.get_mut(index), record) {
+    for ((index, _), record) in produced.iter().zip(records) {
+        if let (Some(body), Some(record)) = (st.bodies.get_mut(*index), record) {
             body.certify_round_member(record);
         }
     }
+}
+
+/// The stock record of the straight member on each of `ids` (one each, in order; none where a body
+/// has no member, its member cannot be laid out, or the profile is no round tube), as its body was
+/// made ([`member_section`]). The profile is resolved once, and the frame laid out once (per group)
+/// for all the members rather than once for each.
+fn stock_records(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    profile: &MemberProfile,
+    ids: &[Option<String>],
+) -> Vec<Option<crate::frame_cope::RoundMember>> {
+    let lines: Vec<&str> = ids.iter().flatten().map(String::as_str).collect();
+    if lines.is_empty() {
+        return vec![None; ids.len()];
+    }
+    // No other profile has a record, whatever its members' sections.
+    let Ok(Some(tube)) = round_tube(vals, profile) else { return vec![None; ids.len()] };
+    // One answer per line asked, in order: each member takes its own.
+    let mut sections = untrimmed_member_sections(doc, vals, f, st, &lines).into_iter();
+    ids.iter()
+        .map(|id| {
+            let id = id.as_deref()?;
+            let original = sections.next()?.ok()?;
+            let (plane, length, _, _) = trimming::section(doc, vals, f, st, id, original).ok()?;
+            let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
+            tube_record(tube, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
+        })
+        .collect()
 }

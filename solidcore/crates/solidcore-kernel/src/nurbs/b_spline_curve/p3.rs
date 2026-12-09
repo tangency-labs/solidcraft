@@ -172,7 +172,7 @@ const LINE_TYPE: i64 = BSplineCurve::TYPE - 33 + 10;
 pub const MAX_SEGMENT_SAMPLES: u64 = 1 << 20;
 
 /// Cosine of `SM_CONTINUITY_ANGLE` (1 degree), as written in `AssertValid`.
-const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
+pub(crate) const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
 
 const OP_SCALE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::create_by_scale_trans_rot";
 const OP_POLE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::has_internal_pole";
@@ -615,7 +615,7 @@ pub(crate) struct EdgeEnds {
 /// # Errors
 ///
 /// A [`SolidError::Unported`] of the edge's face evaluations.
-fn is_zero_speed_tangent_end(
+pub(crate) fn is_zero_speed_tangent_end(
     curve: &BSplineCurve,
     end: usize,
     scaled_zero: f64,
@@ -1524,6 +1524,36 @@ impl BSplineCurve {
         Ok(rtn)
     }
 
+    /// The first-fundamental-form Cholesky factor `[a, b, c]` used to map a 2D UV trim's
+    /// control points into lengths on `trim_surface` (`trim_metric`), or `None` when not a
+    /// 2D trim on a surface with a valid metric.
+    pub(crate) fn trim_metric_matrix(
+        &self,
+        k: &Kernel,
+        trim_surface: Option<&Surface>,
+    ) -> Result<Option<[f64; 3]>> {
+        let interval = self.natural_interval();
+        trim_metric(k, self, true, trim_surface, &interval)
+    }
+
+    /// Whether a 2D UV trim has `degree + 1` coincident control points within `tol` when
+    /// mapped onto `trim_surface` via its first fundamental form (the same test as
+    /// `SmBSplineCurve::Test #15` for trims).
+    pub(crate) fn trim_has_internal_pole(
+        &self,
+        k: &Kernel,
+        trim_surface: Option<&Surface>,
+        tol: f64,
+    ) -> Result<bool> {
+        let pole_curve = self
+            .trim_metric_matrix(k, trim_surface)?
+            .and_then(|l| mapped_trim(self, l));
+        pole_curve
+            .as_ref()
+            .unwrap_or(self)
+            .has_internal_pole(k, tol)
+    }
+
     /// Whether the curve over `interval` is a line, from `sample_count` (at least 3)
     /// samples and the tolerance `tol` (`IsSegmentLine`): every interior sample within
     /// `tol` of the chord, and its derivative's sideways drift over a sample step
@@ -2039,7 +2069,7 @@ impl BSplineCurve {
 
     /// A copy trimmed to `[lo, hi]` ([`BSplineCurve::trim`]), or `None` where the trim
     /// fails.
-    fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
+    pub(crate) fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
         let mut copy = self.clone();
         let mut interval = Extent1d::from_min_max(lo, hi);
         Ok(ignored(copy.trim(k, &mut interval, TrimMode::Notify))?.map(|()| copy))

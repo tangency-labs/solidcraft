@@ -78,7 +78,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
@@ -93,10 +93,13 @@ use crate::tolerance::{
     format_limits_pair,
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
+use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
-use crate::appearance::face_index_at;
-pub use crate::model_ref::{Candidate, EdgeEnd, ModelEdge, ModelFace, ModelPoint, Reference, Status};
+use crate::appearance::{face_index_at, pick_tolerance};
+pub use crate::model_ref::{
+    BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
+};
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
@@ -357,12 +360,12 @@ impl DimensionKind {
     /// dimension's references goes through.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            DimensionKind::Linear { a, b, .. } => vec![Reference::Point(a), Reference::Point(b)],
+            DimensionKind::Linear { a, b, .. } => a.references().into_iter().chain(b.references()).collect(),
             DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => vec![Reference::Edge(edge)],
             DimensionKind::Angle { a, b, .. } => vec![Reference::Edge(a), Reference::Edge(b)],
-            DimensionKind::Chain { points, .. } => points.iter().map(Reference::Point).collect(),
+            DimensionKind::Chain { points, .. } => points.iter().flat_map(ModelPoint::references).collect(),
             DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
-                std::iter::once(origin).chain(targets).map(Reference::Point).collect()
+                std::iter::once(origin).chain(targets).flat_map(ModelPoint::references).collect()
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => vec![Reference::Face(face)],
             DimensionKind::Silhouettes { a, b, .. } => vec![Reference::Face(&a.face), Reference::Face(&b.face)],
@@ -564,17 +567,34 @@ pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
     check_reference_name(&face.name)
 }
 
-pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
-    check_body(&point.body, point.origin_feature, &point.path)?;
-    if point.centre {
-        require(point.edges.len() == 1, || "a centre is of one named circle or arc".into())?;
-    } else {
-        require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet"))?;
+fn check_line(line: &ModelLine) -> Result<()> {
+    match line {
+        ModelLine::Edge(edge) => check_edge(edge),
+        ModelLine::Axis(face) => check_face(face),
     }
-    require(point.end_of_first.is_none() || (!point.centre && point.edges.len() == 2), || {
-        "the end of the first edge is of a corner of two edges".into()
-    })?;
-    point.edges.iter().try_for_each(|name| check_edge_name(name))
+}
+
+pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
+    match point {
+        ModelPoint::Body(point) => {
+            check_body(&point.body, point.origin_feature, &point.path)?;
+            if point.centre {
+                require(point.edges.len() == 1, || "a centre is of one named circle or arc".into())?;
+            } else {
+                require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || {
+                    format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet")
+                })?;
+            }
+            require(point.end_of_first.is_none() || (!point.centre && point.edges.len() == 2), || {
+                "the end of the first edge is of a corner of two edges".into()
+            })?;
+            point.edges.iter().try_for_each(|name| check_edge_name(name))
+        }
+        ModelPoint::Intersection(point) => {
+            check_line(&point.intersection.a)?;
+            check_line(&point.intersection.b)
+        }
+    }
 }
 
 /// The body a reference is on: its name, the feature that made it, and its occurrence path.
@@ -686,6 +706,16 @@ pub enum EdgePick {
     Index { body: String, index: usize },
 }
 
+/// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
+/// seen edge-on) or the axis of a cylinder or cone face, each with its own occurrence path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinePick {
+    /// A straight edge (or a round edge seen edge-on).
+    Edge { pick: EdgePick, path: Vec<u64> },
+    /// The axis of a cylinder or cone face.
+    Axis { pick: EdgePick, path: Vec<u64> },
+}
+
 /// How a command names a point to measure ([`Document::corner_reference`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CornerPick {
@@ -695,6 +725,8 @@ pub enum CornerPick {
     Edges(Vec<EdgePick>),
     /// The centre of a circle or an arc: the edge.
     Centre(EdgePick),
+    /// The virtual sharp where two named lines intersect.
+    Intersection { a: LinePick, b: LinePick },
 }
 
 impl Document {
@@ -737,14 +769,12 @@ impl Document {
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        let record = b.body.record();
-        let line = record
-            .edges
-            .get(edge)
-            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
-            .ok_or_else(not_straight)?;
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
-        let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
+        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+            return Err(not_straight());
+        }
+        let ends = b.body.topology().edge_vertices(edge).ok_or_else(not_straight)?;
+        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+        let [Some(start), Some(end)] = ends.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
         Ok([apply_point(&frame, start), apply_point(&frame, end)])
     }
@@ -756,14 +786,14 @@ impl Document {
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
             let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-            let record = b.body.record();
-            let ends = record.edges.get(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?.vertices;
+            let topology = b.body.topology();
+            let ends = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
             if ends[0] == ends[1] {
                 return Err(DocError::Invalid(format!("edge {edge} of `{}` is closed and has no ends", b.name)));
             }
             let named = BodyEdges::new(b);
             let candidates: [Vec<usize>; 2] = ends.map(|v| {
-                record.edges.iter().enumerate().filter(|(i, e)| e.vertices.contains(&v) && named.name(*i).is_some()).map(|(i, _)| i).collect()
+                (0..topology.edge_count()).filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(&v)) && named.name(i).is_some()).collect()
             });
             (b.name.clone(), candidates)
         };
@@ -1066,6 +1096,12 @@ impl Document {
         Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
     }
 
+    /// The cylinder `face` lies on (the pieces it was cut into, all on one), in the design's frame
+    /// with a unit axis: what a bend note finds its bend by.
+    pub fn face_cylinder(&self, model: &Model, face: &ModelFace) -> std::result::Result<Cylinder, Status> {
+        Ok(Lookup::new(self, model).on_cylinder(face)?.cylinder)
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -1073,11 +1109,55 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// Whether every reference `point` depends on still finds the one thing it names on `model`.
+    pub fn finds_one_point(&self, model: &Model, point: &ModelPoint) -> bool {
+        let mut lookup = Lookup::new(self, model);
+        point.references().into_iter().all(|r| lookup.finds_one(r))
+    }
+
+    /// The line `pick` names on `model` (this design's), as a virtual sharp intersection saves it:
+    /// a straight edge (or a round edge that a view may see edge-on) or the axis of a cylinder or
+    /// cone face.
+    pub fn line_reference(&self, model: &Model, pick: &LinePick) -> Result<ModelLine> {
+        match pick {
+            LinePick::Edge { pick, path } => {
+                let mut picker = Picker::new(self, model, path);
+                let (body, edge) = picker.edge(pick)?;
+                let straight = picker
+                    .state
+                    .bodies
+                    .get(body)
+                    .and_then(|b| b.body.record().edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
+                    .unwrap_or(false);
+                if !straight && picker.round(body, edge).is_err() {
+                    let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
+                    return Err(DocError::Invalid(format!(
+                        "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
+                    )));
+                }
+                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
+                Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
+            }
+            LinePick::Axis { pick, path } => {
+                let mut picker = Picker::new(self, model, path);
+                let (body, face) = picker.face(pick)?;
+                let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+                if !matches!(face_surface(&b.body, face), Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. })) {
+                    return Err(DocError::Invalid(format!("face {face} of `{}` has no axis: give a cylinder or cone face", b.name)));
+                }
+                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
+                Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
+            }
+        }
+    }
+
     /// The point `pick` names, as [`Document::edge_reference`] names an edge: a corner by the edges
-    /// that meet there, a centre by its circle or arc. A point must be the end of 2 to
-    /// [`MAX_VERTEX_EDGES`] edges of one body, edges given must meet at one point, and a centre's
-    /// edge must be a circle or an arc. Every placed body counts. A view that hides one of them
-    /// uses [`Document::corner_reference_drawn`].
+    /// that meet there, a centre by its circle or arc, or the virtual sharp where two lines meet.
+    /// A point must be the end of 2 to [`MAX_VERTEX_EDGES`] edges of one body, edges given must
+    /// meet at one point, and a centre's edge must be a circle or an arc. Every placed body counts.
+    /// A view that hides one of them uses [`Document::corner_reference_drawn`].
     pub fn corner_reference(&self, model: &Model, pick: &CornerPick, path: &[u64]) -> Result<ModelPoint> {
         self.corner_reference_drawn(model, pick, path, |_| true)
     }
@@ -1086,8 +1166,22 @@ impl Document {
     /// when any body meeting there is one of them. A body the view hides then doesn't make a
     /// shared corner ambiguous (#25952). When none of the bodies there are drawn, they all stay,
     /// so a corner only a hidden body has is still named and the view can say it doesn't draw
-    /// that part. Edges and a centre are named as they are given: the caller already chose the body.
+    /// that part. Edges, a centre and an intersection are named as they are given: the caller
+    /// already chose each body.
     pub fn corner_reference_drawn(&self, model: &Model, pick: &CornerPick, path: &[u64], drawn: impl Fn(&str) -> bool) -> Result<ModelPoint> {
+        if let CornerPick::Intersection { a, b } = pick {
+            let line_a = self.line_reference(model, a)?;
+            let line_b = self.line_reference(model, b)?;
+            require(line_a != line_b, || "an intersection needs two distinct lines".into())?;
+            let mut lookup = Lookup::new(self, model);
+            if let (Ok((la, tol_a, _)), Ok((lb, tol_b, _))) = (lookup.model_line(&line_a, None), lookup.model_line(&line_b, None))
+                && let Err(why) = line_intersection::intersect(la, lb, None, tol_a.max(tol_b))
+                && why.reason.contains("parallel")
+            {
+                return Err(DocError::Invalid(why.reason.into()));
+            }
+            return Ok(ModelPoint::intersection(line_a, line_b));
+        }
         let mut picker = Picker::new(self, model, path);
         let (body, edges) = match pick {
             CornerPick::Point(p) => picker.corner_at(*p, &drawn)?,
@@ -1105,27 +1199,28 @@ impl Document {
                 picker.round(body, edge)?;
                 (body, vec![edge])
             }
+            CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let (body, origin_feature, edges) = picker.names(body, &edges)?;
-        let point = ModelPoint { body, origin_feature, edges, centre, end_of_first: None, path: path.to_vec() };
-        Ok(match pick {
+        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first: None, path: path.to_vec() };
+        Ok(ModelPoint::Body(match pick {
             CornerPick::Point(at) => self.which_end(model, point, *at),
             _ => point,
-        })
+        }))
     }
 
     /// `point` as it names the corner at `at` (in the design's frame) when its two edges meet at
     /// more than one end: with the end of its first edge that is `at`. Unchanged when it finds one
     /// corner already, or when neither end of its first edge is `at`.
-    fn which_end(&self, model: &Model, point: ModelPoint, at: Vec3) -> ModelPoint {
+    fn which_end(&self, model: &Model, point: BodyPoint, at: Vec3) -> BodyPoint {
         let mut lookup = Lookup::new(self, model);
         if point.edges.len() != 2 || !matches!(lookup.corner(&point), Err(Status::Ambiguous(_))) {
             return point;
         }
         [EdgeEnd::Start, EdgeEnd::End]
             .into_iter()
-            .map(|end| ModelPoint { end_of_first: Some(end), ..point.clone() })
+            .map(|end| BodyPoint { end_of_first: Some(end), ..point.clone() })
             .find(|p| lookup.corner(p).is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)))
             .unwrap_or(point)
     }
@@ -1400,6 +1495,15 @@ impl Found {
     }
 }
 
+/// A point resolved from a [`ModelPoint`], in the design's frame.
+pub(super) struct ResolvedPoint {
+    pub(super) at: Vec3,
+    pub(super) exact: bool,
+    /// True for a 3D corner, circle centre or coplanar line intersection; false when two skew
+    /// lines only meet in the view's 2D projection.
+    pub(super) in_3d: bool,
+}
+
 /// The edges a name finds on a body: their indices and polylines in the design's frame, whether
 /// they are the one edge it names, whether exact history found it, and the body's index and the
 /// frame it is placed in.
@@ -1518,10 +1622,18 @@ impl<'a> Lookup<'a> {
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
-                let (a, exact_a) = self.corner(a)?;
-                let (b, exact_b) = self.corner(b)?;
-                let measured = measure::linear(basis, a, b, *direction, *reading).map_err(unmeasurable)?;
-                Ok(Found::new(measured, vec![a, b], exact_a && exact_b))
+                let a = self.point(a, Some(basis))?;
+                let b = self.point(b, Some(basis))?;
+                if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
+                    return Err(Status::Unmeasurable(
+                        "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
+                    ));
+                }
+                let mut measured = measure::linear(basis, a.at, b.at, *direction, *reading).map_err(unmeasurable)?;
+                if !a.in_3d || !b.in_3d {
+                    measured.foreshortened = true;
+                }
+                Ok(Found::new(measured, vec![a.at, b.at], a.exact && b.exact))
             }
             DimensionKind::Length { edge, direction, reading } => {
                 let found = self.edges(edge)?;
@@ -1549,18 +1661,37 @@ impl<'a> Lookup<'a> {
                 Ok(Found::new(measured, points.to_vec(), exact))
             }
             DimensionKind::Chain { points, direction } => {
-                let found = points.iter().map(|p| self.corner(p)).collect::<std::result::Result<Vec<_>, _>>()?;
-                let exact = found.iter().all(|(_, exact)| *exact);
-                let points: Vec<Vec3> = found.into_iter().map(|(p, _)| p).collect();
-                let chain = measure::chain(basis, &points, *direction).map_err(unmeasurable)?;
+                let found = points.iter().map(|p| self.point(p, Some(basis))).collect::<std::result::Result<Vec<_>, _>>()?;
+                let exact = found.iter().all(|p| p.exact);
+                let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
+                let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
+                let mut chain = measure::chain(basis, &points, *direction).map_err(unmeasurable)?;
+                for (member, pair) in chain.members.iter_mut().zip(in_3d.windows(2)) {
+                    if !pair[0] || !pair[1] {
+                        member.foreshortened = true;
+                    }
+                }
+                if in_3d.iter().any(|ok| !*ok) {
+                    chain.overall.foreshortened = true;
+                }
                 Ok(Found { members: chain.members, ..Found::new(chain.overall, points, exact) })
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
-                let found = std::iter::once(origin).chain(targets).map(|p| self.corner(p)).collect::<std::result::Result<Vec<_>, _>>()?;
-                let exact = found.iter().all(|(_, exact)| *exact);
-                let points: Vec<Vec3> = found.into_iter().map(|(p, _)| p).collect();
+                let found = std::iter::once(origin).chain(targets).map(|p| self.point(p, Some(basis))).collect::<std::result::Result<Vec<_>, _>>()?;
+                let exact = found.iter().all(|p| p.exact);
+                let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
+                let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
-                let set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
+                let mut set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
+                let origin_3d = in_3d.first().copied().unwrap_or(true);
+                for (member, target_3d) in set.members.iter_mut().zip(in_3d.iter().skip(1)) {
+                    if !origin_3d || !*target_3d {
+                        member.foreshortened = true;
+                    }
+                }
+                if in_3d.iter().any(|ok| !*ok) {
+                    set.farthest.foreshortened = true;
+                }
                 // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
                 let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
@@ -1799,9 +1930,80 @@ impl<'a> Lookup<'a> {
         Some([end(lo), end(hi)])
     }
 
+    /// The point `point` names, in the design's frame: a body corner/centre, or the virtual sharp
+    /// where two named lines intersect (in 3D when coplanar, or projected onto `basis` when skew).
+    pub(super) fn point(&mut self, point: &ModelPoint, basis: Option<&Plane>) -> std::result::Result<ResolvedPoint, Status> {
+        match point {
+            ModelPoint::Body(body_point) => self.corner(body_point).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
+            ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
+        }
+    }
+
+    /// The virtual sharp where the two named lines `int` intersect.
+    fn intersection(&mut self, int: &LineIntersection, basis: Option<&Plane>) -> std::result::Result<ResolvedPoint, Status> {
+        let (la, tol_a, exact_a) = self.model_line(&int.a, basis)?;
+        let (lb, tol_b, exact_b) = self.model_line(&int.b, basis)?;
+        let hit = line_intersection::intersect(la, lb, basis, tol_a.max(tol_b)).map_err(|e| Status::Unmeasurable(e.reason.to_string()))?;
+        Ok(ResolvedPoint { at: hit.point, exact: exact_a && exact_b, in_3d: hit.in_3d })
+    }
+
+    /// The infinite 3D line `line` names, in the design's frame, from exact B-rep geometry, with
+    /// its body's surface tolerance and whether exact history found it.
+    fn model_line(&mut self, line: &ModelLine, basis: Option<&Plane>) -> std::result::Result<(Line3, f64, bool), Status> {
+        match line {
+            ModelLine::Axis(face) => {
+                let (on, (local_origin, local_axis)) = self.on_surface(face, "cylinder or cone", |c| match c {
+                    Curved::Cylinder(c) => Some((c.origin, c.axis)),
+                    Curved::Cone(c) => Some((c.apex, c.axis)),
+                    Curved::Sphere(_) => None,
+                })?;
+                let origin = apply_point(&on.frame, local_origin);
+                let dir = apply_vector(&on.frame, local_axis);
+                Ok((Line3 { origin, dir }, on.tol, on.exact))
+            }
+            ModelLine::Edge(edge) => {
+                let found = self.edges(edge)?;
+                let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let tol = surface_tolerance(b);
+                let record = b.body.record();
+                let mut segments = Vec::with_capacity(found.pieces.len());
+                let mut all_lines = !found.pieces.is_empty();
+                for &(e_idx, _) in &found.pieces {
+                    let Some(rec_edge) = record.edges.get(e_idx).filter(|e| matches!(e.curve, Curve::Line { .. })) else {
+                        all_lines = false;
+                        break;
+                    };
+                    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
+                    let [Some(start), Some(end)] = rec_edge.vertices.map(vertex) else {
+                        all_lines = false;
+                        break;
+                    };
+                    segments.push([apply_point(&found.frame, start), apply_point(&found.frame, end)]);
+                }
+                if all_lines {
+                    return match line_intersection::collinear_line(&segments, tol) {
+                        Ok(line) => Ok((line, tol, found.exact)),
+                        Err(_) if !found.whole => Err(Status::Ambiguous(edge_candidates(&edge.body, &found))),
+                        Err(why) => Err(Status::Unmeasurable(why.reason.to_string())),
+                    };
+                }
+                if let Some(basis) = basis
+                    && let Some([a, b_end]) = self.edge_on(&found, basis)
+                {
+                    return Ok((Line3 { origin: a, dir: b_end - a }, tol, found.exact));
+                }
+                if found.whole || one_circle(&found.pieces).is_some() {
+                    Err(Status::Unmeasurable(format!("edge `{}` isn't straight", edge.name)))
+                } else {
+                    Err(Status::Ambiguous(edge_candidates(&edge.body, &found)))
+                }
+            }
+        }
+    }
+
     /// The point `point` names, in the design's frame: a corner, the one end all its named edges
     /// (or their pieces) share, or a centre.
-    pub(super) fn corner(&mut self, point: &ModelPoint) -> std::result::Result<(Vec3, bool), Status> {
+    pub(super) fn corner(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         if point.centre {
             return self.centre(point);
         }
@@ -1846,7 +2048,7 @@ impl<'a> Lookup<'a> {
     /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
     /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
     /// construction geometry finds a round edge's ([`as_circle`]).
-    fn centre(&mut self, point: &ModelPoint) -> std::result::Result<(Vec3, bool), Status> {
+    fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
         let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
         let found = self.edges(&edge)?;
@@ -2105,6 +2307,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
             AxisRefusal::ZeroAxis => "the view's axis is zero",
             AxisRefusal::FlatMap => "the occurrence its body is placed through flattens it",
             AxisRefusal::NotFinite => "the body's box is not finite",
+            AxisRefusal::NoKernel => "this build has no geometry kernel",
         }
         .into(),
     )
@@ -2112,7 +2315,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether
 /// it found one face by exact history.
-fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
+pub(crate) fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
     let named: Vec<usize> = (0..b.body.face_count()).filter(|f| face_has_name(b, *f, name)).collect();
     match named.as_slice() {
         [f] => {
@@ -2152,14 +2355,10 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
 /// each once. None when the faces close up on their own, as a whole sphere's do: its seam's and
 /// its poles' uses are all its own. Read off the record's topology, so exact.
 fn rim(b: &ModelBody, faces: &[usize]) -> Vec<usize> {
-    let record = b.body.record();
-    let edges = faces.iter().filter_map(|f| record.faces.get(*f)).flat_map(|f| &f.loops).flat_map(|l| match l {
-        Loop::Edges { edges } => edges.as_slice(),
-        Loop::Vertex { .. } => [].as_slice(),
-    });
-    let bounds =
-        |e: &usize| record.edges.get(*e).is_some_and(|edge| edge.uses.len() < 2 || edge.uses.iter().any(|u| !faces.contains(&(u.face as usize))));
-    let mut rim: Vec<usize> = edges.map(|u| u.edge as usize).filter(bounds).collect();
+    let topology = b.body.topology();
+    let edges = faces.iter().filter_map(|f| topology.face_edge_loops(*f)).flatten().flatten();
+    let bounds = |e: &usize| topology.edge_uses(*e).is_some_and(|mut uses| uses.len() < 2 || uses.any(|u| !faces.contains(&(u.face as usize))));
+    let mut rim: Vec<usize> = edges.map(|(edge, _)| edge as usize).filter(bounds).collect();
     rim.sort_unstable();
     rim.dedup();
     rim
@@ -2600,8 +2799,10 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The face `pick` names: its body's index and its own. A point picks the face it lies on, to
-    /// its body's pick tolerance ([`face_index_at`]), on whichever placed body has one there.
+    /// The face `pick` names: its body's index and its own. A point prefers faces it actually lies
+    /// on (exact B-rep geometry, tightest tolerance first) over another body that is merely within
+    /// its 5 % pick reach, keeping the 5 % fallback ([`face_index_at`]) only when the point is off
+    /// every face (#28793).
     fn face(&mut self, pick: &EdgePick) -> Result<(usize, usize)> {
         let on: Vec<(usize, usize)> = match pick {
             EdgePick::Index { body, index } => {
@@ -2611,12 +2812,33 @@ impl<'a> Picker<'a> {
                 vec![(b, *index)]
             }
             EdgePick::Point(p) => {
-                let mut on = Vec::new();
-                for (i, b) in self.state.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
-                    let back = self.doc.body_frame_at(b, self.path).ok().and_then(|frame| mat_inverse(&frame));
-                    on.extend(back.and_then(|back| face_index_at(b, apply_point(&back, *p))).map(|f| (i, f)));
+                let bodies: Vec<_> = self
+                    .state
+                    .bodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| !b.body.is_mesh())
+                    .filter_map(|(i, b)| {
+                        let frame = self.doc.body_frame_at(b, self.path).ok()?;
+                        let back = mat_inverse(&frame)?;
+                        Some((i, b, apply_point(&back, *p)))
+                    })
+                    .collect();
+                let exact_tol = point_tolerance(*p);
+                let ref_size = bodies.iter().map(|(_, b, _)| b.body.size()).fold(0.0_f64, f64::max);
+                let reach = (ref_size * 1e-4 + 1e-9).max(exact_tol);
+                let mut hits: Vec<(usize, usize, f64)> = Vec::new();
+                for &(i, b, local) in &bodies {
+                    if let Ok(near) = b.body.faces_within(local, reach.min(pick_tolerance(b))) {
+                        hits.extend(near.into_iter().map(|(f, d)| (i, f, d)));
+                    }
                 }
-                on
+                if !hits.is_empty() {
+                    let best = hits.iter().map(|(_, _, d)| *d).fold(f64::INFINITY, f64::min);
+                    hits.into_iter().filter(|(_, _, d)| *d <= best + exact_tol).map(|(i, f, _)| (i, f)).collect()
+                } else {
+                    bodies.into_iter().filter_map(|(i, b, local)| face_index_at(b, local).map(|f| (i, f))).collect()
+                }
             }
         };
         match on.as_slice() {

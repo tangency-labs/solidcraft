@@ -26,6 +26,24 @@ mod rebuild;
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
+/// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceDirection {
+    /// The normal of the sketch that holds the link (designs saved before #6994 mean this).
+    #[default]
+    Sketch,
+    /// The normal of the sketch the projected curve is drawn in.
+    Curve,
+}
+
+impl SurfaceDirection {
+    /// The default, which a design does not save.
+    pub fn is_sketch(&self) -> bool {
+        *self == Self::Sketch
+    }
+}
+
 /// How the geometry was brought in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,9 +97,17 @@ pub enum LinkSource {
     /// An origin plane (`XY`, `XZ`, `YZ`) or a construction plane (by name): its trace on the
     /// sketch plane.
     Plane { name: String },
-    /// A curve of a sketch projected onto a body face (through `at`) along the normal of the
-    /// sketch that holds the link: a 3D curve.
-    OnSurface { sketch: u64, curve: String, body: String, at: Vec3 },
+    /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
+    /// along the normal of the sketch that holds the link, or along the normal of the curve's
+    /// own sketch (`direction`, #6994).
+    OnSurface {
+        sketch: u64,
+        curve: String,
+        body: String,
+        at: Vec3,
+        #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
+        direction: SurfaceDirection,
+    },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
@@ -1023,6 +1049,29 @@ fn curve_points(c: &LCurve) -> Vec<usize> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Points looked up by `first_use_order` on this thread (tests count them).
+    static ORDER_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The layout's points in first-use order, curves first and then lone points, exactly as
+/// `build_link` creates them, and each point's place in that order. One table lookup per use
+/// gives the order and places the linear `contains` and `position` scans gave.
+fn first_use_order(lay: &Layout) -> (Vec<usize>, HashMap<usize, usize>) {
+    let mut order = Vec::new();
+    let mut place = HashMap::new();
+    for i in lay.curves.iter().flat_map(curve_points).chain(lay.lone.iter().copied()) {
+        #[cfg(test)]
+        ORDER_LOOKUPS.with(|n| n.set(n.get() + 1));
+        if let std::collections::hash_map::Entry::Vacant(slot) = place.entry(i) {
+            slot.insert(order.len());
+            order.push(i);
+        }
+    }
+    (order, place)
+}
+
 /// Incidence roles distinguish nearby arc centres, endpoints and hole centres during a
 /// resize. Spatial proximity alone can select a different kind of point in a dense rim.
 fn point_roles(curves: &[LCurve], point_count: usize) -> Vec<[usize; 10]> {
@@ -1721,8 +1770,9 @@ impl Sketch {
         }
         let curves = self.link_curves(id);
         let points = self.link_points(id);
-        // Current layout of the link, in the same terms.
-        let local = |p: usize| points.iter().position(|q| *q == p);
+        // Current layout of the link, in the same terms. `link_points` is in increasing index
+        // order without repeats, so a binary search finds the place a scan would.
+        let local = |p: usize| points.binary_search(&p).ok();
         let cur: Option<Vec<LCurve>> = curves
             .iter()
             .map(|ci| match self.curves.get(*ci).map(|c| &c.kind) {
@@ -1745,48 +1795,9 @@ impl Sketch {
                 _ => None,
             })
             .collect();
-        // The new layout numbers points in first-use order: curves first, then lone points,
-        // exactly as `build_link` creates them.
-        let mut order: Vec<usize> = Vec::new();
-        let mut visit = |i: usize| {
-            if !order.contains(&i) {
-                order.push(i);
-            }
-        };
-        for c in &lay.curves {
-            match *c {
-                LCurve::Line(a, b) => {
-                    visit(a);
-                    visit(b);
-                }
-                LCurve::Circle(c, _) => visit(c),
-                LCurve::Arc(c, a, b) => {
-                    visit(c);
-                    visit(a);
-                    visit(b);
-                }
-                LCurve::Conic(a, b, x, _) => {
-                    visit(a);
-                    visit(b);
-                    visit(x);
-                }
-                LCurve::Ellipse(c, m, _) => {
-                    visit(c);
-                    visit(m);
-                }
-                LCurve::Spline(a, b, f, n, ..) => {
-                    visit(a);
-                    for i in f..f + n {
-                        visit(i);
-                    }
-                    visit(b);
-                }
-            }
-        }
-        for i in &lay.lone {
-            visit(*i);
-        }
-        let renum = |i: usize| order.iter().position(|q| *q == i).unwrap_or(usize::MAX);
+        // The new layout numbers points in first-use order (see `first_use_order`).
+        let (order, place) = first_use_order(&lay);
+        let renum = |i: usize| place.get(&i).copied().unwrap_or(usize::MAX);
         let new: Vec<LCurve> = lay
             .curves
             .iter()

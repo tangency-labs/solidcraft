@@ -2759,7 +2759,6 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         Err(solidcore_ops::Error::Argument)
     ));
 }
-
 #[test]
 fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
     // 1. Early geometric proof refusal on left riser keeps right riser squeeze.
@@ -2942,4 +2941,1972 @@ fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
         .iter()
         .any(|v| v.point == [0.0, 5.0, h]));
     no_tolerance_grew(&rec_late, &after_late_rec, report_late.largest_bound);
+}
+
+#[test]
+fn heal_curve_cusps_rebuilds_2d_uv_trim_spike_on_box_and_pole_surface() {
+    // 1. Box face whose 2D UV trim has an interior hairpin spike failing SmBSplineCurve::Test #13.
+    let tols = Tols {
+        body: 1e-4,
+        edge: 5e-3,
+        vertex: 5e-3,
+    };
+    let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, tols);
+    // Find bottom-front edge (0,0,0) -> (10,0,0) and replace its pcurve on the z=0 face with
+    // a cubic spline that travels from (0,0) to (10,0) but has a narrow hairpin spike at u=5.
+    let ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(e.curve, Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [10.0, 0.0, 0.0])
+                || (start == [10.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
+        })
+        .expect("bottom-front edge") as u32;
+    let e_pts = match rec.edges[ei as usize].curve {
+        Curve::Line { start, end } => [start, end],
+        _ => unreachable!(),
+    };
+    let forward_line = e_pts[0][0] < e_pts[1][0];
+    rec.edges[ei as usize].interval = [0.0, 1.0];
+    rec.edges[ei as usize].curve = Curve::Line {
+        start: e_pts[0],
+        end: e_pts[1],
+    };
+
+    // Build a clamped cubic spline in 2D UV along [0, 10] x {0} on z=0 plane (u = x, v = y, or negated)
+    // matching the edge parameterization t in [0, 1], with a narrow 3-point hairpin spike around t = 0.5.
+    for face in &mut rec.faces {
+        if let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &face.surface
+        {
+            let normal = cross(*u_axis, *v_axis);
+            if normal[2].abs() > 0.9 && origin[2].abs() < 1e-9 {
+                let project_uv = |p: [f64; 3]| -> [f64; 2] {
+                    let d = sub(p, *origin);
+                    [dot(d, *u_axis), dot(d, *v_axis)]
+                };
+                let uv0 = project_uv(e_pts[0]);
+                let uv1 = project_uv(e_pts[1]);
+                let lerp = |t: f64| {
+                    [
+                        uv0[0] + t * (uv1[0] - uv0[0]),
+                        uv0[1] + t * (uv1[1] - uv0[1]),
+                    ]
+                };
+                let n = [-(uv1[1] - uv0[1]) / 10.0, (uv1[0] - uv0[0]) / 10.0];
+                let offset = |t: f64, s: f64| {
+                    let b = lerp(t);
+                    [b[0] + s * n[0], b[1] + s * n[1]]
+                };
+                let _ = forward_line;
+                let knots = vec![
+                    0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49998, 0.5, 0.50002, 0.5001, 0.75, 1.0,
+                    1.0, 1.0, 1.0,
+                ];
+                let pts = vec![
+                    lerp(0.0),
+                    lerp(0.08),
+                    lerp(0.20),
+                    lerp(0.35),
+                    offset(0.4999, 0.0),
+                    offset(0.5, 2e-3),
+                    offset(0.5001, 0.0),
+                    lerp(0.65),
+                    lerp(0.80),
+                    lerp(0.92),
+                    lerp(1.0),
+                ];
+                for l in &mut face.loops {
+                    if let Loop::Edges { edges } = l {
+                        for oe in edges {
+                            if oe.edge == ei {
+                                oe.pcurve = Curve2::Spline {
+                                    knots: knots.clone(),
+                                    points: pts.clone(),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before_chk = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before_chk.text.contains("Test #13"),
+        "expected Test #13 failure before heal, got:\n{}",
+        before_chk.text
+    );
+    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(report.kept, "expected heal kept: {report:?}");
+    assert!(report.healed_trims >= 1, "{report:?}");
+    let healed = healed_opt.unwrap();
+    let after_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec, &after_rec, 0.0);
+}
+
+#[test]
+fn heal_curve_cusps_heals_2d_uv_trim_near_collapsed_pole_without_dog_leg() {
+    // Open single-face B-spline surface with a collapsed pole at v = -1.0 (all u points identical),
+    // trimmed by a 3-edge loop where the slanted curved edge passes near the pole and its 2D
+    // pcurve carries a spurious UV spike. Checks that healing clears Test #13 without introducing
+    // SmEdgeuse::Test #20 (dog-leg near pole) or raising tolerances.
+    let mut ctrl = Vec::new();
+    for ui in 0..4 {
+        let u = f64::from(ui) / 3.0;
+        let angle = u * 0.4;
+        let row = vec![
+            [0.0, 0.0, 0.0], // collapsed pole at v = -1.0
+            [0.3 * angle.sin(), 0.3 * angle.cos(), 0.05],
+            [1.0 * angle.sin(), 1.0 * angle.cos(), 0.1],
+            [2.0 * angle.sin(), 2.0 * angle.cos(), 0.1],
+        ];
+        ctrl.push(row);
+    }
+    let u_knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let v_knots = vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0];
+    let surf = Surface::Spline {
+        u_knots: u_knots.clone(),
+        v_knots: v_knots.clone(),
+        points: ctrl.clone(),
+    };
+    let eval_s =
+        |u: f64, v: f64| solidcore_ops::pcurve::surface_points(&surf, &[[u, v]]).unwrap()[0];
+    let p_pole = eval_s(0.0, -1.0);
+    let p_u0_v0 = eval_s(0.0, 0.0);
+    let p_u1_v0 = eval_s(1.0, 0.0);
+
+    // Build edge 2 as the exact u = 0 iso-curve from (0, 0) down to (0, -1) (CCW with e0, e1).
+    let e2_knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let e2_pts: Vec<[f64; 3]> = (0..4).rev().map(|j| ctrl[0][j]).collect();
+    let e2_curve = Curve::Spline {
+        knots: e2_knots,
+        points: e2_pts,
+    };
+
+    // Edge 2 pcurve matches t in [0, 1] -> (0.0, -t) except for a sharp hairpin
+    // spike at t = 0.5 shooting out in u (C2 interior knots, triggering Test #13).
+    let pc2_knots = vec![
+        0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49998, 0.5, 0.50002, 0.5001, 0.75, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let base_uv = |t: f64| -> [f64; 2] { [0.0, -t] };
+    let spike_uv = |t: f64, du: f64| -> [f64; 2] {
+        let [u, v] = base_uv(t);
+        [u + du, v]
+    };
+    let pc2_pts = vec![
+        base_uv(0.0),
+        base_uv(0.08),
+        base_uv(0.20),
+        base_uv(0.35),
+        spike_uv(0.4999, 0.0),
+        spike_uv(0.5, 0.03),
+        spike_uv(0.5001, 0.0),
+        base_uv(0.65),
+        base_uv(0.80),
+        base_uv(0.92),
+        base_uv(1.0),
+    ];
+
+    // Edge 0: u = 1, v from -1 (pole) up to 0
+    let e0_pts: Vec<[f64; 3]> = (0..4).map(|j| ctrl[3][j]).collect();
+    // Edge 1: v = 0, u from 1 down to 0
+    let e1_pts: Vec<[f64; 3]> = (0..4).rev().map(|i| ctrl[i][3]).collect();
+
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-4,
+        vertices: vec![
+            Vertex {
+                point: p_pole,
+                tolerance: 1e-3,
+            },
+            Vertex {
+                point: p_u1_v0,
+                tolerance: 1e-3,
+            },
+            Vertex {
+                point: p_u0_v0,
+                tolerance: 1e-3,
+            },
+        ],
+        edges: vec![
+            Edge {
+                nurbs: None,
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: e0_pts,
+                },
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 5e-3,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                nurbs: None,
+                curve: Curve::Spline {
+                    knots: u_knots,
+                    points: e1_pts,
+                },
+                interval: [0.0, 1.0],
+                vertices: [1, 2],
+                tolerance: 5e-3,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                nurbs: None,
+                curve: e2_curve,
+                interval: [0.0, 1.0],
+                vertices: [2, 0],
+                tolerance: 5e-3,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: false,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            nurbs: None,
+            surface: surf,
+            domain: [[0.0, 1.0], [-1.0, 0.0]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[1.0, -1.0], [1.0, 0.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[1.0, 0.0], [0.0, 0.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: pc2_knots,
+                            points: pc2_pts,
+                        },
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before_chk = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before_chk.text.contains("Test #13"),
+        "expected Test #13 before heal, got:\n{}",
+        before_chk.text
+    );
+    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(report.kept, "expected pole trim heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec, &after_rec, 0.0);
+}
+
+#[test]
+fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
+    let tols = Tols {
+        body: 1e-4,
+        edge: 5e-3,
+        vertex: 5e-3,
+    };
+    let make_box_with_3d_cusp = |amplitude: f64, box_tols: Tols| -> Record {
+        let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, box_tols);
+        let ei = rec
+            .edges
+            .iter()
+            .position(|e| {
+                matches!(e.curve, Curve::Line { start, end }
+                    if (start == [0.0, 0.0, 0.0] && end == [10.0, 0.0, 0.0])
+                    || (start == [10.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
+            })
+            .expect("bottom-front edge") as u32;
+        let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
+            unreachable!()
+        };
+        let lerp = |t: f64| {
+            [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ]
+        };
+        let bump = |t: f64, dz: f64| {
+            let p = lerp(t);
+            [p[0], p[1], p[2] + dz]
+        };
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49995, 0.5, 0.50005, 0.5001, 0.75, 1.0, 1.0, 1.0,
+            1.0,
+        ];
+        let pts = vec![
+            lerp(0.0),
+            lerp(0.08),
+            lerp(0.20),
+            lerp(0.35),
+            bump(0.4999, 0.3 * amplitude),
+            bump(0.5, amplitude),
+            bump(0.5001, 0.3 * amplitude),
+            lerp(0.65),
+            lerp(0.80),
+            lerp(0.92),
+            lerp(1.0),
+        ];
+        rec.edges[ei as usize].interval = [0.0, 1.0];
+        rec.edges[ei as usize].curve = Curve::Spline { knots, points: pts };
+        for face in &mut rec.faces {
+            if let Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } = &face.surface
+            {
+                let uv = |p: [f64; 3]| -> [f64; 2] {
+                    let d = sub(p, *origin);
+                    [dot(d, *u_axis), dot(d, *v_axis)]
+                };
+                for l in &mut face.loops {
+                    if let Loop::Edges { edges } = l {
+                        for oe in edges {
+                            if oe.edge == ei {
+                                oe.pcurve = Curve2::Spline {
+                                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                                    points: vec![uv(a), uv(b)],
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rec
+    };
+
+    // 1. 3D cusp amplitude 1.5e-3 (< 0.5 * edge_tol = 2.5e-3): split/refit heals to 0 failures.
+    let rec_heal = make_box_with_3d_cusp(1.5e-3, tols);
+    let (body_heal, order_heal) = Body::from_record(&rec_heal, true).unwrap();
+    let before_chk = body_heal.check(CheckLevel::All).unwrap();
+    assert!(
+        before_chk.text.contains("Test #14"),
+        "expected Test #14 before heal, got:\n{}",
+        before_chk.text
+    );
+    let (healed_opt, report) =
+        solidcore_ops::heal::heal_curve_cusps(&body_heal, &order_heal).unwrap();
+    assert!(report.kept, "expected 3D cusp heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec_heal, &after_rec, 0.0);
+
+    // 2. Excess curve domain outside edge interval failing #14 is trimmed exactly without altering edge geometry.
+    let mut rec_trim = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-4,
+            edge: 1e-3,
+            vertex: 1e-3,
+        },
+    );
+    let ei_trim = rec_trim
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(e.curve, Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [10.0, 0.0, 0.0])
+                || (start == [10.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
+        })
+        .expect("bottom-front edge") as u32;
+    let Curve::Line { start: ta, end: tb } = rec_trim.edges[ei_trim as usize].curve else {
+        unreachable!()
+    };
+    let dir_x = tb[0] - ta[0];
+    let pt_at = |t: f64| [ta[0] + t * dir_x, ta[1], ta[2]];
+    let knots_trim = vec![
+        -0.5, -0.5, -0.5, -0.5, -0.251, -0.2501, -0.25, -0.2499, -0.249, 0.0, 0.0, 0.0, 1.0, 1.0,
+        1.0, 1.0,
+    ];
+    let pts_trim = vec![
+        pt_at(-0.5),
+        pt_at(-0.4),
+        pt_at(-0.3),
+        [pt_at(-0.251)[0], 0.0, 0.0],
+        [pt_at(-0.25)[0], 0.0, 0.02],
+        [pt_at(-0.249)[0], 0.0, 0.0],
+        pt_at(-0.1),
+        pt_at(-0.02),
+        ta,
+        pt_at(1.0 / 3.0),
+        pt_at(2.0 / 3.0),
+        tb,
+    ];
+    // Verify knot count matches control point count (`13 + 3 + 1 = 17`)
+    assert_eq!(knots_trim.len(), pts_trim.len() + 4);
+    rec_trim.edges[ei_trim as usize].interval = [0.0, 1.0];
+    rec_trim.edges[ei_trim as usize].curve = Curve::Spline {
+        knots: knots_trim,
+        points: pts_trim,
+    };
+    for face in &mut rec_trim.faces {
+        if let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &face.surface
+        {
+            let uv = |p: [f64; 3]| -> [f64; 2] {
+                let d = sub(p, *origin);
+                [dot(d, *u_axis), dot(d, *v_axis)]
+            };
+            for l in &mut face.loops {
+                if let Loop::Edges { edges } = l {
+                    for oe in edges {
+                        if oe.edge == ei_trim {
+                            oe.pcurve = Curve2::Spline {
+                                knots: vec![0.0, 0.0, 1.0, 1.0],
+                                points: vec![uv(ta), uv(tb)],
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (body_trim, order_trim) = Body::from_record(&rec_trim, true).unwrap();
+    let trim_before = body_trim.check(CheckLevel::All).unwrap();
+    assert!(
+        trim_before.text.contains("SmBSplineCurve::Test #14"),
+        "expected Test #14 failure before interval trim heal, got: {}",
+        trim_before.text
+    );
+    let (healed_trim, rep_trim) =
+        solidcore_ops::heal::heal_curve_cusps(&body_trim, &order_trim).unwrap();
+    assert!(rep_trim.kept && rep_trim.trimmed_edges >= 1, "{rep_trim:?}");
+    let ht = healed_trim.unwrap();
+    assert_eq!(ht.body.check(CheckLevel::All).unwrap().failures, 0);
+    let (after_trim_rec, _) = ht.body.to_record().unwrap();
+    let trimmed_edge = after_trim_rec
+        .edges
+        .iter()
+        .find(|e| matches!(e.curve, Curve::Spline { .. }))
+        .expect("repaired spline edge");
+    if let Curve::Spline { knots, .. } = &trimmed_edge.curve {
+        assert_eq!(
+            (knots.first().copied(), knots.last().copied()),
+            (Some(0.0), Some(1.0)),
+            "expected trimmed spline domain [0.0, 1.0], got {knots:?}"
+        );
+    }
+    no_tolerance_grew(&rec_trim, &after_trim_rec, 0.0);
+
+    // 3. Large 3D spike amplitude 0.05 (>> edge_tol = 1e-4) -> safely refused, nothing changed.
+    let small_tols = Tols {
+        body: 1e-5,
+        edge: 1e-4,
+        vertex: 1e-4,
+    };
+    let rec_refuse = make_box_with_3d_cusp(0.05, small_tols);
+    let (body_refuse, order_refuse) = Body::from_record(&rec_refuse, true).unwrap();
+    let (refused_opt, rep_refuse) =
+        solidcore_ops::heal::heal_curve_cusps(&body_refuse, &order_refuse).unwrap();
+    assert!(refused_opt.is_none() && !rep_refuse.kept, "{rep_refuse:?}");
+
+    // 4. Cancellation respected cleanly.
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::heal_curve_cusps(&body_heal, &order_heal)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+}
+
+#[test]
+fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
+    // Smooth R = 0.05 quarter-circle cubic parameterized over a tiny interval [0.0, 8e-5].
+    // The tiny parameter span inflates `bounded_scale` above R, triggering both Test #14
+    // (3D) and Test #13 (2D planar UV) even though the curve is physically smooth.
+    let t_max = 8.0e-5;
+    let r = 0.05;
+    let k_bez = 0.552_284_749_8;
+    let arc_pts_3d = vec![
+        [0.0, 0.0, 0.0],
+        [r * k_bez, 0.0, 0.0],
+        [r, r * (1.0 - k_bez), 0.0],
+        [r, r, 0.0],
+    ];
+    let arc_pts_2d: Vec<[f64; 2]> = arc_pts_3d.iter().map(|p| [p[0], p[1]]).collect();
+    let arc_knots = vec![0.0, 0.0, 0.0, 0.0, t_max, t_max, t_max, t_max];
+    let surf = Surface::Plane {
+        origin: [0.0, 0.0, 0.0],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let line_uv = |a: [f64; 3], b: [f64; 3]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[a[0], a[1]], [b[0], b[1]]],
+    };
+
+    let v0 = [0.0, 0.0, 0.0];
+    let v1 = [r, r, 0.0];
+    let v2 = [0.0, r, 0.0];
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-4,
+        vertices: vec![
+            Vertex {
+                point: v0,
+                tolerance: 4e-4,
+            },
+            Vertex {
+                point: v1,
+                tolerance: 4e-4,
+            },
+            Vertex {
+                point: v2,
+                tolerance: 4e-4,
+            },
+        ],
+        edges: vec![
+            Edge {
+                nurbs: None,
+                curve: Curve::Spline {
+                    knots: arc_knots.clone(),
+                    points: arc_pts_3d,
+                },
+                interval: [0.0, t_max],
+                vertices: [0, 1],
+                tolerance: 4e-4,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                nurbs: None,
+                curve: Curve::Line { start: v1, end: v2 },
+                interval: [0.0, 1.0],
+                vertices: [1, 2],
+                tolerance: 4e-4,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                nurbs: None,
+                curve: Curve::Line { start: v2, end: v0 },
+                interval: [0.0, 1.0],
+                vertices: [2, 0],
+                tolerance: 4e-4,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: false,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            nurbs: None,
+            surface: surf,
+            domain: [[-0.01, r + 0.01], [-0.01, r + 0.01]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: arc_knots,
+                            points: arc_pts_2d,
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: line_uv(v1, v2),
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: true,
+                        pcurve: line_uv(v2, v0),
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before_chk = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before_chk.text.contains("Test #14") && before_chk.text.contains("Test #13"),
+        "expected Test #14 and Test #13 before heal, got:\n{}",
+        before_chk.text
+    );
+
+    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(report.kept && report.trimmed_edges >= 1, "{report:?}");
+    let healed = healed_opt.unwrap();
+    let after_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec, &after_rec, 0.0);
+}
+
+#[test]
+fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
+    // Closed unit cube where one bottom-front edge carries a short foldback hook near its end
+    // vertex (amplitude ~0.5 * solidcore edge_tol, shorter than edge_tol so splitting is invalid).
+    // Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13 initially.
+    let tols = Tols {
+        body: 1e-4,
+        edge: 1e-2,
+        vertex: 1e-2,
+    };
+    let mut rec = polyhedron(&box_corners(1.0, 1.0, 1.0), BOX_CYCLES, tols);
+    let ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(e.curve, Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [1.0, 0.0, 0.0])
+                || (start == [1.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
+        })
+        .expect("bottom-front edge") as u32;
+    let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
+        unreachable!()
+    };
+    let dir = sub(b, a);
+    let pt_along = |s: f64, dz: f64| -> [f64; 3] {
+        [a[0] + s * dir[0], a[1] + s * dir[1], a[2] + s * dir[2] + dz]
+    };
+    // Clamped cubic on [-0.1, 0.0] with 4 spans (mults [4, 2, 2, 2, 4] -> 10 cpts, 14 knots):
+    // clean stem up to s ~ 0.996, then sharp turnaround at s = 1.0035 back to s = 1.0.
+    let knots = vec![
+        -0.1, -0.1, -0.1, -0.1, -0.02, -0.02, -0.004, -0.004, -0.002, -0.002, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let pts = vec![
+        pt_along(0.0, 0.0),
+        pt_along(0.28, 0.0),
+        pt_along(0.62, 0.0),
+        pt_along(0.95, 0.0),
+        pt_along(0.985, 0.0),
+        pt_along(0.998, 0.0005),
+        pt_along(1.0035, 0.0009),
+        pt_along(1.0025, 0.0006),
+        pt_along(1.001, 0.0002),
+        pt_along(1.0, 0.0),
+    ];
+    assert_eq!(knots.len(), pts.len() + 4);
+    rec.edges[ei as usize].interval = [-0.1, 0.0];
+    rec.edges[ei as usize].curve = Curve::Spline {
+        knots: knots.clone(),
+        points: pts.clone(),
+    };
+
+    for face in &mut rec.faces {
+        if let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &face.surface
+        {
+            let uv = |p: [f64; 3]| -> [f64; 2] {
+                let d = sub(p, *origin);
+                [dot(d, *u_axis), dot(d, *v_axis)]
+            };
+            let pts2: Vec<[f64; 2]> = pts.iter().map(|&p| uv(p)).collect();
+            for l in &mut face.loops {
+                if let Loop::Edges { edges } = l {
+                    for oe in edges {
+                        if oe.edge == ei {
+                            oe.pcurve = Curve2::Spline {
+                                knots: knots.clone(),
+                                points: pts2.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before_chk = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before_chk.text.contains("Test #14"),
+        "expected Test #14 before heal, got:\n{}",
+        before_chk.text
+    );
+    assert!(
+        before_chk.text.contains("Test #13"),
+        "expected Test #13 before heal, got:\n{}",
+        before_chk.text
+    );
+
+    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(report.kept, "expected foldback hook heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_chk = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec, &after_rec, 0.0);
+}
+
+fn u_channel_record(slot_width: f64, tols: Tols) -> Record {
+    let x_l = 5.0;
+    let x_r = x_l + slot_width;
+    let corners = vec![
+        [0.0, 0.0, 0.0],    // 0
+        [10.0, 0.0, 0.0],   // 1
+        [10.0, 10.0, 0.0],  // 2
+        [x_r, 10.0, 0.0],   // 3
+        [x_r, 2.0, 0.0],    // 4
+        [x_l, 2.0, 0.0],    // 5
+        [x_l, 10.0, 0.0],   // 6
+        [0.0, 10.0, 0.0],   // 7
+        [0.0, 0.0, 10.0],   // 8
+        [10.0, 0.0, 10.0],  // 9
+        [10.0, 10.0, 10.0], // 10
+        [x_r, 10.0, 10.0],  // 11
+        [x_r, 2.0, 10.0],   // 12
+        [x_l, 2.0, 10.0],   // 13
+        [x_l, 10.0, 10.0],  // 14
+        [0.0, 10.0, 10.0],  // 15
+    ];
+    let cycles: &[&[usize]] = &[
+        &[7, 6, 5, 4, 3, 2, 1, 0],       // bottom (z = 0)
+        &[8, 9, 10, 11, 12, 13, 14, 15], // top (z = 10)
+        &[0, 1, 9, 8],                   // front (y = 0)
+        &[1, 2, 10, 9],                  // right (x = 10)
+        &[2, 3, 11, 10],                 // back right (y = 10)
+        &[3, 4, 12, 11],                 // right slot wall (x = x_r)
+        &[4, 5, 13, 12],                 // slot floor (y = 2)
+        &[5, 6, 14, 13],                 // left slot wall (x = x_l)
+        &[6, 7, 15, 14],                 // back left (y = 10)
+        &[7, 0, 8, 15],                  // left (x = 0)
+    ];
+    polyhedron(&corners, cycles, tols)
+}
+
+#[test]
+fn repair_bad_gaps_snaps_off_vertex_curves_when_vertex_ball_reaches_other_topology() {
+    let mut rec = u_channel_record(
+        0.004,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Corner (5.0, 10.0, 10.0) sits 0.004 mm from the non-incident right slot wall (x = 5.004).
+    let target_pt = [5.0, 10.0, 10.0];
+    let v_idx = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == target_pt)
+        .expect("corner vertex") as u32;
+    let mut pulled = 0;
+    for e in &mut rec.edges {
+        if let Curve::Line { start, end } = &mut e.curve {
+            if e.vertices[0] == v_idx && start[2] == 10.0 && end[2] == 0.0 {
+                start[2] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[1] == v_idx && end[2] == 10.0 && start[2] == 0.0 {
+                end[2] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[0] == v_idx && start[1] == 10.0 && end[1] == 2.0 {
+                start[1] -= 0.02;
+                pulled += 1;
+            } else if e.vertices[1] == v_idx && end[1] == 10.0 && start[1] == 2.0 {
+                end[1] -= 0.02;
+                pulled += 1;
+            }
+        }
+    }
+    assert_eq!(pulled, 2);
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(!before.is_valid(), "expected failures before heal");
+
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = res.unwrap_or_else(|| panic!("expected snapped-edge repair, rep={rep:?}"));
+    assert!(rep.kept, "{rep:?}");
+    assert!(rep.snapped_edges >= 2, "{rep:?}");
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 failures after repair:\n{}",
+        after.text
+    );
+}
+
+#[test]
+fn repair_bad_gaps_rebuilds_stale_uv_trim_on_failing_loop() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Corrupt one UV trim endpoint on face 0 while leaving all 3D curves and vertices exact.
+    if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+        if let Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+            points[0][0] += 0.5;
+        } else {
+            panic!("expected spline pcurve");
+        }
+    } else {
+        panic!("expected edge loop");
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(!before.is_valid(), "expected loop trim failure before heal");
+
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2).unwrap();
+    let healed = res.unwrap_or_else(|| panic!("expected stale UV trim rebuild, rep={rep:?}"));
+    assert!(rep.kept, "{rep:?}");
+    assert!(rep.rebuilt_trims >= 1, "{rep:?}");
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 failures after trim rebuild:\n{}",
+        after.text
+    );
+}
+
+#[test]
+fn repair_bad_gaps_reports_refusal_for_unrepairable_endpoint_and_trim_gaps() {
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1.0e-5,
+            edge: 1.0e-5,
+            vertex: 1.0e-5,
+        },
+    );
+    // Pull an edge endpoint 0.35 mm off its vertex along the edge direction (stays on incident faces, exceeds max_gap = 0.1 mm).
+    if let Curve::Line { start, .. } = &mut rec.edges[0].curve {
+        start[1] += 0.35;
+    } else {
+        panic!("expected line edge");
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (res, rep) = solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.1).unwrap();
+    assert!(res.is_none() && !rep.kept, "{rep:?}");
+    assert!(
+        rep.refused
+            .iter()
+            .any(|r| r.starts_with("edge left:") && r.contains("exceeds repair limit")),
+        "expected edge endpoint-limit refusal for unrepairable #61 gap: {rep:?}"
+    );
+}
+
+/// A closed circle shared by a cylinder and a 45-degree cone whose rational NURBS form has a
+/// tiny fifth quarter past 180 degrees (`SmBSplineCurve::Test #15` and cascading
+/// `SmPolarConversion::Test #3 / #1`): the healer rebuilds it as a clean canonical circle aligned
+/// at the seam vertex, certifies its gaps analytically against both surfaces, passes all checks
+/// with zero tolerance growth, and preserves volume.
+#[test]
+fn a_closed_circle_with_a_hair_fifth_quarter_is_rebuilt_clean() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{make_cone, make_cylinder};
+    use solidcore_record::brep::Frame;
+
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 2.35, 10.0).unwrap();
+    let cone = make_cone([0.0, 0.0, 10.0], 2.35, 1.0, 1.35).unwrap();
+    let solid = boolean(cyl, cone, BooleanOp::Union).unwrap().unwrap();
+    let want_vol = solid.volume(1e-9).unwrap();
+    let (mut rec, _) = solid.to_record().unwrap();
+
+    // Locate the shared closed circle edge at z = 10, radius 2.35 between cylinder and cone.
+    let ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(
+                e.curve,
+                Curve::Circle { ref frame, radius }
+                    if (radius - 2.35).abs() < 1e-6 && (frame.origin[2] - 10.0).abs() < 1e-6
+            )
+        })
+        .expect("shared z=10 circle edge");
+
+    let Curve::Circle { frame, radius } = rec.edges[ei].curve.clone() else {
+        unreachable!()
+    };
+    // Orient the circle's frame opposite the seam vertex so the joint lies near 180 deg, and
+    // build a 5-quarter rational NURBS form with a 2e-11 rad fifth quarter (< PIECE_POLE_TOL).
+    let v_idx = rec.edges[ei].vertices[0] as usize;
+    let delta_rad = 2.0e-11_f64;
+    let vp = rec.vertices[v_idx].point;
+    let dir_v = unit(sub(vp, frame.origin));
+    let x_rot = [-dir_v[0], -dir_v[1], -dir_v[2]];
+    let y_rot = cross([0.0, 0.0, 1.0], x_rot);
+
+    let pt_at = |ang: f64, w: f64| -> [f64; 4] {
+        let (c, s) = (ang.cos(), ang.sin());
+        let p = [
+            frame.origin[0] + (radius / w) * (c * x_rot[0] + s * y_rot[0]),
+            frame.origin[1] + (radius / w) * (c * x_rot[1] + s * y_rot[1]),
+            frame.origin[2] + (radius / w) * (c * x_rot[2] + s * y_rot[2]),
+        ];
+        [w * p[0], w * p[1], w * p[2], w]
+    };
+    let q = std::f64::consts::FRAC_PI_2;
+    let th = [
+        std::f64::consts::PI + delta_rad,
+        std::f64::consts::PI + q,
+        2.0 * std::f64::consts::PI,
+        2.0 * std::f64::consts::PI + q,
+        3.0 * std::f64::consts::PI,
+        3.0 * std::f64::consts::PI + delta_rad,
+    ];
+    let mut bad_h = vec![pt_at(th[0], 1.0)];
+    for arc in th.windows(2) {
+        let (a, b) = (arc[0], arc[1]);
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        bad_h.push(pt_at(mid, half.cos()));
+        bad_h.push(pt_at(b, 1.0));
+    }
+    let [t0, t1] = rec.edges[ei].interval;
+    let bad_knots: Vec<f64> = [
+        0.0,
+        0.0,
+        0.0,
+        0.25,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        0.75,
+        1.0 - 1e-11,
+        1.0 - 1e-11,
+        1.0,
+        1.0,
+        1.0,
+    ]
+    .into_iter()
+    .map(|u| t0 + u * (t1 - t0))
+    .collect();
+    rec.edges[ei].curve = Curve::Circle {
+        frame: Frame {
+            origin: frame.origin,
+            x_axis: x_rot,
+            y_axis: y_rot,
+        },
+        radius,
+    };
+    rec.edges[ei].nurbs = Some(Curve::RationalSpline {
+        knots: bad_knots,
+        homogeneous: bad_h,
+    });
+    rec.edges[ei].tolerance = 1e-4;
+    rec.vertices[v_idx].tolerance = 1e-4;
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&15) && before.contains(&3) && before.contains(&1),
+        "expected Test #15 and PolarConversion #3/#1 before heal, got {before:?}"
+    );
+
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed.unwrap();
+    assert_eq!(failed(&healed.body), [0_u32; 0]);
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!(
+        (vol - want_vol).abs() <= 1e-6 * want_vol,
+        "{vol} vs {want_vol}"
+    );
+}
+
+/// Rational B-splines with varying positive weights and degenerate clamped first/last C0 spans
+/// are cut cleanly within edge tolerance, leaving no failed checks and preserving volume.
+#[test]
+fn a_rational_bspline_and_end_span_degenerate_pieces_are_cut() {
+    let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let (p, q) = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let e = rec
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a, end: b } = rec.edges[e].curve.clone() else {
+        unreachable!()
+    };
+    let pt = |t: f64, w: f64| {
+        [
+            w * (a[0] + t * (b[0] - a[0])),
+            w * (a[1] + t * (b[1] - a[1])),
+            w * (a[2] + t * (b[2] - a[2])),
+            w,
+        ]
+    };
+    let dt = 1e-12_f64;
+    // Clamped first span collapsed at a (t in [0, dt]), active middle span, clamped last span collapsed at b.
+    let hom = vec![
+        pt(0.0, 1.0),
+        pt(0.3 * dt, 1.4),
+        pt(0.6 * dt, 0.8),
+        pt(dt, 1.2),
+        pt(0.33, 0.9),
+        pt(0.66, 1.3),
+        pt(1.0 - dt, 1.1),
+        pt(1.0 - 0.6 * dt, 0.7),
+        pt(1.0 - 0.3 * dt, 1.5),
+        pt(1.0, 1.0),
+    ];
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    rec.edges[e].curve = Curve::RationalSpline {
+        knots: knots.clone(),
+        homogeneous: hom.clone(),
+    };
+    rec.edges[e].interval = [0.0, 1.0];
+    for u in rec.edges[e].uses.clone() {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv_h: Vec<[f64; 3]> = hom
+            .iter()
+            .map(|&[xw, yw, zw, w]| {
+                let pt3 = [xw / w, yw / w, zw / w];
+                let d = sub(pt3, origin);
+                [w * dot(d, u_axis), w * dot(d, v_axis), w]
+            })
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: uv_h,
+        };
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&15),
+        "expected Test #15 before heal: {before:?}"
+    );
+    let (healed_opt, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed_opt.unwrap();
+    let chk = healed.body.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "expected 0 failures after heal, got: {chk}");
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!((vol - 1000.0).abs() <= 1e-6, "{vol}");
+}
+
+/// Non-C0 internal poles (knot multiplicity < degree) and coincident end control points on
+/// non-tangent faces are both healed cleanly without tolerance growth.
+#[test]
+fn a_non_c0_internal_pole_and_coincident_start_cpts_are_healed() {
+    // 1. Non-C0 internal pole: interior multiplicity-2 knots bounding a degenerate span.
+    let mut rec_pole = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let (p, q) = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let e = rec_pole
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a, end: b } = rec_pole.edges[e].curve.clone() else {
+        unreachable!()
+    };
+    let at = |t: f64| {
+        [
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        ]
+    };
+    // Exact straight-line degree-3 B-spline with multiplicity-2 interior knots bracketing
+    // a 1e-11 span around t = 0.5 (Greville abscissae keep all 4 active control points
+    // within 2e-10 mm < PIECE_POLE_TOL).
+    let d = 1.0e-11_f64;
+    let knots_pole = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.5 - d,
+        0.5 - d,
+        0.5,
+        0.5,
+        0.5 + d,
+        0.5 + d,
+        0.5 + 2.0 * d,
+        0.5 + 2.0 * d,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    let n_cpts = knots_pole.len() - 4;
+    let pts_pole: Vec<[f64; 3]> = (0..n_cpts)
+        .map(|i| at((knots_pole[i + 1] + knots_pole[i + 2] + knots_pole[i + 3]) / 3.0))
+        .collect();
+    rec_pole.edges[e].curve = Curve::Spline {
+        knots: knots_pole.clone(),
+        points: pts_pole.clone(),
+    };
+    rec_pole.edges[e].interval = [0.0, 1.0];
+    for u in rec_pole.edges[e].uses.clone() {
+        let face = &mut rec_pole.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts_pole
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots_pole.clone(),
+            points: uv,
+        };
+    }
+    let (body_pole, _) = Body::from_record(&rec_pole, true).unwrap();
+    assert!(failed(&body_pole).contains(&15));
+    heals(&rec_pole, [6, 12, 8]);
+
+    // 2. Coincident start control points on a box edge (adjacent faces meet at 90 degrees).
+    let mut rec_end = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let e2 = rec_end
+        .edges
+        .iter()
+        .position(|e| matches!(e.curve, Curve::Line { start, end } if (start, end) == (p, q) || (start, end) == (q, p)))
+        .unwrap();
+    let Curve::Line { start: a2, end: b2 } = rec_end.edges[e2].curve.clone() else {
+        unreachable!()
+    };
+    let at2 = |t: f64| {
+        [
+            a2[0] + t * (b2[0] - a2[0]),
+            a2[1] + t * (b2[1] - a2[1]),
+            a2[2] + t * (b2[2] - a2[2]),
+        ]
+    };
+    let pts_end = vec![a2, a2, at2(0.5), b2];
+    let knots_end = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    rec_end.edges[e2].curve = Curve::Spline {
+        knots: knots_end.clone(),
+        points: pts_end.clone(),
+    };
+    rec_end.edges[e2].interval = [0.0, 1.0];
+    for u in rec_end.edges[e2].uses.clone() {
+        let face = &mut rec_end.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts_end
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots_end.clone(),
+            points: uv,
+        };
+    }
+    let (body_end, _) = Body::from_record(&rec_end, true).unwrap();
+    assert!(!failed(&body_end).is_empty());
+    heals(&rec_end, [6, 12, 8]);
+}
+
+/// A body whose 3D curves are clean lines while one 2D UV trim has a degenerate piece of no
+/// length: `clean_degenerate_trims` fixes the trim without touching tolerances.
+#[test]
+fn a_degenerate_2d_uv_trim_is_cleaned_without_growing_tolerances() {
+    let mut rec = polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS);
+    let u = rec.edges[0].uses[0];
+    let Curve::Line { start: a, end: b } = rec.edges[0].curve else {
+        unreachable!()
+    };
+    let face = &mut rec.faces[u.face as usize];
+    let Surface::Plane {
+        origin,
+        u_axis,
+        v_axis,
+    } = face.surface
+    else {
+        unreachable!()
+    };
+    let uv_at = |t: f64| {
+        let pt = [
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        ];
+        [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)]
+    };
+    let dt = 1e-12;
+    let pts = vec![
+        uv_at(0.0),
+        uv_at(1.0 / 6.0),
+        uv_at(2.0 / 6.0),
+        uv_at(0.5),
+        uv_at(0.5 + 0.3 * dt),
+        uv_at(0.5 + 0.6 * dt),
+        uv_at(0.5 + dt),
+        uv_at(4.0 / 6.0),
+        uv_at(5.0 / 6.0),
+        uv_at(1.0),
+    ];
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+        unreachable!()
+    };
+    edges[u.position as usize].pcurve = Curve2::Spline { knots, points: pts };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert_eq!(failed(&body), [15]);
+    let (healed_opt, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "{report:?}");
+    let healed = healed_opt.unwrap();
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(report.cut_pieces >= 1, "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound);
+    let vol = healed.body.volume(1e-9).unwrap();
+    assert!((vol - 1000.0).abs() <= 1e-6, "{vol}");
+}
+
+/// Refusal: a coincident start control-point pair whose trim would move the curve past a tight
+/// `edge_tol` (`1e-7`) is refused cleanly and leaves the body untouched.
+#[test]
+fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
+    let tiny = Tols {
+        body: 1e-7,
+        edge: 1e-7,
+        vertex: 1e-7,
+    };
+    let mut rec = polyhedron(
+        &box_corners(100_000.0, 100_000.0, 100_000.0),
+        BOX_CYCLES,
+        tiny,
+    );
+    let e = 0;
+    let Curve::Line { start: a, end: b } = rec.edges[e].curve else {
+        unreachable!()
+    };
+    let mid = [
+        0.5 * (a[0] + b[0]),
+        0.5 * (a[1] + b[1]),
+        0.5 * (a[2] + b[2]),
+    ];
+    // Minimum 1e-6 trim on [a, a, mid, b] shifts by ~1.5e-7 > 1e-7.
+    let pts = vec![a, a, mid, b];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    rec.edges[e].curve = Curve::Spline {
+        knots: knots.clone(),
+        points: pts.clone(),
+    };
+    rec.edges[e].interval = [0.0, 1.0];
+    for u in rec.edges[e].uses.clone() {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv: Vec<[f64; 2]> = pts
+            .iter()
+            .map(|&pt| [dot(sub(pt, origin), u_axis), dot(sub(pt, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: knots.clone(),
+            points: uv,
+        };
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(
+        before.contains(&3),
+        "expected Test #3 (coincident start control points) before heal, got {before:?}"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let over_budget = report
+        .refused
+        .iter()
+        .find_map(|msg| {
+            let rest = msg.strip_prefix(
+                "short edge left: cutting a piece of no length out of the edge's curve moves it ",
+            )?;
+            rest.strip_suffix(" mm")?.parse::<f64>().ok()
+        })
+        .unwrap_or_else(|| panic!("expected PieceTooLong refusal, got {:?}", report.refused));
+    assert!(
+        over_budget > 1e-7,
+        "expected over-budget bound > 1e-7, got {over_budget:e}"
+    );
+}
+
+#[test]
+fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_box, make_cylinder, BooleanOp};
+
+    let raise_tols = |rec: &mut Record, tol: f64| {
+        rec.tolerance = rec.tolerance.max(tol);
+        for e in &mut rec.edges {
+            e.tolerance = e.tolerance.max(tol);
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = v.tolerance.max(tol);
+        }
+    };
+
+    // 1. Half cylinder (y >= 0) re-backed with a closed 360-deg periodic cylinder whose
+    // seam sits 0.0005 rad (~0.005 mm on R=10) from the y=0 straight edge (SmFace::Test #36).
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+    let (cyl_rec, _) = cyl.to_record().unwrap();
+    let cyl_side = cyl_rec
+        .faces
+        .iter()
+        .find(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap()
+        .clone();
+    let cutter = make_box([-15.0, -15.0, -1.0], [30.0, 15.0, 22.0]).unwrap();
+    let half_cyl = boolean(cyl, cutter, BooleanOp::Subtract).unwrap().unwrap();
+    let (mut partial_rec, _) = half_cyl.to_record().unwrap();
+    raise_tols(&mut partial_rec, 0.02);
+
+    let shift_rad = -0.0005_f64;
+    let (s, c) = det::sin_cos(shift_rad);
+    for f in &mut partial_rec.faces {
+        if !matches!(f.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let mut surf = cyl_side.surface.clone();
+        if let Surface::Cylinder { frame, .. } = &mut surf {
+            let rot = |p: [f64; 3]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            frame.x_axis = rot(frame.x_axis);
+            frame.y_axis = rot(frame.y_axis);
+        }
+        let mut nurbs = cyl_side.nurbs.clone();
+        let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        }) = &mut nurbs
+        {
+            for row in homogeneous.iter_mut() {
+                for h in row.iter_mut() {
+                    let nx = h[0] * c - h[1] * s;
+                    let ny = h[0] * s + h[1] * c;
+                    h[0] = nx;
+                    h[1] = ny;
+                }
+            }
+            let du = u_knots.len().saturating_sub(homogeneous.len() + 1);
+            let dv = v_knots
+                .len()
+                .saturating_sub(homogeneous.first().map_or(0, Vec::len) + 1);
+            let n_v = homogeneous.first().map_or(0, Vec::len);
+            (
+                u_knots[du],
+                u_knots[homogeneous.len()] - u_knots[du],
+                v_knots[dv],
+                v_knots[n_v] - v_knots[dv],
+            )
+        } else {
+            (0.0, std::f64::consts::TAU, 0.0, 20.0)
+        };
+        let uv_of = |p: [f64; 3]| -> [f64; 2] {
+            let a = (det::atan2(p[1], p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+            let u = u_min + a * (u_period / std::f64::consts::TAU);
+            let v = v_min + (p[2] / 20.0) * v_period;
+            [u, v]
+        };
+        f.surface = surf;
+        f.nurbs = nurbs;
+        f.domain = [
+            [
+                u_min + 0.0005 * (u_period / std::f64::consts::TAU),
+                u_min + (std::f64::consts::PI + 0.0005) * (u_period / std::f64::consts::TAU),
+            ],
+            [v_min, v_min + v_period],
+        ];
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                let ed = &partial_rec.edges[oe.edge as usize];
+                let p0 = partial_rec.vertices[ed.vertices[0] as usize].point;
+                let p1 = partial_rec.vertices[ed.vertices[1] as usize].point;
+                let [t0, t1] = ed.interval;
+                let uv0 = uv_of(p0);
+                let uv1 = uv_of(p1);
+                oe.pcurve = Curve2::Spline {
+                    knots: vec![t0, t0, t1, t1],
+                    points: vec![uv0, uv1],
+                };
+            }
+        }
+    }
+    let (partial_body, partial_order) = Body::from_record(&partial_rec, true).unwrap();
+    let before_check = partial_body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before_check.is_valid(),
+        "expected near-miss check failure on partial cylinder"
+    );
+    let before_vol = partial_body.volume(1e-6).unwrap();
+    let before_area = partial_body.area(1e-6).unwrap();
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order).unwrap();
+    assert!(report.kept, "expected seam heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_check = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after_check.is_valid(),
+        "expected 0 failures after partial cylinder heal: {}",
+        after_check.text
+    );
+    assert!(healed.record.edges.iter().all(|e| e.uses.len() == 2));
+    assert!((healed.body.volume(1e-6).unwrap() - before_vol).abs() < 1e-4);
+    assert!((healed.body.area(1e-6).unwrap() - before_area).abs() < 1e-4);
+    assert_eq!(healed.face_source.len(), healed.record.faces.len());
+    assert_eq!(
+        healed.face_source,
+        (0..partial_rec.faces.len()).collect::<Vec<_>>()
+    );
+    no_tolerance_grew(&partial_rec, &healed.record, 1e-6);
+
+    // 2. Permuted input order and split full-cylinder seam: descendants must point to the
+    // split cylinder face's permuted input index and untouched cap faces to their own inputs.
+    let mut split_rec = cyl_rec;
+    let seam_idx = split_rec
+        .edges
+        .iter()
+        .position(|e| e.uses.len() == 2 && e.uses[0].face == e.uses[1].face)
+        .unwrap() as u32;
+    let cyl_fi = split_rec.edges[seam_idx as usize].uses[0].face as usize;
+    let Loop::Edges { edges } = &split_rec.faces[cyl_fi].loops[0] else {
+        panic!("expected edge loop on cylinder");
+    };
+    let mut non_seam = edges
+        .iter()
+        .filter(|oe| oe.edge != seam_idx)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(non_seam.len(), 2);
+    let oe1 = non_seam.pop().unwrap();
+    let oe0 = non_seam.pop().unwrap();
+    for (loop_idx, oe) in [&oe0, &oe1].into_iter().enumerate() {
+        for u in &mut split_rec.edges[oe.edge as usize].uses {
+            if u.face == cyl_fi as u32 {
+                u.r#loop = loop_idx as u32;
+                u.position = 0;
+            }
+        }
+    }
+    split_rec.faces[cyl_fi].loops = vec![
+        Loop::Edges { edges: vec![oe0] },
+        Loop::Edges { edges: vec![oe1] },
+    ];
+    split_rec.edges.remove(seam_idx as usize);
+    for f in &mut split_rec.faces {
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                if oe.edge > seam_idx {
+                    oe.edge -= 1;
+                }
+            }
+        }
+    }
+    let (split_body, split_order) = Body::from_record(&split_rec, true).unwrap();
+    let orig_cyl_idx = split_rec
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap();
+    let mut perm_order = split_order.clone();
+    perm_order.faces.rotate_left(1);
+    let expected_cyl_idx = (orig_cyl_idx + split_order.faces.len() - 1) % split_order.faces.len();
+    let (split_healed_opt, split_report) =
+        solidcore_ops::heal::heal_periodic_seams(&split_body, &perm_order).unwrap();
+    assert!(
+        split_report.kept,
+        "expected full-cylinder split heal kept: {split_report:?}"
+    );
+    let split_healed = split_healed_opt.unwrap();
+    assert_eq!(
+        split_healed.face_source.len(),
+        split_healed.record.faces.len()
+    );
+    let cyl_out_count = split_healed
+        .face_source
+        .iter()
+        .filter(|&&idx| idx == expected_cyl_idx)
+        .count();
+    assert!(
+        cyl_out_count >= 1,
+        "expected split cylinder source index {expected_cyl_idx}"
+    );
+    for (out_idx, &src_idx) in split_healed.face_source.iter().enumerate() {
+        if src_idx != expected_cyl_idx {
+            let orig_idx = (src_idx + 1) % split_order.faces.len();
+            assert_eq!(
+                std::mem::discriminant(&split_healed.record.faces[out_idx].surface),
+                std::mem::discriminant(&split_rec.faces[orig_idx].surface)
+            );
+        }
+    }
+
+    // 3. Clean body untouched, cancellation, and invalid face order.
+    let (clean_res, clean_rep) =
+        solidcore_ops::heal::heal_periodic_seams(&healed.body, &healed.body.to_record().unwrap().1)
+            .unwrap();
+    assert!(clean_res.is_none() && !clean_rep.kept);
+
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+
+    let mut bad_order = partial_order.clone();
+    bad_order.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &bad_order),
+        Err(solidcore_ops::Error::Argument)
+    ));
+}
+
+#[test]
+fn short_rational_arc_edge_far_from_origin_squeezes_cleanly() {
+    let shift = [110.0, 117.0, 107.0];
+    let step = 3e-4;
+    let h = 10.0 + step;
+    let base_corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0, h],
+        [10.0, 5.0, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let corners: Vec<[f64; 3]> = base_corners
+        .iter()
+        .map(|p| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]])
+        .collect();
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    // Replace one short vertical riser edge (between corner 6 and 9) with a weighted rational arc
+    // bowed by 1e-4 mm (well under TOLS.edge = 1e-3) far from the origin.
+    let v6 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[6])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[9])
+        .unwrap() as u32;
+    let short_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v6 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v6)
+        })
+        .unwrap();
+    let p_a = rec.vertices[rec.edges[short_ei].vertices[0] as usize].point;
+    let p_b = rec.vertices[rec.edges[short_ei].vertices[1] as usize].point;
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let mid = [
+        0.5 * (p_a[0] + p_b[0]) + 1e-4,
+        0.5 * (p_a[1] + p_b[1]) + 1e-4,
+        0.5 * (p_a[2] + p_b[2]),
+    ];
+    rec.edges[short_ei].curve = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [p_a[0], p_a[1], p_a[2], 1.0],
+            [mid[0] * w, mid[1] * w, mid[2] * w, w],
+            [p_b[0], p_b[1], p_b[2], 1.0],
+        ],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert!(!body.check(CheckLevel::All).unwrap().is_valid());
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("far rational short edge must squeeze");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_uv_domain_grows_when_rebuilt_trim_moves_past_tight_domain() {
+    let step = 3e-4;
+    let h = 10.0 + step;
+    // Upper edge of the riser protrudes in +y by `step`, so squeezing it moves the surviving
+    // vertex past the front-top face's original UV boundary by 1.5e-4 mm.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0 + step, h],
+        [10.0, 5.0 + step, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    rec.faces[1].domain = [[0.0, 10.0], [0.0, 5.0]];
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("short step moving outside tight plane domain must heal");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_sliver_with_opposite_surface_sense_and_bow_collapses() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    // Bow the shared top edge of the riser slightly (5e-6 mm) as a degree-2 spline so the
+    // collapsed two-edge loop carries a nonzero inverted UV area within edge tolerance.
+    let v8 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [10.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let top_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v8 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v8)
+        })
+        .unwrap();
+    let pa = rec.vertices[rec.edges[top_ei].vertices[0] as usize].point;
+    let pb = rec.vertices[rec.edges[top_ei].vertices[1] as usize].point;
+    let mid = [
+        0.5 * (pa[0] + pb[0]),
+        0.5 * (pa[1] + pb[1]) + 5e-6,
+        0.5 * (pa[2] + pb[2]),
+    ];
+    rec.edges[top_ei].curve = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![pa, mid, pb],
+    };
+    for u in &rec.edges[top_ei].uses {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv_pts: Vec<[f64; 2]> = [pa, mid, pb]
+            .iter()
+            .map(|&p| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: uv_pts,
+        };
+    }
+
+    // Flip face 3's surface sense so adjacent faces of the sliver have opposite upward faceuses.
+    if let Surface::Plane { u_axis, .. } = &mut rec.faces[3].surface {
+        *u_axis = [-u_axis[0], -u_axis[1], -u_axis[2]];
+        rec.faces[3].domain[0] = [-rec.faces[3].domain[0][1], -rec.faces[3].domain[0][0]];
+    }
+    let Loop::Edges { edges } = &mut rec.faces[3].loops[0] else {
+        unreachable!()
+    };
+    for oe in edges.iter_mut() {
+        let Curve2::Spline { points, .. } = &mut oe.pcurve else {
+            unreachable!()
+        };
+        for p in points.iter_mut() {
+            p[0] = -p[0];
+        }
+    }
+    edges.reverse();
+    for oe in edges.iter_mut() {
+        oe.forward = !oe.forward;
+    }
+    for (pos, oe) in edges.iter().enumerate() {
+        for u in &mut rec.edges[oe.edge as usize].uses {
+            if u.face == 3 {
+                u.position = pos as u32;
+                u.upper = !oe.forward;
+            }
+        }
+    }
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces[3].forward = false;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("bowed opposite-sense planar sliver must collapse");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn partially_coincident_hairpin_notch_folds_cleanly() {
+    // Closed prism with a 2 mm-deep notched corner where a 2 mm edge folds nearly straight back
+    // (1.5e-4 mm offset, under TOLS.edge = 1e-3) along a 10 mm side edge, triggering
+    // SmFace::Test #34 and SmLoop::Test #2 with zero short edges.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [10.0 - 1.5e-4, 8.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [0.0, 0.0, 5.0],
+        [10.0, 0.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [10.0 - 1.5e-4, 8.0, 5.0],
+        [0.0, 8.0, 5.0],
+    ];
+    let cycles: [&[usize]; 7] = [
+        &[0, 4, 3, 2, 1],
+        &[5, 6, 7, 8, 9],
+        &[0, 1, 6, 5],
+        &[1, 2, 7, 6],
+        &[2, 3, 8, 7],
+        &[3, 4, 9, 8],
+        &[4, 0, 5, 9],
+    ];
+    let rec = polyhedron(&corners, &cycles, TOLS);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected partially coincident edge check failure"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| {
+        panic!("partially coincident hairpin notch must fold cleanly: {report:?}")
+    });
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    let max_v_tol = rec.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    let max_e_tol = rec.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!(healed
+        .record
+        .vertices
+        .iter()
+        .all(|v| v.tolerance <= max_v_tol));
+    assert!(healed.record.edges.iter().all(|e| e.tolerance <= max_e_tol));
+    assert!(healed.record.tolerance <= rec.tolerance);
+}
+
+#[test]
+fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
+    let corners = box_corners(10.0, 10.0, 10.0);
+    let mut rec = polyhedron(&corners, BOX_CYCLES, TOLS);
+    let u0 = rec.edges[0].uses[0];
+    if let Loop::Edges { edges } = &mut rec.faces[u0.face as usize].loops[u0.r#loop as usize] {
+        let Curve2::Spline { points, .. } = &edges[u0.position as usize].pcurve else {
+            unreachable!()
+        };
+        let p = points[0];
+        edges[u0.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![p, p],
+        };
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected failure before heal, got {}",
+        before.text
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| panic!("zero-length UV trim must rebuild: {report:?}"));
+    assert!(
+        report.after.as_ref().unwrap().is_valid(),
+        "before={}\nreport={report:?}",
+        before.text
+    );
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, 1e-12);
 }

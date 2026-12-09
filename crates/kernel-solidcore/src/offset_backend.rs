@@ -26,18 +26,22 @@ use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib {op}: {what}"), e)
+    crate::smlib_error(format!("SMLib {op}: {what}"), e)
 }
 
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     crate::failure::translated(e, |e| match e {
-        // Offset Face has no wall: what it moves in is the picked face.
-        SmError::NoRoom if op == "offset faces" => {
-            KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
+        // Offset Face has no wall: what it moves in is the picked face. Both are the room test's
+        // answer without its sizes (solidcore-ops' `bare_room`): no cavity shown, which is not a
+        // proof that there is none, so they say "may", as `no_room_words` does.
+        SmError::NoRoom if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+        )),
+        SmError::NoRoom => {
+            KernelError::Invalid(format!("{op}: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"))
         }
-        SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
         // How much room the wall needs and how much the kernel found (#27213).
         SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
@@ -133,17 +137,19 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
 /// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
 /// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
 /// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
-/// which; this only words it.
+/// which; this only words it. The heading is the same for all three: the search not showing a
+/// cavity is no proof that there is none (solidcore's own words: the room test could not certify
+/// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
 fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
     let mm = crate::blend::trimmed_mm;
     let found = match deepest {
         Some(d) if unproved => format!("; a point {} mm in was found, but its distance from the faces could not be proved", mm(d)),
         Some(d) => format!("; the deepest point the search found is {} mm in", mm(d)),
-        None => "; the search reached no point inside it".to_string(),
+        None => "; the search reached no point inside the body".to_string(),
     };
     format!(
-        "{op}: the wall is too thick: it leaves no room inside the body: a wall of {} mm needs a point more than {} mm in \
-         from the faces the wall follows (the wall and half the kernel's resolution){found}",
+        "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
+         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
         mm(wall),
         mm(needs)
     )
@@ -440,7 +446,7 @@ fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]
 
 /// Retrim a single support. Resolve the pick on the original body, without healing away
 /// split faces, and carry that exact face into the tagged copy in its native order.
-pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
     const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;

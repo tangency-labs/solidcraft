@@ -2089,7 +2089,7 @@ mod tests {
         doc.set_favorite("qqg", true).unwrap();
         doc.configs.columns = vec![Column::Param("qqlb".into())];
         let row = doc.allocate_id().unwrap();
-        doc.configs.rows.push(ConfigRow { id: row, name: "Default".into(), cells: vec!["qqg * 3 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: row, name: "Default".into(), cells: vec!["qqg * 3 mm".into()] }));
         doc.configs.rules.push(ConfigRule {
             id: "r".into(),
             name: "r".into(),
@@ -2306,6 +2306,7 @@ mod tests {
             corner_relief_shape: shape.map(Into::into),
             corner_relief: size.map(Into::into),
             height_from: None,
+            profile: None,
             bend_relief_shape: None,
             corners: Vec::new(),
             offset: None,
@@ -2862,8 +2863,8 @@ mod tests {
         d.configs.columns = vec![Column::Param("width".into()), Column::Suppress(feature)];
         let ids = [d.allocate_id().unwrap(), d.allocate_id().unwrap()];
         d.configs.rows = vec![
-            ConfigRow { id: ids[0], name: "Default".into(), cells: vec!["10 mm".into(), "false".into()] },
-            ConfigRow { id: ids[1], name: "Alternate".into(), cells: vec!["width / 2 + 5 mm".into(), "yes".into()] },
+            std::sync::Arc::new(ConfigRow { id: ids[0], name: "Default".into(), cells: vec!["10 mm".into(), "false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: ids[1], name: "Alternate".into(), cells: vec!["width / 2 + 5 mm".into(), "yes".into()] }),
         ];
         d.configs.active = Some("Default".into());
         let mut legacy: Value = serde_json::from_str(&d.to_json()).unwrap();
@@ -2886,11 +2887,11 @@ mod tests {
         use crate::config::{Column, ConfigRow};
         let mut d = Document::new("configured styles");
         d.configs.columns = vec![Column::Material("Body".into()), Column::Appearance("Body".into())];
-        d.configs.rows = vec![ConfigRow {
+        d.configs.rows = vec![std::sync::Arc::new(ConfigRow {
             id: d.allocate_id().unwrap(),
             name: "Blue steel".into(),
             cells: vec!["Steel".into(), r#"{"name":"Custom blue","color":[40,90,186],"opacity":0.4}"#.into()],
-        }];
+        })];
         d.apply_configuration("Blue steel").unwrap();
         let mut value: Value = serde_json::from_str(&d.to_json()).unwrap();
         value["format"] = Value::from("solidcraft/7");
@@ -2939,8 +2940,8 @@ mod tests {
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
         d.configs.rows = vec![
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] },
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] },
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] }),
         ];
         d.apply_configuration("Free").unwrap();
         let opened = read(&d.to_json()).unwrap();
@@ -2971,8 +2972,8 @@ mod tests {
         d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
         d.configs.columns = vec![Column::SuppressFolder(group)];
         d.configs.rows = vec![
-            ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] },
-            ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] },
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] }),
+            std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] }),
         ];
         d.apply_configuration("Off").unwrap();
         let opened = read(&d.to_json()).unwrap();
