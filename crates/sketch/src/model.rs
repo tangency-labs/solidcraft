@@ -1174,6 +1174,16 @@ fn is_default_view(v: &SketchView) -> bool {
     *v == SketchView::default()
 }
 
+/// Where a sketch's points, curves and links end, with its id counters ([`Sketch::added_mark`]):
+/// what [`Sketch::drop_added`] takes the sketch back to.
+#[derive(Clone, Debug)]
+pub struct AddedMark {
+    points: usize,
+    curves: usize,
+    links: usize,
+    counters: std::collections::BTreeMap<String, u64>,
+}
+
 impl Default for Sketch {
     fn default() -> Self {
         Sketch::new()
@@ -1217,6 +1227,26 @@ impl Sketch {
     /// what the evaluated sketch does.
     pub fn clear_id_counters(&mut self) {
         self.counters.clear();
+    }
+
+    /// Where the points, curves and links end now, and the id counters: see
+    /// [`Sketch::drop_added`].
+    pub fn added_mark(&self) -> AddedMark {
+        AddedMark { points: self.points.len(), curves: self.curves.len(), links: self.links.len(), counters: self.counters.clone() }
+    }
+
+    /// Drop the points, curves and links added after `mark` and put the id counters back, so a
+    /// link that failed partway ([`Sketch::add_link`] only appends) leaves nothing behind. A
+    /// list no longer than at `mark` is not touched, so a sketch still sharing it isn't copied.
+    pub fn drop_added(&mut self, mark: AddedMark) {
+        if self.points.len() > mark.points {
+            self.points.truncate(mark.points);
+        }
+        if self.curves.len() > mark.curves {
+            self.curves.truncate(mark.curves);
+        }
+        self.links.truncate(mark.links);
+        self.counters = mark.counters;
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
