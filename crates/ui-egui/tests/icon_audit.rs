@@ -379,12 +379,8 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     h.frames(2);
 }
 
-fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
-    panels_of(h, requested, 0, 1);
-}
-
-/// [`panels`] for part `part` of `parts` of the commands (every `parts`th from `part`).
-fn panels_of(h: &mut Harness, requested: &mut BTreeMap<String, bool>, part: usize, parts: usize) {
+/// Every `parts`th command from `part`, each started through its interactive entry point.
+fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>, part: usize, parts: usize) {
     for command in solidcraft_engine_app::command_specs().into_iter().skip(part).step_by(parts) {
         let panel = solidcraft_ui_egui::dialogs::Dialog::for_command(&h.app, command.id).is_some()
             || solidcraft_ui_egui::tools::Tool::for_command(command.id).is_some()
@@ -809,7 +805,7 @@ fn panels_part(sketching: bool, part: usize) -> BTreeMap<String, bool> {
             h.app.run("select.clear", json!({})).unwrap();
         }
     }
-    panels_of(&mut h, &mut requested, part, PANEL_PARTS);
+    panels(&mut h, &mut requested, part, PANEL_PARTS);
     requested
 }
 
@@ -838,7 +834,7 @@ fn sample_part(name: &'static str, part: usize) -> BTreeMap<String, bool> {
             }
             context_rows(&mut sample_h, "row:", &mut requested);
         }
-        panels_of(&mut sample_h, &mut requested, part, PANEL_PARTS);
+        panels(&mut sample_h, &mut requested, part, PANEL_PARTS);
         collect(&mut sample_h, sample.name, &mut requested);
     }
     requested
@@ -870,7 +866,7 @@ fn geometry_part(part: usize) -> BTreeMap<String, bool> {
         geometry.app.run("select.set", json!({"items":[{"type":"body","name":name}]})).unwrap();
         menu(&mut geometry, json!({"type":"viewport"}), &format!("solid/surface/mesh viewport {name}"), &mut requested);
     }
-    panels_of(&mut geometry, &mut requested, part, PANEL_PARTS);
+    panels(&mut geometry, &mut requested, part, PANEL_PARTS);
     if part != 0 {
         return requested;
     }
