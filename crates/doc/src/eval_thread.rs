@@ -1111,6 +1111,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         offset,
         modeled,
         continuous_flanks,
+        cone_tip,
         from,
         up_to,
         series,
@@ -1229,7 +1230,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.
             if *tip != ThreadTip::None {
-                cut_tip(st, &on, (*tip, angle, depth))?;
+                cut_tip(st, &on, (*tip, angle, depth), *cone_tip)?;
             }
             st.threads.push(on.info);
             continue;
@@ -1248,7 +1249,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => note,
             });
         }
-        if let Some(note) = cut_with_flanks(st, on, (*tip, angle, depth), *continuous_flanks)? {
+        if let Some(note) = cut_with_flanks(st, on, (*tip, angle, depth), *continuous_flanks, *cone_tip)? {
             *warning = Some(match warning.take() {
                 Some(w) => format!("{w}; {note}"),
                 None => note,
@@ -1449,7 +1450,7 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
 /// Cut a modelled thread with its historical half-turn faces and groove-before-chamfer
 /// order. Existing hole features use this layout; Thread features keep their saved choice.
 pub(super) fn cut(st: &mut ModelState, on: ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<Option<String>> {
-    cut_with_flanks(st, on, (tip, angle, depth), false)
+    cut_with_flanks(st, on, (tip, angle, depth), false, false)
 }
 
 /// The groove a modelled thread is cut with, the thread service's: [`thread_on`] refuses a
@@ -1642,6 +1643,7 @@ fn cut_with_flanks(
     on: ThreadOn,
     (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
     continuous_flanks: bool,
+    cone_tip: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
     let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shoulder_unchecked } = on;
@@ -1665,12 +1667,15 @@ fn cut_with_flanks(
     // The chamfered ends: the cut a Chamfer of the threaded rim after the Thread makes
     // ([`chamfer_ends`]). The cut and the groove's commute, so a parallel thread's ends are cut
     // first, on the face as it was set to size, and the groove's check (at a shoulder) holds the
-    // finished result; a taper thread's after its groove has trimmed its crests to the taper.
+    // finished result; a taper thread's after its groove has trimmed its crests to the taper. A
+    // thread of an older design (no `cone_tip`) keeps the ring it cut its ends with
+    // ([`legacy_chamfer_ends`]): before the groove with continuous flanks, after it without, so
+    // its faces and the names saved on them stay as they were.
     let tips =
         if tip == ThreadTip::None { Vec::new() } else { tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper)? };
-    let first = continuous_flanks && taper.is_none();
+    let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
-        input = chamfer_ends(input, &t, radius, true, &tips)?;
+        input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
         let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks)?;
@@ -1711,11 +1716,9 @@ fn cut_with_flanks(
     let named = crate::lineage::Lineage::groove(&groove_tool);
     let lineage = input.lineage.and_then(|l| crate::lineage::Lineage::step(&nb, &[&l, &named]));
     let nb = Traced { body: nb, lineage, recipe: None };
-    // A thread kept as drawn before its flanks were continuous keeps its ring's cut after the
-    // groove, and so its faces and the names saved on them.
     let nb = if first {
         nb
-    } else if continuous_flanks {
+    } else if cone_tip {
         chamfer_ends(nb, &t, radius, true, &tips)?
     } else {
         legacy_chamfer_ends(nb, &t, &groove, radius, &tips)?
@@ -1733,7 +1736,7 @@ fn cut_with_flanks(
 /// The chamfered ends of a cosmetic thread ([`tip_ends`]), cut into the stock as a modelled
 /// thread's are, the default depth from the thread's basic groove: the thread is only listed, but
 /// the part's ends are what a threaded part has.
-fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<()> {
+fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>), cone_tip: bool) -> Result<()> {
     let t = &on.info;
     let groove = match on.groove {
         Some(g) => g,
@@ -1743,7 +1746,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
     let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper)?;
-    let input = chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?;
+    let input = if cone_tip { chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)? } else { legacy_chamfer_ends(mb.traced(), t, &groove, on.cyl.radius, &tips)? };
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(input);
     }
@@ -1768,8 +1771,8 @@ fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, 
     Ok(input)
 }
 
-/// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread kept as
-/// drawn before its flanks were continuous.
+/// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread of an older
+/// design, saved without `cone_tip`.
 fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Traced> {
     for cone in tip_cones(t, groove, radius, tips)? {
         let cut = kernel::boolean(&input.body, &cone, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the chamfer removed everything".into()))?;
@@ -1942,9 +1945,8 @@ impl TipEnd {
     }
 }
 
-/// The rings a thread kept as drawn before its flanks were continuous (`continuous_flanks:
-/// false`) cut its ends with, after its groove: kept so those designs keep their faces and the
-/// names saved on them. `radius` is the threaded face's, `groove` the thread's. A countersink
+/// The rings a thread of an older design (saved without `cone_tip`) cuts its ends with: kept so
+/// those designs keep their faces and the names saved on them. `radius` is the threaded face's, `groove` the thread's. A countersink
 /// inside the hole's wall takes nothing and has none.
 fn tip_cones(t: &ThreadInfo, groove: &ThreadGroove, radius: f64, tips: &[TipEnd]) -> Result<Vec<Body>> {
     let k = *t.axis;

@@ -2354,6 +2354,10 @@ fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
     thread_bool(d, "continuous_flanks")
 }
 
+fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "cone_tip")
+}
+
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
 fn thread_starts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     match Value::deserialize(d)? {
@@ -2545,6 +2549,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// False keeps the ring older designs cut their chamfered ends with, and so their faces; true
+    /// cuts them as a Chamfer of the threaded rim does. Default: true.
+    #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub cone_tip: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.
