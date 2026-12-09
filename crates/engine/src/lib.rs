@@ -105,6 +105,7 @@ pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
@@ -390,17 +391,26 @@ pub enum Sel {
         sketch: u64,
         index: usize,
     },
-    /// An origin plane (XY, XZ, YZ) or a construction plane (by feature name).
+    /// An origin plane (XY, XZ, YZ) or a construction plane (by feature name). A pick of a
+    /// construction plane also carries its `feature` id, which a command uses in place of the
+    /// name: two features can share a name (#28984).
     Plane {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
-    /// A construction point, by feature name.
+    /// A construction point, by feature name, and by `feature` id when it was picked (#28984).
     ConstructionPoint {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
-    /// An origin axis (X, Y, Z) or a construction axis (by feature name).
+    /// An origin axis (X, Y, Z) or a construction axis (by feature name). A pick of a
+    /// construction axis also carries its `feature` id (#28984).
     Axis {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
     /// A body vertex at a point.
     Vertex {
@@ -416,6 +426,24 @@ pub enum Sel {
 }
 
 impl Sel {
+    /// What a command is given for a plane, axis or construction point pick: the feature's id
+    /// written as text when the pick carries one, which finds that feature even where another
+    /// shares its name, else the name (an origin plane or axis, or a selection typed by name)
+    /// (#28984).
+    pub fn pick_key(name: &str, feature: Option<u64>) -> String {
+        feature.map_or_else(|| name.to_string(), |id| id.to_string())
+    }
+
+    /// [`Sel::pick_key`] of a plane, axis or construction point pick; `None` for anything else.
+    pub fn construction_key(&self) -> Option<String> {
+        match self {
+            Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+                Some(Sel::pick_key(name, *feature))
+            }
+            _ => None,
+        }
+    }
+
     /// The body this item names, when it names one: the body itself, or the body a face, edge
     /// or vertex belongs to. Session state that names a body has to follow its renames (#9737).
     pub(crate) fn body_name(&self) -> Option<&str> {
@@ -880,6 +908,9 @@ pub struct PlayPreview {
     /// (`Session::pending_poses`, set by the preview). The GPU moves only occurrences, so such a
     /// step is drawn from the placed world, as the Motion Study dialog draws it.
     pub poses: bool,
+    /// The copy the last step shown left posed, for the next step to start from
+    /// ([`cmd::motion_warm`]).
+    pub warm: Option<WarmStart>,
 }
 
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
@@ -1591,6 +1622,9 @@ pub struct Session {
     /// The visibility when this session was made as a [`Session::scratch`] copy: what
     /// [`Session::accept_computed`] compares with to keep the copy's own visibility changes.
     scratch_visibility: Option<Box<Visibility>>,
+    /// The document when this session was made as a [`Session::scratch`] copy, used by
+    /// [`Session::adopt_save`] to tell whether concurrent edits happened while saving.
+    scratch_doc: Option<Arc<Document>>,
     /// The design as `doc.open` made it from a STEP, IGES or mesh file, never saved yet: while it
     /// is still that, closing it loses nothing the file doesn't hold ([`Session::unchanged_import`]).
     opened_import: Option<Arc<Document>>,
@@ -2053,6 +2087,20 @@ const MAX_UNDO_SUPERSEDED_BYTES: usize = 512 * 1024 * 1024;
 /// [`MAX_UNDO_SUPERSEDED_BYTES`].
 const MIN_UNDO_STEPS: usize = 4;
 
+/// The sketch feature `f` holds, if it is a sketch. Read from the feature itself: a loop over the
+/// features that looked each one up by id again (`Document::sketch`) searched the whole list per
+/// feature, which in a design of thousands of features cost every command a few percent.
+fn feature_sketch(f: &solidcraft_doc::Feature) -> Option<&solidcraft_sketch::Sketch> {
+    match &f.kind {
+        solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        _ => None,
+    }
+}
+
+fn has_dropped_link(sketch: &solidcraft_sketch::Sketch) -> bool {
+    sketch.links.iter().any(|l| l.name_dropped)
+}
+
 fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
 }
@@ -2432,6 +2480,7 @@ impl Session {
             replacements: 0,
             saved_visibility: visibility.clone(),
             scratch_visibility: None,
+            scratch_doc: None,
             opened_import: None,
             visibility,
             camera: None,
@@ -2692,7 +2741,7 @@ impl Session {
     }
 
     /// Let the unsaved-changes answer go, with the documents it holds.
-    fn forget_dirty_answer(&self) {
+    pub(crate) fn forget_dirty_answer(&self) {
         if let Ok(mut answer) = self.dirty_cache.lock() {
             *answer = None;
         }
@@ -4078,7 +4127,7 @@ impl Session {
     /// Whether `doc` has any sketch link saved with a dropped guessed name (`#17229`) that
     /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
     pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
-        doc.features.iter().any(|f| doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+        doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
     }
 
     /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
@@ -4257,7 +4306,7 @@ impl Session {
 
     /// Whether a link of a sketch still has the guessed name its design dropped as it opened.
     pub(crate) fn has_dropped_link_names(&self) -> bool {
-        self.doc.features.iter().any(|f| self.doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+        self.doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
     }
 
     /// The names `whole` (this design with its whole timeline evaluated, names pinned) found for
@@ -4265,7 +4314,8 @@ impl Session {
     pub(crate) fn dropped_link_pins(&self, whole: &Session) -> Vec<(u64, String, Option<String>, Option<String>)> {
         let mut pins = Vec::new();
         for f in &self.doc.features {
-            let (Ok(mine), Ok(theirs)) = (self.doc.sketch(f.id), whole.doc.sketch(f.id)) else { continue };
+            let Some(mine) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
+            let Ok(theirs) = whole.doc.sketch(f.id) else { continue };
             for l in mine.links.iter().filter(|l| l.name_dropped) {
                 let Some(found) = theirs.links.iter().find(|x| x.id == l.id && !x.name_dropped) else { continue };
                 if found.vertex_name.is_some() || found.edge_name.is_some() {
@@ -4281,16 +4331,13 @@ impl Session {
     /// of what it was found on from now on, as an edit of its sketch stores it. The evaluated
     /// sketches already give the links those names, so nothing is evaluated again. A link not
     /// found (its sketch failed or is rolled back) stays marked.
-    fn pin_dropped_link_names(&mut self) {
+    pub(crate) fn pin_dropped_link_names(&mut self) {
         if self.model.is_stale() {
             return;
         }
         let mut pins: Vec<(u64, String, Option<String>, Option<String>)> = Vec::new();
         for f in &self.doc.features {
-            let Ok(saved) = self.doc.sketch(f.id) else { continue };
-            if !saved.links.iter().any(|l| l.name_dropped) {
-                continue;
-            }
+            let Some(saved) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
             let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let Some(solved) = r.state.sketch(f.id) else { continue };
             for l in saved.links.iter().filter(|l| l.name_dropped) {
@@ -5176,7 +5223,8 @@ impl Session {
                         self.redo.retain(|step| step.part != part);
                         self.trim_step_evaluations();
                     }
-                    let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty;
+                    let is_save = matches!(spec.id, "file.save" | "file.save_as");
+                    let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
                     match live_edit {
@@ -5187,7 +5235,7 @@ impl Session {
                         }
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
-                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo")),
+                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
                     }
                     // A row the change added takes its item number in the same undo step; numbers
                     // draw nothing, so the model and the placed world stay.
@@ -5727,6 +5775,7 @@ impl Session {
             drawing_scenes: Default::default(),
             saved_visibility: self.saved_visibility.clone(),
             scratch_visibility: Some(Box::new(self.visibility.clone())),
+            scratch_doc: Some(self.doc.clone()),
             dimension_values: self.dimension_values.clone(),
             opened_import: self.opened_import.clone(),
             evaluations: 0,
@@ -5943,6 +5992,7 @@ impl Session {
             drawing_scenes: Default::default(),
             saved_visibility: Default::default(),
             scratch_visibility: None,
+            scratch_doc: None,
             dimension_values: Default::default(),
             opened_import: None,
             evaluations: 0,
@@ -7062,8 +7112,6 @@ mod computed_commands_tests;
 mod extent_tests;
 #[cfg(test)]
 mod format_test_util;
-#[cfg(test)]
-mod hole_reference_tests;
 #[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]

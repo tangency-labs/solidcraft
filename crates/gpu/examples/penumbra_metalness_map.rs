@@ -49,6 +49,7 @@ fn finish(scene: &mut Session, color: &str, metallic: f64, roughness: f64) -> Re
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 3 {
         return Err("usage: penumbra_metalness_map MAP_DIRECTORY NEW_OUTPUT_DIRECTORY".into());

@@ -42,14 +42,14 @@ fn planned_drawing_placeholder(id: &str) -> bool {
     if solidcraft_engine::cmd::drawing_pending_icon(id).is_none() {
         return false;
     }
-    solidcraft_engine::find_command(id).is_some_and(|command| command.planned.is_some() && command.icon == icon_svg::PLACEHOLDER)
+    solidcraft_engine_app::find_command(id).is_some_and(|command| command.planned.is_some() && command.icon == icon_svg::PLACEHOLDER)
 }
 
 fn expected_planned_drawing_placeholder(h: &Harness) -> bool {
     // The renderer records icon names, not command ids. Only these two surfaces may
     // request the literal provisional glyph; unknown ids remain failures everywhere.
     if workspace::drawing_tab(&h.app.ui.tab) {
-        return solidcraft_engine::command_specs().iter().any(|command| command.tab == h.app.ui.tab && planned_drawing_placeholder(command.id));
+        return solidcraft_engine_app::command_specs().iter().any(|command| command.tab == h.app.ui.tab && planned_drawing_placeholder(command.id));
     }
     !h.app.sbox.text.is_empty()
         && solidcraft_ui_egui::shortcut_box::search(&h.app, &h.app.sbox.text).iter().take(56).any(|row| planned_drawing_placeholder(row.0))
@@ -377,7 +377,7 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
 }
 
 fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
-    for command in solidcraft_engine::command_specs() {
+    for command in solidcraft_engine_app::command_specs() {
         let panel = solidcraft_ui_egui::dialogs::Dialog::for_command(&h.app, command.id).is_some()
             || solidcraft_ui_egui::tools::Tool::for_command(command.id).is_some()
             || matches!(command.id, "parameters.change" | "document.metadata" | "material.properties.validate");
@@ -687,7 +687,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     // Search every command by its full label so results beyond the first page are painted. Search
     // leaves a script-only command out of a search by name and lists it for its exact id (#9734),
     // so such a command is searched by its id and its icon is painted too.
-    for command in solidcraft_engine::command_specs() {
+    for command in solidcraft_engine_app::command_specs() {
         let by_label = solidcraft_ui_egui::shortcut_box::search(&h.app, command.label).iter().any(|row| row.0 == command.id);
         solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
         h.app.sbox.text = if by_label { command.label } else { command.id }.to_owned();
@@ -778,7 +778,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     // Populate actual document slots, then click the same overflow launcher as a person.
     let mut documents = harness();
     for _ in 0..12 {
-        solidcraft_ui_egui::documents::open_tab(&mut documents.app, solidcraft_engine::Session::default()).unwrap();
+        solidcraft_ui_egui::documents::open_tab(&mut documents.app, solidcraft_engine_app::session()).unwrap();
     }
     documents.app.home.open = false;
     documents.call("ui.resize", json!({"width":640,"height":1000}));
