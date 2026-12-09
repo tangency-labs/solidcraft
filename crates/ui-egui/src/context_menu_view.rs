@@ -112,7 +112,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.sectionView" => {
             // A face, or an origin or construction plane by its name (#28448).
             let face = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok());
-            let plane = p.get("plane").and_then(Value::as_str).map(|name| Sel::Plane { name: name.to_string() });
+            let plane = p.get("plane").and_then(Value::as_str).map(|name| Sel::Plane { name: name.to_string(), feature: None });
             if let Some(on) = face.or(plane) {
                 section_view(app, on);
             }
@@ -243,6 +243,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.groupContentsVisible" => {
             if let (Some(group), Some(scope)) = (id_of(p, "group"), p.get("scope").and_then(Value::as_str)) {
                 crate::browser::toggle_group_contents(app, group, scope);
+            }
+        }
+        "ui.sketchesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
         "ui.originAll" => {
