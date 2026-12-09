@@ -2281,6 +2281,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.keep_pattern_names_with_sources(old);
         }
     }
+    // Before the names: a point that keeps or loses its reference names a face or not.
+    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -2334,7 +2336,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref"), sets_path(set, "extent.from_ref")]);
     let copy_sources = super::features::copy_sources_of(&nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(&f.kind)
@@ -3824,15 +3825,27 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
 /// reference as the point stored with it and sends that point back unchanged: the same point
 /// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
 /// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
+/// A point that keeps its reference names no face, so the name made for it goes. `new`'s names
+/// must already follow `new`'s picks as they are before the references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
     let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
+    let named = b.named_picks();
     if !given[0] {
         b.to_ref = if same(a.to, b.to) { a.to_ref.clone() } else { None };
     }
     if !given[1] {
         b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
+    }
+    let now = b.named_picks();
+    // The names follow the picks: To, then From. The From slot first, so the To slot stays put.
+    let from_at = usize::from(named[0]);
+    if named[1] && !now[1] && from_at < new.face_names.len() {
+        new.face_names.remove(from_at);
+    }
+    if named[0] && !now[0] && !new.face_names.is_empty() {
+        new.face_names.remove(0);
     }
 }
 
