@@ -44,7 +44,8 @@ use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::bead::{
-    equal_legs_for_throat, BeadArc, BeadDefinition, BeadSpan,
+    equal_legs_for_throat, half_rows, half_sagitta_bound, legs_for_throat, sagitta_bound,
+    section_area_of, throat_of, BeadArc, BeadDefinition, BeadFace, BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::exact_to_record;
@@ -934,6 +935,73 @@ fn the_arc_rows_are_the_arc() {
     }
 }
 
+/// [`half_rows`]: two pieces meeting on the chord's middle, a 1 mm convex half (its apex 1 mm
+/// over its half-chord's middle) and a flat one (the straight piece, weight 1).
+#[test]
+fn half_rows_meet_on_the_chord_middle() {
+    let (p, w) = half_rows(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        [1.0, 0.0],
+    )
+    .unwrap();
+    assert!(
+        (p[2] - Point3::new(5.0, 0.0, 0.0)).length() <= 1e-15,
+        "{p:?}"
+    );
+    assert!(
+        (p[3] - Point3::new(7.5, 0.0, 0.0)).length() <= 1e-15,
+        "{p:?}"
+    );
+    assert_eq!((w[0], w[2], w[3], w[4]), (1.0, 1.0, 1.0, 1.0));
+    let apex = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], 0.5);
+    assert!(
+        (apex - Point3::new(2.5, 1.0, 0.0)).length() <= 1e-12,
+        "{apex:?}"
+    );
+    // the first piece lies on its half-arc's circle
+    let arc = BeadArc::new(
+        p[0],
+        p[2],
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        1.0,
+    )
+    .unwrap();
+    for i in 0..=64 {
+        let q = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], f64::from(i) / 64.0);
+        assert!(
+            ((q - arc.centre).length() - arc.radius).abs() <= 1e-12,
+            "{i}"
+        );
+    }
+}
+
+/// A concave half beside a convex one: each piece bulges its own way from the chord.
+#[test]
+fn half_rows_of_a_concave_and_a_convex_half_bulge_both_ways() {
+    let (p, w) = half_rows(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        [-0.5, 0.8],
+    )
+    .unwrap();
+    let one = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], 0.5);
+    let two = rational_quadratic([p[2], p[3], p[4]], [w[2], w[3], w[4]], 0.5);
+    assert!(
+        (one - Point3::new(2.5, -0.5, 0.0)).length() <= 1e-12,
+        "{one:?}"
+    );
+    assert!(
+        (two - Point3::new(7.5, 0.8, 0.0)).length() <= 1e-12,
+        "{two:?}"
+    );
+}
+
 /// The throat `a` by hand: 5 mm legs at 90 degrees give 5 / sqrt 2 = 3.535534; the 1/4 x 1/2
 /// inch unequal legs 0.25 x 0.5 / sqrt(0.3125) = 0.223607 (root to the line between the toes);
 /// 4 and 6 mm at 60 degrees 24 sin 60 / sqrt 28 = 3.927922. Convexity does not count; a concave
@@ -1096,6 +1164,122 @@ fn equal_legs_come_back_from_their_throat() {
         assert!((z - 5.0).abs() <= 1e-12, "{alpha} {h}: {z}");
     }
     assert!((equal_legs_for_throat(3.0, FRAC_PI_2, 0.5) - 3.0 * 2f64.sqrt()).abs() <= 1e-12);
+}
+
+/// A half-arc over a half-chord of 5 is an arc over a chord of 5: the same bound, on its toe.
+#[test]
+fn a_half_bound_is_the_arc_bound_on_its_half_chord() {
+    for toe in [FRAC_PI_3, FRAC_PI_2] {
+        for s in [-1.0, 1.0] {
+            assert_eq!(
+                half_sagitta_bound(5.0, toe, s),
+                sagitta_bound(5.0, [toe, toe], s),
+                "{toe} {s}"
+            );
+        }
+    }
+}
+
+/// The face's nearest point to `root` over both halves between `f1` and `f2`, sampled at
+/// 10001 points a half (a verification of the closed form, not a certificate).
+fn sampled_face_reach(root: Point3, f: [Point3; 2], sagittas: [f64; 2]) -> f64 {
+    let m = f[0] + (f[1] - f[0]) * 0.5;
+    let away = m - root;
+    let along = Vec3::new(0.0, 0.0, 1.0);
+    let mut nearest = f64::INFINITY;
+    for (a, b, s) in [(f[0], m, sagittas[0]), (m, f[1], sagittas[1])] {
+        for i in 0..=10_000 {
+            let t = f64::from(i) / 10_000.0;
+            let q = if s == 0.0 {
+                a + (b - a) * t
+            } else {
+                let arc = BeadArc::new(a, b, along, away, s).unwrap();
+                arc.point(arc.turn * t)
+            };
+            nearest = nearest.min((q - root).length());
+        }
+    }
+    nearest
+}
+
+/// Two halves on a 90 degree wedge with 6 mm legs: flat halves are the chord (area 18, throat
+/// 3 sqrt 2); a convex half adds its own segment over the half-chord 3 sqrt 2 and leaves the
+/// throat; a concave half takes its segment and brings the face nearer the root, the throat
+/// the root's distance to its nearest point. Equal legs come back from the throat.
+#[test]
+fn halves_area_and_throat_match_closed_forms() {
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances([6.0; 2]), FRAC_PI_2).unwrap();
+    let half = 3.0 * 2f64.sqrt();
+    let flat = BeadFace::Halves([0.0, 0.0]);
+    assert!((section_area_of(&chamfer, flat) - 18.0).abs() <= 1e-12);
+    assert!((throat_of(&chamfer, flat) - half).abs() <= 1e-12);
+    let h = 0.8;
+    let convex = BeadFace::Halves([h, 0.0]);
+    let want = 18.0 + segment_area(half, h);
+    assert!((section_area_of(&chamfer, convex) - want).abs() <= 1e-12);
+    assert!((throat_of(&chamfer, convex) - half).abs() <= 1e-12);
+    let both = BeadFace::Halves([h, -0.5]);
+    let want = 18.0 + segment_area(half, h) - segment_area(half, 0.5);
+    assert!((section_area_of(&chamfer, both) - want).abs() <= 1e-12);
+    // an arc as a face is the bead's own
+    let arc = BeadDefinition {
+        chamfer,
+        sagitta: -1.0,
+    };
+    assert_eq!(throat_of(&chamfer, BeadFace::Arc(-1.0)), arc.throat());
+    assert_eq!(
+        section_area_of(&chamfer, BeadFace::Arc(-1.0)),
+        arc.section_area()
+    );
+    let root = Point3::new(0.0, 0.0, 0.0);
+    for (alpha, d, s) in [
+        (FRAC_PI_2, [6.0, 6.0], [-h, 0.0]),
+        (FRAC_PI_2, [6.0, 6.0], [0.0, -h]),
+        (FRAC_PI_2, [4.0, 7.0], [-0.3, -0.5]),
+        (FRAC_PI_3, [5.0, 3.0], [-0.4, 0.0]),
+        (FRAC_PI_3, [5.0, 3.0], [0.0, -0.4]),
+        (2.0 * FRAC_PI_3, [6.0, 4.0], [-0.5, -0.2]),
+    ] {
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances(d), alpha).unwrap();
+        let (sn, cs) = det::sin_cos(alpha);
+        let f = [
+            Point3::new(d[0], 0.0, 0.0),
+            Point3::new(d[1] * cs, d[1] * sn, 0.0),
+        ];
+        let nearest = sampled_face_reach(root, f, s);
+        let a = throat_of(&chamfer, BeadFace::Halves(s));
+        assert!(
+            nearest >= a - 1e-12,
+            "{alpha} {d:?} {s:?}: a point at {nearest} under {a}"
+        );
+        assert!(
+            nearest - a <= 1e-6,
+            "{alpha} {d:?} {s:?}: nearest {nearest} against {a}"
+        );
+        if d[0] == d[1] {
+            let z = legs_for_throat(a, alpha, BeadFace::Halves(s)).unwrap();
+            assert!((z - d[0]).abs() <= 1e-9, "{alpha} {s:?}: legs {z}");
+        }
+    }
+}
+
+/// An arc's legs for a throat are the equal legs today's closed form gives, to the bit.
+#[test]
+fn legs_for_throat_of_an_arc_is_equal_legs_for_throat() {
+    for (a, alpha, h) in [
+        (3.0, FRAC_PI_2, 0.5),
+        (3.0, FRAC_PI_2, -1.0),
+        (2.5, FRAC_PI_3, 0.0),
+        (4.0, 2.0 * FRAC_PI_3, -0.3),
+    ] {
+        assert_eq!(
+            legs_for_throat(a, alpha, BeadFace::Arc(h)).unwrap(),
+            equal_legs_for_throat(a, alpha, h),
+            "{a} {alpha} {h}"
+        );
+    }
+    assert!(legs_for_throat(f64::NAN, FRAC_PI_2, BeadFace::Halves([0.0, 1.0])).is_err());
+    assert!(legs_for_throat(3.0, FRAC_PI_2, BeadFace::Halves([0.0, f64::NAN])).is_err());
 }
 
 // ---- the weld's bead body (`weld_bead::bead_body`, on the foot blend) ----
