@@ -2315,6 +2315,28 @@ mod halving_tests {
         Surface::from(BSplineSurface::from_nurb(nurb, false))
     }
 
+    /// [`plane`] in `spans` even spans along u and `rows` along v.
+    fn grid(spans: u32, rows: u32) -> Surface {
+        let (n, m) = (f64::from(spans), f64::from(rows));
+        let knots = |n: u32| {
+            let mut k = vec![0.0];
+            k.extend((0..=n).map(|i| f64::from(i) / f64::from(n)));
+            k.push(1.0);
+            k
+        };
+        let net = (0..=spans)
+            .map(|i| {
+                let x = 100.0 * f64::from(i) / n;
+                (0..=rows)
+                    .map(|j| CPoint::new(x, 10.0 * f64::from(j) / m, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb =
+            crate::nurbs::srf_basic::Surface::new(net, 1, 1, knots(spans), knots(rows)).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
     /// The line y = 5 on the plane, from x = 0 to 100, with x = 50 t + 50 t^2: a rail whose
     /// parameter runs at a speed of its own, 50 at its start and 150 at its end.
     fn rail() -> NurbCurve {
@@ -2327,8 +2349,12 @@ mod halving_tests {
 
     /// The bound of the span between the rail's ends on the plane in `spans` spans.
     fn bound_on(spans: u32) -> f64 {
+        bound_over(&plane(spans))
+    }
+
+    /// The bound of the span between the rail's ends on `surf`.
+    fn bound_over(surf: &Surface) -> f64 {
         let k = Kernel::default();
-        let surf = plane(spans);
         let nurb = rail();
         let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
         let start = Point3::new(0.0, 5.0, 0.0);
@@ -2341,8 +2367,8 @@ mod halving_tests {
             t: 1.0,
             uv: Point2::new(1.0, 0.5),
         };
-        let patches = BezierPatches::of(&k, &surf).unwrap();
-        span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+        let patches = BezierPatches::of(&k, surf).unwrap();
+        span_bound(&k, surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
     }
 
     /// The bound on `surf` of the rail's span from `t = 0.1` to `0.2`, x from 5.5 to 12, its
@@ -2414,6 +2440,17 @@ mod halving_tests {
         for w in parts.windows(2) {
             assert_eq!(w[0].uv1.x, w[1].uv0.x, "the parts follow on");
         }
+    }
+
+    /// The rail from x = 0 to 100 crosses the 255 knot lines of a plane in 256 spans along u, and
+    /// each line is an edge of the 129 patches across v on either side of it: cut once at each
+    /// line, the span is 256 pieces, well inside [`MAX_SEGMENTS`], and bounded. Cut once for every
+    /// patch edge at a line, 2 * 129 times, it was 65 791 parts, points between equal cuts but
+    /// each spending the budget, past [`MAX_SEGMENTS`] and not proved: an infinite bound.
+    #[test]
+    fn a_span_across_many_patch_rows_is_bounded() {
+        let bound = bound_over(&grid(256, 129));
+        assert!(bound.is_finite(), "not bounded: {bound}");
     }
 
     /// The same span translates only the patches it meets, the 5 from x = 4.6875 to 12.5 of the
