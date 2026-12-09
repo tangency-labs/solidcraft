@@ -3032,7 +3032,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
     // The first dialog takes the docked feature card, like a built-in tool, unless a built-in
     // tool's dialog holds it; any other open dialog floats.
-    let mut dock_free = app.dialog.is_none() || picking(app).is_some();
+    // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
+    let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         let id = dialog.id;
         let docked = std::mem::take(&mut dock_free);

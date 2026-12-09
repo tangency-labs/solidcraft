@@ -2970,6 +2970,26 @@ fn plugin_dialog_opens_docked_like_a_built_in_tool() {
     assert_eq!(h.ctx.memory(|m| m.area_rect(first)).map(|r| r.min), Some(card.min), "the first one stays docked");
 }
 
+/// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
+/// rather than over it.
+#[test]
+fn plugin_dialog_floats_while_redefine_sketch_plane_is_docked() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    h.app.tree.redefine = Some(sketch);
+    h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([]))])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(4);
+    assert_eq!(h.app.tree.redefine, Some(sketch), "Redefine Sketch Plane is still open");
+    let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let card = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+    let (_, docked) = crate::shell::floating_editor_anchor(&h.app, &h.ctx);
+    assert!((card.right() - docked.x).abs() > 12.0 || (card.top() - docked.y).abs() > 2.0, "the dialog floats: {card:?}, dock at {docked:?}");
+}
+
 /// A reopened plugin command keeps its window position within the design. Another entry gets
 /// a separate window, while the serial id of each new run still changes (#18684).
 #[test]
