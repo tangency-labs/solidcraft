@@ -707,10 +707,10 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         value: |p| &mut p.browser_indent_guides,
                     },
                     Check {
-                        label: msg!("prefs.browser_row_frames"),
-                        help: msg!("prefs.browser_row_frames_note"),
-                        key: "browser_row_frames",
-                        value: |p| &mut p.browser_row_frames,
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
                     },
                 ],
             );

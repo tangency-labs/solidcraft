@@ -316,7 +316,7 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
 }
 
 /// Nested assembly rows in the Browser tree respect `browser_indent_guides` and
-/// `browser_row_frames` independently in both Light and Dark themes (#27671).
+/// `browser_color_tabs` independently in both Light and Dark themes (#27671).
 #[test]
 fn browser_nested_tree_renders_indent_guides_in_both_themes() {
     let previous = solidcraft_theme::is_dark();
@@ -325,12 +325,12 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let build_assembly = |dark: bool, width: u32, height: u32, guides: bool, frames: bool| {
+    let build_assembly = |dark: bool, width: u32, height: u32, guides: bool, tabs: bool| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width": width, "height": height}));
         h.call("ui.set", json!({"dark": dark}));
-        h.call("ui.prefs", json!({"browser_indent_guides": guides, "browser_row_frames": frames}));
+        h.call("ui.prefs", json!({"browser_indent_guides": guides, "browser_color_tabs": tabs}));
         h.app.ui.layout = LayoutMode::Floating;
 
         // Root body so the top-level Bodies folder has content.
@@ -386,7 +386,7 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
                 let (Some(page), Some(a), Some(b)) = (
                     scenario::rect_of("dialog:page_body"),
                     scenario::handle_at("prefs:browser_indent_guides"),
-                    scenario::handle_at("prefs:browser_row_frames"),
+                    scenario::handle_at("prefs:browser_color_tabs"),
                 ) else {
                     break;
                 };
@@ -415,7 +415,7 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
                 }
             }
             assert!(scenario::handle_at("prefs:browser_indent_guides").is_some(), "{mode}-{size_tag}: indent guides checkbox drawn");
-            assert!(scenario::handle_at("prefs:browser_row_frames").is_some(), "{mode}-{size_tag}: row frames checkbox drawn");
+            assert!(scenario::handle_at("prefs:browser_color_tabs").is_some(), "{mode}-{size_tag}: colour tabs checkbox drawn");
             let output = raster::paint_at(&mut h, &mut textures, vec![], size);
             if let Some(dir) = &shots_dir {
                 raster::raster(&mut h, &textures, output).save(dir.join(format!("prefs-layout-{mode}-{size_tag}.png"))).unwrap();
@@ -423,16 +423,16 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
         }
 
         // Capture Browser states at 1280x720 plus a small-window (860x580) check.
-        for (style_tag, width, height, guides, frames) in [
+        for (style_tag, width, height, guides, tabs) in [
             ("default-1280x720", 1280, 720, false, false),
             ("lines-1280x720", 1280, 720, true, false),
-            ("frames-1280x720", 1280, 720, false, true),
-            ("lines-and-frames-1280x720", 1280, 720, true, true),
-            ("lines-and-frames-small", 860, 580, true, true),
+            ("tabs-1280x720", 1280, 720, false, true),
+            ("lines-and-tabs-1280x720", 1280, 720, true, true),
+            ("lines-and-tabs-small", 860, 580, true, true),
         ] {
-            let mut h = build_assembly(dark, width, height, guides, frames);
+            let mut h = build_assembly(dark, width, height, guides, tabs);
             assert_eq!(h.app.preferences.browser_indent_guides, guides);
-            assert_eq!(h.app.preferences.browser_row_frames, frames);
+            assert_eq!(h.app.preferences.browser_color_tabs, tabs);
             h.ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
             solidcraft_theme::apply(&h.ctx);
@@ -447,6 +447,32 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
             if height >= 720 {
                 assert!(scenario::handle_at("indent:Mount:1").is_some(), "{mode}-{style_tag}: Mount row drawn");
             }
+            let browser_body = rect(panel(&h, "browser").body.unwrap());
+            let mut guide_lines = 0usize;
+            let mut color_tab_rects = 0usize;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::LineSegment { points: [a, b], .. }
+                        if (a.x - b.x).abs() < 0.01 && (b.y - a.y).abs() > 10.0 && browser_body.contains(egui::pos2(a.x, (a.y + b.y) * 0.5)) =>
+                    {
+                        guide_lines += 1;
+                    }
+                    egui::Shape::Rect(r)
+                        if r.stroke.width == 0.0
+                            && r.rect.width() >= 1.5
+                            && r.rect.width() <= 3.0
+                            && r.rect.height() >= 12.0
+                            && r.rect.height() <= 17.0
+                            && r.rect.left() > browser_body.left() + 12.0
+                            && browser_body.contains(r.rect.center()) =>
+                    {
+                        color_tab_rects += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(guide_lines > 0, guides, "{mode}-{style_tag}: expected guides={guides}, saw {guide_lines} vertical guide segments");
+            assert_eq!(color_tab_rects > 0, tabs, "{mode}-{style_tag}: expected tabs={tabs}, saw {color_tab_rects} vertical colour tabs");
             if let Some(dir) = &shots_dir {
                 let screenshot = raster::raster(&mut h, &textures, output);
                 screenshot.save(dir.join(format!("browser-{style_tag}-{mode}.png"))).unwrap();

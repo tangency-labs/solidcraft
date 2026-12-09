@@ -10,10 +10,11 @@ const INDENT: f32 = 14.0;
 const FOLD_CENTER_OFFSET: f32 = 6.0;
 /// Opacity of the faint vertical indentation guide lines under each ancestor's fold chevron (#27671).
 const INDENT_GUIDE_ALPHA: f32 = 0.24;
-/// Vertical inset (per side) for framed tree row boxes so stacked boxes have a crisp gap (#27671).
-const ROW_BOX_INSET_Y: f32 = 1.5;
-/// Width of the coloured left accent border on framed tree rows (#27671).
-const ROW_BOX_ACCENT_W: f32 = 2.5;
+/// Dimensions and fallback opacity for the colour-coded vertical tab beside each Browser item (#27671).
+const COLOR_TAB_W: f32 = 2.5;
+const COLOR_TAB_W_EYE_LEFT: f32 = 2.0;
+const COLOR_TAB_H: f32 = 16.0;
+const COLOR_TAB_FALLBACK_ALPHA: f32 = 0.45;
 const DIM_ICON_OPACITY: f32 = 0.4;
 /// A row's own colour bar: its width, and how far from the row's left edge it starts, past the
 /// 3-point branch bar a lit row draws there.
@@ -110,6 +111,12 @@ pub struct Row<'a> {
     /// A colour the row is marked with down its left edge, clear of the row's own controls: a
     /// component's identification colour (#16677).
     pub colour_bar: Option<Color32>,
+    /// Draw faint vertical indentation guide lines under each ancestor's fold chevron (#27671).
+    pub indent_guides: bool,
+    /// Draw a colour-coded vertical tab beside this row's controls and icon (#27671).
+    pub color_tabs: bool,
+    /// Optional accent colour for this row's vertical colour tab (#27671).
+    pub tab_color: Option<Color32>,
     /// Optional document appearance and shared trailing text slots.
     pub swatch: Option<Color32>,
     pub secondary: &'a str,
@@ -253,24 +260,19 @@ fn indent_guide_x(left: f32, compact: bool, level: usize, t: &Tokens) -> f32 {
     row_indent_x(left, compact, level, t) + FOLD_CENTER_OFFSET
 }
 
-/// Whether faint vertical indentation guide lines are enabled (`Preferences › Layout`, #27671).
-fn indent_guides_enabled(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_indent_guides"))).unwrap_or(false)
-}
-
-/// Whether framed row boxes are enabled (`Preferences › Layout`, #27671).
-fn row_frames_enabled(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_row_frames"))).unwrap_or(false)
-}
-
-/// Indented box rect framing a row's own controls and label, sitting cleanly to the right of all
-/// ancestor vertical indentation guide lines.
-fn row_box_rect(rect: Rect, compact: bool, depth: usize, t: &Tokens) -> Option<Rect> {
-    let left = (row_indent_x(rect.left(), compact, depth, t) - 2.0).max(rect.left() + 1.0);
-    let right = rect.right() - 2.0;
-    let top = rect.top() + ROW_BOX_INSET_Y;
-    let bottom = rect.bottom() - ROW_BOX_INSET_Y;
-    (right > left + 2.0 && bottom > top + 2.0).then(|| Rect::from_min_max(pos2(left, top), pos2(right, bottom)))
+/// Vertical colour tab rect sitting beside a row's own controls/icon, to the right of its fold
+/// chevron slot and clear of all ancestor indentation guide lines (#27671).
+fn row_color_tab_rect(rect: Rect, cy: f32, compact: bool, eye_left: bool, depth: usize, t: &Tokens) -> Option<Rect> {
+    if compact {
+        return None;
+    }
+    let start = row_indent_x(rect.left(), compact, depth, t);
+    let (left, width) = if eye_left { (start + 11.0, COLOR_TAB_W_EYE_LEFT) } else { (start + 16.5, COLOR_TAB_W) };
+    let right = left + width;
+    let half_h = (COLOR_TAB_H / 2.0).min((rect.height() - 4.0).max(0.0) / 2.0);
+    let top = (cy - half_h).max(rect.top() + 2.0);
+    let bottom = (cy + half_h).min(rect.bottom() - 2.0);
+    (right < rect.right() - 1.0 && bottom > top + 2.0).then(|| Rect::from_min_max(pos2(left, top), pos2(right, bottom)))
 }
 
 /// Faint vertical nesting guide lines for each ancestor level of a nested row (#27671).
@@ -327,29 +329,8 @@ pub(crate) fn tree_row_with_badges(
     // off; the row under the pointer still counts, so a drop lands on it.
     let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
-    let guides = indent_guides_enabled(ui.ctx());
-    let frame_rect = (!row.compact && row_frames_enabled(ui.ctx())).then(|| row_box_rect(r, row.compact, row.depth, &t)).flatten();
-    let framed = frame_rect.is_some();
-    if let Some(box_rect) = frame_rect {
-        if guides {
-            paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
-        }
-        let accent = solidcraft_theme::TabAccent::current(ui.ctx());
-        let group_color =
-            row.colour_bar.or_else(|| ui.ctx().data(|d| d.get_temp::<Option<Color32>>(egui::Id::unique("sc_tree_frame_accent")).flatten()));
-        let (fill, border) = if row.selected {
-            (accent.soft, accent.ink.gamma_multiply(0.5))
-        } else if resp.hovered() || row.mark == Mark::Here {
-            (t.hover, group_color.map_or(t.text_dim.gamma_multiply(0.35), |c| c.gamma_multiply(0.55)))
-        } else {
-            (t.hover.gamma_multiply(0.32), group_color.map_or(t.text_dim.gamma_multiply(INDENT_GUIDE_ALPHA), |c| c.gamma_multiply(0.38)))
-        };
-        ui.painter().rect(box_rect, t.radius_sm, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-        if let Some(colour) = group_color {
-            let cap = Rect::from_min_size(pos2(box_rect.left(), box_rect.top() + 1.0), vec2(ROW_BOX_ACCENT_W, (box_rect.height() - 2.0).max(0.0)));
-            ui.painter().rect_filled(cap, t.radius_sm / 2, colour);
-        }
-    } else if row.selected {
+    let cy = r.top() + row_height / 2.0;
+    if row.selected {
         ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
     } else if resp.hovered() || row.mark == Mark::Here {
         ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
@@ -364,19 +345,25 @@ pub(crate) fn tree_row_with_badges(
     if let Some((w, colour)) = bar {
         ui.painter().rect_filled(Rect::from_min_size(r.left_top() + vec2(0.0, t.space_2), vec2(w, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
+    if row.indent_guides {
+        paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
+    }
+    let tab_rect = row.color_tabs.then(|| row_color_tab_rect(r, cy, row.compact, row.eye_left, row.depth, &t)).flatten();
+    if let Some(tab) = tab_rect {
+        let colour = row.colour_bar.or(row.tab_color).unwrap_or_else(|| t.text_dim.gamma_multiply(COLOR_TAB_FALLBACK_ALPHA));
+        ui.painter().rect_filled(tab, egui::CornerRadius::same(1), colour);
+    }
     // A row's own colour (a component's identification colour): a bar beside the branch bars,
     // left of every control the row has, so it marks the row without crowding the fold arrow,
-    // the eye, the radio, the icon or the name (#16677). In framed-box mode the box carries it on
-    // its own left edge instead.
-    if !framed && let Some(colour) = row.colour_bar {
+    // the eye, the radio, the icon or the name (#16677). When colour tabs are enabled, the tab
+    // beside the item carries that colour instead.
+    if tab_rect.is_none()
+        && let Some(colour) = row.colour_bar
+    {
         let left = r.left() + COLOUR_BAR_LEFT;
         ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
-    if !framed && guides {
-        paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
-    }
     let mut x = row_indent_x(r.left(), row.compact, row.depth, &t);
-    let cy = r.top() + row_height / 2.0;
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
     let action_width = if row.compact { t.space_16 } else { t.form_close_size };
