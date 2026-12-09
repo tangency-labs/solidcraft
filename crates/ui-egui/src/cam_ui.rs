@@ -14,6 +14,7 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::ui_kit;
 use crate::viewport::Proj;
+use solidcraft_ui_text::{format as trf, tr};
 
 const TOOL_KINDS: [&str; 3] = ["flat", "ball", "drill"];
 const SIDES: [&str; 3] = ["outside", "inside", "on"];
@@ -1259,19 +1260,19 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                     if f.sketch != old_sketch {
                         f.profiles.clear();
                     }
-                    ui.label("Profiles");
+                    ui.label(tr("ui.profiles"));
                     ui.horizontal(|ui| {
                         ui.label(if f.profiles.is_empty() {
-                            "All profiles".to_string()
+                            tr("ui.cam_profiles_all").to_string()
                         } else if f.profiles.len() == 1 {
-                            "1 profile".to_string()
+                            tr("ui.cam_profiles_one").to_string()
                         } else {
-                            format!("{} profiles", f.profiles.len())
+                            trf("ui.cam_profiles_many", &[("count", &f.profiles.len().to_string())])
                         });
-                        if ui.small_button("All profiles").clicked() {
+                        if ui.small_button(tr("ui.cam_profiles_all")).clicked() {
                             f.profiles.clear();
                         }
-                        if ui.add_enabled(selected_profiles.is_some(), egui::Button::new("Use selected profile(s)").small()).clicked()
+                        if ui.add_enabled(selected_profiles.is_some(), egui::Button::new(tr("ui.cam_profiles_use_selected")).small()).clicked()
                             && let Some((sketch, profiles)) = selected_profiles
                         {
                             f.sketch = sketch.clone();

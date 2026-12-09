@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.cam_profiles_all": "All profiles",
+    "ui.cam_profiles_many": "{count} profiles",
+    "ui.cam_profiles_one": "1 profile",
+    "ui.cam_profiles_use_selected": "Use selected profile(s)"
+  },
+  "ar": {
+    "ui.cam_profiles_all": "كل المقاطع",
+    "ui.cam_profiles_many": "{count} مقاطع",
+    "ui.cam_profiles_one": "مقطع واحد",
+    "ui.cam_profiles_use_selected": "استخدام المقاطع المحددة"
+  },
+  "de": {
+    "ui.cam_profiles_all": "Alle Profile",
+    "ui.cam_profiles_many": "{count} Profile",
+    "ui.cam_profiles_one": "1 Profil",
+    "ui.cam_profiles_use_selected": "Ausgewählte Profile verwenden"
+  },
+  "he": {
+    "ui.cam_profiles_all": "כל הפרופילים",
+    "ui.cam_profiles_many": "{count} פרופילים",
+    "ui.cam_profiles_one": "פרופיל אחד",
+    "ui.cam_profiles_use_selected": "השתמש בפרופילים שנבחרו"
+  },
+  "ja": {
+    "ui.cam_profiles_all": "すべてのプロファイル",
+    "ui.cam_profiles_many": "{count} プロファイル",
+    "ui.cam_profiles_one": "1 プロファイル",
+    "ui.cam_profiles_use_selected": "選択したプロファイルを使用"
+  },
+  "ko": {
+    "ui.cam_profiles_all": "모든 프로파일",
+    "ui.cam_profiles_many": "프로파일 {count}개",
+    "ui.cam_profiles_one": "프로파일 1개",
+    "ui.cam_profiles_use_selected": "선택한 프로파일 사용"
+  },
+  "zh": {
+    "ui.cam_profiles_all": "所有轮廓",
+    "ui.cam_profiles_many": "{count} 个轮廓",
+    "ui.cam_profiles_one": "1 个轮廓",
+    "ui.cam_profiles_use_selected": "使用所选轮廓"
+  }
+}

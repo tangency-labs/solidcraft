@@ -266,6 +266,84 @@ fn starting_cam_uses_a_selected_sketch_or_the_newest_without_selection() {
 }
 
 #[test]
+fn applying_a_different_selected_profile_or_sketch_changes_the_form() {
+    let mut h = lab();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Circles"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [8, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [32, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Other"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [52, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    define_tool(&mut h);
+    fill(&mut h, "cam.setup.create", |_| {});
+
+    let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Circles").unwrap().id;
+    let other = h.app.session.doc.features.iter().find(|f| f.name == "Other").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 1 }];
+    h.app.start("cam.op.contour");
+    h.frames(2);
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Circles", [1].as_slice()));
+
+    // Another index of the same sketch replaces the selected profiles.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"widget": "Use selected profile(s)"})).unwrap();
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Circles", [0].as_slice()));
+
+    // A profile of another sketch switches the sketch and its profile together.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch: other, index: 0 }];
+    h.frames(2);
+    h.step(&json!({"widget": "Use selected profile(s)"})).unwrap();
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Other", [0].as_slice()));
+}
+
+#[test]
+fn changing_the_sketch_dropdown_clears_stale_indices_and_applies_all_profiles() {
+    let mut h = lab();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Circles"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [8, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [32, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Other"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [52, 10], "radius": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    define_tool(&mut h);
+    fill(&mut h, "cam.setup.create", |_| {});
+
+    let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Circles").unwrap().id;
+    let other = h.app.session.doc.features.iter().find(|f| f.name == "Other").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 1 }];
+    h.app.start("cam.op.contour");
+    h.frames(2);
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Circles", [1].as_slice()));
+
+    // Choosing another sketch in the dropdown clears the stale profile indices.
+    h.step(&json!({"widget": "Circles"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Other"})).unwrap();
+    h.frames(2);
+    let Some(Form::Op(form)) = h.app.manufacture.form.as_ref() else { panic!("no operation form") };
+    assert_eq!((form.sketch.as_str(), form.profiles.as_slice()), ("Other", [].as_slice()));
+
+    // Applied, the operation cuts all profiles of the new sketch: no `profiles` is sent.
+    if let Some(Form::Op(form)) = &mut h.app.manufacture.form {
+        form.bottom = "-3 mm".into();
+        form.stepdown = "3 mm".into();
+    }
+    apply(&mut h.app);
+    assert_eq!(h.app.manufacture.error, None);
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let op = &listed["setups"][0]["operations"][0];
+    assert_eq!(op["geometry"]["sketch"].as_u64(), Some(other));
+    assert_eq!(op["geometry"]["profiles"]["type"], "all");
+}
+
+#[test]
 fn edit_fills_the_form_from_the_operation_and_changes_it_in_place() {
     let mut h = sketched();
     define_tool(&mut h);
