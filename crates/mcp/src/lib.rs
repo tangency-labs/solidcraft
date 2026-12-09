@@ -43,6 +43,8 @@ pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
 pub use options::Options;
+pub use options::STEP_MODE_ENV;
+pub use options::STEP_MODE_FLAG;
 pub use options::STRUCTURED_FLAG;
 pub use server::MAX_RESOURCE_SUBSCRIPTIONS;
 pub use server::NotificationSink;

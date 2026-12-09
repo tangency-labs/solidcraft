@@ -897,7 +897,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
     match &mut d.kind {
-        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &mut d.inputs, &mut d.mode_drafts),
+        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),

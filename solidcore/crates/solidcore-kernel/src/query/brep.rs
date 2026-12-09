@@ -233,12 +233,25 @@ pub fn calculate_bounding_box<'a>(
         return Ok(brep_bbox);
     }
 
+    // (not upstream) each edge's loose box, kept for the face pass: a face whose surface is
+    // linear in U or V is boxed from its edges' curve boxes over their intervals, the same
+    // call the edge pass makes, so each is computed once per B-rep instead of once more for
+    // every face of the edge. Only an edge whose curve gave a box is kept; any other is
+    // computed again by the face as before (and fails there as before).
+    let keep_edge_boxes = !opts.tight && !opts.approx;
+    let mut edge_boxes: std::collections::HashMap<crate::topology::EdgeId, Extent3d> =
+        std::collections::HashMap::new();
+
     // for every edge - union together edge BBoxes
     for &e in &edges {
         if b.edge(e)?.curve.is_some() {
-            let mut e_bbox = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?
-                .normal
-                .unwrap_or_default();
+            let normal = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?.normal;
+            if keep_edge_boxes {
+                if let Some(kept) = normal {
+                    edge_boxes.insert(e, kept);
+                }
+            }
+            let mut e_bbox = normal.unwrap_or_default();
 
             if opts.expand_by_zone_tol_3d {
                 e_bbox.expand_absolute(edge::tolerance(b, e)?); // SM_USE_OLDTOL
@@ -253,7 +266,11 @@ pub fn calculate_bounding_box<'a>(
     if !opts.approx {
         // for every face
         for f in bp1::faces(b, None)? {
-            let mut f_bbox = qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?;
+            let mut f_bbox = if keep_edge_boxes {
+                qf1::calculate_bounding_box_with_edges(k, lb.get(), f, &edge_boxes)?
+            } else {
+                qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?
+            };
 
             if opts.expand_by_zone_tol_3d {
                 f_bbox.expand_absolute(face::p2::tolerance(lb.get(), f)?); // SM_USE_OLDTOL
@@ -2024,6 +2041,67 @@ mod tests {
         unlock_bounding_box(&mut b);
         assert_eq!(b.locked_bounding_box(), None);
         assert_eq!(calculate_bounding_box(&k, &b, plain).unwrap().min().x, -9.0);
+    }
+
+    /// The B-rep's loose box reuses the edge pass's curve boxes for its faces: it equals the
+    /// box built as before, each face boxed on its own ([`qf1::calculate_bounding_box_in`]),
+    /// on primitives whose faces are linear (box, cylinder) or not (sphere), with tolerances
+    /// that make each entity's expansion count, expanded or not.
+    #[test]
+    fn the_loose_box_reusing_edge_boxes_is_the_box_of_each_face_on_its_own() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let origin = Point3::new(3.0, -2.0, 1.5);
+        let mut breps = vec![
+            create_box(&mut k, origin, 2.0, 3.0, 4.0).unwrap(),
+            create_cylinder(&mut k, origin, 1.25, 5.0).unwrap(),
+            create_sphere(&mut k, origin, 2.5).unwrap(),
+        ];
+        for b in &mut breps {
+            for (i, e) in bp1::edges(b, None).unwrap().into_iter().enumerate() {
+                b.edge_mut(e).unwrap().tolerance = 1e-3 * (1.0 + i as f64);
+            }
+            for (i, f) in bp1::faces(b, None).unwrap().into_iter().enumerate() {
+                b.face_mut(f).unwrap().tolerance = 2e-3 * (1.0 + i as f64);
+            }
+        }
+        for b in &breps {
+            for expand in [true, false] {
+                let opts = BoundingBoxOptions {
+                    expand_by_zone_tol_3d: expand,
+                    ..BoundingBoxOptions::default()
+                };
+                let grow = |bx: &mut Extent3d, tol: f64| {
+                    if expand {
+                        bx.expand_absolute(tol);
+                    }
+                };
+                let mut before = Extent3d::new();
+                for v in bp1::vertices(b, None).unwrap() {
+                    let mut bx = Extent3d::from_point(vertex::point(b, v).unwrap());
+                    grow(&mut bx, vertex::tolerance(b, v).unwrap());
+                    before = before.union(&bx);
+                }
+                for e in bp1::edges(b, None).unwrap() {
+                    if b.edge(e).unwrap().curve.is_some() {
+                        let mut bx = qe::calculate_bounding_box(&k, b, e, NORMAL_BOX, false)
+                            .unwrap()
+                            .normal
+                            .unwrap_or_default();
+                        grow(&mut bx, edge::tolerance(b, e).unwrap());
+                        before = before.union(&bx);
+                    }
+                }
+                for f in bp1::faces(b, None).unwrap() {
+                    let mut bx =
+                        qf1::calculate_bounding_box_in(&k, &mut LazyBrep::from(b), f, false)
+                            .unwrap();
+                    grow(&mut bx, face::p2::tolerance(b, f).unwrap());
+                    before = before.union(&bx);
+                }
+                assert_eq!(calculate_bounding_box(&k, b, opts).unwrap(), before);
+            }
+        }
     }
 
     #[test]
