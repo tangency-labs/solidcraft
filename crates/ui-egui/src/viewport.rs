@@ -4492,7 +4492,7 @@ fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f3
             }
             (centre?, normal)
         }
-        FaceSurface::Sphere { center, .. } => (center, Vec3::new(0.0, 0.0, 1.0)),
+        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
     };
     Some([at.to_f32(), along.to_f32()])
 }
