@@ -2922,7 +2922,7 @@ fn drilled_block() -> Body {
         .unwrap()
 }
 
-/// A hole moved by less than its body's tolerance (#27064, CodeRabbit on #28584): there is no
+/// A hole moved by less than its body's tolerance (#27064, from the review of #28584): there is no
 /// ring between two radii that close, so the wall moves the general way, and the move still
 /// succeeds. The new support's side is chosen from the move, not by matching each side within
 /// the tolerance: with a quarter of the tolerance both sides match, and the opposite side's
@@ -2943,7 +2943,7 @@ fn a_hole_moved_by_less_than_its_tolerance_moves_the_general_way() {
     assert_eq!(rings, 0, "no ring within the tolerance");
 }
 
-/// A hole whose top rim is split into two arcs (CodeRabbit on #28584): a box resting on the
+/// A hole whose top rim is split into two arcs (from the review of #28584): a box resting on the
 /// block from x = 15, the hole's axis, imprints the line x = 15 on the top face, which cuts it
 /// in two and the hole's top rim with it, leaving the wall whole. Each arc may carry its own
 /// marks, and the ring maps one old rim onto one new rim, so such a wall moves the general way,

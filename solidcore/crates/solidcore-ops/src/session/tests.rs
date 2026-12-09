@@ -1025,7 +1025,7 @@ fn calls_locking_two_bodies_in_opposite_orders_both_finish() {
 
 /// A ring offset counts its ring as it commits it (#27064); the call around it may still not be
 /// kept (refused, cancelled, out of fuel), and its edit then goes. The ring goes with it: a
-/// refused call counts none, a kept one counts its own (CodeRabbit on #28584).
+/// refused call counts none, a kept one counts its own (from the review of #28584).
 #[test]
 fn a_call_not_kept_takes_back_the_rings_it_counted() {
     use solidcore::kernel::WorkCounters;
