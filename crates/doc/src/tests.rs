@@ -5464,6 +5464,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -5845,6 +5846,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
     let rot90 = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
@@ -6170,6 +6172,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -6786,6 +6789,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
         captured: Some(vec![20.0]),
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
     // Pre-capture feature in timeline (at index before CaptureJ) reading BodyJ's position via ConstructionPlane.
@@ -6873,6 +6877,7 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         captured: None,
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
     doc.add_feature(

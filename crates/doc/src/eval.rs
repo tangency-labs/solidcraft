@@ -8463,6 +8463,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 let joint = doc.assembly.joints.iter().find(|j| j.id == cj.joint);
                 (cj.joint, joint.map(|j| std::mem::discriminant(&j.kind))).hash(&mut h);
             }
+            // The joints held from this marker join the solve here (#26617).
+            for j in doc.assembly.joints.iter().filter(|j| j.starts_at == Some(f.id)) {
+                ("starts", j.id).hash(&mut h);
+            }
             return h.finish() | 1;
         }
         _ => {}
@@ -9772,7 +9776,7 @@ impl Model {
                 failed = s.failed;
                 rolled_results = s.rolled_results;
                 if let Some(stepper) = stepper.as_mut() {
-                    stepper.restore(s.occurrence_transforms, s.joint_states, s.joints_dirty, s.all_joints_resolved);
+                    stepper.restore(start, s.occurrence_transforms, s.joint_states, s.joints_dirty, s.all_joints_resolved);
                 }
                 resolved_joints = s.resolved_joints;
                 checks.refuse(refused.index, refused.failure);
@@ -10892,6 +10896,25 @@ fn has_joint_loops(doc: &Document) -> bool {
     false
 }
 
+/// The joints held from a marker (`Joint::starts_at`), by marker: the marker, its index in the
+/// timeline and its joints. A suppressed joint, or one whose marker is gone, suppressed or not a
+/// `CapturePosition`, holds from the start of the timeline and is not listed.
+fn late_joints(doc: &Document) -> Vec<(u64, usize, Vec<u64>)> {
+    let mut late: Vec<(u64, usize, Vec<u64>)> = Vec::new();
+    for j in doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        let Some(marker) = j.starts_at else { continue };
+        if let Some(entry) = late.iter_mut().find(|(m, ..)| *m == marker) {
+            entry.2.push(j.id);
+            continue;
+        }
+        let Some(at) = doc.feature_index(marker) else { continue };
+        if doc.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. })) {
+            late.push((marker, at, vec![j.id]));
+        }
+    }
+    late
+}
+
 /// Tracks per-step occurrence transforms and joint values along a timeline with `CapturePosition`
 /// or `Occurrence::base_transform`, deferring `solve_step_joints_with` until a feature or caller
 /// actually observes `doc.occurrences` and skipping solves when edits only touch geometry that no
@@ -10911,6 +10934,9 @@ pub(super) struct CaptureStepper {
     feature_component: std::collections::HashMap<u64, u64>,
     joints_dirty: bool,
     all_joints_resolved: bool,
+    /// Joints held from a marker later in the timeline (`Joint::starts_at`): by marker, its index
+    /// in the timeline and the joints it starts. They are left out of the solve until then.
+    late: Vec<(u64, usize, Vec<u64>)>,
 }
 
 impl CaptureStepper {
@@ -11030,6 +11056,12 @@ impl CaptureStepper {
                 }
             }
             let feature_component = d.features.iter().rev().map(|f| (f.id, f.component)).collect();
+            let late = late_joints(&d);
+            for (_, _, ids) in &late {
+                for j in d.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+                    j.suppressed = true;
+                }
+            }
             CaptureStepper {
                 doc: d,
                 has_active_joints,
@@ -11045,8 +11077,17 @@ impl CaptureStepper {
                 feature_component,
                 joints_dirty: has_active_joints,
                 all_joints_resolved: !has_active_joints,
+                late,
             }
         })
+    }
+
+    /// The late joints a marker starts join the solve from it on.
+    fn start_late_joints(&mut self, marker: u64) {
+        let Some((_, _, ids)) = self.late.iter().find(|(m, ..)| *m == marker) else { return };
+        for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+            j.suppressed = false;
+        }
     }
 
     pub(super) fn doc(&self) -> &Document {
@@ -11079,6 +11120,7 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
+            self.start_late_joints(f.id);
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -11144,11 +11186,18 @@ impl CaptureStepper {
 
     fn restore(
         &mut self,
+        start: usize,
         occurrence_transforms: Option<Vec<Mat>>,
         joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
         joints_dirty: bool,
         all_joints_resolved: bool,
     ) {
+        // Going back to feature `start`: the late joints of the markers from there on wait again.
+        for (_, at, ids) in &self.late {
+            for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
+                j.suppressed = *at >= start;
+            }
+        }
         if let Some(transforms) = occurrence_transforms {
             for (o, t) in self.doc.occurrences.iter_mut().zip(transforms) {
                 o.transform = t;
@@ -31183,6 +31232,7 @@ pub fn combine_tool_placement(
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: Some(c.rule),
             dynamics: Vec::new(),
         };
