@@ -471,6 +471,7 @@ pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<Stri
 /// cases (`--base-results`), not a base build run here. When the check does not block
 /// (`blocking` false: see [`blocks`]), a failure is labelled "shown (not blocking)", not FAIL, and
 /// its help does not say the check fails.
+#[cfg(test)]
 pub(crate) fn verdict_with(
     what: &str,
     findings: &[Finding],
@@ -581,7 +582,7 @@ fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str
             .join(", ");
         let _ = write!(
             md,
-            "\n**Why {} {} on its result number.**{} A design keeps each feature's result when it is saved, tagged with the number \
+            "\n**Why {} {} on {} result number.**{} A design keeps each feature's result when it is saved, tagged with the number \
              of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
              with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
@@ -590,7 +591,13 @@ fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
              (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt. {}{local}.\n",
             if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") },
-            if blocking { "fails" } else { "is flagged, without blocking," },
+            match (blocking, unversioned == 1) {
+                (true, true) => "fails",
+                (true, false) => "fail",
+                (false, true) => "is flagged, without blocking,",
+                (false, false) => "are flagged, without blocking,",
+            },
+            if unversioned == 1 { "its" } else { "their" },
             if blocking {
                 ""
             } else {
@@ -2281,6 +2288,21 @@ echo 'RESULT'
                 && pr.contains("Before you push, see it on your machine: `cargo xtask perf --area drafts`"),
             "{pr}"
         );
+    }
+
+    /// #28191 review: the result-number help agrees with how many cases it names. One case
+    /// "fails on its result number" (or "is flagged"); two "fail on their result number" (or
+    /// "are flagged"), in a blocking and a non-blocking report.
+    #[test]
+    fn result_number_help_for_several_cases_reads_in_the_plural() {
+        let case = |c: &str| Finding { case: c.into(), unversioned: Some("another result".into()), ..Finding::default() };
+        let two = [case("fillets/x"), case("drafts/y")];
+        let (blocking, _) = versions_verdict("every area", &two, true);
+        assert!(blocking.contains("**Why these 2 cases fail on their result number.**"), "{blocking}");
+        let (shown, _) = versions_verdict("every area", &two, false);
+        assert!(shown.contains("**Why these 2 cases are flagged, without blocking, on their result number.**"), "{shown}");
+        let (one, _) = versions_verdict("every area", &two[..1], true);
+        assert!(one.contains("**Why this case fails on its result number.**"), "{one}");
     }
 
     #[test]
