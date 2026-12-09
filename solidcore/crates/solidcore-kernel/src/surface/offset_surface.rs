@@ -5968,7 +5968,7 @@ mod tests {
         use crate::nurbs::math::{CPoint, NOW};
 
         let k = Kernel::default();
-        let (a, b, c) = (2.0_f64.powi(-71), -(2.0_f64.powi(-34)), 4.0);
+        let (a, b, c) = (det::powi(2.0_f64, -71), -(det::powi(2.0_f64, -34)), 4.0);
         // `f` and `y = v` as quadratic Bezier coefficients in v; S is linear in u
         let f = [a, a + 0.5 * b, a + b + c];
         let y = [0.0, 0.5, 1.0];

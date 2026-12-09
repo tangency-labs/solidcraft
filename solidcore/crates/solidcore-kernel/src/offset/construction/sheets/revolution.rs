@@ -634,8 +634,7 @@ fn profile_net_knots(
     };
     let order_at = |x: f64| joints.iter().find(|j| j.at == x).map_or(0, |j| j.order);
     let mut interior: Vec<(f64, usize)> = joints.iter().map(|j| (j.at, deg)).collect();
-    for span in breaks.windows(2) {
-        let [a, b] = [span[0], span[1]];
+    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
         let room = (order_at(a) + order_at(b) + 3).saturating_sub(deg + 1);
         #[allow(clippy::cast_precision_loss)] // a handful of knots
         let step = (b - a) / (room + 1) as f64;

@@ -37,7 +37,7 @@
 use crate::error::Result;
 use crate::math::Vec3;
 
-use super::super::invalid;
+use super::super::{invalid, positive};
 
 /// The highest order of geometric continuity the turned net carries at a knot of its profile.
 /// G3: its fourth-order hold would take the base's fifth derivatives, past the NURBS evaluation's
@@ -206,11 +206,12 @@ pub(super) fn held_before(u: &[f64], q: usize, first: usize, o: &[Vec3]) -> Resu
         .ok_or_else(|| invalid("a joint's point"))?]];
     for r in 1..=order {
         let j = i - r;
-        let mut row = vec![Vec3::ZERO; r + 1];
-        row[r] = *o.get(r).ok_or_else(|| invalid("a joint's derivatives"))?;
+        // the row from its last point `D^r` down to `D^0`: each from the one after it
+        let mut next = *o.get(r).ok_or_else(|| invalid("a joint's derivatives"))?;
+        let mut row = vec![next];
         for s in (0..r).rev() {
             let span = at(j + q + 1)? - at(j + s + 1)?;
-            if !(span > 0.0) {
+            if !positive(span) {
                 return Err(invalid("a joint's empty span"));
             }
             #[allow(clippy::cast_precision_loss)] // a degree
@@ -219,11 +220,19 @@ pub(super) fn held_before(u: &[f64], q: usize, first: usize, o: &[Vec3]) -> Resu
                 .get(r - 1)
                 .and_then(|p| p.get(s))
                 .ok_or_else(|| invalid("a joint's recursion"))?;
-            row[s] = inner - row[s + 1] * factor;
+            next = inner - next * factor;
+            row.push(next);
         }
+        row.reverse();
         d.push(row);
     }
-    Ok(d.into_iter().map(|row| row[0]).collect())
+    d.into_iter()
+        .map(|row| {
+            row.first()
+                .copied()
+                .ok_or_else(|| invalid("a joint's recursion"))
+        })
+        .collect()
 }
 
 /// [`held_before`] on the span starting at the knot: the control points `P_(i + r)`,
@@ -254,14 +263,18 @@ pub(super) fn held_after(u: &[f64], q: usize, first: usize, o: &[Vec3]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// A plane curve's derivatives at `t`, by its closed form: the cubic-by-quartic
     /// `(t + t^3 / 3, t^2 / 2 - t^4 / 5)` scaled by `c`, with every derivative up to the fourth.
     fn curve(t: f64, c: f64) -> [Vec3; 5] {
         let p = |x: f64, y: f64| Vec3::new(x * c, y * c, 0.0);
         [
-            p(t + t.powi(3) / 3.0, t * t / 2.0 - t.powi(4) / 5.0),
-            p(1.0 + t * t, t - 0.8 * t.powi(3)),
+            p(
+                t + det::powi(t, 3) / 3.0,
+                t * t / 2.0 - det::powi(t, 4) / 5.0,
+            ),
+            p(1.0 + t * t, t - 0.8 * det::powi(t, 3)),
             p(2.0 * t, 1.0 - 2.4 * t * t),
             p(2.0, -4.8 * t),
             p(0.0, -4.8),
@@ -276,8 +289,8 @@ mod tests {
         // phi(t) = 0.3 + 2 t + 0.7 t^2 - 0.4 t^3 + 0.25 t^4 at t = 0.2
         let t: f64 = 0.2;
         let phi = [
-            0.3 + 2.0 * t + 0.7 * t * t - 0.4 * t.powi(3) + 0.25 * t.powi(4),
-            2.0 + 1.4 * t - 1.2 * t * t + t.powi(3),
+            0.3 + 2.0 * t + 0.7 * t * t - 0.4 * det::powi(t, 3) + 0.25 * det::powi(t, 4),
+            2.0 + 1.4 * t - 1.2 * t * t + det::powi(t, 3),
             1.4 - 2.4 * t + 3.0 * t * t,
             -2.4 + 6.0 * t,
             6.0,
@@ -289,8 +302,8 @@ mod tests {
             c[0],
             c[1] * p1,
             c[2] * (p1 * p1) + c[1] * p2,
-            c[3] * p1.powi(3) + c[2] * (3.0 * p1 * p2) + c[1] * p3,
-            c[4] * p1.powi(4)
+            c[3] * det::powi(p1, 3) + c[2] * (3.0 * p1 * p2) + c[1] * p3,
+            c[4] * det::powi(p1, 4)
                 + c[3] * (6.0 * p1 * p1 * p2)
                 + c[2] * (3.0 * p2 * p2 + 4.0 * p1 * p3)
                 + c[1] * p4,
@@ -327,7 +340,7 @@ mod tests {
         let scaled = |k: f64| -> Vec<Vec3> {
             c.iter()
                 .enumerate()
-                .map(|(r, &x)| x * k.powi(r as i32))
+                .map(|(r, &x)| x * det::powi(k, r as i32))
                 .collect()
         };
         let (before, after) = (scaled(0.5), scaled(2.0));
