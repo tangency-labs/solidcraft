@@ -274,8 +274,10 @@ fn offset_plane_takes_a_sketch_as_its_plane() {
     assert!((at - Vec3::new(120.0, 110.0, 0.0)).len() < 1e-9 && n.is_some_and(|n| (n.z - 1.0).abs() < 1e-9), "{at:?} {n:?}");
     let commands = apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].1["base"], json!({"sketch": sketch}));
-    // Cleared, then the sketch clicked in the Browser.
-    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    // Cleared and Plane made the active pick again, then the sketch clicked in the Browser.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items.clear();
+    d.active = 0;
     assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, sketch));
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
     h.step(&json!({"key":"Enter"})).unwrap();
