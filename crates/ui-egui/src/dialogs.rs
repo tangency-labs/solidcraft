@@ -4652,6 +4652,10 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
 /// face point, or sketch points).
 fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &SolveApp) {
     let session = &app.session;
+    if let Kind::Appearance(k) = &mut d.kind {
+        crate::dialogs_appearance::apply_to_row(host, k, &mut d.inputs, &mut d.mode_drafts);
+        return;
+    }
     if matches!(d.kind, Kind::Mirror) {
         object_type_row(d, host, session);
         return;
