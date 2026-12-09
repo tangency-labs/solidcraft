@@ -437,6 +437,16 @@ pub fn phase(step: &str) {
     }
 }
 
+/// The window has been in one frame for `ms` milliseconds, doing `what` (#29140): a line in the
+/// journal while the frame runs, so a window closed because it stopped responding is reported
+/// at the next start with what it was doing. `None`: that frame ended after `ms`.
+pub fn window_stuck(what: Option<&str>, ms: u64) {
+    let Some(s) = STATE.get() else { return };
+    if let Ok(mut j) = s.journal.lock() {
+        j.record(&json!({ "stuck": what.map(|w| limited(w, 300)), "ms": ms }));
+    }
+}
+
 /// A step of getting a window's graphics up (egui-wgpu's `window surface`, `surface configure`,
 /// …): the [`phase`] until the app is [`RUNNING`], ignored after. A window opened later (the
 /// agent chat on its own, say) goes through the same steps, and must not make a crash an hour
@@ -1285,6 +1295,9 @@ struct JournalRead {
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// The frame the window was stuck in when the journal ended ([`window_stuck`]): what it was
+    /// doing and how many milliseconds it had run then.
+    stuck: Option<(String, u64)>,
     /// A line did not read (cut off as the app died while writing it, or damaged), or the file
     /// did not: what follows the last good line is not known.
     torn: bool,
@@ -1378,8 +1391,9 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.header = v;
             continue;
         }
-        // Startup steps and the renderer say nothing about whether the run was reported.
-        if v.get("phase").is_none() && v.get("environment").is_none() {
+        // Startup steps, the renderer and a stuck frame say nothing about whether the run was
+        // reported.
+        if v.get("phase").is_none() && v.get("environment").is_none() && v.get("stuck").is_none() {
             r.reported = v.get("reported").is_some();
         }
         if let Some(b) = v.get("base") {
@@ -1417,6 +1431,8 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.phase = Some((p.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         } else if let Some(e) = v.get("environment").and_then(Value::as_str) {
             r.environment = Some(e.to_string());
+        } else if let Some(stuck) = v.get("stuck") {
+            r.stuck = stuck.as_str().map(|what| (what.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         }
     }
     r.in_flight = running;
@@ -1540,12 +1556,17 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         (None, Some(c)) => format!("while running `{c}`"),
         (None, None) => "between commands".to_string(),
     };
+    // The window had stopped responding: closed then, most likely (#29140).
+    let during = match &j.stuck {
+        Some((what, ms)) => format!("{during}, the window not responding ({:.1} s in one frame, {what})", *ms as f64 / 1000.0),
+        None => during,
+    };
     // Another version that was up and idle, with nothing a crash handler caught: an update or an
     // installer most likely closed it, which skips the clean exit (#17890). Not a crash to offer.
     // Only when the journal shows it: a run that never recorded getting up, or whose journal
     // stopped recording (it may have been in a command), is still reported.
     let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
-    if up && j.complete && native.is_none() && doing.is_none() && was != "?" && was != build.version {
+    if up && j.complete && native.is_none() && doing.is_none() && j.stuck.is_none() && was != "?" && was != build.version {
         solidcraft_geom::note!(
             "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
             build.version
@@ -1706,6 +1727,9 @@ fn from_journal(j: JournalRead) -> Extra {
     }
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
+    }
+    if let Some((what, ms)) = j.stuck {
+        fields.insert("window_stuck".into(), json!({ "in": what, "ms": ms }));
     }
     // The kernel the run that crashed had, not this run's.
     if let Some(kernel) = j.header.get("kernel") {

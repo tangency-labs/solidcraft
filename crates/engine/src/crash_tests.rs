@@ -61,6 +61,15 @@ fn child() {
         println!("DEVICE_LOST {id:?}");
         std::process::exit(0);
     }
+    // Up and running, a frame stuck a while that ended, then one that did not: the process is
+    // killed, as Windows ends a window closed while it is "Not Responding" (#29140).
+    if mode == "stuck" {
+        phase(RUNNING);
+        window_stuck(Some("after the step \"model scene\" (idle)"), 3001);
+        window_stuck(None, 3400);
+        window_stuck(Some("running engine.execute solid.fillet (in the step \"control jobs\", idle)"), 3012);
+        std::process::abort();
+    }
     // Up and running, then a second window's surface (the agent chat on its own), then dying.
     if mode == "late_surface" {
         startup_step("window surface");
@@ -1212,4 +1221,46 @@ fn without_install_nothing_is_recorded() {
     s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
     assert!(!enabled());
     assert!(PENDING.with(|p| p.borrow().is_empty()));
+}
+
+/// A window closed while it was stuck in one frame (#29140): its journal ends in that frame, and
+/// the next start's report names what the window was doing. A frame that ended is not named.
+#[test]
+fn a_run_ended_while_its_window_was_stuck_says_what_it_was_doing() {
+    let d = fresh_dir("stuck");
+    let (_, ok) = run_child(&d, "stuck");
+    assert!(!ok, "the child was killed");
+    let (out, ok) = run_child(&d, "none");
+    assert!(ok, "{out}");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "unclean_exit");
+    let what = "running engine.execute solid.fillet (in the step \"control jobs\", idle)";
+    assert!(s.message.ends_with(&format!("between commands, the window not responding (3.0 s in one frame, {what})")), "{}", s.message);
+    assert_eq!(v["window_stuck"], json!({"in": what, "ms": 3012}));
+    let _ = fs::remove_dir_all(&d);
+    // The frame ended before the run did; and a stuck frame is no idle close by an update.
+    let d = fresh_dir("unstuck");
+    fs::create_dir_all(&d).unwrap();
+    let journal = |name: &str, version: &str, more: &[&str]| {
+        let p = d.join(format!("{name}.jsonl"));
+        let mut lines = vec![format!(r#"{{"start":"2026-11-15T16:01:58Z","version":"{version}"}}"#), r#"{"base":"new"}"#.to_string()];
+        lines.extend(more.iter().map(|l| l.to_string()));
+        fs::write(&p, lines.join("\n")).unwrap();
+        p
+    };
+    let running = format!(r#"{{"phase":"{RUNNING}","ms":900}}"#);
+    let stuck = r#"{"stuck":"after the step \"model scene\" (idle)","ms":3001}"#;
+    unclean_exit(&d, &build(), &journal("ended", "9.9.9", &[running.as_str(), stuck, r#"{"stuck":null,"ms":3400}"#]));
+    let (s, v) = only_report(&d);
+    assert!(!s.message.contains("not responding"), "{}", s.message);
+    assert!(v.get("window_stuck").is_none(), "{v}");
+    let _ = fs::remove_dir_all(&d);
+    let d = fresh_dir("stuck-older");
+    fs::create_dir_all(&d).unwrap();
+    let p = d.join("older.jsonl");
+    fs::write(&p, [r#"{"start":"2026-11-15T16:01:58Z","version":"9.9.8"}"#, r#"{"base":"new"}"#, running.as_str(), stuck].join("\n")).unwrap();
+    unclean_exit(&d, &build(), &p);
+    let (s, _) = only_report(&d);
+    assert!(s.message.contains("the window not responding (3.0 s in one frame, after the step \"model scene\" (idle))"), "{}", s.message);
+    let _ = fs::remove_dir_all(&d);
 }
