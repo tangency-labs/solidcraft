@@ -1849,8 +1849,7 @@ mod tests {
             crate::nurbs::b_spline_curve::BSplineCurve::new(3),
         ));
         let uninit_err =
-            is_convex_radial_sector(&k, &mut b_uninit, concave_eu, 1, false, 0.0)
-                .unwrap_err();
+            is_convex_radial_sector(&k, &mut b_uninit, concave_eu, 1, false, 0.0).unwrap_err();
         // the B-spline curve without its NURB, status 1001 kept
         assert!(
             uninit_err.upstream_status() == Some(1001)
