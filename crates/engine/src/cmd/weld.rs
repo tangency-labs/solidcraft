@@ -131,7 +131,11 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
-                        .map(|t| WeldStatusNote { code: t.code.to_owned(), values: t.values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect() })
+                        .map(|t| WeldStatusNote {
+                            code: t.code.to_owned(),
+                            values: t.values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            words: t.words.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                        })
                         .collect();
                 }
                 WeldStatus::NoLongerFits { why, size, fits } => {

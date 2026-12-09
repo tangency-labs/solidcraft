@@ -315,3 +315,28 @@ fn a_built_weld_s_gap_notice_is_worded_for_the_panel() {
     assert!(built_notices(&app, Some(9_999)).is_empty());
     assert!(built_notices(&app, None).is_empty());
 }
+
+/// #24180 W19 item 2: the panel words a built weld's "hole under the toe" notice, naming the part:
+/// a hole through the base under the leg (x from 5 to 9, y from 5 to 13).
+#[test]
+fn a_hole_under_the_toe_is_worded_for_the_panel() {
+    let mut app = app();
+    let s = &mut app.session;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":4,"width":8,"height":10,"corner":[5,5,-1],"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([8.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    let id = app.run("weld.create", weld).unwrap()["id"].as_u64();
+    let told = built_notices(&app, id);
+    let [notice] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((notice.kind, notice.message), (NoticeKind::Info, "ui.weld.notice.hole_under_toe"));
+    let text = notice.text.as_deref().unwrap_or_default();
+    assert!(text.contains("Base") && text.contains("built over it"), "{text}");
+}
