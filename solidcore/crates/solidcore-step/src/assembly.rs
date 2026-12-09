@@ -264,22 +264,33 @@ impl EdgeB {
     /// A full circle whose seam is just off the face's quarter grid can have a clipped
     /// fifth span that the spline check sees as a pole. Put the seam on the grid before
     /// making the pcurves. The circle, its winding and its sole vertex stay the same.
-    fn circle_seam_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+    /// An arc (or a full circle of four spans) with an end a rounding off the grid gets that
+    /// end on it too: its form's interval would start or end a rounding inside a knot span,
+    /// and the kernel's structured bound on the gap of its pcurves, which takes the curve's
+    /// spans as they are, does not apply there, so each use's proof bisects (#17740: a
+    /// spline circle labelled on a face's frame 1e-16 rad off its quarter line, 0.3 to 0.5 s
+    /// for each use instead of under 1 ms).
+    fn circle_ends_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
         let BCurve::Circle { radius, .. } = &self.curve else { return None };
         let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
-        // Five quadratic spans have two knots per interior join and three at each end.
         let [first, last] = self.vertices;
-        if first != last || knots.len() != 14 {
-            return None;
-        }
-
         let [lo, hi] = self.interval;
         let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
-        if (hi - lo - TAU).abs() > rounding {
+        let quarter = |x: f64| (x / FRAC_PI_2).round() * FRAC_PI_2;
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let (start, end) = if first == last && knots.len() == 14 {
+            if (hi - lo - TAU).abs() > rounding {
+                return None;
+            }
+            let start = quarter(lo);
+            (start, start + TAU)
+        } else {
+            let on = |x: f64| if (quarter(x) - x).abs() <= rounding { quarter(x) } else { x };
+            (on(lo), on(hi))
+        };
+        if start == lo && end == hi {
             return None;
         }
-        let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
-        let end = start + TAU;
         // Arc length bounds the end displacement and the clipped span's control distances.
         // Round both the angular difference and the product outward before testing the budgets.
         let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
@@ -290,12 +301,12 @@ impl EdgeB {
             return None;
         }
 
-        let vertex = vertices.get(first as usize)?;
         let curve = CurveEval::new(&self.curve).ok()?;
-        let point = Vec3::from(vertex.point);
-        let vertex_budget = vertex.tolerance / CHECKED_GAP_FACTOR;
-        if !(curve.point(start)?.dist(point).max(curve.point(end)?.dist(point)) <= vertex_budget) {
-            return None;
+        for (t, v) in [(start, first), (end, last)] {
+            let vertex = vertices.get(v as usize)?;
+            if !(curve.point(t)?.dist(Vec3::from(vertex.point)) <= vertex.tolerance / CHECKED_GAP_FACTOR) {
+                return None;
+            }
         }
 
         Some([start, end])
@@ -1228,7 +1239,7 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
-            if let Some(interval) = edge.circle_seam_on_grid(&self.vertices)
+            if let Some(interval) = edge.circle_ends_on_grid(&self.vertices)
                 && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
             {
                 edge.interval = interval;

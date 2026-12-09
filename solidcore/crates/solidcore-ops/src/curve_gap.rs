@@ -5,6 +5,7 @@
 //! ([`GapFace::same_parameter_gap`]), for an importer that sets an edge's tolerance before the
 //! body exists. Only the conversion and the call: the bound is the kernel's.
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::curve::curve::CurveKind;
 use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
@@ -192,21 +193,70 @@ impl GapFace {
                 Err(SolidError::InvalidInput { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
+            // A line is bounded as the segment of its points at the interval's ends, each within
+            // its rounding of the line's exact point there (`Line::segment_over`); the line and
+            // the segment are both affine in the parameter, so they are that far apart at most,
+            // and it is added to the segment's bound. The kernel's own data for a line (its NURB
+            // over the line's whole extent) carries a slack of its own, about 4.3e-8 mm on a
+            // 30 mm seam of a rational cylinder, which kept every bound on a seam above half a
+            // 1e-7 mm tolerance and raised it (#17740).
+            let (edge, slack) = match edge.curve.kind() {
+                CurveKind::Line(line) => {
+                    let Some([(p, e), (q, f)]) = line.segment_over(&edge.interval) else {
+                        return Ok(None);
+                    };
+                    let [t0, t1] = [edge.interval.min(), edge.interval.max()];
+                    let segment = Record::Spline {
+                        knots: vec![t0, t0, t1, t1],
+                        points: vec![[p.x, p.y, p.z], [q.x, q.y, q.z]],
+                    };
+                    let Ok(segment) = solidcore_convert::curve(&segment) else {
+                        return Ok(None);
+                    };
+                    let made = match from_parameters(k, &segment, [t0, t1]) {
+                        Ok(made) => made,
+                        Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    // (each coordinate within `e` or `f`: the distance within √3 times the larger)
+                    let slack = (e.max(f) * 1.732_050_807_568_877_4).next_up().next_up();
+                    (made, slack)
+                }
+                _ => (edge, 0.0),
+            };
+            if !slack.is_finite() {
+                return Ok(None);
+            }
             let uv = match uv_trim_on_edge(&trim, interval, &edge.interval, self.0.scale) {
                 Ok(uv) => uv,
                 Err(SolidError::InvalidInput { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            trim_same_parameter_gap_bound_within(
+            // (a cutoff that is not finite stays as it is; one below the rounding is 0)
+            let less = |x: f64| {
+                if slack > 0.0 && x.is_finite() {
+                    (Ivl::from(x) - Ivl::from(slack)).lo.max(0.0)
+                } else {
+                    x
+                }
+            };
+            let bound = trim_same_parameter_gap_bound_within(
                 k,
                 &self.0.surface,
                 &edge.curve,
                 &uv,
                 [edge.interval.min(), edge.interval.max()],
                 floor,
-                [enough, over],
+                [less(enough), less(over)],
                 None,
-            )
+            )?;
+            Ok(bound.map(|b| {
+                if slack > 0.0 {
+                    (Ivl::from(b) + Ivl::from(slack)).hi
+                } else {
+                    b
+                }
+            }))
         })
     }
 }
