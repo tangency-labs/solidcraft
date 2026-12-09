@@ -763,6 +763,26 @@ fn render_workspace_frame_aspect_fits_a_progressive_cpu_shot() {
     super::cpu::validate_progressive_image(&h.app).unwrap();
 }
 
+/// A saved shot that is not the workspace's, with fixed CPU sampling (Compact, 16 primary
+/// samples, supersampling 2): 16:9 at 1360 × 765 traces 2720 × 1530 × 16 = 66,585,600 camera
+/// samples, over Compact's 16,777,216, so the button sets 672 × 378 (16,257,024; the next step
+/// up, 688 × 387, is 17,040,384), which Render takes once the shot is active.
+#[test]
+fn render_workspace_frame_aspect_fits_a_saved_fixed_sampling_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","primary_samples":16,"supersampling":2}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    assert_ne!(h.app.render_workspace.view.name, "Hero");
+    shot::choose_aspect(&mut h.app, "Hero", 0).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (672, 378));
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    assert_eq!(h.app.render_workspace.view.method, super::ImageMethod::CpuRaytrace);
+    assert_eq!(h.app.render_workspace.view.studio.supersampling, 2);
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+    assert!(super::cpu::validate_image_size(&h.app, 688, 387).is_err());
+}
+
 #[test]
 fn render_workspace_frame_shot_edits_revert_duplicate_and_rename_use_existing_commands() {
     let mut h = frame_editor_fixture();
