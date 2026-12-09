@@ -723,11 +723,26 @@ pub fn offset_faces_with(
                 return Ok(Err(e));
             }
         }
-        let mut exec = OffsetFacesExecutive::new();
-        if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
-            return Ok(Err(
-                faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
-            ));
+        // (#27064) a whole cylinder wall between two planes square to its axis (a drilled hole,
+        // a turned boss) moves by one Boolean with the ring between its radii, not by the
+        // general move's intersections over the whole body; anything else, or a ring that
+        // fails, moves the general way (the body is as it was then)
+        let ring = match picked.as_slice() {
+            [f] => matches!(
+                solidcore::topology::brep::local_operation::offset_complete_cylinder(
+                    k, b, *f, distance
+                ),
+                Ok(Some(()))
+            ),
+            _ => false,
+        };
+        if !ring {
+            let mut exec = OffsetFacesExecutive::new();
+            if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+                return Ok(Err(
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
+                ));
+            }
         }
         let moved = std::mem::take(b);
         match contract {
