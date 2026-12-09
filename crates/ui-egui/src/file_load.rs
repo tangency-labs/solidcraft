@@ -3330,10 +3330,9 @@ M30
     /// one Import feature, as before.
     #[test]
     fn freecad_history_preference_keeps_the_solids_only_import() {
-        // The bracket without its fillet, whose whole history rebuilds with cadmpeg 0.7.0.
-        let path = solidcraft_io::BRACKET_UNROUNDED_FCSTD_PATH;
+        let path = solidcraft_io::BRACKET_FCSTD_PATH;
         assert!(crate::prefs::Prefs::default().freecad_history, "on by default");
-        for (on, types) in [(true, vec!["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature"]), (false, vec!["BaseFeature"])] {
+        for (on, types) in [(true, vec!["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]), (false, vec!["BaseFeature"])] {
             let mut app = SolveApp::new(Session::default(), Default::default());
             app.preferences.freecad_history = on;
             app.insert_path(path);

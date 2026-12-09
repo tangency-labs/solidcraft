@@ -19,29 +19,61 @@ const ACCEPTED: [&str; 2] = ["fcstd", "rhino"];
 const EDGE_WORK: usize = 1 << 22;
 
 /// The FreeCAD file `name`'s design history, decoded at full depth as a file of at most
-/// `max_bytes` is, with a point on each model edge its features' picks resolve to.
+/// `max_bytes` is, with a point on each edge its features' picks resolve to: an edge of the
+/// model, or of the stored state a pick is anchored in (the shape a fillet or chamfer rounds).
 pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, String> {
     let (ir, mut arenas) = read_design(name, bytes, max_bytes)?;
-    let index = std::cell::OnceCell::new();
     let work = WorkBudget::new(EDGE_WORK);
-    let edges: std::collections::HashSet<&str> = ir.geometry.edges.iter().map(|e| e.id.as_str()).collect();
     let mut ids = Vec::new();
     for feature in &arenas.features {
         resolved_edges(feature, &mut |id| {
-            if edges.contains(id) {
+            if !ids.iter().any(|known| known == id) {
                 ids.push(id.to_string());
             }
         });
     }
-    for id in ids {
-        if arenas.edge_points.contains_key(&id) {
+    if ids.is_empty() {
+        return Ok(arenas);
+    }
+    place_edges(&ir, &work, &mut ids, &mut arenas.edge_points);
+    // The rest are records of stored states, each rebuilt only while an edge is still missing.
+    let limits = cadmpeg_core::decode::ResourceLimits::default();
+    for evaluation in &ir.design.evaluations {
+        if ids.is_empty() {
+            break;
+        }
+        if !matches!(evaluation.of, cadmpeg_ir::design::refs::Evaluated::State(_)) {
             continue;
         }
-        if let Some(p) = edge_point(&ir, index.get_or_init(|| ModelIndex::build(&ir)), &work, &id) {
-            arenas.edge_points.insert(id, p);
+        let Ok(state) = ir.resolved_evaluation_state(&evaluation.id, &limits) else { continue };
+        let records = state.records();
+        if !records.edges.iter().any(|e| ids.iter().any(|id| id == e.id.as_str())) {
+            continue;
         }
+        let mut stored = ir.clone();
+        stored.geometry = records.clone();
+        place_edges(&stored, &work, &mut ids, &mut arenas.edge_points);
     }
     Ok(arenas)
+}
+
+/// Puts a point on each edge of `ids` that `ir`'s geometry holds into `points`, and takes it
+/// out of `ids`.
+fn place_edges(ir: &CadIr, work: &WorkBudget, ids: &mut Vec<String>, points: &mut HashMap<String, Vec3>) {
+    let edges: std::collections::HashSet<&str> = ir.geometry.edges.iter().map(|e| e.id.as_str()).collect();
+    if !ids.iter().any(|id| edges.contains(id.as_str())) {
+        return;
+    }
+    let index = ModelIndex::build(ir);
+    ids.retain(|id| {
+        if !edges.contains(id.as_str()) {
+            return true;
+        }
+        if let Some(p) = edge_point(ir, &index, work, id) {
+            points.insert(id.clone(), p);
+        }
+        false
+    });
 }
 
 /// Every edge a pick in `value` resolves to (a pick's `resolved` entities), in document order.

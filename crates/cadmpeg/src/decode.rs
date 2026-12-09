@@ -119,10 +119,12 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 }
 
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
-/// own conversion does, adding its findings to `warnings`. A model that fails only for the
-/// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid
-/// and, again, some of the solid's own edges) has those left out, with a warning: the solids
-/// are what is imported. Otherwise an invalid model is refused, naming its errors.
+/// own conversion does, adding its findings to `warnings`. The loose edges and points a body
+/// with faces also lists (a FreeCAD compound that holds a solid and, again, some of the solid's
+/// own edges) are left out first, with a warning naming how many: the solids are what is
+/// imported. cadmpeg 0.7.1 gives a listed edge a face runs along to the face, leaving its wire
+/// shell empty; such a shell goes too, with what cadmpeg reports about its edges. An invalid
+/// model is refused, naming its errors.
 pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], limit: u64, warnings: &mut Vec<String>) -> Result<(), String> {
     let check = |ir: &CadIr| -> Result<cadmpeg_ir::report::check::ValidationReport, String> {
         let policy = policy(limit);
@@ -132,20 +134,21 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         ctx.finish_session().map_err(|e| e.to_string())?;
         Ok(validation)
     };
-    let mut validation = check(ir)?;
-    if !validation.is_ok() {
-        let left_out = drop_loose_shells(ir);
-        if !left_out.is_empty() {
-            let retry = check(ir)?;
-            if retry.is_ok() {
-                warnings.extend(left_out.iter().map(|(body, n)| {
-                    let body = body.as_deref().map_or_else(|| "a body".to_string(), |b| format!("body '{b}'"));
-                    format!("{name}: {n} loose edges and points of {body} left out; the file lists them beside the body's faces, and only its solids are imported")
-                }));
-            }
-            validation = retry;
-        }
+    let left_out = drop_loose_shells(ir);
+    if !left_out.is_empty() {
+        let shells: std::collections::HashSet<&str> = ir.geometry.shells.iter().map(|s| s.id.as_str()).collect();
+        warnings.retain(|w| {
+            let shell = w.strip_prefix(WIRE_OWNERSHIP).and_then(|rest| rest.strip_prefix(": shell ")).and_then(|rest| rest.split(' ').next());
+            shell.is_none_or(|shell| shells.contains(shell))
+        });
+        warnings.extend(left_out.iter().filter(|(_, n)| *n > 0).map(|(body, n)| {
+            let body = body.as_deref().map_or_else(|| "a body".to_string(), |b| format!("body '{b}'"));
+            format!(
+                "{name}: {n} loose edges and points of {body} left out; the file lists them beside the body's faces, and only its solids are imported"
+            )
+        }));
     }
+    let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {
         let mut errors: Vec<&str> = Vec::new();
@@ -158,6 +161,9 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
     }
     Ok(())
 }
+
+/// cadmpeg's loss for an edge of a wire shell that a face's boundary owns as well.
+const WIRE_OWNERSHIP: &str = "fcstd/topology.wire-ownership-retained";
 
 /// Leave out of `ir` the shells without faces (wire edges and free vertices) of each body that
 /// also has shells with faces, with the edges and points only they held, and the regions left
@@ -211,7 +217,16 @@ fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
     for r in &mut g.regions {
         r.retain_stated_shells(|s| !gone.contains(s.as_str()));
     }
+    let regions_before: HashSet<String> = g.regions.iter().map(|r| r.id.as_str().to_string()).collect();
     g.regions.retain(|r| r.stated_shells().next().is_some());
+    // The names of what went go with it (cadmpeg 0.7.1 names the current geometry's entities).
+    let mut removed: HashSet<String> = regions_before;
+    removed.retain(|r| !g.regions.iter().any(|x| x.id.as_str() == r));
+    removed.extend(gone.iter().cloned().chain(lone_edges.iter().cloned()).chain(lone_points.iter().cloned()));
+    let names: std::collections::BTreeMap<_, _> =
+        ir.design.names.entries().iter().filter(|(entity, _)| !removed.contains(entity.id())).map(|(e, n)| (e.clone(), n.clone())).collect();
+    ir.design.names = names.into();
+    let g = &mut ir.geometry;
     // What the body is without them: a solid where each shell it keeps is closed, every edge
     // with a curve used twice in it, else a sheet.
     let closed = |shell: &str| {

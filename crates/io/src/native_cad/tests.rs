@@ -121,15 +121,18 @@ fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
     }
 }
 
-/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
-/// its own check refuses; they are left out with a warning, and the box imports alone.
-/// Left out with the box's own edges, the compound's other loose edges and points go too, with
-/// the edges and points only they held, so the box imports alone; the warning counts each edge
-/// and point, not the shells cadmpeg holds them in (a wire's edges share one).
+/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces; they are
+/// left out with a warning, and the box imports alone, written to STEP as a solid. The compound
+/// lists a wire of four of the box's own edges, a line and a point: cadmpeg 0.7.1 gives the box's
+/// edges to its faces, so the line and the point are what is left out, counted as edges and
+/// points, not as the shells cadmpeg holds them in; what cadmpeg says of the wire's edges goes
+/// with it.
 #[test]
 fn a_compound_with_other_loose_edges_and_points_imports_the_solid() {
-    let (_, warnings) = native_cad_to_step(LOOSE_BLOCK_FCSTD, "loose.FCStd").unwrap_or_else(|e| panic!("{e}"));
-    assert!(warnings.iter().any(|w| w.contains("6 loose edges and points")), "{warnings:?}");
+    let (step, warnings) = native_cad_to_step(LOOSE_BLOCK_FCSTD, "loose.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
+    assert!(warnings.iter().any(|w| w.contains("2 loose edges and points")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("wire-ownership")), "{warnings:?}");
     for reader in READERS {
         let sf = read(LOOSE_BLOCK_FCSTD, "dir/loose.FCStd", reader);
         assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
@@ -138,11 +141,14 @@ fn a_compound_with_other_loose_edges_and_points_imports_the_solid() {
     }
 }
 
+/// A compound that lists the box's twelve edges again beside the box: cadmpeg 0.7.1 gives each to
+/// the box's faces, leaving its wire shell empty, so the box imports alone, a solid, and nothing
+/// it holds is said to be left out.
 #[test]
 fn a_compound_listing_its_solids_edges_again_imports_the_solid() {
     let (step, warnings) = native_cad_to_step(EDGED_BLOCK_FCSTD, "edged.FCStd").unwrap_or_else(|e| panic!("{e}"));
     assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
-    assert!(warnings.iter().any(|w| w.contains("12 loose edges and points")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("loose edges and points") || w.contains("wire-ownership")), "{warnings:?}");
     for reader in READERS {
         let sf = read(EDGED_BLOCK_FCSTD, "dir/edged.FCStd", reader);
         assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
@@ -292,34 +298,15 @@ fn measured(d: &NativeDesign) -> Vec<solidcraft_kernel::BodyMeasure> {
     design::evaluate(&d.doc).unwrap().iter().map(|b| solidcraft_kernel::measure(b).unwrap()).collect()
 }
 
-/// The history without its fillets and chamfers. cadmpeg 0.7.0 names a FreeCAD fillet's or
-/// chamfer's edges as FreeCAD does (`Edge1` of the shape it rounds) without saying where they are,
-/// so such a feature cannot be rebuilt: the history refuses, naming it ([`rounds_refuse`]), and
-/// the file comes in as its solids. What comes before it still rebuilds as it did.
-fn without_rounds(bytes: &[u8], name: &str) -> NativeDesign {
-    let mut h = convert::history(name, bytes).unwrap();
-    h.features.retain(|f| !matches!(f.pointer("/definition/operation/kind").and_then(|k| k.as_str()), Some("fillet" | "chamfer")));
-    design::rebuild(&h).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-
-/// A file whose history holds a fillet or chamfer is not rebuilt, the feature named (see
-/// [`without_rounds`]).
-fn rounds_refuse(bytes: &[u8], name: &str, round: &str) {
-    let e = native_cad_design(bytes, name).err().unwrap_or_default();
-    assert_eq!(e, format!("{round}: its edges could not be found in the shape it rounds"));
-}
-
 /// A FreeCAD body's history comes in as features: its sketches, with every constraint FreeCAD
-/// solved them with, and the pad and pocket that use them, building the volume FreeCAD built
-/// before its fillet: the 40 × 20 × 10 mm pad less the 3 mm-radius hole through it, 8000 − 90π
-/// mm³ (FreeCAD's fillet takes 4 × (4 − π) × 10 off that, to 7840 − 50π).
+/// solved them with, the pad and pocket that use them, and the fillet, building the volume FreeCAD
+/// built (7840 − 50π mm³).
 #[test]
 fn freecad_history_rebuilds_as_features() {
-    rounds_refuse(BRACKET_FCSTD, "bracket.FCStd", "Fillet");
-    let d = without_rounds(BRACKET_FCSTD, "bracket.FCStd");
-    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature"]);
+    let d = native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap();
+    assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
     let names: Vec<&str> = d.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["Profile", "Pad", "HoleSketch", "Pocket"]);
+    assert_eq!(names, ["Profile", "Pad", "HoleSketch", "Pocket", "Fillet"]);
     assert_eq!(d.doc.features[1].body_names, ["Bracket"], "the pad makes the body FreeCAD calls Bracket");
     assert!(d.warnings.is_empty(), "every constraint came over: {:?}", d.warnings);
     let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &d.doc.features[0].kind else { panic!("not a sketch") };
@@ -327,24 +314,19 @@ fn freecad_history_rebuilds_as_features() {
     assert_eq!(sketch.constraints.iter().filter(|c| c.param.is_some()).count(), 2, "its 40 and 20 mm dimensions are parameters");
     let m = measured(&d);
     assert_eq!(m.len(), 1);
-    let expected = 8000.0 - 90.0 * std::f64::consts::PI;
+    let expected = 7840.0 - 50.0 * std::f64::consts::PI;
     assert!((m[0].volume - expected).abs() < 0.05, "volume {}", m[0].volume);
 }
 
-/// A revolved body placed off the origin: the sketch on the body's XZ plane, and the revolution
-/// and groove turning the way FreeCAD turns them, where the body puts them (its chamfer is not
-/// rebuilt: [`without_rounds`]).
+/// A revolved body placed off the origin: the sketch on the body's XZ plane, the revolution and
+/// groove turning the way FreeCAD turns them, and the chamfered edge found where the body puts it.
 #[test]
 fn freecad_revolutions_rebuild_in_their_body_placement() {
-    rounds_refuse(KNOB_FCSTD, "knob.FCStd", "Chamfer");
-    let d = without_rounds(KNOB_FCSTD, "knob.FCStd");
-    assert_eq!(types(&d), ["Sketch", "RevolveFeature", "Sketch", "RevolveFeature"]);
+    let d = native_cad_design(KNOB_FCSTD, "knob.FCStd").unwrap();
+    assert_eq!(types(&d), ["Sketch", "RevolveFeature", "Sketch", "RevolveFeature", "ChamferFeature"]);
     let m = measured(&d);
-    // FreeCAD: 2564.878 mm³ with its 1 mm chamfer, which takes at most a 1 × 1 mm half-square
-    // round the knob's 12 mm radius (2π × 12 × 0.5 mm³) off; the body is turned 30° about Z and
-    // moved 50 mm along X.
-    let chamfer = 2.0 * std::f64::consts::PI * 12.0 * 0.5;
-    assert!(m[0].volume > 2564.878 && m[0].volume < 2564.878 + chamfer, "volume {}", m[0].volume);
+    // FreeCAD: 2564.878 mm³; the body is turned 30° about Z and moved 50 mm along X.
+    assert!((m[0].volume - 2564.878).abs() < 0.3, "volume {}", m[0].volume);
     assert!(m[0].bbox.min.x > 37.9 && m[0].bbox.max.x < 60.5 && (m[0].bbox.max.z - 8.0).abs() < 1e-6, "{:?}", m[0].bbox);
 }
 
@@ -457,22 +439,18 @@ fn hostile_freecad_history_never_panics() {
 }
 
 /// A body with holes in its sketch, a pocket along an origin axis, a mirror, polar and linear
-/// patterns and a binder rebuilds step for step: FreeCAD's volume before its fillet, 7818.009 mm³
-/// with the 2 mm corner rounds of the 5 mm plate put back, 4 × (4 − π) × 5 mm³ (the fillet is not
-/// rebuilt: [`without_rounds`]).
+/// patterns and a binder rebuilds step for step: FreeCAD's volume, 7818.009 mm³.
 #[test]
 fn freecad_patterns_and_mirrors_rebuild() {
-    rounds_refuse(PLATE_FCSTD, "plate.FCStd", "Fillet");
-    let d = without_rounds(PLATE_FCSTD, "plate.FCStd");
+    let d = native_cad_design(PLATE_FCSTD, "plate.FCStd").unwrap();
     let kinds = types(&d);
-    for kind in ["MirrorFeature", "CircularPatternFeature", "RectangularPatternFeature"] {
+    for kind in ["MirrorFeature", "CircularPatternFeature", "RectangularPatternFeature", "FilletFeature"] {
         assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
     }
     assert_eq!(kinds.iter().filter(|k| **k == "Sketch").count(), 4, "the binder makes no feature: {kinds:?}");
     let m = measured(&d);
     assert_eq!(m.len(), 1);
-    let unrounded = 7818.009 + 4.0 * (4.0 - std::f64::consts::PI) * 5.0;
-    assert!((m[0].volume - unrounded).abs() < 0.05, "volume {}", m[0].volume);
+    assert!((m[0].volume - 7818.009).abs() < 0.05, "volume {}", m[0].volume);
 }
 
 /// In a file saved from FreeCAD's window the tip feature's shape is shown, and so is a binder;
@@ -1062,6 +1040,19 @@ fn add_cylinder(doc: &mut solidcraft_doc::Document) {
     .unwrap();
 }
 
+/// A sphere of radius 6 mm at x = 80 mm.
+fn add_sphere(doc: &mut solidcraft_doc::Document) {
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Sphere {
+            center: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(80.0, 0.0, 0.0)),
+            radius: "6".into(),
+            operation: solidcraft_doc::Operation::NewBody,
+        },
+        None,
+    )
+    .unwrap();
+}
+
 fn evaluated(doc: &solidcraft_doc::Document) -> solidcraft_doc::Model {
     let mut model = solidcraft_doc::Model::new();
     model.evaluate(doc);
@@ -1153,23 +1144,23 @@ fn a_box_exports_to_rhino_and_reads_back() {
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
-/// the bytes themselves); a cylinder, whose round faces cadmpeg's Rhino writer cannot write
+/// the bytes themselves); a sphere, whose round faces cadmpeg's Rhino writer cannot write
 /// exactly yet, is written as its mesh, with warnings naming it, and that mesh spans the
-/// cylinder: radius 6 mm, 15 mm high, at x = 80 mm.
+/// sphere: radius 6 mm, at x = 80 mm.
 #[test]
-fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
+fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let mut doc = solidcraft_doc::Document::new("Parts");
     add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    add_cylinder(&mut doc);
+    add_sphere(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
     let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::Rhino).unwrap();
-    let cylinder = &names[1];
-    assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as its mesh only"))), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as a mesh without its name or colour"))), "{warnings:?}");
+    let sphere = &names[1];
+    assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as its mesh only"))), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as a mesh without its name or colour"))), "{warnings:?}");
     // The box reads back through SolidCraft's readers. The mesh is not a solid: SolidCraft's own
-    // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the cylinder.
+    // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the sphere.
     for reader in READERS {
         let sf = read(&bytes, "parts.3dm", reader);
         let mut got = solids(&sf);
@@ -1177,7 +1168,7 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
             let mesh = sf.import.bodies.iter().position(|b| b.body.is_mesh()).unwrap_or_else(|| panic!("no mesh body: {got:?}"));
             let m = solidcraft_kernel::measure(&sf.import.bodies[mesh].body).unwrap();
             let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
-            for (got, want) in bb.iter().zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
+            for (got, want) in bb.iter().zip([74.0, -6.0, -6.0, 86.0, 6.0, 6.0]) {
                 assert!((got - want).abs() < 0.01, "{bb:?}");
             }
             got.retain(|s| s.1 != bb.map(|v| (v * 1e3).round() as i64));
@@ -1186,13 +1177,13 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     }
 }
 
-/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden cylinder, which
+/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden sphere, which
 /// cadmpeg's Rhino writer writes as a mesh with no visibility, is said to be written shown.
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let mut doc = solidcraft_doc::Document::new("Parts");
     add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    add_cylinder(&mut doc);
+    add_sphere(&mut doc);
     let model = evaluated(&doc);
     let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();

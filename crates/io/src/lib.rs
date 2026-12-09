@@ -3725,8 +3725,3 @@ mod tests {
 pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
 /// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
 pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
-/// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket_unrounded.FCStd`, the
-/// bracket without its fillet, whose whole history rebuilds.
-pub const BRACKET_UNROUNDED_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket_unrounded.FCStd");
-/// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket_unrounded.FCStd`.
-pub const BRACKET_UNROUNDED_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket_unrounded.FCStd");

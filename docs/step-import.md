@@ -134,7 +134,7 @@ A FreeCAD file's design history is rebuilt as features by default (`history: fea
 | Sketcher sketch: lines, circles, arcs, points | Sketch on the same plane, with FreeCAD's solved geometry and each constraint that keeps it (coincident, horizontal, vertical, parallel, perpendicular, tangent, equal, point on object, symmetric, midpoint, fixed, distance, horizontal and vertical distance, radius, diameter, angle); dimensions become parameters |
 | Pad, Pocket, Part Extrusion: blind, through all, symmetric, two-sided, along the sketch normal or an edge | Extrude (new body, join, cut); a loop inside another is a hole, as FreeCAD makes faces |
 | Revolution, Groove, Part Revolution: angle, symmetric, two-sided | Revolve |
-| Fillet (constant radius), Chamfer (distance, two distances, distance and angle) | Fillet, Chamfer on the same edges, where cadmpeg says where the edges are: cadmpeg 0.7.0 names them as FreeCAD does (`Edge1` of the shape rounded) and no more, so a file with a fillet or chamfer comes in as its solids and sketches |
+| Fillet (constant radius), Chamfer (distance, two distances, distance and angle) | Fillet, Chamfer on the same edges |
 | Part and PartDesign box, cylinder, cone, sphere, torus (whole) | Box, Cylinder, Cone, Sphere, Torus |
 | Mirrored, LinearPattern (one direction), PolarPattern of features | Mirror, Pattern of the same features |
 | Body placement, datum planes, axes and points, shape binders | applied to the features / not rebuilt (sketches on them keep their place) |

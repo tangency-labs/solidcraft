@@ -441,21 +441,26 @@ fn a_box_exports_to_rhino_named_after_the_body() {
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
-/// the bytes themselves); a cylinder, whose round faces cadmpeg's Rhino writer cannot write
-/// exactly yet, is written as its mesh, and that mesh spans the cylinder: radius 6 mm, 15 mm high,
-/// at x = 80 mm.
+/// the bytes themselves). A cylinder is written exactly (cadmpeg 0.7.1 writes cylinder faces to
+/// Rhino), with its colour; a sphere, whose round faces cadmpeg's Rhino writer cannot write
+/// exactly yet, is written as its mesh, and that mesh spans the sphere: radius 6 mm, at x = 80 mm.
 #[test]
-fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
+fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let cylinder = solidcraft_kernel::cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let look = |rgb| Some(Look::custom(rgb, 1.0));
-    let (mut a, mut b) = (body("Body1", &one), body("Body2", &cylinder));
-    (a.look, b.look) = (look([255, 128, 0]), look([0, 64, 255]));
-    let exported = export(&flat("Parts", vec![shown(a), shown(b)]), Format::Rhino, &options("parts.3dm")).unwrap();
+    let (mut a, mut b, mut c) = (body("Body1", &one), body("Body2", &sphere), body("Body3", &cylinder));
+    (a.look, b.look, c.look) = (look([255, 128, 0]), look([0, 64, 255]), look([0, 255, 0]));
+    let exported = export(&flat("Parts", vec![shown(a), shown(b), shown(c)]), Format::Rhino, &options("parts.3dm")).unwrap();
     let ir = rhino_model(&exported.bytes);
-    let block = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
-    let c = block.color.unwrap();
-    assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    let colour = |name: &str| {
+        let body = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("{name} is exact"));
+        let c = body.color.unwrap();
+        [c.r(), c.g(), c.b(), c.a()]
+    };
+    assert_eq!(colour("Body1"), [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    assert_eq!(colour("Body3"), [0.0, 1.0, 0.0, 1.0]);
     let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -466,20 +471,20 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
             hi[k] = hi[k].max(v);
         }
     }
-    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-        // Within the mesh's chord tolerance (2e-4 of the cylinder's 22.6 mm diagonal).
+    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, -6.0, 86.0, 6.0, 6.0]) {
+        // Within the mesh's chord tolerance (2e-4 of the sphere's 20.8 mm diagonal).
         assert!((got - want).abs() < 0.01, "{lo:?} {hi:?}");
     }
 }
 
-/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden cylinder, which
+/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden sphere, which
 /// cadmpeg's Rhino writer writes as a mesh with no visibility, is said to be written shown.
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let hidden = |name, b| ShownBody { hidden: true, ..shown(body(name, b)) };
-    let model = flat("Parts", vec![hidden("Body1", &one), hidden("Body2", &cylinder)]);
+    let model = flat("Parts", vec![hidden("Body1", &one), hidden("Body2", &sphere)]);
     let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
     let said = |name: &str| exported.warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(said("Body2"), "{:?}", exported.warnings);
@@ -576,25 +581,27 @@ fn a_usd_file_name_picks_its_encoding() {
     assert_eq!([target("x.usda"), target("x.usdc"), target("x.usd"), target("x.usdz")], [Some("usda"), Some("usdc"), Some("usdc"), Some("usdz")]);
 }
 
-/// A shape the writer writes is exported with no mesh given, and one it cannot write (a cylinder to
-/// Rhino) asks for its mesh, listed with every other such body, and is then written as its mesh.
+/// A shape the writer writes (a box or a cylinder to Rhino) is exported with no mesh given, and one
+/// it cannot write (a sphere to Rhino) asks for its mesh, listed with every other such body, and
+/// is then written as its mesh.
 #[test]
 fn a_mesh_is_asked_for_only_where_the_shape_cannot_be_written() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let round = solidcraft_kernel::cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let meshless = |name: &str, b: &solidcraft_kernel::Body| {
         let mut e = body(name, b);
         e.mesh = None;
         shown(e)
     };
-    let written = export(&flat("Block", vec![meshless("Body1", &one)]), Format::Rhino, &options("block.3dm")).unwrap();
+    let written = export(&flat("Block", vec![meshless("Body1", &one), meshless("Body2", &round)]), Format::Rhino, &options("block.3dm")).unwrap();
     assert!(written.warnings.is_empty(), "{:?}", written.warnings);
-    let mut model = flat("Parts", vec![meshless("Body1", &cylinder)]);
+    let mut model = flat("Parts", vec![meshless("Body1", &sphere)]);
     assert!(matches!(export(&model, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [0]));
-    model.shown.as_mut().unwrap()[0].body.mesh = Some(mesh_of(&cylinder));
+    model.shown.as_mut().unwrap()[0].body.mesh = Some(mesh_of(&sphere));
     let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
     assert!(exported.warnings.iter().any(|w| w.starts_with("Body1: written as its mesh only")), "{:?}", exported.warnings);
-    let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &cylinder), meshless("Body3", &cylinder)]);
+    let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &sphere), meshless("Body3", &sphere)]);
     assert!(matches!(export(&many, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [1, 2]));
 }
 

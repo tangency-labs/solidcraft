@@ -4,13 +4,7 @@
 # - 160 + 40 pi = 7840 - 50 pi. Run inside FreeCAD as an external program, from this directory:
 # `freecadcmd make_bracket_fcstd.py` (made with FreeCAD from conda-forge through
 # `pixi exec -s freecad freecadcmd make_bracket_fcstd.py`).
-#
-# With BRACKET_UNROUNDED=1 in the environment it writes bracket_unrounded.FCStd instead: the same
-# body without its fillet, volume 8000 - 90 pi, for the tests that need a history every step of
-# which rebuilds.
 import os
-
-UNROUNDED = os.environ.get("BRACKET_UNROUNDED") == "1"
 
 import FreeCAD
 import Part
@@ -58,11 +52,6 @@ pocket.Type = "ThroughAll"
 pocket.Reversed = True
 hole.Visibility = False
 doc.recompute()
-
-if UNROUNDED:
-    print("volume", pocket.Shape.Volume)
-    doc.saveAs(os.path.join(os.getcwd(), "bracket_unrounded.FCStd"))
-    raise SystemExit(0)
 
 # Fillet the four vertical edges of the pocketed block.
 vertical = []

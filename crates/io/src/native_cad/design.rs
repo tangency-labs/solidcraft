@@ -149,7 +149,7 @@ pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
     let mut b = Builder::new(arenas);
     // A point on a model edge a pick names, placed: by the object whose shape it is on, and that
     // object by its body. A pick states the point (its witness, in its object's frame), or the
-    // model edge it resolves to (on which cadmpeg's reader gives a point).
+    // edge it resolves to (on which cadmpeg's reader gives a point).
     let placed_edge = |pick: &Value| -> Option<Vec3> {
         let object = pick.pointer("/target/value/within/value").and_then(Value::as_str).map(short);
         let at = match vec3(pick.pointer("/witness/point")) {
@@ -753,9 +753,8 @@ impl Builder {
     }
 
     /// A fillet or chamfer: one feature per set of edges. An edge is placed by the point its pick
-    /// states, or the model edge it resolves to; a pick that states neither (cadmpeg 0.7.0 names
-    /// a FreeCAD edge `Edge1` of the shape it rounds, without saying where it is) refuses the
-    /// rebuild.
+    /// states, or the edge it resolves to (of the model, or of the stored shape it rounds); a pick
+    /// that states neither refuses the rebuild.
     fn edge_treatment(&mut self, d: &Value, fillet: bool, name: &str, body: Option<&str>, edge_point: &EdgePoint<'_>) -> Result<u64, String> {
         let body = body.filter(|b| self.bodies.contains_key(*b)).ok_or_else(|| format!("{name}: no body to act on"))?;
         let groups = d.get("sets").and_then(Value::as_array).filter(|g| !g.is_empty()).ok_or_else(|| format!("{name}: no edges"))?;

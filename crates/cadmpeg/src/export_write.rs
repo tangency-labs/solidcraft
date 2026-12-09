@@ -4,9 +4,9 @@
 //! for it, are the export's warnings; nothing is left out without one.
 //!
 //! - OpenUSD: the extension picks text, binary or a package ([`usd_target`]).
-//! - Rhino `.3dm`: archive version 8 (Rhino 8's), cadmpeg's default. cadmpeg 0.7.0's Rhino
-//!   writer writes a body's exact shape only when every face is a plane and every edge a straight
-//!   line; any other body is written as its mesh, with a warning naming it. It writes no
+//! - Rhino `.3dm`: archive version 8 (Rhino 8's), cadmpeg's default. cadmpeg 0.7.1's Rhino
+//!   writer writes a body's exact shape where it can (planes, cylinders and cones; not yet a
+//!   sphere or a torus); any other body is written as its mesh, with a warning naming it. It writes no
 //!   assemblies, no looks (one colour a body), and meshes without a name or colour, so each body
 //!   is written where the design shows it, and each of those is a warning too.
 //! - STEP (`staged::export_step`) and IGES, when asked for (`file.export`'s `writer: cadmpeg`;

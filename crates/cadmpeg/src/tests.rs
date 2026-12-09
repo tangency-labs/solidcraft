@@ -436,21 +436,24 @@ fn kernel_cases_read_into_records_build_their_expected_bodies() {
     }
 }
 
-/// What the STEP route did with what the records now leave out, each with the reason. A body placed
-/// by a mirror: cadmpeg's STEP writer could not write the placement, so the body came in unplaced
-/// (a loss noted, the geometry in the wrong place). An elliptical cone: the writer wrote a circular
-/// cone, its ratio dropped, so the body came in as if the cone were round.
+/// What the STEP route does with what the records leave out, each with the reason. A body placed
+/// by a mirror: cadmpeg 0.7.1's STEP writer writes the reflected placement, so that route places
+/// it, while the records leave it out. An elliptical cone: the writer writes a circular cone, its
+/// ratio dropped, so the body comes in as if the cone were round.
 #[test]
 fn what_the_records_leave_out_the_step_route_imported_wrongly() {
     // The 10 × 20 × 30 mm block, mirrored in x and moved 100 mm along it: it belongs at x 90..100.
     let mut ir = neutral(BLOCK_FCSTD, "block.FCStd");
-    let unplaced = built(&by_step_text(&ir).0.unwrap());
     for b in &mut ir.geometry.bodies {
         b.transform = Some(cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 100.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap());
     }
-    let (old, losses) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &unplaced), "the STEP route imported the mirrored block where it was before the move");
-    assert!(!losses.is_empty(), "with a loss noted");
+    let (old, _) = by_step_text(&ir);
+    let old = built(&old.unwrap());
+    let [(true, 6, volume, bbox)] = old.as_slice() else { panic!("one whole block: {old:?}") };
+    assert!((volume - 6000.0).abs() < 1e-6, "{old:?}");
+    for (got, want) in bbox.iter().zip([90.0, 0.0, 0.0, 100.0, 20.0, 30.0]) {
+        assert!((got - want).abs() < 1e-6, "the STEP route places the mirrored block: {old:?}");
+    }
     let (new, warnings) = by_records(&ir);
     assert!(new.is_ok_and(|imp| imp.bodies.is_empty()), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("not imported: its placement:")), "{warnings:?}");
