@@ -5,7 +5,7 @@
 //! traits here carry the walks through the types the fields have: options, lists, arrays, planes
 //! and construction definitions.
 
-pub(crate) use solidcore_record::Vec3;
+pub(crate) use cad_values::Vec3;
 
 pub(crate) use crate::ProfileSel;
 use crate::construct::{AxisDef, GeoRef, PointDef};
@@ -113,6 +113,7 @@ impl<T: Walk> Walk for Box<T> {
 }
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
+impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}

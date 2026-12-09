@@ -47,7 +47,8 @@ pub mod assembly_stability;
 mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
-mod types;
+#[doc(hidden)]
+pub mod types;
 
 #[cfg(test)]
 mod coverage_tests;
@@ -56,7 +57,10 @@ pub(crate) mod tests;
 
 // The contracts, by command file.
 pub mod align;
+pub mod annotation;
 pub mod appearance;
+pub mod assemble_mode;
+pub mod bend_notes;
 pub mod board_import;
 pub mod bom;
 pub mod browser;
@@ -128,6 +132,7 @@ pub mod joints;
 pub mod libraries;
 pub mod loft_handles;
 pub mod machinability;
+pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;
@@ -244,6 +249,8 @@ pub use check::run_checked;
 pub use check::run_checked_as;
 pub(crate) use check::run_detached_checked;
 pub use check::run_read_query_checked;
+#[doc(hidden)]
+pub use check::schema_keys;
 pub use types::*;
 
 /// A command's `run` that checks the call against the contract command `$id` publishes

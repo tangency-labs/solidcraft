@@ -3322,7 +3322,7 @@ while IFS= read -r line; do
 done
 "#;
     let argv = vec!["sh".to_string(), "-c".to_string(), script.to_string(), "fake-agent".to_string(), log.to_string_lossy().into_owned()];
-    let bridge = acp::McpBridge { cli: dir.join("solidcraft-cli"), port: 7878, allow_paths: Vec::new() };
+    let bridge = acp::McpBridge { cli: dir.join("solidcraft-cli"), cli_args: Vec::new(), port: 7878, allow_paths: Vec::new() };
     let start = backend::StartContext { cwd: dir.clone(), bridge: Some(bridge.clone()), tools: None, wake: Box::new(|| {}) };
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.agent_chat.backend = Some(Box::new(acp_client::AcpBackend::start(&argv, start).unwrap()));
@@ -5455,7 +5455,7 @@ fn box_selection(app: &mut SolveApp) -> Vec<solidcraft_engine::Sel> {
     app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).expect("a box");
     let face = app.session.execute("model.faces", &json!({"body": "Body1"})).expect("faces")["faces"][0].clone();
     let edge = app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
-    let at = |v: &Value| solidcore_record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
+    let at = |v: &Value| cad_values::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
     vec![
         Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: at(&face["point"]) },
         Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: at(&edge["mid"]) },
@@ -5546,8 +5546,8 @@ fn a_huge_selection_is_counted_not_dropped_silently() {
     assert_eq!((both.items.len(), both.total()), (context::MAX_ITEMS, 200));
     // Unknown bodies, faces and features are described by what is known, without panicking.
     let odd = [
-        Sel::Face { body: "Nope".into(), index: usize::MAX, point: solidcore_record::Vec3::new(f64::NAN, f64::INFINITY, 0.0) },
-        Sel::Edge { body: "Nope".into(), index: 7, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Face { body: "Nope".into(), index: usize::MAX, point: cad_values::Vec3::new(f64::NAN, f64::INFINITY, 0.0) },
+        Sel::Edge { body: "Nope".into(), index: 7, point: cad_values::Vec3::new(0.0, 0.0, 0.0) },
         Sel::Feature { id: u64::MAX },
         Sel::Plane { name: "XY".into() },
         Sel::SketchCurve { id: "c1".into(), sketch: None },
@@ -6289,7 +6289,7 @@ fn a_face_picked_and_selected_at_another_point_is_listed_once() {
     let (mut app, _script, ctx) = app_with_script();
     let sels = box_selection(&mut app);
     let Sel::Face { body, index, point } = sels[0].clone() else { panic!("a face") };
-    let elsewhere = Sel::Face { body, index, point: solidcore_record::Vec3::new(point.x + 1.0, point.y + 1.0, point.z) };
+    let elsewhere = Sel::Face { body, index, point: cad_values::Vec3::new(point.x + 1.0, point.y + 1.0, point.z) };
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[..1]);
@@ -6481,7 +6481,7 @@ fn a_split_wall_clicked_once_is_one_item() {
         .and_then(|faces| faces.iter().find(|f| f["cylinder"]["radius"].is_number()).cloned())
         .expect("the wall");
     let at = &wall["point"];
-    let point = solidcore_record::Vec3::new(at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0), at[2].as_f64().unwrap_or(0.0));
+    let point = cad_values::Vec3::new(at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0), at[2].as_f64().unwrap_or(0.0));
     crate::viewport::select(
         &mut app,
         Some(Sel::Face { body: "Body1".into(), index: wall["index"].as_u64().unwrap_or(0) as usize, point }),
@@ -7401,15 +7401,24 @@ fn the_composer_box_fills_its_parent_in_every_layout() {
         h.frames(4);
         let footer = rect_of("agent_chat:composer_footer").unwrap_or_else(|| panic!("{layout} popped={popped}: the composer area"));
         let boxed = rect_of("agent_chat:composer_box").expect("the input box");
-        let (l, r, t, b) =
-            (boxed.left() - footer.left(), footer.right() - boxed.right(), boxed.top() - footer.top(), footer.bottom() - boxed.bottom());
-        for (edge, gap) in [("left", l), ("right", r), ("top", t), ("bottom", b)] {
-            assert!(gap.abs() <= 1.0, "{layout} popped={popped}: box {edge} edge is {gap} from its parent ({boxed:?} in {footer:?})");
+        let t = solidcraft_theme::Tokens::get();
+        let (l, r, top) = (boxed.left() - footer.left(), footer.right() - boxed.right(), boxed.top() - footer.top());
+        for (edge, actual, expected) in [("left", l, t.space_10), ("right", r, t.space_10), ("top", top, t.space_4)] {
+            assert!(
+                (actual - expected).abs() <= 1.0,
+                "{layout} popped={popped}: box {edge} inset is {actual}, expected {expected} ({boxed:?} in {footer:?})"
+            );
         }
+        assert!(
+            footer.bottom() >= boxed.bottom(),
+            "{layout} popped={popped}: metadata row sits cleanly below box inside footer ({boxed:?} in {footer:?})"
+        );
         let input = rect_of("agent_chat:input").expect("the text");
         assert!(input.left() > boxed.left() + 2.0, "{layout} popped={popped}: the text keeps its own padding");
         let send = rect_of("agent_chat:send").expect("Send");
+        let add = solidcraft_ui_registry::handle_at("agent_chat:add").expect("+");
         assert!(boxed.contains_rect(send), "{layout} popped={popped}: Send stays inside the box");
+        assert!(boxed.contains(add), "{layout} popped={popped}: + stays inside the box");
     }
 }
 
@@ -8116,7 +8125,7 @@ fn a_chip_lights_its_face_by_name_after_the_faces_are_renumbered() {
     let (mut app, _script, _ctx) = app_with_script();
     app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).expect("a box");
     let faces = app.session.execute("model.faces", &json!({"body": "Body1"})).expect("faces")["faces"].as_array().cloned().unwrap_or_default();
-    let at = |v: &Value| solidcore_record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
+    let at = |v: &Value| cad_values::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
     let pick = |f: &Value| Sel::Face { body: "Body1".into(), index: f["index"].as_u64().unwrap_or(0) as usize, point: at(&f["point"]) };
     let (first, last) = (faces.first().expect("faces").clone(), faces.last().expect("faces").clone());
     assert_ne!(first["index"], last["index"]);
@@ -10960,6 +10969,143 @@ fn assistant_follow_opened_tabs_controls_background_opening_without_stealing_act
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_tab_cycle() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.docs.active, 0);
+
+    send(&mut app, &ctx, "activate and cycle in background".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(activated["result"]["document_id"], json!(doc_b));
+    assert_eq!(app.docs.active, 0, "document.activate must keep the active tab when follow-opened-tabs is off");
+    assert_eq!(app.session.document_id, doc_a);
+    assert!(busy_other_tab(&app).is_some());
+
+    let built = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(120.0));
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(app.session.doc.features.len(), 1, "active tab 0 stays untouched");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "background tab 1 received the box");
+
+    let cycled = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "view.next_tab", "params": {}}));
+    assert_eq!(cycled["ok"], true, "{cycled}");
+    assert_eq!(app.docs.active, 0, "view.next_tab must not steal the active tab");
+    assert!(busy_other_tab(&app).is_none(), "target wrapped back to tab 0");
+
+    let back = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "view.previous_tab", "params": {}}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(app.docs.active, 0, "view.previous_tab must not steal the active tab");
+    assert!(busy_other_tab(&app).is_some(), "target wrapped back to tab 1");
+
+    ended(&script, "");
+    frame(&mut app);
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(app.session.undo.len(), 2, "pre-turn box plus one merged Assistant turn entry");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_opens_in_background_with_file_operations_wait_and_on_blank_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-follow-off-wait-blank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first_path = dir.join("first.solidcraft");
+    let next_path = dir.join("next.solidcraft");
+    save_box_design(&first_path, 20.0);
+    save_box_design(&next_path, 90.0);
+
+    // 1. `file_operations_wait = true` must not pull Assistant-opened designs to the foreground.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.preferences.file_operations_wait = true;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    app.run("file.save_as", json!({"path": first_path})).unwrap();
+    let origin_doc = app.session.document_id.clone();
+
+    send(&mut app, &ctx, "open next while file_operations_wait is on".into());
+    let resp = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, origin_doc);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2);
+    ended(&script, "");
+    frame(&mut app);
+
+    // 2. Even on a blank active tab, `agent_follow_opened_tabs = false` opens the design behind.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    let blank_doc = app.session.document_id.clone();
+
+    send(&mut app, &ctx, "open next behind blank tab".into());
+    let resp = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.open", "params": {"path": next_path}, "allow_paths": [dir]}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, blank_doc);
+    assert!(app.session.doc.features.is_empty(), "blank active tab stays blank");
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(150.0))["ok"], true);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2);
+    ended(&script, "");
+    frame(&mut app);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_background_chat_opens_without_stealing_active_tab() {
+    let (mut app, _script_a, ctx) = app_with_script();
+    let (tx_a, rx_a) = channel();
+    app.agent_chat.tools_rx = Some(rx_a);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    send(&mut app, &ctx, "open new tab from background".into());
+
+    let mut tab_b = solidcraft_engine::Session::default();
+    tab_b.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = tab_b.document_id.clone();
+    crate::documents::open_tab(&mut app, tab_b).unwrap();
+    assert_eq!(app.docs.active, 1);
+
+    let new_tab = ask(&tx_a, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+    let mut reply = None;
+    for _ in 0..10 {
+        frame(&mut app);
+        if let Ok(r) = new_tab.try_recv() {
+            reply = Some(r);
+            break;
+        }
+    }
+    let reply = reply.expect("background file.new replied");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(app.docs.count(), 3);
+    assert_eq!(app.docs.active, 1, "active tab index stays on user's tab");
+    assert_eq!(app.session.document_id, doc_b, "user's active design remains shown and undisturbed");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn probe_missing_agents_queues_uncached_entries_and_respects_active_probe() {
     let mut app = app_with_endpoints();
     app.preferences.agents.push(agents::AgentConfig {
@@ -11193,6 +11339,78 @@ fn external_mcp_document_selector_targets_background_tab_without_switching_activ
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn in_app_assistant_document_selector_targets_background_tab_without_switching_active_tab() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-in-app-doc-selector-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("bg_part.solidcraft");
+    save_box_design(&part_path, 40.0);
+
+    let (mut app, tools_tx) = app_in_a_turn();
+    let ctx = egui::Context::default();
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.agent_allowed_paths = vec![dir.to_string_lossy().into_owned()];
+    app.session.doc_mut().name = "FrontPart".into();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    let mut bg = solidcraft_engine::Session::default();
+    bg.execute("doc.open", &json!({"path": part_path})).unwrap();
+    bg.doc_mut().name = "BackPart".into();
+    let bg_doc_id = bg.document_id.clone();
+    crate::documents::open_tab_behind(&mut app, bg).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            pump_tools(app);
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for assistant tool reply");
+            std::thread::yield_now();
+        }
+    };
+
+    // Inspect background tab by document_id through the Assistant's own tool channel.
+    let inspected = pump(&mut app, ask(&tools_tx, "document.inspect", json!({"document": bg_doc_id, "measure": false})));
+    assert_eq!(inspected["ok"], true, "{inspected}");
+    assert_eq!(inspected["result"]["name"], "BackPart", "{inspected}");
+    assert_eq!(app.docs.active, 0);
+
+    // Execute modeling command on background tab by title without mutating active tab.
+    let mut_step = boxed(80.0);
+    let added = pump(
+        &mut app,
+        ask(&tools_tx, "engine.execute", json!({"document": "BackPart", "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(app.docs.active, 0, "active tab must stay on FrontPart");
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart unchanged");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 2, "BackPart updated in background");
+
+    // Batch on background tab by file path.
+    let batched = pump(&mut app, ask(&tools_tx, "engine.batch", json!({"document": part_path, "commands": [boxed(120.0)]})));
+    assert_eq!(batched["ok"], true, "{batched}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 3);
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart still unchanged");
+    assert_eq!(app.docs.active, 0);
+
+    // Unknown document returns an error without running on the active tab.
+    let missing = pump(
+        &mut app,
+        ask(&tools_tx, "engine.execute", json!({"document": "DoesNotExist", "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(app.session.doc.features.len(), 1, "FrontPart must not receive misrouted write");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     let dir = std::env::temp_dir().join(format!("solidcraft-linked-hierarchy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -11257,4 +11475,95 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     assert_eq!(after["ok"], true, "{after}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finish() {
+    // 1. Per-tab session: switching away during an active turn keeps forms; `poll` releases them
+    //    when the background turn ends.
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = false;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form());
+
+    send(&mut app, &ctx, "keep working".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(20.0)["params"].clone()).unwrap();
+    assert!(app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active background turn prevents release on switch");
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form());
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once per-tab turn ends"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must stay intact");
+
+    // 2. Shared session: switching away while a turn targets tab 0 keeps tab 0's forms until
+    //    `poll` receives `TurnEnded`.
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    send(&mut app, &ctx, "shared turn".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(20.0)["params"].clone()).unwrap();
+    assert!(app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "busy shared turn keeps forms on switch");
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once shared turn ends"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must stay intact");
+
+    // 3. Background job outliving the turn: forms stay held until BOTH the turn and the job finish.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.agent_shared_session = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.preferences.agent_off_thread = true;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    send(&mut app, &ctx, "add second box".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(40.0)["params"].clone()).unwrap();
+
+    let reply = ask(&tx, "engine.execute", boxed(20.0));
+    frame(&mut app);
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some(), "off-thread job should be queued in background slot");
+
+    // End the turn while the background job is still in flight.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.docs.slot(0).unwrap().agent_chat.has_active_turn());
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some());
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(),
+        "forms must not release while background job is still active"
+    );
+
+    // Finish the background job via `poll_control_jobs`; now tab 0 is idle and releases forms.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let done = loop {
+        if let Ok(v) = reply.try_recv() {
+            break v;
+        }
+        app.poll_control_jobs(&ctx);
+        assert!(std::time::Instant::now() < deadline, "background job did not finish");
+        std::thread::yield_now();
+    };
+    assert_eq!(done["ok"], false, "ending the turn cancels its in-flight chat job: {done}");
+    assert!(app.docs.slot(0).unwrap().jobs.is_idle());
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once the last background job completes"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
 }

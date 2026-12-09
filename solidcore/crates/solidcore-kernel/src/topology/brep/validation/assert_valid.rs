@@ -56,6 +56,8 @@ mod shell;
 mod tangent_sections;
 mod vertex;
 
+pub(crate) use edge::edge_ends;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -662,11 +664,11 @@ fn check_with_keys_counted(
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
-    let salt = check_memo::salt(k, level.code(), scope == ValidityScope::Stitched);
+    let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
     if let Some(salt) = salt {
         check_memo::begin(
             k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt),
+            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
         );
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
@@ -691,7 +693,10 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (true, written.then(|| check_memo::Stars::of(b, salt)))
+            (
+                true,
+                written.then(|| check_memo::Stars::of(b, salt, level.code())),
+            )
         }
         _ => (false, None),
     };
@@ -1076,6 +1081,46 @@ struct Rep<'a> {
 /// identity space and index.
 fn geometry_key(space: u64, index: u32) -> ObjectKey {
     ObjectKey((space << 32) | u64::from(index))
+}
+
+/// Identity given to the UV spline while the validator checks an edge use.
+fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
+    geometry_key(20003, edge_use.index())
+}
+
+impl BrepCheck {
+    /// Locate a sole tight-but-nonzero UV spline radius refusal in the same B-rep
+    /// this check inspected. Return the edge of that trim, not an arena index
+    /// from the diagnostic text. Other findings are left unnamed.
+    #[must_use]
+    pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
+        if !self.pointers.is_passed() || self.assert_valid.is_none() || self.failure_count() != 1 {
+            return None;
+        }
+        let failure = self.failures().next()?;
+        if failure.test_index != 13
+            || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
+            || failure.name != "Bad CurveCusp"
+            || !failure.value.is_finite()
+            || !failure.tol3d.is_finite()
+            || failure.value <= 0.0
+            || failure.value >= failure.tol3d
+        {
+            return None;
+        }
+        let key = failure.owner?;
+        let mut edges = crate::topology::brep::p2::edgeuses(brep, None)
+            .ok()?
+            .into_iter()
+            .filter(|id| uv_trim_reporter(*id) == key)
+            .filter_map(|id| {
+                let use_ = brep.edgeuse(id).ok()?;
+                use_.uv_trim_curve.as_ref()?;
+                use_.edge
+            });
+        let edge = edges.next()?;
+        edges.next().is_none().then_some(edge)
+    }
 }
 
 /// One report of the release macros: who runs it, about which object, and its

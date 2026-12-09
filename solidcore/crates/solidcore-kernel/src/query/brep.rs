@@ -97,12 +97,13 @@
 mod ray;
 
 pub use ray::solve_mutable_brep_point;
+pub(crate) use ray::solve_mutable_brep_point_kept;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
 pub use ray::{
-    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, LiveBrepObjects, SideObject,
-    SidedFaceServices,
+    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, KeptFaceCaches,
+    LiveBrepObjects, SideObject, SidedFaceServices,
 };
 
 use core::cell::OnceCell;
@@ -135,7 +136,7 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
     arena_identity, make_brep_cache, BrepCache, BrepObjects, CacheObject, CacheSource,
 };
-use crate::topology::{edge, face, vertex, Brep, BrepId, FaceId, NamingScheme, RegionId};
+use crate::topology::{edge, face, vertex, Brep, BrepEdit, BrepId, FaceId, NamingScheme, RegionId};
 
 const OP_TIGHT_BOX: &str = "query::brep::calculate_tight_bounding_box";
 const OP_CLASSIFY: &str = "query::brep::BrepQuery::point_3d_classify";
@@ -232,12 +233,25 @@ pub fn calculate_bounding_box<'a>(
         return Ok(brep_bbox);
     }
 
+    // (not upstream) each edge's loose box, kept for the face pass: a face whose surface is
+    // linear in U or V is boxed from its edges' curve boxes over their intervals, the same
+    // call the edge pass makes, so each is computed once per B-rep instead of once more for
+    // every face of the edge. Only an edge whose curve gave a box is kept; any other is
+    // computed again by the face as before (and fails there as before).
+    let keep_edge_boxes = !opts.tight && !opts.approx;
+    let mut edge_boxes: std::collections::HashMap<crate::topology::EdgeId, Extent3d> =
+        std::collections::HashMap::new();
+
     // for every edge - union together edge BBoxes
     for &e in &edges {
         if b.edge(e)?.curve.is_some() {
-            let mut e_bbox = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?
-                .normal
-                .unwrap_or_default();
+            let normal = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?.normal;
+            if keep_edge_boxes {
+                if let Some(kept) = normal {
+                    edge_boxes.insert(e, kept);
+                }
+            }
+            let mut e_bbox = normal.unwrap_or_default();
 
             if opts.expand_by_zone_tol_3d {
                 e_bbox.expand_absolute(edge::tolerance(b, e)?); // SM_USE_OLDTOL
@@ -252,7 +266,11 @@ pub fn calculate_bounding_box<'a>(
     if !opts.approx {
         // for every face
         for f in bp1::faces(b, None)? {
-            let mut f_bbox = qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?;
+            let mut f_bbox = if keep_edge_boxes {
+                qf1::calculate_bounding_box_with_edges(k, lb.get(), f, &edge_boxes)?
+            } else {
+                qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?
+            };
 
             if opts.expand_by_zone_tol_3d {
                 f_bbox.expand_absolute(face::p2::tolerance(lb.get(), f)?); // SM_USE_OLDTOL
@@ -965,7 +983,7 @@ pub struct BrepQuery<'a> {
     cache: OnceCell<BrepCache>,
     /// The face surface caches the classification solves made, kept for the next solve
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
-    face_caches: ray::KeptFaceCaches,
+    face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
 }
 
@@ -1014,7 +1032,7 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity,
             cache: OnceCell::new(),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
@@ -1033,14 +1051,14 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity: ProvenBrepIdentity::plain(identity),
             cache: OnceCell::from(cache),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
 
     /// The kept face caches of this query.
     #[must_use]
-    pub const fn face_caches(&self) -> &ray::KeptFaceCaches {
+    pub const fn face_caches(&self) -> &KeptFaceCaches {
         &self.face_caches
     }
 
@@ -1108,7 +1126,7 @@ impl<'a> BrepQuery<'a> {
             tolerance,
             None,
             |b, point, options| {
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
                     b,
                     &identity,
@@ -1144,16 +1162,37 @@ impl<'a> BrepQuery<'a> {
     /// [`SolidError::InvalidInput`] for a hit face without a surface; those of the cache, the
     /// solve and the surface's evaluation.
     pub fn first_face_hit(&self, k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Option<FaceRayHit>> {
+        let cache = self.cache(k, b)?;
+        self.first_face_hit_in(k, &mut BrepEdit::new(b), cache, &self.face_caches, ray)
+    }
+
+    /// (Not upstream) [`Self::first_face_hit`] walking `cache`, a B-rep cache of `b` that its
+    /// caller keeps between rays (made as [`Self::cache`] makes it, for `b` as it is now),
+    /// with the face surface caches `faces` holds from earlier solves of `b` unchanged since
+    /// (kept for the next as this query keeps its own), instead of the ones this query
+    /// makes: the same hit, without the trees of every face, and a face's trimmed cache,
+    /// made again for each ray.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::first_face_hit`].
+    pub fn first_face_hit_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        ray: Ray,
+    ) -> Result<Option<FaceRayHit>> {
         let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
         let identity = self.effective_identity();
-        let cache = self.cache(k, b)?;
         let vectors = [ray.direction];
-        let solutions = ray::solve_mutable_brep_point_kept(
+        let solutions = solve_mutable_brep_point_kept(
             k,
-            b,
+            b.reborrow(),
             &identity,
             cache,
-            &self.face_caches,
+            faces,
             ray.origin,
             TopologySolveOptions {
                 operation: SolverOperation::Rayfire,
@@ -1185,7 +1224,7 @@ impl<'a> BrepQuery<'a> {
                     continue;
                 };
                 let on_ray = ray.origin + ray.direction * distance;
-                let entity = match self.entity_at(k, b, on_ray, tolerance)? {
+                let entity = match self.entity_at_in(k, b, cache, faces, on_ray, tolerance)? {
                     Some(entity) => Some(entity),
                     None => solution
                         .objects
@@ -1250,14 +1289,34 @@ impl<'a> BrepQuery<'a> {
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
-        let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
-        let solutions = ray::solve_mutable_brep_point_kept(
+        self.entity_at_in(
             k,
-            b,
-            &identity,
+            &mut BrepEdit::new(b),
             cache,
             &self.face_caches,
+            point,
+            tolerance,
+        )
+    }
+
+    /// [`Self::entity_at`] walking `cache` and `faces` ([`Self::first_face_hit_in`]'s).
+    fn entity_at_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<Option<EntityRef>> {
+        let identity = self.effective_identity();
+        let solutions = solve_mutable_brep_point_kept(
+            k,
+            b.reborrow(),
+            &identity,
+            cache,
+            faces,
             point,
             TopologySolveOptions {
                 operation: SolverOperation::Intersect,
@@ -1366,9 +1425,9 @@ impl<'a> BrepQuery<'a> {
             } else {
                 let b = target.mutable()?;
                 let cache = self.cache(k, b)?;
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
-                    b,
+                    b.into(),
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1424,7 +1483,7 @@ impl<'a> BrepQuery<'a> {
                     point_zone_tol_3d,
                     None,
                     |b, point, options| {
-                        ray::solve_mutable_brep_point_kept(
+                        solve_mutable_brep_point_kept(
                             k,
                             b,
                             &identity,
@@ -1982,6 +2041,67 @@ mod tests {
         unlock_bounding_box(&mut b);
         assert_eq!(b.locked_bounding_box(), None);
         assert_eq!(calculate_bounding_box(&k, &b, plain).unwrap().min().x, -9.0);
+    }
+
+    /// The B-rep's loose box reuses the edge pass's curve boxes for its faces: it equals the
+    /// box built as before, each face boxed on its own ([`qf1::calculate_bounding_box_in`]),
+    /// on primitives whose faces are linear (box, cylinder) or not (sphere), with tolerances
+    /// that make each entity's expansion count, expanded or not.
+    #[test]
+    fn the_loose_box_reusing_edge_boxes_is_the_box_of_each_face_on_its_own() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let origin = Point3::new(3.0, -2.0, 1.5);
+        let mut breps = vec![
+            create_box(&mut k, origin, 2.0, 3.0, 4.0).unwrap(),
+            create_cylinder(&mut k, origin, 1.25, 5.0).unwrap(),
+            create_sphere(&mut k, origin, 2.5).unwrap(),
+        ];
+        for b in &mut breps {
+            for (i, e) in bp1::edges(b, None).unwrap().into_iter().enumerate() {
+                b.edge_mut(e).unwrap().tolerance = 1e-3 * (1.0 + i as f64);
+            }
+            for (i, f) in bp1::faces(b, None).unwrap().into_iter().enumerate() {
+                b.face_mut(f).unwrap().tolerance = 2e-3 * (1.0 + i as f64);
+            }
+        }
+        for b in &breps {
+            for expand in [true, false] {
+                let opts = BoundingBoxOptions {
+                    expand_by_zone_tol_3d: expand,
+                    ..BoundingBoxOptions::default()
+                };
+                let grow = |bx: &mut Extent3d, tol: f64| {
+                    if expand {
+                        bx.expand_absolute(tol);
+                    }
+                };
+                let mut before = Extent3d::new();
+                for v in bp1::vertices(b, None).unwrap() {
+                    let mut bx = Extent3d::from_point(vertex::point(b, v).unwrap());
+                    grow(&mut bx, vertex::tolerance(b, v).unwrap());
+                    before = before.union(&bx);
+                }
+                for e in bp1::edges(b, None).unwrap() {
+                    if b.edge(e).unwrap().curve.is_some() {
+                        let mut bx = qe::calculate_bounding_box(&k, b, e, NORMAL_BOX, false)
+                            .unwrap()
+                            .normal
+                            .unwrap_or_default();
+                        grow(&mut bx, edge::tolerance(b, e).unwrap());
+                        before = before.union(&bx);
+                    }
+                }
+                for f in bp1::faces(b, None).unwrap() {
+                    let mut bx =
+                        qf1::calculate_bounding_box_in(&k, &mut LazyBrep::from(b), f, false)
+                            .unwrap();
+                    grow(&mut bx, face::p2::tolerance(b, f).unwrap());
+                    before = before.union(&bx);
+                }
+                assert_eq!(calculate_bounding_box(&k, b, opts).unwrap(), before);
+            }
+        }
     }
 
     #[test]
