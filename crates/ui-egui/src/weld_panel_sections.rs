@@ -481,15 +481,22 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
 }
 
-/// A fillet's second half set on its own (W23): its face and height, shown while the switch is on.
+/// A fillet's halves set on their own (W23): each half's height and the second half's face, shown
+/// while the switch is on.
 fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let was_on = state.different_halves;
     render(sink, [Field::toggle("different_halves", tr!("ui.weld.different_halves"), &mut state.different_halves)]);
     if !state.different_halves {
         return;
     }
+    // the second half starts as the first, so switching on changes nothing until it is set
+    if !was_on {
+        state.face2 = state.face;
+    }
+    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h, "1");
     let faces = [Face::Flat, Face::Convex, Face::Concave];
-    let current = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
-    let mut selected = current;
+    // every Face is listed, so the picked index always maps back to one
+    let mut selected = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
     render(
         sink,
         [Field::control(
@@ -506,19 +513,17 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     if let Some(face) = faces.get(selected) {
         state.face2 = *face;
     }
-    // empty: the height it takes (h, else 1 mm) shows greyed in the field
     let placeholder = state.second_height().to_owned();
+    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder);
+}
+
+/// A half's face height; empty, it takes the height shown greyed in the field.
+fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str) {
     render(
         sink,
         [Field::accessory(
-            "h2",
-            crate::tool_form::Accessory::Dimension {
-                label: Some(tr!("ui.weld.h2")),
-                value: &mut state.size.h2,
-                placeholder: &placeholder,
-                unit: tr!("ui.weld.mm"),
-                focus: false,
-            },
+            key,
+            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false },
         )],
     );
 }

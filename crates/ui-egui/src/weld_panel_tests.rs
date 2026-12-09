@@ -971,7 +971,7 @@ fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
     let shown = |state: &mut WeldPanelState| {
         let mut host = Host::default();
         show_body(&mut host, state);
-        ["different_halves", "face2_profile", "h2"].into_iter().filter(|id| host.0.iter().any(|f| f == id)).collect::<Vec<_>>()
+        ["different_halves", "h1", "face2_profile", "h2"].into_iter().filter(|id| host.0.iter().any(|f| f == id)).collect::<Vec<_>>()
     };
     crate::i18n::install();
     let mut state = WeldPanelState::default();
@@ -979,7 +979,35 @@ fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
     state.advanced_open = true;
     assert_eq!(shown(&mut state), ["different_halves"]);
     state.different_halves = true;
-    assert_eq!(shown(&mut state), ["different_halves", "face2_profile", "h2"]);
+    assert_eq!(shown(&mut state), ["different_halves", "h1", "face2_profile", "h2"]);
     state.pick_type(WeldType::Butt);
     assert!(shown(&mut state).is_empty(), "a butt weld has one face");
+}
+
+/// Switching "Different shape per half" on starts the second half as the first, so the symbol
+/// keeps its contour until the second half is set.
+#[test]
+fn the_second_half_starts_as_the_first_when_switched_on() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Element;
+    struct SwitchOn;
+    impl ToolBody for SwitchOn {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                if let ("different_halves", Element::Toggle(_, on)) = (field.id, field.element) {
+                    *on = true;
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState { advanced_open: true, face: Face::Concave, face2: Face::Flat, ..WeldPanelState::default() };
+    show_body(&mut SwitchOn, &mut state);
+    assert!(state.different_halves);
+    assert_eq!(state.face2, Face::Concave);
+    assert!(symbol::record(&state).unwrap().arrow_side.unwrap().contour.is_some(), "equal halves keep the contour");
+    state.face2 = Face::Flat;
+    show_body(&mut SwitchOn, &mut state);
+    assert_eq!(state.face2, Face::Flat, "set while on: kept");
 }

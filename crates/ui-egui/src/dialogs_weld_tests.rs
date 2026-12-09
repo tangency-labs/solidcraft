@@ -289,7 +289,7 @@ fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
 }
 
 /// The second half's face and height (#24180 W23) are sent only while "Different shape per half"
-/// is on for a fillet; an empty height takes the current h, else 1 mm.
+/// is on for a fillet, with the first half's h; an empty h2 takes h, an empty h 1 mm.
 #[test]
 fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
     use crate::weld_panel::{Face, WeldType};
@@ -297,23 +297,28 @@ fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
     dialog.panel.face2 = Face::Flat;
     dialog.panel.size.h2 = "0.5".into();
     let p = params(&dialog).unwrap();
-    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none(), "{p}");
+    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none() && p["size"].get("h").is_none(), "{p}");
     dialog.panel.different_halves = true;
     let p = params(&dialog).unwrap();
     assert_eq!((&p["face2"], &p["size"]["h2"], &p["different_halves"]), (&json!("flat"), &json!("0.5"), &json!(true)));
+    assert_eq!(p["size"]["h"], "1.0", "the first half's height");
     let mut app = app();
     app.run("weld.create", p).unwrap();
     let saved = &app.session.doc.welds[0].settings;
-    assert_eq!((saved.face2.as_deref(), saved.size.get("h2")), (Some("flat"), Some(&0.5)));
+    assert_eq!((saved.face2.as_deref(), saved.size.get("h"), saved.size.get("h2")), (Some("flat"), Some(&1.0), Some(&0.5)));
     let contour = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).map(|side| side.contour);
     assert_eq!(contour(&app.session.doc.welds[0]), Some(None), "convex and flat halves: no contour");
     dialog.panel.size.h2.clear();
     dialog.panel.size.h = "2".into();
     assert_eq!(params(&dialog).unwrap()["size"]["h2"], "2", "the current h");
     dialog.panel.size.h.clear();
-    assert_eq!(params(&dialog).unwrap()["size"]["h2"], "1", "else 1 mm");
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["size"]["h"], &p["size"]["h2"]), (&json!("1"), &json!("1")), "else 1 mm");
     dialog.panel.pick_type(WeldType::Butt);
     let p = params(&dialog).unwrap();
     assert!(p.get("face2").is_none() && p["size"].get("h2").is_none(), "{p}");
     app.run("weld.create", p).unwrap();
+    dialog.panel.pick_type(WeldType::Fillet);
+    dialog.panel.different_halves = false;
+    assert!(params(&dialog).unwrap()["size"].get("h").is_none(), "off: today's JSON");
 }
