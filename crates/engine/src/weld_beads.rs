@@ -40,6 +40,10 @@ struct Built {
     settings: WeldSettings,
     name: String,
     beads: Result<Vec<ModelBody>, String>,
+    /// The boxes of the weld's parts, its fixed points and its beads on `model` ([`region`]),
+    /// measured as the beads are kept, off the window thread when they were built there; `None`:
+    /// any change builds the weld again.
+    region: Option<Vec<Aabb3>>,
 }
 
 /// How far clear of a weld, its parts and its beads a changed part must stay for the weld to be
@@ -66,25 +70,28 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     if changed.is_empty() {
         return true;
     }
+    let Some(region) = &built.region else { return false };
+    changed.iter().all(|c| c.exact_bounds().ok().is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM))))
+}
+
+/// The boxes a weld of `settings` with `beads` takes on `model`: each picked part's, each fixed
+/// point, each bead's. `None` when one cannot be measured, or there is none. Measured once per
+/// build: asked on every change, the beads' exact boxes held the window thread (weld playground
+/// 4d: 560 boxes, 771 ms, after one part moved).
+fn region(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelBody>, String>) -> Option<Vec<Aabb3>> {
     let bounds = |b: &Body| b.exact_bounds().ok();
     let mut region = Vec::new();
-    for pick in built.settings.picks.values().flatten() {
+    for pick in settings.picks.values().flatten() {
         match (&pick.body, pick.point) {
-            (Some(name), _) => match before.body(name).and_then(|b| bounds(&b.body)) {
-                Some(b) => region.push(b),
-                None => return false,
-            },
+            (Some(name), _) => region.push(model.body(name).and_then(|b| bounds(&b.body))?),
             (None, Some(p)) => region.push(Aabb3 { min: p.into(), max: p.into() }),
-            (None, None) => return false,
+            (None, None) => return None,
         }
     }
-    for bead in built.beads.iter().flatten() {
-        match bounds(&bead.body) {
-            Some(b) => region.push(b),
-            None => return false,
-        }
+    for bead in beads.iter().flatten() {
+        region.push(bounds(&bead.body)?);
     }
-    !region.is_empty() && changed.iter().all(|c| bounds(c).is_some_and(|c| region.iter().all(|r| apart(r, &c, CLEAR_MM))))
+    (!region.is_empty()).then_some(region)
 }
 
 /// Whether boxes `a` and `b` stand more than `gap` apart along some axis (false for a box that is
@@ -162,7 +169,8 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     {
         beads = kept.beads;
     }
-    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads });
+    let region = region(&weld.settings, model, &beads);
+    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, region });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -190,6 +198,11 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
             let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             for weld in stale {
                 let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                // the beads' boxes measured here, kept in the bodies, not under the lock the window
+                // thread waits on ([`region`])
+                for bead in beads.iter().flatten() {
+                    let _ = bead.body.exact_bounds();
+                }
                 let Ok(mut held) = done.0.lock() else { return };
                 keep_rebuilt(&mut held, weld, beads, &model);
                 held.shown = None;
@@ -206,8 +219,10 @@ impl Session {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
         let beads = Ok(named(&name, &weld.settings.weld_type, beads));
+        let model = self.model.state();
+        let region = region(&weld.settings, &model, &beads);
         if let Ok(mut held) = self.weld_beads.lock() {
-            held.built.insert(id, Built { model: self.model.state(), settings: weld.settings.clone(), name, beads });
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, region });
             held.shown = None;
         }
     }
@@ -316,7 +331,9 @@ impl Session {
             .welds
             .iter()
             .map(|weld| weld.id)
-            .filter(|id| !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty())))
+            .filter(|id| {
+                !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
+            })
             .collect();
         if live.is_empty() {
             return world;

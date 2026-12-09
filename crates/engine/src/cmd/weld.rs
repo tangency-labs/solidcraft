@@ -21,7 +21,6 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "weld.create";
     let (settings, symbol, replace) = parse(s, p)?;
     create_parsed(s, settings, symbol, replace)
 }
@@ -38,12 +37,8 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     // Deserialize the contract even in schema-off mode: wrong types must never turn into defaults.
     let _: WeldCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(CMD, "parameters must be an object"))?;
-    let symbol = raw
-        .remove("symbol")
-        .filter(|v| !v.is_null())
-        .map(serde_json::from_value::<Symbol>)
-        .transpose()
-        .map_err(|e| bad(CMD, e.to_string()))?;
+    let symbol =
+        raw.remove("symbol").filter(|v| !v.is_null()).map(serde_json::from_value::<Symbol>).transpose().map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(symbol) = &symbol {
         symbol.validate().map_err(|e| bad(CMD, e.to_string()))?;
     }
