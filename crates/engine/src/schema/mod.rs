@@ -44,13 +44,13 @@
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
 pub mod assembly_stability;
-mod check;
+#[doc(hidden)]
+pub mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
-mod types;
+#[doc(hidden)]
+pub mod types;
 
-#[cfg(test)]
-mod coverage_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -249,6 +249,8 @@ pub use check::run_checked;
 pub use check::run_checked_as;
 pub(crate) use check::run_detached_checked;
 pub use check::run_read_query_checked;
+#[doc(hidden)]
+pub use check::schema_keys;
 pub use types::*;
 
 /// A command's `run` that checks the call against the contract command `$id` publishes

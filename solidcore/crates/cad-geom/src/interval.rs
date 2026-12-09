@@ -1,11 +1,19 @@
 //! Certified intervals: an outward enclosure of a real quantity, its arithmetic rounded outward
-//! by one ulp at each step (`next_up` / `next_down`, `cad-nurbs`' one copy), and the ray-box test
+//! by one ulp at each step (`next_up` / `next_down`, `solidcore-numerics`' one copy), and the ray-box test
 //! a mesh pick uses to skip triangles a ray cannot meet. It is solidcore's ray proof interval
 //! (`solidcore_kernel::eval::ray_tensor::Interval`, which re-exports this one), moved here
 //! unchanged so an application tests a ray against a mesh with the same arithmetic and no kernel.
 //! solidcore's tests pin it bit for bit, outward rounding included, to the code it came from.
+//!
+//! [`Ivl`] is the other certified interval: its arithmetic widens each end by twice the rounding
+//! error of the operation (`round_down` / `round_up`), and it is the one the kernel's proofs and
+//! an application's certified bounds compute with (solidcore's `blend::fillet_section::interval`
+//! re-exports it).
 
-use cad_nurbs::{next_down, next_up};
+pub use rounded::{Ivl, UNIT, cmax, cmin, gamma, round_down, round_up, sin_cos_certified};
+pub use solidcore_numerics::{next_down, next_up};
+
+mod rounded;
 
 /// An outward enclosure of a scalar quantity.
 #[derive(Clone, Copy, Debug, Default)]

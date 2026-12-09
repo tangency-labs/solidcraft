@@ -17,6 +17,7 @@ use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
+use std::collections::BTreeMap;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, curves_sketch, profile_indices, put, shown_expr};
@@ -189,6 +190,9 @@ pub struct Member {
     pub overrides: Vec<Override>,
     /// The feature's `next_pair` (0 for a new one): the number its next new pair's id takes, at the least.
     pub next_pair: u32,
+    /// Each line's own turn about itself, in degrees, by its curve id (`frame.member`'s `turns`): added to its
+    /// group's Angle. Set from the Path list's rows; a line no longer picked sends none.
+    pub turns: BTreeMap<String, f64>,
     /// Whether the Corner Overrides rows show (the arrow on its line folds them; a new pick
     /// opens them). For this dialog only: not saved.
     pub overrides_open: bool,
@@ -510,6 +514,7 @@ impl Member {
             gap: String::new(),
             overrides: Vec::new(),
             next_pair: 0,
+            turns: BTreeMap::new(),
             overrides_open: true,
             pending: None,
         }
@@ -1062,6 +1067,39 @@ pub(crate) fn folds_own_rows(kind: &Kind, input: usize) -> Option<bool> {
     }
 }
 
+/// The own turn (degrees) the Path list's row for `item` shows: each straight line of a Frame Member that is not one
+/// continuous member has one (0 until turned). None for any other row: an arc's, as `frame.member` turns only straight
+/// members.
+pub(crate) fn row_turn(s: &Session, kind: &Kind, input: usize, item: &Sel) -> Option<f64> {
+    let curve = match item {
+        Sel::SketchCurve { id, sketch } => Some((id, *sketch)),
+        Sel::ExternalSketchCurve { id, sketch } => Some((id, Some(*sketch))),
+        _ => None,
+    };
+    let (Kind::Frame(m), Some((id, sketch))) = (kind, curve) else { return None };
+    if input != 0 || m.continuous {
+        return None;
+    }
+    let sketch = sketch.or_else(|| crate::dialogs::curves_sketch_in(s, std::slice::from_ref(id), None));
+    let straight = sketch.and_then(|k| s.doc.sketch(k).ok()).is_some_and(|sk| frame::is_straight_curve(sk, id));
+    straight.then(|| m.turns.get(id).copied().unwrap_or(0.0))
+}
+
+/// Set the own turn of the line `item` of the Path list to `degrees` (0, or a whole turn: none).
+pub(crate) fn set_row_turn(kind: &mut Kind, input: usize, item: &Sel, degrees: f64) {
+    let (Kind::Frame(m), Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. }) = (kind, item) else { return };
+    if input != 0 || !degrees.is_finite() {
+        return;
+    }
+    // Within one turn, as the command takes it: 400 typed is 40.
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 || degrees >= 360.0 {
+        m.turns.remove(id);
+    } else {
+        m.turns.insert(id.clone(), degrees);
+    }
+}
+
 /// Fold or open input `input`'s own rows; false when it has none.
 pub(crate) fn toggle_own_rows(kind: &mut Kind, input: usize) -> bool {
     match kind {
@@ -1575,7 +1613,8 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
     whole.sync(&path.items);
     let flat = flat_commands(app, &whole, &picks, extra)?.into_iter().next().ok_or("select lines for the path first")?.1;
     if let Some(o) = p.as_object_mut() {
-        for key in FINISHING {
+        // The lines' own turns, over every group's lines.
+        for &key in FINISHING.iter().chain(&["turns"]) {
             match flat.get(key) {
                 Some(v) => o.insert(key.into(), v.clone()),
                 None => o.remove(key),
@@ -1779,6 +1818,14 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
     {
         p["up"] = json!(up);
     }
+    // Each picked line's and kept pair's own turn, and a continuous member's (`$path`); a pair's or a continuous
+    // member's comes from the feature or a script, as its rows show none. A member no longer in the path sends none.
+    let member = |k: &String| lines.contains(k) || pair_ends.iter().any(|(id, _)| id == k) || (m.continuous && k == "$path");
+    let turns: Map<String, Value> =
+        m.turns.iter().filter(|(k, d)| member(k) && d.rem_euclid(360.0) != 0.0).map(|(k, d)| (k.clone(), json!(d))).collect();
+    if !turns.is_empty() {
+        p["turns"] = Value::Object(turns);
+    }
     if let Value::Object(o) = &mut p {
         for (key, v) in extra {
             o.entry(key.clone()).or_insert_with(|| v.clone());
@@ -1845,6 +1892,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         coped,
         gap,
         next_pair,
+        turns,
         ..
     } = kind
     else {
@@ -1914,6 +1962,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     m.coped = *coped;
     m.gap = gap.as_deref().map(|g| shown_expr(g, ValueKind::Length)).unwrap_or_default();
     m.next_pair = *next_pair;
+    m.turns.clone_from(turns);
     // Each override shows as the point of its corner; one whose lines no longer end there alone
     // (one has gone, or another now ends there too), or one of a corner where a point-to-point
     // member ends (not a sketch point the input can show), is kept as it is, listed with a bin so

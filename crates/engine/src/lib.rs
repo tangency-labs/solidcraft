@@ -70,7 +70,6 @@ pub mod status_items;
 pub mod thumbnail;
 pub mod timing;
 pub mod title_block_text;
-pub mod upright_image;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
 pub mod view;
@@ -106,6 +105,7 @@ pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
@@ -881,6 +881,9 @@ pub struct PlayPreview {
     /// (`Session::pending_poses`, set by the preview). The GPU moves only occurrences, so such a
     /// step is drawn from the placed world, as the Motion Study dialog draws it.
     pub poses: bool,
+    /// The copy the last step shown left posed, for the next step to start from
+    /// ([`cmd::motion_warm`]).
+    pub warm: Option<WarmStart>,
 }
 
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
@@ -1502,6 +1505,9 @@ pub struct Session {
     /// Pairs `inspect.clearance` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a body that did not change or move is not measured again.
     clearance_cache: std::sync::Arc<std::sync::Mutex<cmd::clearance::PairCache>>,
+    /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
+    /// with scratch copies): a pair whose bodies did not change or move is not checked again.
+    interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -1606,6 +1612,8 @@ pub struct Session {
     /// Record this session's top-level commands in the crash journal (the app's own design;
     /// never previews or other scratch sessions). See [`crash`].
     pub crash_journal: bool,
+    /// Crash attribution for isolated work that may be discarded.
+    pub(crate) crash_compute: Option<crash::Compute>,
     /// Count the commands the person runs in this session for the app's usage statistics
     /// ([`usage`]): the app's own design only, like [`Session::crash_journal`].
     #[cfg(feature = "usage-stats")]
@@ -1655,6 +1663,8 @@ pub(crate) struct Checkpoint {
     sketch_entry: Option<SketchEntry>,
     /// Annotate mode then, with its history.
     annotating: Option<cmd::annotation_mode::AnnotateEntry>,
+    /// Assemble mode then: the document it was entered in.
+    assembling: Option<String>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
@@ -2047,6 +2057,20 @@ const MAX_UNDO_SUPERSEDED_BYTES: usize = 512 * 1024 * 1024;
 /// [`MAX_UNDO_SUPERSEDED_BYTES`].
 const MIN_UNDO_STEPS: usize = 4;
 
+/// The sketch feature `f` holds, if it is a sketch. Read from the feature itself: a loop over the
+/// features that looked each one up by id again (`Document::sketch`) searched the whole list per
+/// feature, which in a design of thousands of features cost every command a few percent.
+fn feature_sketch(f: &solidcraft_doc::Feature) -> Option<&solidcraft_sketch::Sketch> {
+    match &f.kind {
+        solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        _ => None,
+    }
+}
+
+fn has_dropped_link(sketch: &solidcraft_sketch::Sketch) -> bool {
+    sketch.links.iter().any(|l| l.name_dropped)
+}
+
 fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
 }
@@ -2103,21 +2127,33 @@ impl Session {
 
     /// [`Self::opened`], its features evaluated under `validation` ([`Session::set_validation`]).
     pub fn opened_validating(doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
-        Self::opened_healing(doc, saved, validation, None)
+        Self::opened_healing_mode(doc, saved, validation, None, false)
+    }
+
+    /// [`Self::opened_validating`] for read-only linked-design loads: adopts a thinned cache's
+    /// kept final state without re-evaluating omitted intermediate states when all soundness
+    /// checks pass ([`Model::adopt_final_only`]).
+    pub(crate) fn opened_validating_final_only(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        validation: solidcraft_kernel::Validation,
+    ) -> Self {
+        Self::opened_healing_mode(doc, saved, validation, None, true)
     }
 
     /// [`Self::opened_validating`] with no saved model, for a design made from the one `from`
     /// evaluates, whose features keep their ids (Extract to File's new design): its imports are
     /// evaluated as their checks healed them in `from` ([`Model::take_import_heals`]).
     pub(crate) fn opened_taking_heals(doc: Document, validation: solidcraft_kernel::Validation, from: &Model) -> Self {
-        Self::opened_healing(doc, None, validation, Some(from))
+        Self::opened_healing_mode(doc, None, validation, Some(from), false)
     }
 
-    fn opened_healing(
+    fn opened_healing_mode(
         mut doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         validation: solidcraft_kernel::Validation,
         heals: Option<&Model>,
+        final_only: bool,
     ) -> Self {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
@@ -2127,7 +2163,7 @@ impl Session {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let mut doc = Arc::new(doc);
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let model = match Self::saved_model(&doc, saved).filter(|model| model.validation() == validation) {
+        let model = match Self::saved_model_with_mode(&doc, saved, final_only).filter(|model| model.validation() == validation) {
             Some(model) => model,
             None => {
                 // Stored body names follow the numbering of the STEP reader that inserted each
@@ -2185,7 +2221,28 @@ impl Session {
     /// fingerprints), else only the model's final state ([`Model::showing`]: a version that
     /// fingerprints features otherwise). `None` when neither can be read, or showing it would
     /// need an evaluation first.
-    pub fn provisional_from(mut doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
+    pub fn provisional_from(doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
+        Self::provisional_with(doc, |doc| match Model::adopt(doc, stale) {
+            Ok(model) => Some(model),
+            Err(e) => {
+                log::info!("the stale model's features are not taken ({e}); its final state is shown");
+                Self::final_state_of(doc, stale)
+            }
+        })
+    }
+
+    /// A view-only session showing only the final state of `saved`, a model nothing vouches for
+    /// (a signed file's cache, which its signature does not cover): none of its features'
+    /// results is taken, so nothing of it can reach the design's model.
+    pub fn provisional_showing(doc: Document, saved: &solidcraft_doc::SavedModel) -> Option<Self> {
+        Self::provisional_with(doc, |doc| Self::final_state_of(doc, saved))
+    }
+
+    fn final_state_of(doc: &Document, saved: &solidcraft_doc::SavedModel) -> Option<Model> {
+        Some(Model::showing(doc, saved.final_state().map_err(|e| log::info!("the saved model is not shown: {e}")).ok()?))
+    }
+
+    fn provisional_with(mut doc: Document, model: impl FnOnce(&Document) -> Option<Model>) -> Option<Self> {
         if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
             return None;
         }
@@ -2193,13 +2250,7 @@ impl Session {
         let visibility = std::mem::take(&mut doc.visibility);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
-        let model = match Model::adopt(&doc, stale) {
-            Ok(model) => model,
-            Err(e) => {
-                log::info!("the stale model's features are not taken ({e}); its final state is shown");
-                Model::showing(&doc, stale.final_state().map_err(|e| log::info!("the stale model is not shown: {e}")).ok()?)
-            }
-        };
+        let model = model(&doc)?;
         // Settling fold sides evaluates: not for a picture of the saved model.
         if doc.with_fold_sides(&model).is_some() {
             return None;
@@ -2226,9 +2277,16 @@ impl Session {
     /// set the other way holds other results (its imports healed or as read, Repair healing first
     /// or not): evaluated again.
     pub(crate) fn saved_model(doc: &Arc<Document>, saved: Option<&solidcraft_doc::SavedModel>) -> Option<Model> {
+        Self::saved_model_with_mode(doc, saved, false)
+    }
+
+    fn saved_model_with_mode(doc: &Arc<Document>, saved: Option<&solidcraft_doc::SavedModel>, final_only: bool) -> Option<Model> {
         saved
             .filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())
-            .and_then(|saved| Model::adopt(doc, saved).map_err(|e| log::info!("the saved model is not used: {e}")).ok())
+            .and_then(|saved| {
+                let adopted = if final_only { Model::adopt_final_only(doc, saved) } else { Model::adopt(doc, saved) };
+                adopted.map_err(|e| log::info!("the saved model is not used: {e}")).ok()
+            })
             .filter(|model| model.heals() == solidcraft_kernel::heals_tolerance_defects())
     }
 
@@ -2359,6 +2417,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -2406,6 +2465,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: None,
             crash_journal: false,
+            crash_compute: None,
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
@@ -2460,6 +2520,7 @@ impl Session {
         // The design on screen stays journaled for crash reports at once, not from the app's
         // next frame, so commands sent right after `doc.open` or `file.new` are kept.
         let crash_journal = self.crash_journal;
+        let crash_compute = self.crash_compute.take();
         #[cfg(feature = "usage-stats")]
         let count_usage = self.count_usage;
         let replacements = self.replacements.wrapping_add(1);
@@ -2469,6 +2530,7 @@ impl Session {
         let redo_watch = self.redo_watch.take();
         *self = fresh;
         self.crash_journal = crash_journal;
+        self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
         {
             self.count_usage = count_usage;
@@ -2810,6 +2872,25 @@ impl Session {
         self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).and_then(|entry| entry.restore_marker)
     }
 
+    /// Live-model evaluations since this session started. For the engine's tests in tests/unit/.
+    #[doc(hidden)]
+    pub fn evaluations(&self) -> usize {
+        self.evaluations
+    }
+
+    /// The document as last saved or opened ([`Session::mark_saved`]). For the engine's tests in
+    /// tests/unit/.
+    #[doc(hidden)]
+    pub fn saved_doc(&self) -> &Arc<Document> {
+        &self.saved
+    }
+
+    /// This session's render jobs. For the engine's tests in tests/unit/.
+    #[doc(hidden)]
+    pub fn render_jobs_mut(&mut self) -> &mut render_jobs::Jobs {
+        &mut self.render_jobs
+    }
+
     /// Mutable document (copy-on-write).
     pub fn doc_mut(&mut self) -> &mut Document {
         self.forget_document_caches();
@@ -3021,7 +3102,7 @@ impl Session {
         craft_plugin::DesignToken { document_id: self.document_id.clone(), revision: self.design_revision.clone() }
     }
 
-    fn design_token_is_current(&self) -> bool {
+    pub(crate) fn design_token_is_current(&self) -> bool {
         std::ptr::eq(self.design_state.as_ptr(), Arc::as_ptr(&self.doc))
     }
 
@@ -3335,6 +3416,15 @@ impl Session {
     /// nothing drawn deletes it, where a sketch a script or an agent made stays.
     pub fn mark_sketch_entered_by_person(&mut self) {
         self.sketch_by_person = self.active_sketch;
+    }
+
+    /// Evaluates the model for the placements the design holds now, without solving its joints:
+    /// what a motion study needs after each drive to rebuild the features that read where a part
+    /// is placed (a cable's), where a solve would move floating chains the drive kept in place.
+    pub(crate) fn evaluate_in_place(&mut self) {
+        if self.model.evaluate_shared(&self.doc) {
+            self.evaluations = self.evaluations.saturating_add(1);
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -3682,6 +3772,8 @@ impl Session {
                 self.joint_issues = Default::default();
             }
         }
+        // Mirrored occurrences follow their sources, where the joints left them.
+        cmd::follow_mirrors(self);
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
@@ -3937,14 +4029,14 @@ impl Session {
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
-    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+    fn doc_configuration_alternatives(doc: &Document, first: u64, second: u64) -> bool {
         use solidcraft_doc::config::{Column, suppression_cell};
 
-        let table = &self.doc.configs;
+        let table = &doc.configs;
         if first == second || table.rows.is_empty() {
             return false;
         }
-        let driven = self.doc.configuration_suppression_targets();
+        let driven = doc.configuration_suppression_targets();
         if !driven.contains(&first) || !driven.contains(&second) {
             return false;
         }
@@ -3958,30 +4050,32 @@ impl Session {
         }
         // Rules and folders can override feature cells; use the same effective suppression as activation.
         table.rows.iter().all(|row| {
-            let mut trial = self.doc.as_ref().clone();
+            let mut trial = doc.clone();
             trial.apply_configuration(row.id).is_ok()
                 && matches!((trial.feature(first), trial.feature(second)), (Some(a), Some(b)) if a.suppressed || b.suppressed)
         })
     }
 
-    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
-    /// Include suppressed features: their next activation must request the shared name too.
-    fn restore_configuration_body_names(&mut self) {
-        if self.doc.configs.rows.is_empty() {
-            return;
+    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+        Self::doc_configuration_alternatives(&self.doc, first, second)
+    }
+
+    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, Vec<String>)> {
+        if doc.configs.rows.is_empty() {
+            return Vec::new();
         }
         let mut restored = Vec::new();
-        for feature in &self.doc.features {
+        for feature in &doc.features {
             if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
             }
             let mut names = feature.body_names.clone();
             for (index, slot) in names.iter_mut().enumerate() {
                 let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
-                if self.doc.features.iter().any(|other| {
+                if doc.features.iter().any(|other| {
                     other.id != feature.id
                         && other.body_names.iter().any(|name| name == base)
-                        && self.configuration_alternatives(feature.id, other.id)
+                        && Self::doc_configuration_alternatives(doc, feature.id, other.id)
                 }) {
                     *slot = base.to_string();
                 }
@@ -3990,6 +4084,59 @@ impl Session {
                 restored.push((feature.id, names));
             }
         }
+        restored
+    }
+
+    /// Whether opening `doc` would rewrite any feature's pinned body names via
+    /// [`Self::restore_configuration_body_names`] and refresh the model.
+    pub(crate) fn doc_needs_configuration_body_name_restoration(doc: &Document) -> bool {
+        !Self::doc_configuration_body_name_restorations(doc).is_empty()
+    }
+
+    /// Whether `doc` has any sketch link saved with a dropped guessed name (`#17229`) that
+    /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
+    pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
+        doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
+    }
+
+    /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
+    /// restoration, legacy pre-#6403 files saved unpinned, `#12114` ordered patterns, or rolled-back
+    /// designs with a timeline marker).
+    pub(crate) fn doc_needs_body_name_pinning(doc: &Document) -> bool {
+        Self::doc_needs_configuration_body_name_restoration(doc)
+            || (doc.reserved_body_names.is_empty() && !doc.features.is_empty() && doc.features.iter().all(|f| f.body_names.is_empty()))
+            || doc.features.iter().any(|f| !f.suppressed && f.pattern_names_in_order)
+            || doc.marker.is_some_and(|m| m < doc.features.len())
+    }
+
+    /// Whether the final adopted model state shows any unpinned or unreserved body name that
+    /// `pin_body_names` on the full validation path would rewrite.
+    pub(crate) fn final_state_needs_body_name_pinning(&self) -> bool {
+        let state = self.model.state();
+        if !self.doc.reserved_body_names.is_empty()
+            && state.bodies.is_empty()
+            && self.doc.features.iter().all(|f| f.body_names.iter().all(|n| n.trim().is_empty()))
+        {
+            return true;
+        }
+        for b in &state.bodies {
+            let Some(f) = self.doc.feature(b.feature) else { continue };
+            if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
+                continue;
+            }
+            if !f.body_names.iter().any(|n| n == &b.name)
+                || (solidcraft_doc::is_counted_body_name(&b.name) && !self.doc.reserved_body_names.contains(b.name.as_str()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
+    /// Include suppressed features: their next activation must request the shared name too.
+    fn restore_configuration_body_names(&mut self) {
+        let restored = Self::doc_configuration_body_name_restorations(&self.doc);
         if restored.is_empty() {
             return;
         }
@@ -4029,7 +4176,7 @@ impl Session {
             }
             // Results are in timeline order: the feature's own index first, the search only when not.
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
-            let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let layout = r.state.pattern_body_layout(f.id);
             let made = match known.remove(&f.id).filter(|(state, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
@@ -4128,7 +4275,7 @@ impl Session {
 
     /// Whether a link of a sketch still has the guessed name its design dropped as it opened.
     pub(crate) fn has_dropped_link_names(&self) -> bool {
-        self.doc.features.iter().any(|f| self.doc.sketch(f.id).is_ok_and(|sk| sk.links.iter().any(|l| l.name_dropped)))
+        self.doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
     }
 
     /// The names `whole` (this design with its whole timeline evaluated, names pinned) found for
@@ -4136,7 +4283,8 @@ impl Session {
     pub(crate) fn dropped_link_pins(&self, whole: &Session) -> Vec<(u64, String, Option<String>, Option<String>)> {
         let mut pins = Vec::new();
         for f in &self.doc.features {
-            let (Ok(mine), Ok(theirs)) = (self.doc.sketch(f.id), whole.doc.sketch(f.id)) else { continue };
+            let Some(mine) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
+            let Ok(theirs) = whole.doc.sketch(f.id) else { continue };
             for l in mine.links.iter().filter(|l| l.name_dropped) {
                 let Some(found) = theirs.links.iter().find(|x| x.id == l.id && !x.name_dropped) else { continue };
                 if found.vertex_name.is_some() || found.edge_name.is_some() {
@@ -4158,11 +4306,8 @@ impl Session {
         }
         let mut pins: Vec<(u64, String, Option<String>, Option<String>)> = Vec::new();
         for f in &self.doc.features {
-            let Ok(saved) = self.doc.sketch(f.id) else { continue };
-            if !saved.links.iter().any(|l| l.name_dropped) {
-                continue;
-            }
-            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            let Some(saved) = feature_sketch(f).filter(|sk| has_dropped_link(sk)) else { continue };
+            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let Some(solved) = r.state.sketch(f.id) else { continue };
             for l in saved.links.iter().filter(|l| l.name_dropped) {
                 let Some(found) = solved.sketch.links.iter().find(|x| x.id == l.id && !x.lost) else { continue };
@@ -4267,10 +4412,10 @@ impl Session {
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
-        if self.doc.cable_routes == previous.cable_routes {
+        if self.doc.cable_routes == previous.cable_routes || self.doc.cable_body_reads_changed_route(previous) {
             return false;
         }
-        // Routes read placements but don't change them. A route edit no longer moves the
+        // Routes read placements but don't change them; only a cable's body reads a route. A route edit no longer moves the
         // shared ID counter (route ids come from the routes alone); designs saved before
         // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();
@@ -4695,6 +4840,10 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+        self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+    }
+
+    fn execute_registered_inner(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
         if let Some(refusal) = self.provisional_refusal(spec) {
             return Err(refusal);
         }
@@ -4736,7 +4885,7 @@ impl Session {
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
-        let result = self.execute_spec_inner(spec, params);
+        let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
         if result.is_err()
             && let Some(panels) = plugin_panels_before
         {
@@ -5315,6 +5464,7 @@ impl Session {
             sketching_view: self.sketching_view,
             sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
             annotating: self.annotating.clone(),
+            assembling: self.assembling.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
@@ -5388,6 +5538,7 @@ impl Session {
         }
         self.sketch_entry = c.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
         self.annotating = c.annotating;
+        self.assembling = c.assembling;
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
@@ -5431,7 +5582,7 @@ impl Session {
     }
 
     /// A scratch copy of the session (same design and model, no history or log) to try
-    /// commands on without touching this one.
+    /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
         let mut redo_watch: RedoWatch = self.redo_watch.as_ref().map(|watch| watch.keys().map(|part| (*part, false)).collect()).unwrap_or_default();
         for step in &self.redo {
@@ -5552,6 +5703,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
+            interference_cache: self.interference_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
@@ -5601,9 +5753,42 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
+    }
+
+    fn crash_copy_enabled(&self) -> bool {
+        self.crash_journal || self.crash_compute.is_some()
+    }
+
+    /// A blank session for work such as opening a file beside the window.
+    /// It records active commands for crash diagnosis and has no recovery history of its own.
+    pub fn fresh_for_background_work(&self) -> Session {
+        Session { crash_compute: self.crash_copy_enabled().then(crash::Compute::fresh), ..Default::default() }
+    }
+
+    /// End the copy's crash trace before its design is adopted into an app tab.
+    pub fn finish_background_work(mut self) -> Self {
+        self.crash_compute = None;
+        self
+    }
+
+    /// Run a copy's command including any work its caller performs before or after executing it.
+    /// If this operation dies, the crash report can name the active command.
+    pub fn run_copy_command<T, E>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        run: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let active = crash::compute_begin(self, id, params);
+        let result = run(self);
+        if let Some(active) = active {
+            crash::compute_done(self, active, result.is_ok());
+        }
+        result
     }
 
     /// [`Session::scratch`], showing the drawing open as this session does: a deferred drawing held
@@ -5736,6 +5921,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -5783,6 +5969,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
@@ -6884,69 +7071,23 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
 }
 
 #[cfg(test)]
-mod boolean_regression_tests;
-#[cfg(test)]
 mod browser_find_tests;
 #[cfg(test)]
 mod computed_commands_tests;
 #[cfg(test)]
-mod construct_tests;
-#[cfg(test)]
-mod delete_face_tests;
-#[cfg(test)]
-mod derived_units_tests;
-#[cfg(test)]
-mod display_mesh_tests;
-#[cfg(test)]
-mod drawing_dimension_tests;
-#[cfg(test)]
-mod exact_tool_tests;
-#[cfg(test)]
 mod extent_tests;
-#[cfg(test)]
-mod face_name_tests;
 #[cfg(test)]
 mod format_test_util;
 #[cfg(test)]
-mod hole_face_tests;
-#[cfg(test)]
-mod hole_matrix_tests;
-#[cfg(test)]
-mod hole_reference_tests;
-#[cfg(test)]
-mod large_assembly_tests;
-#[cfg(test)]
-mod loft_sheet_tests;
-#[cfg(test)]
 mod measure_centre_tests;
-#[cfg(test)]
-mod measure_surface_tests;
-#[cfg(test)]
-mod midsurface_samples_tests;
-#[cfg(test)]
-mod naming_history_tests;
-#[cfg(test)]
-mod pattern_suppress_tests;
-#[cfg(test)]
-mod profile_curves_tests;
-#[cfg(test)]
-mod profile_fallback_tests;
-#[cfg(test)]
-mod profile_refs_tests;
 #[cfg(test)]
 mod refresh_pattern_tests;
 #[cfg(test)]
-mod sketch_edit_removed_tests;
-#[cfg(test)]
 mod snap_tests;
-#[cfg(test)]
-mod split_face_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod thread_tests;
-#[cfg(test)]
-mod view_bounds_tests;
 #[cfg(test)]
 mod world_placement_cache_tests;
 

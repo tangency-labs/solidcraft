@@ -2760,6 +2760,221 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether curve `c` is an editable line or arc that can be split or trimmed at a corner.
+fn editable_line_or_arc(sk: &Sketch, c: usize) -> Option<(usize, usize)> {
+    if sk.is_linked_curve(c) || sk.is_ellipse_axis(c) {
+        return None;
+    }
+    let curve = sk.curves.get(c)?;
+    if curve.infinite || sk.offset_distance(&curve.id).is_some() {
+        return None;
+    }
+    match curve.kind {
+        CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Whether endpoint `e` of curve `ci` is attached to another curve or pinned in place.
+fn end_attached(sk: &Sketch, ci: usize, e: usize) -> bool {
+    e == 0
+        || sk.curves.iter().enumerate().any(|(i, c)| i != ci && c.kind.uses(e))
+        || sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some())
+}
+
+/// Whether the non-filleted side of `ci` past `t` is a free overhang that can be discarded cleanly.
+fn other_piece_is_free_overhang(sk: &Sketch, ci: usize, sh: &Shape, t: f64, keep_first: bool) -> bool {
+    let Some((end0, end1)) = editable_line_or_arc(sk, ci) else { return false };
+    let other_end = if keep_first { end1 } else { end0 };
+    if end_attached(sk, ci, other_end) {
+        return false;
+    }
+    if sk.constraints.iter().any(|k| !k.driven && k.kind.refers_to_point(other_end)) {
+        return false;
+    }
+    let at_t = sh.point(t);
+    for (_, pos) in boundary_points(sk, ci) {
+        if pos.dist(at_t) <= BREAK_GAP {
+            continue;
+        }
+        if let Some(pt) = on_bounded(sh, pos)
+            && (pt < t) != keep_first
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pick which side of `ci` (piece 0 before `t`, or piece 1 after `t`) forms the corner to round:
+/// an attached side wins over a free overhang, otherwise the longer piece wins; `far_end` flips it.
+fn choose_keep_first(sk: &Sketch, ci: usize, sh: &Shape, t: f64, far_end: bool) -> bool {
+    let Some((end0, end1)) = editable_line_or_arc(sk, ci) else { return !far_end };
+    let (att0, att1) = (end_attached(sk, ci, end0), end_attached(sk, ci, end1));
+    let (t0, t1) = sh.range();
+    let default_first = match (att0, att1) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => t - t0 >= t1 - t,
+    };
+    if far_end { !default_first } else { default_first }
+}
+
+/// Split curve `ci` at interior parameter `t`, keeping the chosen side on `ci` (so it retains its
+/// curve id and radius constraints) and ending it on `shared_end` (or on the new split point).
+/// Discards the other piece when it is a free overhang; otherwise keeps it attached to the corner
+/// and moves any full-side `Equal` / `Midpoint` constraints onto a construction support line
+/// before splitting. Returns the corner point's index and the ids of any moved constraints.
+fn split_or_trim_at(sk: &mut Sketch, ci: usize, t: f64, shared_end: Option<usize>, keep_first: bool, cmd: &str) -> Result<(usize, Vec<String>)> {
+    let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
+    let discard_other = other_piece_is_free_overhang(sk, ci, &sh, t, keep_first);
+    let is_line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+    // Preserve full-side `Equal` / `Midpoint` relations on a construction copy of the original
+    // side before `release_extent` drops or downgrades them, whenever both original endpoints stay.
+    let moved = if is_line && !discard_other { keep_side_relations(sk, ci)? } else { Vec::new() };
+    loosen_along(sk, ci);
+    release_extent(sk, ci);
+    let tangencies = endpoint_tangencies(sk, ci);
+    let (pieces, pts) = split_at(sk, ci, &[t], cmd)?;
+    let second = pieces.get(1).copied().ok_or_else(|| bad(cmd, "curve"))?;
+    let mid = pts.first().copied().ok_or_else(|| bad(cmd, "point"))?;
+    if !keep_first {
+        let ka = sk.curves.get(ci).map(|c| c.kind.clone());
+        let kb = sk.curves.get(second).map(|c| c.kind.clone());
+        if let (Some(ka), Some(kb)) = (ka, kb) {
+            if let Some(c) = sk.curves.get_mut(ci) {
+                c.kind = kb;
+            }
+            if let Some(c) = sk.curves.get_mut(second) {
+                c.kind = ka;
+            }
+        }
+    }
+    rebind_endpoint_tangencies(sk, ci, &pieces, &tangencies);
+    let corner_pt = if let Some(q) = shared_end {
+        for &piece in &pieces {
+            if let Some(c) = sk.curves.get_mut(piece) {
+                c.kind.map_points(&|x| if x == mid { q } else { x });
+            }
+        }
+        sk.remove_points(&[mid]);
+        q
+    } else {
+        mid
+    };
+    let corner_id = sk.points.get(corner_pt).map(|pt| pt.id.clone()).unwrap_or_default();
+    if discard_other {
+        rebind_attached_points(sk, ci, &[ci]);
+        sk.remove_curves(&[second]);
+    } else {
+        rebind_attached_points(sk, ci, &pieces);
+        if is_line {
+            tie(sk, &pieces)?;
+        }
+    }
+    Ok((sk.resolve_point(&corner_id).unwrap_or(corner_pt), moved))
+}
+
+/// Bring a line or arc that ends on another line or arc's middle (a T-junction left by Trim,
+/// #28556), or an arc crossing another line or arc, to a shared corner point so `fillet_corner` /
+/// `round_corner` can round it. Returns the two curve ids naming the corner and any full-side
+/// constraint ids moved to construction support geometry when it split or trimmed a curve.
+fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(String, String, Vec<String>)>> {
+    if let Some(r) = str_(p, "point") {
+        let Some(q) = sk.resolve_point(r) else { return Ok(None) };
+        let Some(pq) = sk.point(q) else { return Ok(None) };
+        let sides = corner_sides(sk, q);
+        let [stem] = sides[..] else { return Ok(None) };
+        if editable_line_or_arc(sk, stem).is_none() {
+            return Ok(None);
+        }
+        let mut hits: Vec<(usize, f64)> = (0..sk.curves.len())
+            .filter(|&c| c != stem && editable_line_or_arc(sk, c).is_some())
+            .filter_map(|c| Some((c, sk.shape(c)?.param_on(pq, BREAK_GAP)?)))
+            .collect();
+        if hits.len() > 1 {
+            let solid: Vec<_> = hits.iter().copied().filter(|(c, _)| sk.curves.get(*c).is_some_and(|cv| !cv.construction)).collect();
+            if !solid.is_empty() {
+                hits = solid;
+            }
+        }
+        if hits.len() > 1 {
+            let pinned: Vec<_> = hits
+                .iter()
+                .copied()
+                .filter(|(c, _)| {
+                    sk.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::PointOnCurve { p: x, c: y } if x == q && y == *c))
+                })
+                .collect();
+            if !pinned.is_empty() {
+                hits = pinned;
+            }
+        }
+        let [(bar, t_bar)] = hits[..] else { return Ok(None) };
+        let stem_id = sk.curves.get(stem).map(|c| c.id.clone()).unwrap_or_default();
+        let bar_id = sk.curves.get(bar).map(|c| c.id.clone()).unwrap_or_default();
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&bar_id), cmd)?;
+        let Some(sh_bar) = sk.shape(bar) else { return Ok(None) };
+        let keep_first = choose_keep_first(sk, bar, &sh_bar, t_bar, far_end);
+        let (_, moved) = split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((stem_id, bar_id, moved)));
+    }
+
+    let (Some(id_a), Some(id_b)) = (str_(p, "a"), str_(p, "b")) else { return Ok(None) };
+    let (Some(ca), Some(cb)) = (sk.curve_index(id_a), sk.curve_index(id_b)) else { return Ok(None) };
+    if ca == cb {
+        return Ok(None);
+    }
+    let (Some((a0, a1)), Some((b0, b1))) = (editable_line_or_arc(sk, ca), editable_line_or_arc(sk, cb)) else { return Ok(None) };
+    if [a0, a1].iter().any(|e| *e == b0 || *e == b1) {
+        return Ok(None);
+    }
+    let (Some(sa), Some(sb)) = (sk.shape(ca), sk.shape(cb)) else { return Ok(None) };
+    let both_lines = matches!(sk.curves.get(ca).map(|c| &c.kind), Some(CurveKind::Line { .. }))
+        && matches!(sk.curves.get(cb).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+
+    // Case 1: T-junction — an end of one curve lies on the interior of the other.
+    let end_on = |ends: [usize; 2], target_shape: &Shape| -> Option<(usize, f64)> {
+        ends.into_iter().find_map(|e| Some((e, target_shape.param_on(sk.point(e)?, BREAK_GAP)?)))
+    };
+    let junction = end_on([a0, a1], &sb).map(|(q, t)| (cb, q, t)).or_else(|| end_on([b0, b1], &sa).map(|(q, t)| (ca, q, t)));
+    if let Some((bar, q, t_bar)) = junction {
+        let Some(sh_bar) = sk.shape(bar) else { return Ok(None) };
+        let keep_first = choose_keep_first(sk, bar, &sh_bar, t_bar, far_end);
+        // For two lines with a free overhang, leave `meet_lines` in charge so length-held refusals
+        // and messages stay unchanged.
+        if both_lines && other_piece_is_free_overhang(sk, bar, &sh_bar, t_bar, keep_first) {
+            return Ok(None);
+        }
+        let (_, moved) = split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((id_a.to_string(), id_b.to_string(), moved)));
+    }
+
+    // Case 2: an arc crossing another line or arc in both curves' interiors.
+    if both_lines {
+        return Ok(None);
+    }
+    let mut hits: Vec<(Vec2, f64, f64)> = Vec::new();
+    for x in intersections_within(&sa, &sb, TOL * 10.0) {
+        if let (Some(ta), Some(tb)) = (sa.param_on(x, BREAK_GAP), sb.param_on(x, BREAK_GAP))
+            && !hits.iter().any(|(o, _, _)| o.dist(x) <= BREAK_GAP)
+        {
+            hits.push((x, ta, tb));
+        }
+    }
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    let (_, ta, tb) = if far_end && hits.len() > 1 { hits[1] } else { hits[0] };
+    let keep_a = choose_keep_first(sk, ca, &sa, ta, false);
+    let keep_b = choose_keep_first(sk, cb, &sb, tb, false);
+    let (q, mut moved) = split_or_trim_at(sk, ca, ta, None, keep_a, cmd)?;
+    let cb = sk.curve_index(id_b).ok_or_else(|| bad(cmd, "curve"))?;
+    let (_, moved_b) = split_or_trim_at(sk, cb, tb, Some(q), keep_b, cmd)?;
+    moved.extend(moved_b);
+    Ok(Some((id_a.to_string(), id_b.to_string(), moved)))
+}
+
 /// What a curve is called in a message about a corner's sides.
 fn kind_name(c: &Curve) -> &'static str {
     match c.kind {
@@ -3236,7 +3451,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
         let (mut arcs, mut cons, mut kept): (Vec<String>, _, _) = (Vec::new(), Vec::new(), Vec::new());
         for q in &corners {
-            let (arc, mut c, k) = fillet_corner(sk, q, r, cmd)?;
+            let entry_far_end = match str_(q, "end") {
+                Some("end") => true,
+                Some("start") => false,
+                _ => far_end,
+            };
+            let (arc, mut c, k) = fillet_corner(sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
             match arcs.first().and_then(|first| sk.curve_index(first)) {
@@ -3437,7 +3657,7 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
 
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
-fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
+fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
     // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
     fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
         match sk.curves.get(curve)?.kind {
@@ -3478,6 +3698,12 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
     weld_corner(sk, p);
+    let mut split_moved = Vec::new();
+    let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b, moved)| {
+        split_moved = moved;
+        json!({ "a": a, "b": b })
+    });
+    let p = resolved.as_ref().unwrap_or(p);
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
         Ok(x) => x,
@@ -3485,9 +3711,11 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
         // The free-form corner goes first: it leaves out construction curves that end there too.
         Err(e) => {
             if let Some((arc, cons)) = super::sketch_corner_freeform::round_freeform_corner(sk, p, r, cmd)? {
-                return Ok((arc, cons, CornerKept::default()));
+                return Ok((arc, cons, CornerKept { virtual_corner: None, moved: split_moved }));
             }
-            return round_corner(sk, p, r, cmd)?.ok_or(e);
+            let (arc, cons, mut kept) = round_corner(sk, p, r, cmd)?.ok_or(e)?;
+            kept.moved.extend(split_moved);
+            return Ok((arc, cons, kept));
         }
     };
     if [la, lb].into_iter().any(|line| sk.is_control_polygon_segment(line)) {
@@ -3543,7 +3771,8 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
     let center = pc + bis * (r / half.sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
-    let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
+    let (ta, tb, _, mut kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
+    kept.moved.extend(split_moved);
     let (qa, qb) = (sk.point(ta).unwrap_or_default(), sk.point(tb).unwrap_or_default());
     let ccw = (qa - center).cross(qb - center) > 0.0;
     let arc = if ccw {
@@ -3915,10 +4144,19 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
             _ => false,
         }
     };
-    let meets = |c: usize, at: usize| ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at));
+    let meets = |c: usize, at: usize| {
+        #[cfg(test)]
+        CHAIN_MEETS.with(|n| n.set(n.get() + 1));
+        ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at))
+    };
+    // The pool curves that may meet the corner `at`, in pool order (see [`EndIndex`]); `meets`
+    // still decides each one, so a corner is not tested against the whole pool.
+    let joint = |p: usize| group.get(p).copied().unwrap_or(p);
+    let index = EndIndex::new(sk, pool, ends, joint);
+    let near = |at: usize| -> Vec<usize> { index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i).copied()).collect() };
     let walk = |picked: &[usize]| -> (Vec<(usize, bool)>, bool) {
         let next = |from: usize, at: usize, used: &[usize]| -> Option<usize> {
-            let others: Vec<usize> = pool.iter().copied().filter(|c| *c != from && meets(*c, at)).collect();
+            let others: Vec<usize> = near(at).into_iter().filter(|c| *c != from && meets(*c, at)).collect();
             let chosen = match others.as_slice() {
                 [only] => *only,
                 _ => match others.iter().copied().filter(|c| picked.contains(c)).collect::<Vec<_>>().as_slice() {
@@ -3971,7 +4209,7 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
     // (the arc and a side of an arch close its outline, but with the top line picked too, the walk
     // from the arc closes at the top line). Picks decide only where more than two curves meet; one
     // with no such end changes nothing, so the picks before it walk the same chain.
-    let branch = |c: usize| ends(c).is_some_and(|(a, b)| [a, b].into_iter().any(|at| pool.iter().filter(|o| meets(**o, at)).count() > 2));
+    let branch = |c: usize| ends(c).is_some_and(|(a, b)| [a, b].into_iter().any(|at| near(at).into_iter().filter(|o| meets(*o, at)).count() > 2));
     let (order, closed) = (1..=picks.len())
         .filter(|k| *k == 1 || picks.get(k - 1).is_some_and(|c| branch(*c)))
         .take(CLOSING_TRIES)
@@ -3979,7 +4217,8 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
         .unwrap_or_else(|| walk(picks));
     let strays = if closed {
         let corners: Vec<usize> = order.iter().filter_map(|(c, _)| ends(*c)).flat_map(|(a, b)| [a, b]).collect();
-        let stray = |p: &usize| pool.contains(p) && !order.iter().any(|(c, _)| c == p) && corners.iter().any(|at| meets(*p, *at));
+        let in_pool: std::collections::HashSet<usize> = pool.iter().copied().collect();
+        let stray = |p: &usize| in_pool.contains(p) && !order.iter().any(|(c, _)| c == p) && corners.iter().any(|at| meets(*p, *at));
         picks.iter().copied().filter(stray).collect()
     } else {
         Vec::new()
@@ -4012,6 +4251,81 @@ fn union_points(parent: &mut [usize], a: usize, b: usize) {
     {
         *slot = a;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`chain`] tested whether a curve meets a corner, on this thread (tests).
+    static CHAIN_MEETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The grid cell of [`EndIndex`]: ten times [`ENDPOINT_JOIN`].
+const END_CELL: f64 = 10.0 * ENDPOINT_JOIN;
+
+/// How far from the origin an end goes in [`EndIndex`]'s grid. Within it a coordinate divided by
+/// [`END_CELL`] is at most 1e12, which rounds by less than 2e-4 of a cell.
+const END_GRID_REACH: f64 = 1e9;
+
+/// The ends of a pool's curves, so [`chain`] finds the curves that may meet a corner without
+/// testing the whole pool at every step of every walk. It only picks candidates: `meets` still
+/// decides each one, and the candidates come back in pool order, so the walks are unchanged.
+///
+/// In [`chain`] two ends are one corner when they are the same point, are in one coincident
+/// group, or are both finite and at most [`ENDPOINT_JOIN`] apart. An end's joint is its group, or
+/// the end itself when it is no sketch point; groups are sketch point indices, so the two never
+/// mix and equal joints are exactly the first two cases. For the third, an end within
+/// [`END_GRID_REACH`] has a grid cell. Two such ends at most [`ENDPOINT_JOIN`] apart are at most a
+/// tenth of a cell apart on each axis, and once divided and rounded still less than one cell, so
+/// their cells are the same or neighbours. A finite end further out is a candidate at every
+/// corner, and a corner further out takes the whole pool. A non-finite end joins only by its
+/// joint, as a corner with no point or a non-finite one does.
+struct EndIndex {
+    /// Pool positions by the joint of one of their ends.
+    by_joint: std::collections::HashMap<usize, Vec<usize>>,
+    /// Pool positions by the grid cell of one of their finite ends within reach.
+    by_cell: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    /// Pool positions with a finite end out of reach.
+    far: Vec<usize>,
+    len: usize,
+}
+
+impl EndIndex {
+    fn new(sk: &Sketch, pool: &[usize], ends: impl Fn(usize) -> Option<(usize, usize)>, joint: impl Fn(usize) -> usize) -> Self {
+        let mut index = Self { by_joint: Default::default(), by_cell: Default::default(), far: Vec::new(), len: pool.len() };
+        for (i, c) in pool.iter().enumerate() {
+            let Some((a, b)) = ends(*c) else { continue };
+            for end in [a, b] {
+                index.by_joint.entry(joint(end)).or_default().push(i);
+                if let Some(p) = sk.point(end).filter(|p| p.is_finite()) {
+                    match end_cell(p) {
+                        Some(cell) => index.by_cell.entry(cell).or_default().push(i),
+                        None => index.far.push(i),
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The pool positions that may meet a corner, from its joint and its point, in pool order.
+    fn candidates(&self, joint: usize, at: Option<Vec2>) -> Vec<usize> {
+        let mut found: Vec<usize> = self.by_joint.get(&joint).cloned().unwrap_or_default();
+        if let Some(p) = at.filter(|p| p.is_finite()) {
+            let Some((x, y)) = end_cell(p) else { return (0..self.len).collect() };
+            for cell in [-1, 0, 1].into_iter().flat_map(|dx| [-1, 0, 1].map(|dy| (x + dx, y + dy))) {
+                found.extend(self.by_cell.get(&cell).into_iter().flatten());
+            }
+            found.extend(&self.far);
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// The grid cell of a finite end in [`EndIndex`], or `None` beyond [`END_GRID_REACH`].
+fn end_cell(p: Vec2) -> Option<(i64, i64)> {
+    (p.x.abs() <= END_GRID_REACH && p.y.abs() <= END_GRID_REACH).then(|| ((p.x / END_CELL).floor() as i64, (p.y / END_CELL).floor() as i64))
 }
 
 /// An offset piece: shape walked in chain direction, offset by `d` to the left.
@@ -5028,10 +5342,18 @@ fn freeze_offset_profiles(doc: &mut solidcraft_doc::Document, sketch: u64, bound
     let mut reserved_sorted = reserved.clone();
     reserved_sorted.sort();
     for feature in &mut doc.features {
+        let mut selections = Vec::new();
         for (source, selection) in feature.kind.profile_sels_mut() {
             if source != sketch {
                 continue;
             }
+            match selection {
+                // Each pick of a mixed list is frozen as it would be alone in a list.
+                ProfileSel::Mixed { picks } => selections.extend(picks.iter_mut()),
+                selection => selections.push(selection),
+            }
+        }
+        for selection in selections {
             match selection {
                 ProfileSel::OffsetBoundaries { associations } if associations.iter().any(|id| id == association) => {
                     let mut loops = Vec::with_capacity(associations.len());
@@ -5233,18 +5555,35 @@ fn copy_through(
         return Err(solidcraft_sketch::SketchError::TooLarge.into());
     }
     let pts = involved_points(sk, &sources, ps);
+    // A batch indexes the sketch's ids once, so each new point and curve id costs one lookup
+    // instead of a search of the whole sketch (#28132). It makes the same ids with the same
+    // checks: its index holds what `Sketch::add_point` and `Sketch::fresh` would search, the
+    // points added here included, and the curve ids it hands out are taken by the curves
+    // pushed below, after it, as before.
+    let mut batch = sk.batch();
+    #[cfg(test)]
+    tests::count_id_scan();
     let mut map: Vec<(usize, usize)> = Vec::new();
+    // `map` stays the callers' list of pairs; `copy_of` finds a point's copy in one lookup. The
+    // first pair for a point wins, as the search of `map` from its front found it (`pts` lists
+    // each point once, so there is only one).
+    let mut copy_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for q in &pts {
-        let pos = sk.point(*q).unwrap_or_default();
-        let n = if keep(pos) { *q } else { sk.add_point(f(pos), None)? };
+        let pos = batch.sketch().point(*q).unwrap_or_default();
+        let n = if keep(pos) { *q } else { batch.add_point(f(pos), None)? };
         map.push((*q, n));
+        copy_of.entry(*q).or_insert(n);
     }
-    let m = |q: usize| map.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
+    let m = |q: usize| {
+        #[cfg(test)]
+        tests::count_map_probes(1);
+        copy_of.get(&q).copied().unwrap_or(q)
+    };
     let mut made = Vec::new();
     let mut clones = Vec::with_capacity(sources.len());
     let mut curve_map = std::collections::BTreeMap::new();
     for c in &sources {
-        let Some(cu) = sk.curves.get(*c).cloned() else { continue };
+        let Some(cu) = batch.sketch().curves.get(*c).cloned() else { continue };
         let mut kind = cu.kind.clone();
         kind.map_points(&m);
         let helper_line = cu.spline_guide_owner().is_some();
@@ -5267,7 +5606,7 @@ fn copy_through(
                 }
             }
         };
-        let id = sk.fresh(prefix)?;
+        let id = batch.fresh(prefix)?;
         // A mirrored or patterned infinite line is an infinite line too (#1359).
         let infinite = cu.infinite && matches!(kind, CurveKind::Line { .. });
         let clone = Curve {
@@ -5285,6 +5624,7 @@ fn copy_through(
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);
     }
+    drop(batch);
     for clone in &mut clones {
         for owner in [&mut clone.spline_handle_of, &mut clone.spline_control_polygon_of] {
             *owner = owner.as_ref().and_then(|parent| curve_map.get(parent).cloned());
@@ -6117,14 +6457,6 @@ mod robust_tests;
 #[cfg(test)]
 #[path = "sketch_corner_tests.rs"]
 mod corner_tests;
-
-#[cfg(test)]
-#[path = "sketch_trim_path_tests.rs"]
-mod trim_path_tests;
-
-#[cfg(test)]
-#[path = "offset_param_name_tests.rs"]
-mod offset_param_name_tests;
 
 #[cfg(test)]
 #[path = "sketch_trim_dry_run_tests.rs"]

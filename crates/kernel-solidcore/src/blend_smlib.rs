@@ -91,6 +91,11 @@ pub(crate) fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body
     imp::blend(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()])
 }
 
+/// A thread's end chamfered by its cone ([`crate::chamfer_end`]).
+pub(crate) fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+    imp::end(body, end)
+}
+
 /// A chamfer `d1` back along the face facing up most (down most with `flip`), the other side by
 /// `side` ([`crate::chamfer_sides`]).
 pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flip: bool) -> Result<Body> {
@@ -228,7 +233,7 @@ mod imp {
         const SAMPLES: usize = 512;
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
         let mut best = f64::INFINITY;
@@ -252,7 +257,7 @@ mod imp {
         // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         eval.point(t0 + (t1 - t0) * 0.5)
     }
@@ -569,6 +574,11 @@ mod imp {
             None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
         })
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    pub(super) fn end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+        let (c, a) = (end.centre, end.axis);
+        run(body, "chamfer", &[], |b, _| b.chamfer_end([c.x, c.y, c.z], [a.x, a.y, a.z], end.radius, end.distance, end.depth, end.bore, end.wall))
     }
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
