@@ -1139,7 +1139,14 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(FeatureKind::FrameMember { corners, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
         *corners = new_corners;
     }
-    // A gap is an input of the frame, named as when the frame is made with it.
+    // A gap is an input of the frame, named as when the frame is made with it. Each name stays
+    // with its own corner's gap, as through a timeline edit; a new gap takes a new name.
+    if let Some(changed) = s.doc.feature(id).cloned() {
+        let names = super::edit::matching_input_names(s, &f, &changed);
+        if let Some(slot) = s.doc_mut().feature_mut(id) {
+            slot.param_names = names;
+        }
+    }
     s.doc_mut().name_feature_inputs(id);
     s.refresh();
     super::features::feature_reply(s, id, &before, true)
