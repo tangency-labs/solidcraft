@@ -1647,6 +1647,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         spline_handles: Vec::new(),
         brush: Default::default(),
         dimension_orientation: Default::default(),
+        radial: None,
     })
 }
 
@@ -1838,8 +1839,10 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name, .. } => json!({"axis": name}),
-        Hit::Plane { name, .. } => json!({"plane": name}),
+        // A construction axis or plane by its id when the pick carries one: another can share its
+        // name (#28984); an origin axis or plane by its name.
+        Hit::Axis { name, feature } => json!({"axis": solidcraft_engine::Sel::pick_key(name, *feature)}),
+        Hit::Plane { name, feature, .. } => json!({"plane": solidcraft_engine::Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -2053,7 +2056,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
             let (_, ray) = proj.ray(pos);
-            let seen = |name: &str| crate::dialogs::plane_by_name(&app.session, name).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len());
+            // The picked plane by its id when it carries one (#28984), else by name.
+            let seen = |name: &str, feature: Option<u64>| {
+                crate::dialogs::plane_of_pick(&app.session, name, feature).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len())
+            };
             let target = hits.iter().find_map(|h| match h {
                 // The picked body and face, as Create Sketch sends them: a point alone makes the
                 // engine search every face of every body, which gives up on a large design.
@@ -2064,7 +2070,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point, .. } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, feature } if !decal && seen(name, *feature) => {
+                    Some((json!(solidcraft_engine::Sel::pick_key(name, *feature)), *point))
+                }
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -2176,7 +2184,12 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     } else {
                         tool.picks.clear();
                         tool.point_picks.clear();
-                        let _ = app.run(cmd, json!({"curve": id, "at": at_val}));
+                        // A cut of a projected curve stays live: say so (#8979).
+                        if let Ok(done) = app.run(cmd, json!({"curve": id, "at": at_val}))
+                            && (done.pointer("/result/follows").or_else(|| done.get("follows"))).is_some_and(Value::is_string)
+                        {
+                            app.set_tool_hint(tr!(app, "sketch.hint.trim-follows").to_string());
+                        }
                     }
                 }
             }
@@ -2429,7 +2442,8 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
 /// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
 /// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
-/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// line; a `mid:<line>` pick stands while its line does (#23903). A node of a drawn 3D curve
+/// (`<wire>.<index>`) stands for the tools that take one (#29210). An origin axis pick (`x`, `y` or
 /// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
@@ -2449,6 +2463,8 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
+            || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
@@ -2847,6 +2863,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }

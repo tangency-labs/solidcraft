@@ -226,6 +226,7 @@ drawing.table.delete              a drawing: its tests in crates/engine/src/cmd/
 drawing.table.edit                a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.table.inspect             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.apply            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.template.import           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.list             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.template.save             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.title_block.logo          a drawing: its tests in crates/engine/src/drawing_pictures_tests.rs
@@ -835,6 +836,8 @@ view.visual_style                 the view: camera, layout, display
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/doc/src/weld_*_tests.rs, and laid on the model in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
+weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
+weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place

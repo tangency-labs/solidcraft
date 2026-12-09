@@ -46,7 +46,7 @@ use crate::SolidError;
 /// Its parts are private, so no value scales or reflects: it is made only by its constructors.
 ///
 /// ```compile_fail
-/// use solidcore_kernel::develop::rigid::Rigid2;
+/// use solidcore_develop::develop::rigid::Rigid2;
 /// use solidcore_kernel::math::Vec2;
 /// let scaled = Rigid2 { cos: 2.0, sin: 0.0, shift: Vec2::ZERO };
 /// ```
