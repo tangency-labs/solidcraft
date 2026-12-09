@@ -19,6 +19,11 @@ label and symbol, but builds no bead and adds nothing to the model, and `weld.st
 `suppressed` ("W1 is suppressed"). `"suppressed": false` turns them back on, and they build
 again. The welds named change together or not at all, in one undo step; welds already so add
 none. A suppressed weld saves `"suppressed": true` on its record.
+
+A configuration can suppress welds too: `config.configure {"welds": [id, ...]}` (or
+`config.column {"weld": id}`) adds a column `suppress_weld:W1` (the weld's label when it has one),
+and each row's `true` or `false` turns that weld off or on when the row is activated. Deleting
+the weld removes its column.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 

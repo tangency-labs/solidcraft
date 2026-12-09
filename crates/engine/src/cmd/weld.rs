@@ -257,7 +257,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.delete";
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
-    let record = s.doc_mut().welds.remove(index);
+    let doc = s.doc_mut();
+    let record = doc.welds.remove(index);
+    // A configuration column of the weld goes with it (#24180 W36).
+    doc.remove_configuration_welds(&[record.id]);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// Turns welds off or back on (#24180 W36), all of them or none: an unknown weld or one named

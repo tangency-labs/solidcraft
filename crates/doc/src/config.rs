@@ -41,6 +41,8 @@ pub enum Column {
     FaceAppearance(ConfigFaceTarget),
     /// Every feature and joint in a timeline folder and its nested folders (by folder id).
     SuppressFolder(u64),
+    /// A weld's suppression (by weld id, #24180 W36): whether the row builds its bead.
+    SuppressWeld(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,12 +195,19 @@ impl Document {
         self.assembly.joints.iter_mut().find(|joint| joint.id == id)
     }
 
+    /// Maintain columns and row cell alignment when welds are deleted (#24180 W36).
+    pub fn remove_configuration_welds(&mut self, ids: &[u64]) {
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressWeld(id) if ids.contains(id)));
+    }
+
     /// Maintain columns and row cell alignment when joints are deleted.
     pub fn remove_configuration_joints(&mut self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
-        }
-        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressJoint(id) if ids.contains(id))).collect();
+        self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
+    }
+
+    /// Removes the columns `gone` picks and their cells from every row.
+    fn remove_configuration_columns(&mut self, gone: impl Fn(&Column) -> bool) {
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !gone(c)).collect();
         if !keep.contains(&false) {
             return;
         }
@@ -348,6 +357,7 @@ impl Document {
             }),
             Column::Suppress(id) => self.feature(*id).map(|f| f.suppressed.to_string()),
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
+            Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
@@ -376,6 +386,14 @@ impl Document {
                     .map_or_else(|| id.to_string(), |j| j.name.clone());
                 format!("suppress_joint:{key}")
             }
+            // A weld by its label, else W<number>: both are unique among the design's welds.
+            Column::SuppressWeld(id) => format!(
+                "suppress_weld:{}",
+                self.welds
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+            ),
             Column::Material(body) => format!("material:{body}"),
             Column::Appearance(body) => format!("appearance:{body}"),
             Column::ComponentAppearance(id) => format!("component_appearance:{id}"),
@@ -458,6 +476,15 @@ impl Document {
                     let on = suppression_cell(v)?;
                     let j = next.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: joint {id} is gone")))?;
                     j.suppressed = on;
+                }
+                Column::SuppressWeld(id) => {
+                    let on = suppression_cell(v)?;
+                    let w = next
+                        .welds
+                        .iter_mut()
+                        .find(|w| w.id == *id)
+                        .ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")))?;
+                    w.suppressed = on;
                 }
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
@@ -658,6 +685,13 @@ impl Document {
                 Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
+            Column::SuppressWeld(id) => {
+                let weld = |d: &Document| d.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed);
+                match expected.as_ref() {
+                    Some(expected) => weld(self).is_some_and(|on| weld(expected) == Some(on)),
+                    None => suppression_cell(v).is_ok_and(|on| weld(self) == Some(on)),
+                }
+            }
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| p.text == crate::text_params::unquote(v)),
             Column::Param(name) => {
