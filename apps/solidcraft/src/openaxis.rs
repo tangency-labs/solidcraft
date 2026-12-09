@@ -236,20 +236,22 @@ fn serve(mut socket: Socket, ctx: &Context, shared: &Mutex<Shared>, stop: &Atomi
     if let Some(mut shared) = lock(shared) {
         shared.generation = shared.generation.wrapping_add(1);
     }
-    socket.send(&hello())?;
+    socket.send(&hello(target_pid().as_deref()))?;
     let (mut order, mut last_t_us, mut sent_focus) = (Vec::<Option<usize>>::new(), None::<u64>, None::<bool>);
     let mut beat = Instant::now();
+    // Until the server accepts the hello, the client sends nothing else (focus and heartbeats wait).
+    let mut accepted = false;
     loop {
         let Some((wanted, focused)) = lock(shared).map(|shared| (shared.wanted, shared.focused)) else { return Ok(()) };
         if !wanted || stop.load(Ordering::Relaxed) {
             socket.close();
             return Ok(());
         }
-        if sent_focus != Some(focused) {
+        if accepted && sent_focus != Some(focused) {
             socket.send(&map(&[("type", Pack::str("focus")), ("focused", Pack::Bool(focused))]))?;
             sent_focus = Some(focused);
         }
-        if beat.elapsed() >= HEARTBEAT {
+        if accepted && beat.elapsed() >= HEARTBEAT {
             socket.send(&map(&[("type", Pack::str("heartbeat"))]))?;
             beat = Instant::now();
         }
@@ -258,6 +260,7 @@ fn serve(mut socket: Socket, ctx: &Context, shared: &Mutex<Shared>, stop: &Atomi
         let field = |key: &str| message.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v);
         match field("type").and_then(Pack::as_str) {
             Some("hello_ack") => {
+                accepted = true;
                 let name = field("server_name").and_then(Pack::as_str).map(clean_name).filter(|name| !name.is_empty());
                 socket.send(&map(&[("type", Pack::str("subscribe")), ("axes", Pack::Array(AXES.iter().map(|a| Pack::str(a)).collect()))]))?;
                 if let Some(mut shared) = lock(shared) {
@@ -328,15 +331,47 @@ fn serve(mut socket: Socket, ctx: &Context, shared: &Mutex<Shared>, stop: &Atomi
     }
 }
 
-/// The `hello` this client sends.
-fn hello() -> Vec<u8> {
-    map(&[
+/// The `hello` this client sends. Every field is text; `target` names this process when its
+/// identity is known (`pid`, from [`target_pid`]) and is left out otherwise, as the spec allows.
+fn hello(pid: Option<&str>) -> Vec<u8> {
+    let mut entries = vec![
         ("type", Pack::str("hello")),
         ("proto", Pack::str(PROTO)),
         ("client_name", Pack::str("SolidCraft")),
         ("client_version", Pack::str(env!("CARGO_PKG_VERSION"))),
-        ("target", Pack::Map(vec![(Pack::str("pid"), Pack::Uint(u64::from(std::process::id())))])),
-    ])
+    ];
+    if let Some(pid) = pid {
+        entries.push(("target", Pack::Map(vec![(Pack::str("pid"), Pack::str(pid))])));
+    }
+    map(&entries)
+}
+
+/// This process's OpenAxis identity for `hello.target.pid`.
+fn target_pid() -> Option<String> {
+    // Linux names the process by its pid namespace too; the link reads `pid:[<inode>]`.
+    #[cfg(target_os = "linux")]
+    let namespace = Some(std::fs::read_link("/proc/self/ns/pid").ok().and_then(|link| link.to_str().map(str::to_owned)));
+    #[cfg(not(target_os = "linux"))]
+    let namespace: Option<Option<String>> = None;
+    pid_identity(std::process::id(), namespace.as_ref().map(Option::as_deref))
+}
+
+/// A process's OpenAxis identity: a decimal string, never a number (servers refuse a number).
+/// `namespace` is `None` where processes have no pid namespace (Windows, macOS), giving `"<pid>"`,
+/// and on Linux the target of `/proc/self/ns/pid`, giving `"<namespace inode>:<pid>"`. A Linux
+/// namespace that can't be read gives no identity: a bare pid there would name the wrong process.
+fn pid_identity(pid: u32, namespace: Option<Option<&str>>) -> Option<String> {
+    let pid = Some(pid).filter(|pid| *pid > 0)?;
+    match namespace {
+        None => Some(pid.to_string()),
+        Some(link) => {
+            let inode = link?.strip_prefix("pid:[")?.strip_suffix(']')?;
+            // Digits only, so a sign or space can't slip through the number parse below.
+            let inode = Some(inode).filter(|inode| !inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit()))?;
+            let inode = inode.parse::<u64>().ok().filter(|inode| *inode > 0)?;
+            Some(format!("{inode}:{pid}"))
+        }
+    }
 }
 
 /// A bitmask with bit N for button N + 1 as a set of button numbers.
@@ -757,7 +792,7 @@ mod tests {
 
     impl Peer {
         fn accept(listener: &TcpListener) -> Self {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_within(listener);
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -814,9 +849,38 @@ mod tests {
             }
         }
 
+        /// The client's first message, checked as Rotatrix's server checks a hello. A hello it
+        /// would refuse gets the server's `bad_request` error and fails the test.
+        fn hello(&mut self) -> Vec<(Pack, Pack)> {
+            let (opcode, payload) = self.frame();
+            assert_eq!(opcode, 0x2, "the first message is binary");
+            let Pack::Map(message) = Pack::decode(&payload).unwrap() else { panic!("not a map") };
+            if let Err(complaint) = check_hello(&message) {
+                let error = map(&[("type", Pack::str("error")), ("code", Pack::str("bad_request")), ("message", Pack::str(&complaint))]);
+                self.send(&error, false);
+                panic!("Malformed hello message: {complaint}");
+            }
+            message
+        }
+
+        /// Nothing comes from the client for `quiet`: it waits for the hello to be accepted.
+        fn silent_for(&mut self, quiet: Duration) {
+            assert!(self.buffer.is_empty(), "the client sent before the hello was accepted");
+            self.stream.set_read_timeout(Some(quiet)).unwrap();
+            let mut byte = [0];
+            match self.stream.read(&mut byte) {
+                Err(error) => assert!(matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{error}"),
+                Ok(n) => panic!("the client sent {n} byte(s) before the hello was accepted"),
+            }
+            self.stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+
         /// The next message of `kind` from the client, skipping the others (heartbeats, focus).
         fn expect(&mut self, kind: &str) -> Vec<(Pack, Pack)> {
+            // Heartbeats keep coming, so a missed message would otherwise be waited for forever.
+            let deadline = Instant::now() + Duration::from_secs(5);
             loop {
+                assert!(Instant::now() < deadline, "timed out waiting for the client's {kind}");
                 let (opcode, payload) = self.frame();
                 if opcode != 0x2 {
                     continue;
@@ -827,6 +891,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What Rotatrix's server requires of a hello before it answers: `type` "hello", the other
+    /// fields text, and `target` (when sent) a map with `pid` or `app`, its `pid` a canonical PID
+    /// string (`^[1-9][0-9]*(?::[1-9][0-9]*)?$`; a number is refused). The complaint is its log's.
+    fn check_hello(message: &[(Pack, Pack)]) -> Result<(), String> {
+        let canonical = |part: &str| part.bytes().next().is_some_and(|b| (b'1'..=b'9').contains(&b)) && part.bytes().all(|b| b.is_ascii_digit());
+        let field = |key: &str| message.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v);
+        if field("type").and_then(Pack::as_str) != Some("hello") {
+            return Err("hello.type must be \"hello\"".into());
+        }
+        for key in ["proto", "client_name", "client_version"] {
+            if field(key).is_some_and(|v| v.as_str().is_none()) {
+                return Err(format!("hello.{key} must be a string"));
+            }
+        }
+        let Some(target) = field("target") else { return Ok(()) };
+        let Pack::Map(target) = target else { return Err("hello.target must be a map".into()) };
+        let inner = |key: &str| target.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v);
+        let (pid, app) = (inner("pid"), inner("app"));
+        if pid.is_none() && app.is_none() {
+            return Err("hello.target must include pid or app".into());
+        }
+        if let Some(pid) = pid {
+            let ok = pid.as_str().is_some_and(|pid| {
+                let mut parts = pid.split(':');
+                parts.clone().count() <= 2 && parts.all(canonical)
+            });
+            if !ok {
+                return Err("hello.target.pid must be a canonical positive PID string".into());
+            }
+        }
+        if app.is_some_and(|app| app.as_str().is_none_or(str::is_empty)) {
+            return Err("hello.target.app must be a non-empty string".into());
+        }
+        Ok(())
+    }
+
+    /// The client's next connection, failing the test after 5 s instead of waiting forever.
+    fn accept_within(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "timed out waiting for the client to connect");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
     }
 
     fn get<'a>(message: &'a [(Pack, Pack)], key: &str) -> &'a Pack {
@@ -894,6 +1013,55 @@ mod tests {
         ] {
             assert!(Pack::decode(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// The hello Rotatrix accepts (#29004): every field text, the pid a decimal string.
+    #[test]
+    fn the_hello_is_all_text_with_the_pid_as_a_decimal_string() {
+        let Ok(Pack::Map(sent)) = Pack::decode(&hello(Some("4639"))) else { panic!("not a map") };
+        let keys: Vec<_> = sent.iter().map(|(k, _)| k.as_str().unwrap()).collect();
+        assert_eq!(keys, ["type", "proto", "client_name", "client_version", "target"]);
+        assert_eq!(get(&sent, "type"), &Pack::str("hello"));
+        assert_eq!(get(&sent, "proto"), &Pack::str("openaxis/1.0"));
+        assert_eq!(get(&sent, "client_name"), &Pack::str("SolidCraft"));
+        assert_eq!(get(&sent, "client_version"), &Pack::str(env!("CARGO_PKG_VERSION")));
+        assert_eq!(get(&sent, "target"), &Pack::Map(vec![(Pack::str("pid"), Pack::str("4639"))]));
+        assert_eq!(check_hello(&sent), Ok(()));
+        // The wire bytes: the pid goes out as a MessagePack str (0xa4 "4639"), not an integer.
+        let mut target = Vec::new();
+        Pack::Map(vec![(Pack::str("pid"), Pack::str("4639"))]).encode(&mut target);
+        assert_eq!(target, [0x81, 0xa3, b'p', b'i', b'd', 0xa4, b'4', b'6', b'3', b'9']);
+        // Without an identity the target is left out, which the spec allows.
+        let Ok(Pack::Map(bare)) = Pack::decode(&hello(None)) else { panic!("not a map") };
+        assert!(bare.iter().all(|(k, _)| k.as_str() != Some("target")));
+        assert_eq!(check_hello(&bare), Ok(()));
+        // This process's own hello passes the server's check.
+        let Ok(Pack::Map(own)) = Pack::decode(&hello(target_pid().as_deref())) else { panic!("not a map") };
+        assert_eq!(check_hello(&own), Ok(()));
+        // The 0.58.3 hello, with the pid as a number, is refused as Rotatrix refuses it.
+        let numeric = vec![(Pack::str("type"), Pack::str("hello")), (Pack::str("target"), Pack::Map(vec![(Pack::str("pid"), Pack::Uint(4639))]))];
+        assert_eq!(check_hello(&numeric), Err("hello.target.pid must be a canonical positive PID string".into()));
+        for bad in ["", "0", "04639", "+4639", " 4639", "4639:", ":4639", "1:2:3", "1:0"] {
+            let message = vec![(Pack::str("type"), Pack::str("hello")), (Pack::str("target"), Pack::Map(vec![(Pack::str("pid"), Pack::str(bad))]))];
+            assert!(check_hello(&message).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_pid_identity_is_the_pid_or_on_linux_the_namespace_and_the_pid() {
+        // Windows and macOS: the pid alone.
+        assert_eq!(pid_identity(4639, None).as_deref(), Some("4639"));
+        // Linux: the pid namespace's inode, then the pid.
+        assert_eq!(pid_identity(4639, Some(Some("pid:[4026531836]"))).as_deref(), Some("4026531836:4639"));
+        // A namespace that can't be read or doesn't parse gives no identity, never a bare pid.
+        for link in [None, Some("pid:[]"), Some("pid:[0]"), Some("pid:[+5]"), Some("net:[4026531836]"), Some("pid:[12x]")] {
+            assert_eq!(pid_identity(4639, Some(link)), None, "{link:?}");
+        }
+        assert_eq!(pid_identity(0, None), None);
+        #[cfg(target_os = "linux")]
+        assert!(target_pid().is_some_and(|pid| pid.ends_with(&format!(":{}", std::process::id()))));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(target_pid(), Some(std::process::id().to_string()));
     }
 
     #[test]
@@ -988,15 +1156,17 @@ mod tests {
             shared.focused = true;
         }
         let mut peer = Peer::accept(&listener);
-        let hello = peer.expect("hello");
+        let hello = peer.hello();
         assert_eq!(get(&hello, "proto").as_str(), Some(PROTO));
         assert_eq!(get(&hello, "client_name").as_str(), Some("SolidCraft"));
         let Pack::Map(target) = get(&hello, "target") else { panic!("no target") };
-        assert_eq!(get(target, "pid").as_u64(), Some(u64::from(std::process::id())));
-        assert_eq!(get(&peer.expect("focus"), "focused"), &Pack::Bool(true));
+        assert_eq!(get(target, "pid").as_str(), target_pid().as_deref());
+        // Nothing else (focus, heartbeats) goes out until the server accepts the hello.
+        peer.silent_for(Duration::from_millis(300));
         peer.send(&map(&[("type", Pack::str("hello_ack")), ("proto", Pack::str(PROTO)), ("server_name", Pack::str("Rotatrix\u{7}"))]), false);
         let subscribe = peer.expect("subscribe");
         assert_eq!(get(&subscribe, "axes"), &Pack::Array(AXES.iter().map(|a| Pack::str(a)).collect()));
+        assert_eq!(get(&peer.expect("focus"), "focused"), &Pack::Bool(true));
         wait_for("the server's name", || client.shared.lock().unwrap().server.as_deref() == Some("Rotatrix"));
         // The server's order: rotations first, and an axis this version doesn't know.
         let order = ["rx", "ry", "rz", "dial", "tx", "ty", "tz"];
@@ -1047,7 +1217,7 @@ mod tests {
         drop(peer);
         wait_for("the drop", || client.shared.lock().unwrap().server.is_none());
         let mut peer = Peer::accept(&listener);
-        peer.expect("hello");
+        peer.hello();
         peer.send(&map(&[("type", Pack::str("hello_ack")), ("server_name", Pack::str(""))]), false);
         wait_for("the new connection", || client.shared.lock().unwrap().server.as_deref() == Some("OpenAxis"));
         assert_ne!(client.shared.lock().unwrap().generation, generation, "a reconnect is a new connection");
@@ -1079,7 +1249,7 @@ mod tests {
         let client = OpenAxis::start_on(&ctx, port);
         client.shared.lock().unwrap().wanted = true;
         for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_within(&listener);
             let mut request = [0; 512];
             let _ = stream.read(&mut request).unwrap();
             stream.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
