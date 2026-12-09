@@ -391,17 +391,26 @@ pub enum Sel {
         sketch: u64,
         index: usize,
     },
-    /// An origin plane (XY, XZ, YZ) or a construction plane (by feature name).
+    /// An origin plane (XY, XZ, YZ) or a construction plane (by feature name). A pick of a
+    /// construction plane also carries its `feature` id, which a command uses in place of the
+    /// name: two features can share a name (#28984).
     Plane {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
-    /// A construction point, by feature name.
+    /// A construction point, by feature name, and by `feature` id when it was picked (#28984).
     ConstructionPoint {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
-    /// An origin axis (X, Y, Z) or a construction axis (by feature name).
+    /// An origin axis (X, Y, Z) or a construction axis (by feature name). A pick of a
+    /// construction axis also carries its `feature` id (#28984).
     Axis {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<u64>,
     },
     /// A body vertex at a point.
     Vertex {
@@ -417,6 +426,24 @@ pub enum Sel {
 }
 
 impl Sel {
+    /// What a command is given for a plane, axis or construction point pick: the feature's id
+    /// written as text when the pick carries one, which finds that feature even where another
+    /// shares its name, else the name (an origin plane or axis, or a selection typed by name)
+    /// (#28984).
+    pub fn pick_key(name: &str, feature: Option<u64>) -> String {
+        feature.map_or_else(|| name.to_string(), |id| id.to_string())
+    }
+
+    /// [`Sel::pick_key`] of a plane, axis or construction point pick; `None` for anything else.
+    pub fn construction_key(&self) -> Option<String> {
+        match self {
+            Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+                Some(Sel::pick_key(name, *feature))
+            }
+            _ => None,
+        }
+    }
+
     /// The body this item names, when it names one: the body itself, or the body a face, edge
     /// or vertex belongs to. Session state that names a body has to follow its renames (#9737).
     pub(crate) fn body_name(&self) -> Option<&str> {

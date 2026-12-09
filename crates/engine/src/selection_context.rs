@@ -22,6 +22,14 @@ pub fn same_item(a: &Sel, b: &Sel) -> bool {
         // naming its sketch, #3726) or a chain or box did (`ExternalSketchCurve`).
         (Sel::SketchCurve { id: a, sketch: Some(s) }, Sel::ExternalSketchCurve { sketch: t, id: b })
         | (Sel::ExternalSketchCurve { sketch: t, id: b }, Sel::SketchCurve { id: a, sketch: Some(s) }) => a == b && s == t,
+        // A construction plane, axis or point: by its feature id when both carry one, else by
+        // name, since a selection typed by name carries no id (#28984).
+        (Sel::Plane { name: a, feature: f }, Sel::Plane { name: b, feature: g })
+        | (Sel::Axis { name: a, feature: f }, Sel::Axis { name: b, feature: g })
+        | (Sel::ConstructionPoint { name: a, feature: f }, Sel::ConstructionPoint { name: b, feature: g }) => match (f, g) {
+            (Some(f), Some(g)) => f == g,
+            _ => a == b,
+        },
         _ => a == b,
     }
 }

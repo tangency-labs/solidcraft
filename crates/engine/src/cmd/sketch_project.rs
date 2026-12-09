@@ -252,8 +252,21 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: p.to_string() }),
+        RefForm::Plane(p) => Ok(LinkSource::Plane { name: plane_source_name(s, p) }),
         RefForm::Origin => Ok(LinkSource::Origin),
+    }
+}
+
+/// The name a projected plane is kept by: an origin plane or a component's origin plane as given,
+/// a construction plane by its own name, which an id or another letter case finds here and the
+/// rebuild reads exactly (#28984). Anything else as given, for the projection to refuse.
+fn plane_source_name(s: &Session, p: &str) -> String {
+    if cad_values::Plane::named(p).is_some() {
+        return p.to_string();
+    }
+    match s.doc.find_feature(p) {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => f.name.clone(),
+        _ => p.to_string(),
     }
 }
 
