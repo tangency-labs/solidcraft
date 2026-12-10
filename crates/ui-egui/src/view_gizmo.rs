@@ -903,7 +903,7 @@ mod tests {
         let mesh = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies[0].mesh();
         let b = mesh(h).bounds();
         let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
-        let mut cuts = 0;
+        let mut cuts = 0_u32;
         'drilling: for z in [b.max.z - 8.0, b.min.z - 12.0] {
             for i in 0..12 {
                 for j in 0..12 {
@@ -912,7 +912,7 @@ mod tests {
                         .run("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 0, 1], "radius": 1.5, "height": 20, "operation": "cut"}))
                         .unwrap();
                     cuts += 1;
-                    if cuts % 12 == 0 && mesh(h).triangles.len() > want {
+                    if cuts.is_multiple_of(12) && mesh(h).triangles.len() > want {
                         break 'drilling;
                     }
                 }

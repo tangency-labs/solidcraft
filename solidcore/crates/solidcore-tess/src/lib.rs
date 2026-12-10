@@ -536,9 +536,8 @@ mod reexport_tests {
     fn widest_angle_cosine(positions: &[Vec3], triangles: &[[u32; 3]]) -> f64 {
         let mut worst = -1.0_f64;
         for t in triangles {
-            let p = t.map(|i| positions[i as usize]);
-            for k in 0..3 {
-                let (o, a, b) = (p[k], p[(k + 1) % 3], p[(k + 2) % 3]);
+            let [p0, p1, p2] = t.map(|i| positions[i as usize]);
+            for (o, a, b) in [(p0, p1, p2), (p1, p2, p0), (p2, p0, p1)] {
                 let (u, v) = (
                     (a.x - o.x, a.y - o.y, a.z - o.z),
                     (b.x - o.x, b.y - o.y, b.z - o.z),
@@ -617,7 +616,7 @@ mod reexport_tests {
             .collect();
         assert_eq!(top.len(), 8);
         let cos = widest_angle_cosine(&out.positions, &top);
-        assert!(cos < 0.9848, "an angle of {} (cosine) is a sliver", cos);
+        assert!(cos < 0.9848, "an angle of cosine {cos} is a sliver");
         let again = widest_angle_cosine(&out.positions, &out.triangles);
         assert!(
             again < 0.9999,

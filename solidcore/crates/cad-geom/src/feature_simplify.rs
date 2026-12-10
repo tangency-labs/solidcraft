@@ -91,7 +91,7 @@ pub struct FaceChains {
     boundary: BTreeMap<u32, Vec<(u32, u32)>>,
     chains: Vec<Chain>,
     /// Each face's chains, and whether the face runs along the chain's order.
-    face_chains: BTreeMap<u32, Vec<(usize, bool)>>,
+    by_face: BTreeMap<u32, Vec<(usize, bool)>>,
 }
 
 fn sub(a: P3, b: P3) -> P3 {
@@ -608,7 +608,7 @@ impl FaceChains {
                 edge_at.insert(ekey(a, b), (ci, i));
             }
         }
-        let mut face_chains: BTreeMap<u32, Vec<(usize, bool)>> = BTreeMap::new();
+        let mut by_face: BTreeMap<u32, Vec<(usize, bool)>> = BTreeMap::new();
         for (f, edges) in &boundary {
             let mut mine: BTreeMap<usize, bool> = BTreeMap::new();
             for (a, b) in edges {
@@ -619,7 +619,7 @@ impl FaceChains {
                     return None;
                 }
             }
-            face_chains.insert(*f, mine.into_iter().collect());
+            by_face.insert(*f, mine.into_iter().collect());
         }
         Some(FaceChains {
             size,
@@ -629,7 +629,7 @@ impl FaceChains {
             faces,
             boundary,
             chains,
-            face_chains,
+            by_face,
         })
     }
 
@@ -703,7 +703,7 @@ impl FaceChains {
             let changed = |ci: usize| moved.get(ci).copied().unwrap_or(false);
             let mut rebuilt: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
             let mut freeze: Vec<usize> = Vec::new();
-            for (f, fcs) in &self.face_chains {
+            for (f, fcs) in &self.by_face {
                 if !fcs.iter().any(|(ci, _)| changed(*ci)) {
                     continue;
                 }
