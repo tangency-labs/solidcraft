@@ -2261,6 +2261,13 @@ impl GnSectionFsg {
                     next.push(*a);
                     for &dk in &inner {
                         let q = 2 * f + c;
+                        let xa = param(a, q, 0, 0);
+                        let xb = param(b, q, 0, 0);
+                        if !crosses_knot(xa, xb, dk) {
+                            continue;
+                        }
+
+                        // Only a crossing station needs the interval turn test.
                         // (on the line's spans the feet's other parameter is in at either station)
                         let other = q ^ 1;
                         let turns_at = |station| {
@@ -2268,11 +2275,6 @@ impl GnSectionFsg {
                             knot_line_turns(nf, c, dk, param(station, other, 0, 0))
                         };
                         let kinks = turns && (turns_at(a) || turns_at(b));
-                        let xa = param(a, q, 0, 0);
-                        let xb = param(b, q, 0, 0);
-                        if !crosses_knot(xa, xb, dk) {
-                            continue;
-                        }
                         // the parameter where that foot is on the knot line: the secant,
                         // kept in its bracket. Every trial station is solved on the piece
                         // the foot moves into (xb's side of the line), carried back past the
