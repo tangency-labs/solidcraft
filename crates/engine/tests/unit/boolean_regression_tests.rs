@@ -2508,10 +2508,13 @@ fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<
             let result = s.execute(command, &params);
             if x == 20 {
                 let error = result.err().ok_or_else(|| crate::EngineError::Other(format!("{command} accepted an empty intersection")))?;
-                assert!(
-                    error.to_string().contains("the intersection is empty: nothing of `Base` would remain; check that the profile overlaps the body"),
-                    "{error}"
-                );
+                // A Combine and a box have no profile: the hint names their tools.
+                let hint = match command {
+                    "solid.combine" => "check that the tool bodies overlap the body",
+                    "solid.box" => "check that the box overlaps the body",
+                    _ => "check that the profile overlaps the body",
+                };
+                assert!(error.to_string().contains(&format!("the intersection is empty: nothing of `Base` would remain; {hint}")), "{error}");
                 assert_eq!(s.doc.to_json(), before);
                 assert_eq!(s.model.state().bodies.len(), 2);
                 assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6);
@@ -2519,6 +2522,44 @@ fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<
             } else {
                 result?;
                 assert!((volume(&s, "Base") - 500.0).abs() < 1e-6);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Combine cut, and a box or cylinder cut, whose tool lies clear of the body removes nothing
+/// and says so, naming the tool, as an extrude cut does (#9969). Moved to overlap half the body,
+/// each removes material and warns of nothing. `Base` is a 10 mm cube at the origin.
+#[test]
+fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material() -> crate::Result<()> {
+    for command in ["solid.combine", "solid.box", "solid.cylinder"] {
+        for x in [5.0, 20.0] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            let (params, removed, hint) = match command {
+                "solid.combine" => {
+                    s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"Tool","operation":"new"}))?;
+                    (json!({"target":"Base","tools":["Tool"],"operation":"cut"}), 500.0, "check that the tool bodies overlap `Base`")
+                }
+                "solid.box" => {
+                    (json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"operation":"cut"}), 500.0, "check that the box overlaps a body")
+                }
+                // A disc of radius 2 about (x + 5, 5): at x 5 half of it lies in the cube.
+                _ => (
+                    json!({"base":[x + 5.0,5,0],"radius":2,"height":10,"operation":"cut"}),
+                    20.0 * std::f64::consts::PI,
+                    "check that the cylinder overlaps a body",
+                ),
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if x > 10.0 {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}");
+                assert!(said.contains(&format!("the cut removes no material; {hint}")), "{command}: {said:?}");
+            } else {
+                assert!((volume(&s, "Base") - (1000.0 - removed)).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("removes no material"), "{command}: {said:?}");
             }
         }
     }
