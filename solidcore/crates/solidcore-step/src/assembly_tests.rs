@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use super::*;
 use solidcore::math::det;
-use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface};
 use solidcore_record::Vec3;
+use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface};
 
 /// The box's corner `c`: bit 0 is x (10 mm), bit 1 y (20 mm), bit 2 z (30 mm).
 fn corner(c: usize) -> [f64; 3] {
@@ -609,8 +609,8 @@ fn an_edge_a_rounding_from_the_seam_starts_at_the_seam() {
         let p = eval.point(t).unwrap();
         assert!(p.dist(Vec3::new(want[0], want[1], want[2])) < 1e-9, "at {t}: {p:?}");
     } // An edge all the way round whose end the producer wrote a rounding past the range's end (a
-      // closed spline from its start to its end, as one of the Prusa Core One's is): the curve as it
-      // is, not a restart at its start, which no spline can be restarted at.
+    // closed spline from its start to its end, as one of the Prusa Core One's is): the curve as it
+    // is, not a restart at its start, which no spline can be restarted at.
     let curve = spline_curve(1, vec![-0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5], &square, None).unwrap();
     let (c, [t0, t1]) = periodic_edge(curve.clone(), [0.0, 0.4 + 1e-16]).unwrap();
     assert_eq!(c, curve, "not restarted");
@@ -1547,11 +1547,7 @@ fn a_wall_no_wider_than_the_tolerance_is_left_out() {
             let (i, j) = (corners[k], corners[(k + 1) % 4]);
             let key = (i.min(j), i.max(j));
             let e = if key == (1, 5) {
-                if f == 2 {
-                    side_y
-                } else {
-                    side_x
-                }
+                if f == 2 { side_y } else { side_x }
             } else if let Some(e) = edges.get(&key) {
                 *e
             } else {
