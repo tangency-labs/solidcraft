@@ -135,7 +135,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "curve: id, at: [x,y] (split at the nearest crossing or constrained point on each side, keeping all pieces. ",
             "At a shared end, the selected curve gets its own end there.) ",
-            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged). ",
+            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged; a position on a point already held there, ",
+            "such as a Divide Curve point or a center rectangle's centre, ends both pieces on that point). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
             "the new pieces are in created.wires",
@@ -1560,8 +1561,8 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             // new point. The crossings only serve that reuse: when they cannot be found (a
             // free-form curve the search refuses), the points held on the curve still count and
             // the break goes on.
-            let known = match trim_cuts(sk, ci, cmd) {
-                Ok(cuts) => cuts.cuts,
+            let (known, searched) = match trim_cuts(sk, ci, cmd) {
+                Ok(cuts) => (cuts.cuts, true),
                 Err(_) => {
                     let mut cuts = Vec::new();
                     for (point, position) in boundary_points(sk, ci) {
@@ -1570,7 +1571,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     drop_end_cuts(&sh, &mut cuts);
-                    cuts
+                    (cuts, false)
                 }
             };
             let mut v: Vec<(f64, Option<Boundary>)> = list
@@ -1586,14 +1587,32 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                         // curve the crossing search kept for this place.
                         middle_holder(sk, c.position, ci).map(|l| Boundary { cutter: Some(l), ..*c })
                     });
+                    // With no crossings found, a point held at the middle of a line through this
+                    // place (a center rectangle's centre) is still found by that line.
+                    let held = held.or_else(|| {
+                        (!searched).then(|| middle_holder(sk, at, ci)).flatten().map(|l| Boundary {
+                            parameter: t,
+                            position: at,
+                            cutter: Some(l),
+                            point: None,
+                        })
+                    });
                     // Every entry on one held point cuts at that point: one cut, not one each
                     // side of it.
                     (held.map_or(t, |c| c.parameter), held)
                 })
                 .collect();
-            v.sort_by(|a, b| a.0.total_cmp(&b.0));
-            v.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9);
-            v.into_iter().unzip()
+            // Entries on a point already there go first, so a free entry a hair from one (within
+            // 1e-9 of the parameter, a micrometre on a long line) gives way to it.
+            v.sort_by_key(|e| e.1.is_none());
+            let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
+            for e in v {
+                if !kept.iter().any(|k| (k.0 - e.0).abs() <= 1e-9) {
+                    kept.push(e);
+                }
+            }
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
             let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));

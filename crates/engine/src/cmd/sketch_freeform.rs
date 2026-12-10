@@ -467,9 +467,16 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
                 None => Boundary { parameter, position, point: None, cutter: None },
             });
         }
-        positions.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
-        positions.dedup_by(|a, b| (a.parameter - b.parameter).abs() <= 1e-9);
-        positions
+        // Entries on a held point go first, so a free entry a hair from one gives way to it.
+        positions.sort_by_key(|b| b.point.is_none());
+        let mut kept: Vec<Boundary> = Vec::new();
+        for b in positions {
+            if !kept.iter().any(|k| (k.parameter - b.parameter).abs() <= 1e-9) {
+                kept.push(b);
+            }
+        }
+        kept.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
+        kept
     } else {
         let cuts = trim_cuts(sk, ci, &geo, closed, cmd)?;
         let (pair, interval) = picked(&cuts, geo.project(at, cmd)?.0, closed, n);
