@@ -497,7 +497,9 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
     let proven = body.smlib.get().is_some_and(|b| b.enclosing_shell_order_proven());
-    if proven && moved.record().regions.iter().any(|r| r.shells.len() > 1) {
+    // Shell counts are invariant under placement. Inspect the source so this test does not
+    // materialize every single-shell instance's lazy record just to find it needs no form.
+    if proven && body.record().regions.iter().any(|r| r.shells.len() > 1) {
         let _span = solidcraft_profile::span("import", "step.place_form");
         if let Ok(form) = solidcraft_smlib::Brep::from_record_enclosing_first(moved.record(), true) {
             moved.smlib.keep(form, moved.smlib.releases());
