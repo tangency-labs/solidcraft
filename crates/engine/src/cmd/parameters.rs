@@ -969,8 +969,12 @@ fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions 
     // the starts of their words; within each, favourites, then user parameters, then the others.
     rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
     for r in rows.into_iter().take(200) {
-        // The completion shows the parameter's own unit, so it reads `display_value`.
-        let v = r.display_value.or(r.value).map(|v| format!("{v:.4} {}", r.unit).trim().to_string()).unwrap_or_else(|| "error".into());
+        // The completion shows the parameter's own unit, so it reads `display_value`; a text
+        // parameter shows its words, quoted (#29737), not a number it has none of.
+        let v = match &r.text {
+            Some(t) => format!("'{t}'"),
+            None => r.display_value.or(r.value).map(|v| format!("{v:.4} {}", r.unit).trim().to_string()).unwrap_or_else(|| "error".into()),
+        };
         let mut detail = format!("{} = {v}", r.expression);
         if let (Some(f), Some(i)) = (&r.feature, r.input) {
             detail.push_str(&format!(" ({f} {i})"));
