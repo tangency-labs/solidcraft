@@ -1,7 +1,7 @@
 //! Where MCP tool calls end up: a control-channel method call (`docs/control-protocol.md`).
 
 #[cfg(not(target_arch = "wasm32"))]
-mod remote;
+pub(crate) mod remote;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -9,12 +9,91 @@ use solidcraft_engine::schema::ParamCheck;
 use solidcraft_engine::view::Guides;
 use solidcraft_viewport::StandardView;
 
+/// Structural inventory of a design's resource-visible items (bodies, sketches, features).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignStructure {
+    pub bodies: Vec<String>,
+    pub sketches: Vec<(u64, String)>,
+    pub features: Vec<(u64, String)>,
+}
+
+/// Snapshot of the active design's identity, revision, and optional structural inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignState {
+    pub document_id: String,
+    pub revision: u64,
+    /// Present when the backend can inspect the design locally (`Headless`). When `None` (e.g. a
+    /// bridged `Remote` queried via `document.revision`), any change to `(document_id, revision)`
+    /// is conservatively treated as potentially changing the resource list as well.
+    pub structure: Option<DesignStructure>,
+}
+
+impl DesignState {
+    /// Parse a `document.revision` reply (`{"document_id": "...", "revision": N}`).
+    pub fn from_revision_reply(v: &Value) -> Option<Self> {
+        let document_id = v.get("document_id")?.as_str()?.to_owned();
+        let revision = v.get("revision")?.as_u64()?;
+        Some(Self { document_id, revision, structure: None })
+    }
+}
+
+/// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
+/// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
+pub enum BatchCallError {
+    /// Explicit refusal from the app (`{"ok": false}`) or a pre-send unrun refusal.
+    AppRefused(String),
+    /// Transport failure or lost/malformed reply where the app may have run the call.
+    Transport(String),
+}
+
+/// External design-change event pushed by a backend subscription (`control.subscribe`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ChangeEvent {
+    /// The active design moved to `(document_id, revision)`.
+    Changed(DesignState),
+    /// Events were dropped on the wire; the caller should query `design_state()` once to resync.
+    Resync,
+    /// The subscription stream closed (for example because the desktop app quit or restarted).
+    Closed,
+}
+
+/// Result of attempting to open a push subscription for external design changes.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum SubscribeOutcome {
+    /// Push subscription is active; `initial` holds the baseline reported by the handshake, and
+    /// dropping `guard` closes the stream cleanly.
+    Subscribed { initial: Option<DesignState>, guard: Box<dyn Send> },
+    /// The backend does not support push subscriptions; fall back to `design_state()` polling.
+    Unsupported,
+    /// The backend endpoint is temporarily unreachable or busy; back off before retrying.
+    Unavailable,
+}
+
 /// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
 /// `document.inspect`, `ui.help` (build metadata), `ui.view`, `ui.render`, `ui.screenshot`, `control.running`, and
 /// `control.pending` (the result of a request that was still running when its call returned:
 /// `{pending: what | null, done?, reply?, lost?, running_s?}`).
 pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call("engine.batch", params).map_err(|e| {
+            if e.starts_with(NOT_RUNNING)
+                || e.starts_with(STILL_RUNNING)
+                || e.contains(REFUSED_UNRUN)
+                || e.starts_with(solidcraft_control::NOT_RUN)
+                || e.starts_with("cancelled:")
+                || e.starts_with("stopped:")
+                || e.starts_with("unknown method")
+                || e.starts_with("engine.batch unavailable")
+                || solidcraft_engine::panels::commands::structured_error(&e).is_some()
+            {
+                BatchCallError::AppRefused(e)
+            } else {
+                BatchCallError::Transport(e)
+            }
+        })
+    }
     /// When this backend can switch between sessions, select one for the entire batch.
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         None
@@ -61,6 +140,23 @@ pub trait Backend {
     fn side_channel(&self) -> Option<Remote> {
         None
     }
+    /// Attach or clear a progress reporter for the active tool call (used by bridged waits such as
+    /// `control.pending`). Default does nothing.
+    fn set_progress(&mut self, _progress: Option<solidcraft_mcp_server::ProgressReporter>) {}
+    /// Attach or clear an out-of-band cancellation flag for the active tool call
+    /// (`notifications/cancelled`). Default does nothing.
+    fn set_cancel_flag(&mut self, _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+    /// Current active design identity, revision, and optional structural inventory, used to detect
+    /// changes for MCP resource notifications. Returns `None` when unavailable.
+    fn design_state(&mut self) -> Option<DesignState> {
+        None
+    }
+    /// Open a push subscription stream that delivers [`ChangeEvent`]s to `on_event` whenever the
+    /// active design changes externally, avoiding periodic `document.revision` polling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        SubscribeOutcome::Unsupported
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -81,7 +177,10 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
 
-/// An in-process headless session (no window); renders with the CPU rasterizer.
+/// An in-process headless session (no window). Its pictures of the model (`ui.render`, which the
+/// `screenshot` tool uses) are drawn by the renderer the host installs ([`solidcraft_engine::capture`]):
+/// `solidcraft-cli mcp` draws them on a GPU (a software GPU driver where there is no GPU), with the
+/// CPU rasterizer as the last resort.
 pub struct Headless {
     pub session: Session,
     /// Orientation for renders; the camera is refitted to the model every time.
@@ -141,6 +240,8 @@ impl Headless {
             }
             return self.panels.as_mut().map_err(|reason| commands::error_text(reason.clone()))?.batch(steps).map_err(commands::error_text);
         }
+        // A batch that goes through names the features it leaves failing (#24349).
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let empty = json!({});
@@ -152,7 +253,11 @@ impl Headless {
                 Err(error) => return Err(error),
             }
         }
-        if method == "engine.batch" { Ok(json!({"completed":results.len(),"results":results,"undone":0})) } else { Ok(json!(results)) }
+        if method == "engine.batch" {
+            Ok(failing_before.add_to(&self.session, json!({"completed":results.len(),"results":results,"undone":0})))
+        } else {
+            Ok(json!(results))
+        }
     }
 }
 
@@ -189,9 +294,10 @@ impl Headless {
             "engine.script" => s.run_script(&p).map(Value::from).map_err(|e| e.to_string()),
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),
             "document.inspect" => s.execute("document.inspect", &p).map_err(|e| e.to_string()),
+            "document.revision" => s.execute("document.revision", &p).map_err(|e| e.to_string()),
             "document.selection" => Ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(s)})),
             "ui.help" if p.get("item").is_none_or(Value::is_null) => {
-                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT}))
+                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()}))
             }
             "ui.view" => {
                 let v = str_p("view").unwrap_or("home");
@@ -250,11 +356,21 @@ impl Headless {
         }
     }
 }
-impl Backend for Headless {
-    fn supports_plugin_tools(&mut self) -> bool {
-        true
-    }
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+impl Headless {
+    fn call_headless(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if let Some(doc) = p.get("document").filter(|v| !v.is_null()) {
+            let matches_self = match doc {
+                Value::String(s) => {
+                    let s = s.trim();
+                    !s.is_empty()
+                        && (s == self.session.document_id || s == self.session.doc.name || self.session.path.as_deref().is_some_and(|p| p == s))
+                }
+                _ => false,
+            };
+            if !matches_self {
+                return Err("targeting another design via `document` requires the SolidCraft desktop app with open tabs".into());
+            }
+        }
         let own = self.session.param_check;
         if matches!(method, "engine.execute" | "command" | "engine.batch" | "engine.script")
             && let Some(value) = p.get("param_check")
@@ -264,6 +380,17 @@ impl Backend for Headless {
         let reply = self.call_at_current_level(method, p);
         self.session.param_check = own;
         reply
+    }
+}
+impl Backend for Headless {
+    fn supports_plugin_tools(&mut self) -> bool {
+        true
+    }
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        self.call_headless(method, p)
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call_headless("engine.batch", params).map_err(BatchCallError::AppRefused)
     }
     fn has_ui(&self) -> bool {
         false
@@ -279,5 +406,14 @@ impl Backend for Headless {
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
+    }
+    fn design_state(&mut self) -> Option<DesignState> {
+        let revision = self.session.design_revision();
+        let document_id = self.session.document_id.clone();
+        let model = self.session.model.state();
+        let bodies = model.bodies.iter().map(|b| b.name.clone()).collect();
+        let sketches = model.sketches.iter().map(|sk| (sk.feature, sk.name.clone())).collect();
+        let features = self.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
+        Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
     }
 }

@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use cad_values::Plane;
 use serde::{Deserialize, Deserializer, Serialize};
-use solidcore_record::Plane;
 use solidcraft_geom::drawing_view::{Invalid, NamedView, Scale, basis_looking};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
@@ -16,6 +16,21 @@ pub const MAX_REFERENCE_SHOWN_PERCENT: f64 = 100.0;
 /// Occurrence paths from the design's root, each the subtree it places. Shared, so resolving a view
 /// on every redraw copies none of them.
 pub type OccurrencePaths = Arc<[Vec<u64>]>;
+
+/// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's
+/// root (`[]` for the design's own bodies), and its definition's body name, the pair a view's shown
+/// body carries. Matched by name, so a body rebuilt by its feature stays left out; a body renamed
+/// since matches nothing and is drawn again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenBody {
+    #[serde(default)]
+    pub path: Vec<u64>,
+    pub body: String,
+}
+
+/// The bodies a view leaves out, each on its own ([`HiddenBody`]). Shared, as [`OccurrencePaths`].
+pub type HiddenBodies = Arc<[HiddenBody]>;
 
 /// Which way a view looks: by name, or along any direction with an up.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -78,6 +93,18 @@ pub enum TangentEdges {
     Show,
 }
 
+/// Which of the bodies its design places a view draws (#22107): every one (the default, whatever the
+/// browser shows), or only those the design shows, as the browser's eyes leave them: a body's own,
+/// its placements', its folders' and groups'. Its own `source`, `hide` and `hide_bodies` apply on top
+/// of either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shows {
+    #[default]
+    All,
+    Design,
+}
+
 /// Which state of its assembly a view draws (#13048): as the design places its parts (the default),
 /// or one of the design's exploded views, by its id. The design is never changed: the view draws a
 /// copy. An id the design no longer has draws a placeholder, never refuses the file.
@@ -108,6 +135,8 @@ pub const MAX_POSE_JOINTS: usize = 64;
 pub const MAX_JOINT_VALUES: usize = 6;
 /// The largest value a position saves, either way, in radians or millimetres.
 pub const MAX_POSE_VALUE: f64 = 1e9;
+/// Most overlays a view draws over its own position.
+pub const MAX_OVERLAYS: usize = 8;
 
 /// One joint's values in a view's position, by the joint's id, in the units and order joints save them
 /// ([`crate::joints::JointKind::dofs`]: angles in radians, distances in mm).
@@ -191,6 +220,14 @@ pub struct ViewOverrides {
     /// The subtrees it leaves out: none when no view of its chain sets them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide: Option<OccurrencePaths>,
+    /// The bodies of its parts it leaves out, each on its own: none when no view of its chain sets
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_bodies: Option<HiddenBodies>,
+    /// Which bodies it draws, every one or only those the design shows: every one when no view of
+    /// its chain sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shows: Option<Shows>,
     /// The ISO 128 line group its lines are drawn in: its sheet's, then its drawing's, when no view
     /// of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +238,10 @@ pub struct ViewOverrides {
     /// The position of its assembly it draws: the design's when no view of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<Pose>,
+    /// The other positions of its assembly it draws over its own, in phantom lines (#13048): none
+    /// when no view of its chain sets them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlays: Option<Arc<[Pose]>>,
     /// The configuration of the design it draws: the active one when no view of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration: Option<ViewConfiguration>,

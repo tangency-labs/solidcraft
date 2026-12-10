@@ -1,9 +1,10 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use serde_json::json;
 
 use super::*;
-use solidcore_record::{Loop2, MAX_BEZIER_CTRL};
+use cad_values::{Loop2, MAX_BEZIER_CTRL};
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -458,7 +459,7 @@ fn text_past_the_grids_pieces_is_refused() {
     let ring: Vec<Vec2> = (0..text::MAX_GLYPH_PIECES)
         .map(|i| {
             let a = i as f64 * TAU / text::MAX_GLYPH_PIECES as f64;
-            p(250.0 + 250.0 * a.cos(), 350.0 + 250.0 * a.sin())
+            p(250.0 + 250.0 * a.det_cos(), 350.0 + 250.0 * a.det_sin())
         })
         .collect();
     font.glyphs.insert(1, text::FontGlyph { advance: 600, outline: vec![Loop2::polygon(&ring)] });
@@ -552,7 +553,7 @@ fn slivers_and_radii_are_in_the_grids_own_steps() {
 }
 
 fn picture(x0: f64, y0: f64, x1: f64, y1: f64, opacity: f64) -> Item {
-    Item::Picture(Picture { source: 9, rect: Aabb2 { min: p(x0, y0), max: p(x1, y1) }, opacity })
+    Item::Picture(Picture { source: 9, rect: Aabb2 { min: p(x0, y0), max: p(x1, y1) }, opacity, clip: None })
 }
 
 /// A picture is its rectangle, the name of its pixels and its opacity, read and written as such.
@@ -600,7 +601,7 @@ fn a_pictures_rectangle_has_area_within_the_bound_and_its_opacity_is_above_0_and
     ] {
         assert_eq!(sheet(vec![picture(x0, y0, x1, y1, 1.0)]).validate(), Err(RECTANGLE), "{x0} {y0} {x1} {y1}");
     }
-    assert_eq!(sheet(vec![Item::Picture(Picture { source: 1, rect: Aabb2::EMPTY, opacity: 1.0 })]).validate(), Err(RECTANGLE));
+    assert_eq!(sheet(vec![Item::Picture(Picture { source: 1, rect: Aabb2::EMPTY, opacity: 1.0, clip: None })]).validate(), Err(RECTANGLE));
     for opacity in [0.0, -0.0, -0.5, 1f64.next_up(), 2.0, f64::NAN, f64::INFINITY] {
         assert_eq!(sheet(vec![picture(10.0, 10.0, 20.0, 20.0, opacity)]).validate(), Err(OPACITY), "{opacity}");
     }
@@ -610,6 +611,19 @@ fn a_pictures_rectangle_has_area_within_the_bound_and_its_opacity_is_above_0_and
     let mut over = group;
     over.items.push(picture(10.0, 10.0, 20.0, 20.0, 1.0));
     assert_eq!(Scene::new(p(420.0, 297.0), vec![over]).validate(), Err(Invalid("more than 100,000 groups, items, loops and pieces")));
+}
+
+/// A picture's own clip, a detail view's window (#25425), is read and written with it, and checked
+/// as the scene's clips are.
+#[test]
+fn a_pictures_own_clip_is_read_written_and_checked() {
+    let rect = Aabb2 { min: p(20.0, 20.0), max: p(30.0, 30.0) };
+    let cut = |clip: Clip| sheet(vec![Item::Picture(Picture { source: 9, rect, opacity: 1.0, clip: Some(clip) })]);
+    let scene = cut(Clip::Circle { center: p(25.0, 25.0), radius: 2.0 });
+    let value = serde_json::to_value(&scene).unwrap();
+    assert_eq!(value["groups"][0]["items"][0]["clip"], json!({"circle": {"center": [25.0, 25.0], "radius": 2.0}}));
+    assert_eq!(serde_json::from_value::<Scene>(value).unwrap(), scene);
+    assert!(cut(Clip::Rect { min: p(30.0, 30.0), max: p(20.0, 20.0) }).validate().is_err());
 }
 
 fn dashed(path: Vec<Seg2>, closed: bool, lengths_mm: &[f64], phase_mm: f64) -> Scene {
@@ -648,7 +662,7 @@ fn a_dash_pattern_is_an_even_2_to_12_lengths_with_its_phase_inside_it() {
 #[test]
 fn a_dashed_line_needs_at_most_a_million_dashes() {
     const TOO_MANY: Invalid = Invalid("a dashed line needs at most 1,000,000 dashes");
-    let half = 2f64.powi(-14);
+    let half = 2f64.det_powi(-14);
     let along = |x: f64, lengths: &[f64]| dashed(vec![line(p(0.0, 0.0), p(x, 0.0))], false, lengths, 0.0).validate();
     along(122.0703125, &[half, half]).unwrap();
     assert_eq!(along(122.0703125f64.next_up(), &[half, half]), Err(TOO_MANY));
@@ -677,8 +691,10 @@ fn a_pattern_round_trips_and_a_solid_stroke_has_none() {
     assert!(solid["groups"][0]["items"][0].get("pattern").is_none());
 }
 
-/// On the grid a pattern is in whole steps: a length under half a step is one step, counted, and
-/// the phase, rounded on its own, is taken within the rounded pattern.
+/// On the grid a pattern is the one its round caps need, in whole steps: a gap under half a step is
+/// one step, counted, a dash may round to 0 (a dot), and the phase, rounded on its own, is taken
+/// within the rounded pattern. The strokes are 0.35 mm wide: each dash loses 0.35, each gap gains
+/// 0.35 (half from the dash on each side), and the phase moves back 0.175.
 #[test]
 fn a_pattern_on_the_grid_is_in_whole_steps() {
     let stroke = |lengths: &[f64], phase, grid| {
@@ -688,9 +704,35 @@ fn a_pattern_on_the_grid_is_in_whole_steps() {
     };
     let millimetre = Grid::new(1.0).unwrap();
     let grid_dashes = |lengths: &[i64], phase| GridDashes { lengths: lengths.to_vec(), phase };
-    assert_eq!(stroke(&[4.2, 1.05], 0.5, Grid::NANOMETRE), (grid_dashes(&[4_200_000, 1_050_000], 500_000), 0));
-    assert_eq!(stroke(&[4.2, 1.05], 0.5, millimetre), (grid_dashes(&[4, 1], 1), 0));
-    assert_eq!(stroke(&[0.4, 0.3, 2.0, 0.5], 0.0, millimetre), (grid_dashes(&[1, 1, 2, 1], 0), 2));
-    // 2.7 rounds to 3, past the rounded pattern's 2: a step into it.
-    assert_eq!(stroke(&[1.4, 1.4], 2.7, millimetre), (grid_dashes(&[1, 1], 1), 0));
+    // [3.85, 1.4] from 0.325.
+    assert_eq!(stroke(&[4.2, 1.05], 0.5, Grid::NANOMETRE), (grid_dashes(&[3_850_000, 1_400_000], 325_000), 0));
+    assert_eq!(stroke(&[4.2, 1.05], 0.5, millimetre), (grid_dashes(&[4, 1], 0), 0));
+    // [0.05, 0.45, 1.65, 0.85] from 3.0 - 0.175 = 2.825: the 0.45 gap is snapped, the 0.05 dash is 0.
+    assert_eq!(stroke(&[0.4, 0.1, 2.0, 0.5], 0.0, millimetre), (grid_dashes(&[0, 1, 2, 1], 3), 1));
+    // [1.25, 1.35] from 2.325, which rounds to 2, the rounded pattern's whole length: its start.
+    assert_eq!(stroke(&[1.6, 1.0], 2.5, millimetre), (grid_dashes(&[1, 1], 0), 0));
+}
+
+/// Under round caps `w` wide each dash is `w` shorter about its middle, or 0 (a dot) when it is no
+/// longer than `w`; each gap grows by half of each dash beside it, so the period stays; the
+/// first dash starts `cut / 2` later. ISO 128's chain line with a dot one width long: the dot
+/// becomes a dot of width `w` exactly where it was.
+#[test]
+fn a_pattern_under_round_caps_keeps_each_dash_where_it_was() {
+    let under = |lengths: &[f64], phase_mm, w| Dashes { lengths_mm: lengths.to_vec(), phase_mm }.under_round_caps(w);
+    let close = |a: &Dashes, b: &[f64], phase: f64| {
+        assert_eq!(a.lengths_mm.len(), b.len(), "{a:?}");
+        assert!(a.lengths_mm.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12) && (a.phase_mm - phase).abs() < 1e-12, "{a:?} vs {b:?} from {phase}");
+    };
+    close(&under(&[4.2, 1.05], 0.5, 0.35), &[3.85, 1.4], 0.325);
+    // A chain line 0.5 wide: 12, 1.5, 0.5, 1.5 becomes 11.5, 2, 0, 2.
+    close(&under(&[12.0, 1.5, 0.5, 1.5], 0.0, 0.5), &[11.5, 2.0, 0.0, 2.0], 15.5 - 0.25);
+    // Six lengths: the last gap takes half of the last dash and half of the first.
+    close(&under(&[2.0, 1.0, 3.0, 1.0, 4.0, 1.0], 1.0, 1.0), &[1.0, 2.0, 2.0, 2.0, 3.0, 2.0], 0.5);
+    // Width 0 or not a number changes nothing; a pattern that isn't one is returned as it is.
+    close(&under(&[2.0, 1.0], 0.5, 0.0), &[2.0, 1.0], 0.5);
+    close(&under(&[2.0, 1.0], 0.5, f64::NAN), &[2.0, 1.0], 0.5);
+    close(&under(&[2.0, 1.0, 3.0], 0.5, 1.0), &[2.0, 1.0, 3.0], 0.5);
+    // A width past every dash leaves only dots, and the period whole.
+    close(&under(&[1.0, 1.0], 0.0, 5.0), &[0.0, 2.0], 1.5);
 }

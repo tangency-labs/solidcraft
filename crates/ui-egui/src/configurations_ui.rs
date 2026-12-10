@@ -4,6 +4,14 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::DEFAULT_MATERIAL;
+fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for group in &app.session.doc.timeline_groups {
+        *counts.entry(group.name.as_str()).or_default() += 1;
+    }
+    counts
+}
+
 /// The Configurations table, its rules and errors.
 pub(super) fn configurations_rows(
     app: &mut SolveApp,
@@ -27,6 +35,7 @@ pub(super) fn configurations_rows(
     let run = |app: &mut SolveApp, error: &mut Option<String>, id: &str, p: Value| {
         *error = app.run(id, p).err();
     };
+    let folder_counts = folder_name_counts(app);
     let labels: Vec<_> = std::iter::once(solidcraft_ui_text::tr_label("Configuration").to_owned())
         .chain(tb.columns.iter().map(|c| {
             let (kind, name) = column_parts(c);
@@ -40,18 +49,52 @@ pub(super) fn configurations_rows(
                     "material" => format!("{}: {name}", solidcraft_ui_text::tr_label("Material")),
                     "appearance" => format!("{}: {name}", solidcraft_ui_text::tr_label("Appearance")),
                     "suppress" => format!("{}: {name}", solidcraft_ui_text::tr_label("Suppress")),
+                    "suppress_joint" => {
+                        let joint_name = v["targets"]
+                            .as_array()
+                            .and_then(|targets| targets.iter().find(|target| target["key"].as_str() == Some(c)))
+                            .and_then(|target| target["target"]["suppress_joint"].as_u64())
+                            .and_then(|id| app.session.doc.joint(id))
+                            .map_or(name, |joint| joint.name.as_str());
+                        format!("{}: {joint_name}", tr!("config.suppress_joint"))
+                    }
+                    "suppress_folder" => {
+                        let folder_label = app
+                            .session
+                            .doc
+                            .configs
+                            .columns
+                            .iter()
+                            .find(|column| {
+                                matches!(column, solidcraft_engine::doc::config::Column::SuppressFolder(_))
+                                    && app.session.doc.config_key(column) == *c
+                            })
+                            .and_then(|column| match column {
+                                solidcraft_engine::doc::config::Column::SuppressFolder(id) => app.session.doc.timeline_group(*id).map(|g| {
+                                    if folder_counts.get(g.name.as_str()).copied().unwrap_or(0) > 1 {
+                                        format!("{} (#{id})", g.name)
+                                    } else {
+                                        g.name.clone()
+                                    }
+                                }),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| name.to_owned());
+                        tr!("config.suppress_folder", name = &folder_label)
+                    }
                     _ => name.to_owned(),
                 })
         }))
         .chain(std::iter::once(solidcraft_ui_text::tr_label("Actions").to_owned()))
         .collect();
+    drop(folder_counts);
     let gap = ui.spacing().item_spacing.x;
     let name_width = tb.rows.iter().map(|(name, _)| ui_kit::ContentWidth::name(ui, name)).fold(0.0, f32::max);
     let status_width = (ui_kit::ContentWidth::label(ui, "Active")
         + gap
         + ui_kit::ContentWidth::button(ui, "Apply")
         + gap
-        + ui_kit::ContentWidth::button(ui, solidcraft_ui_text::tr("config.update")))
+        + ui_kit::ContentWidth::button(ui, tr!("config.update")))
     .max(ui_kit::ContentWidth::button(ui, "Activate"));
     // Widths the user dragged a column's header divider to, by column key, so a column keeps its
     // width when others are added or removed (T-693). The shared table stores them by index.
@@ -79,7 +122,7 @@ pub(super) fn configurations_rows(
                 } else {
                     match tb.columns.get(index - 1).map(|column| column_parts(column).0) {
                         Some("param") => 0.9,
-                        Some("suppress") => 1.1,
+                        Some("suppress" | "suppress_joint" | "suppress_folder") => 1.1,
                         Some("material") => 1.2,
                         _ => 1.3,
                     }
@@ -110,9 +153,9 @@ pub(super) fn configurations_rows(
     // A view choice, this viewer's own (T-690): configurations as rows, or as columns.
     let swapped = ui
         .horizontal(|ui| {
-            column_menu(app, ui, error, &tb.columns, rule_editor);
             let mut swapped = ui.ctx().data_mut(|m| m.get_persisted::<bool>(swapped_id())).unwrap_or(false);
-            let toggle = ui_kit::checkbox(ui, solidcraft_ui_text::tr("config.as_columns"), &mut swapped);
+            column_menu(app, ui, error, &tb.columns, rule_editor, swapped);
+            let toggle = ui_kit::checkbox(ui, tr!("config.as_columns"), &mut swapped);
             crate::scenario::publish_handle("config:as_columns", toggle.rect.center());
             if toggle.changed() {
                 ui.ctx().data_mut(|m| m.insert_persisted(swapped_id(), swapped));
@@ -128,7 +171,7 @@ pub(super) fn configurations_rows(
     if swapped {
         swapped_table(app, ui, error, rule_editor, Shown { tb, v, labels: &labels, materials: &material_names });
     } else {
-        ui_kit::table_custom(ui, "configuration_table", &columns, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+        ui_kit::table_custom(ui, "configuration_table", &columns, tr!("manage.empty"), |ui, table| {
             table.headers_resizable(ui, widths_by_index(), |ui, index| {
                 if index == labels.len() - 1 {
                     true
@@ -155,30 +198,9 @@ pub(super) fn configurations_rows(
                         ui.allocate_ui_with_layout(
                             egui::vec2(name_width, ui_kit::row_height()),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| match &mut rule_editor.renaming {
-                                Some((old, new)) if old == name => {
-                                    let id = ui.make_persistent_id(("configuration_rename", name));
-                                    let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
-                                    let response = ui_kit::cell_editor(ui, id, new, "Name", false);
-                                    crate::scenario::publish_handle(&format!("config:rename:{name}"), response.rect.center());
-                                    let entered = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                                    if response.lost_focus() || entered {
-                                        let (old, new) = (old.clone(), new.trim().to_owned());
-                                        if !new.is_empty() && new != old {
-                                            run(app, error, "config.row", json!({"name":old,"rename":new}));
-                                        }
-                                        rule_editor.renaming = None;
-                                    } else if !response.has_focus() {
-                                        response.request_focus();
-                                    }
-                                }
-                                _ => {
-                                    let response =
-                                        ui_kit::name_cell_with_hint(ui, name, true, solidcraft_ui_text::tr_label("Double-click to rename"));
-                                    crate::scenario::publish_handle(&format!("config:name:{name}"), response.rect.center());
-                                    if response.double_clicked() {
-                                        rule_editor.renaming = Some((name.clone(), name.clone()));
-                                    }
+                            |ui| {
+                                if let Some((old, new)) = config_name_cell(app, ui, name, rule_editor) {
+                                    run(app, error, "config.row", json!({"name":old,"rename":new}));
                                 }
                             },
                         );
@@ -219,7 +241,7 @@ pub(super) fn configurations_rows(
                 });
             }
             if rule_editor.adding_row {
-                let menu_was_open = egui::Popup::is_any_open(ui.ctx());
+                let menu_was_open = egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx());
                 let mut commit = false;
                 let mut discard = false;
                 let mut left = false;
@@ -249,7 +271,7 @@ pub(super) fn configurations_rows(
                                             .unwrap_or_default()
                                     });
                                     let (kind, _) = column_parts(column);
-                                    if kind == "suppress" {
+                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
                                         let (response, toggled) = suppress_box(ui, column, &value);
                                         crate::scenario::publish_handle(&format!("config:new:cell:{column}"), response.rect.center());
                                         if let Some(on) = toggled {
@@ -326,14 +348,12 @@ pub(super) fn configurations_rows(
             .iter()
             .map(|key| match column_parts(key) {
                 ("suppress", name) => format!("{} {name}", solidcraft_ui_text::tr_label("Suppress")),
+                ("suppress_joint", name) => format!("{} {name}", tr!("config.suppress_joint")),
+                ("suppress_folder", name) => tr!("config.suppress_folder", name = name),
                 (_, name) => name.to_owned(),
             })
             .collect();
-        ui_kit::text(
-            ui,
-            &solidcraft_ui_text::format("config.not_captured", &[("names", &names.join(", "))]),
-            ui_kit::Text::Report("not_captured", false),
-        );
+        ui_kit::text(ui, &tr!("config.not_captured", names = &names.join(", ")), ui_kit::Text::Report("not_captured", false));
     }
     configuration_rules_ui::show(ui, app, error, rule_editor);
     if let Some(styles) = v["style_status"].as_array() {
@@ -397,8 +417,29 @@ fn swapped_id() -> egui::Id {
 /// Remove `column` (a column key) from the table.
 fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
     let (kind, name) = column_parts(column);
-    let key = if kind == "suppress" { "feature" } else { kind };
-    *error = app.run("config.column", json!({key:if kind == "face_appearance" {column} else {name},"delete":true})).err();
+    if kind == "suppress_folder" {
+        let id = app
+            .session
+            .doc
+            .configs
+            .columns
+            .iter()
+            .find(|c| matches!(c, solidcraft_engine::doc::config::Column::SuppressFolder(_)) && app.session.doc.config_key(c) == column)
+            .and_then(|c| match c {
+                solidcraft_engine::doc::config::Column::SuppressFolder(id) => Some(json!(*id)),
+                _ => None,
+            })
+            .unwrap_or_else(|| json!(name));
+        *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
+        return;
+    }
+    let (key, value) = match kind {
+        "suppress" => ("feature", name),
+        "suppress_joint" => ("joint", column),
+        "face_appearance" => (kind, column),
+        _ => (kind, name),
+    };
+    *error = app.run("config.column", json!({key:value,"delete":true})).err();
 }
 
 /// The key the Configuration (name) column's width is kept under.
@@ -455,6 +496,7 @@ fn column_menu(
     error: &mut Option<String>,
     columns: &[String],
     rule_editor: &mut configuration_rules_ui::Editor,
+    swapped: bool,
 ) {
     let run = |app: &mut SolveApp, error: &mut Option<String>, id: &str, params: Value| {
         *error = app.run(id, params).err();
@@ -471,6 +513,23 @@ fn column_menu(
             options.push((format!("Suppress {}", f.name), json!({ "feature": f.name })));
         }
     }
+    for j in &app.session.doc.assembly.joints {
+        let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressJoint(j.id));
+        if !columns.contains(&key) {
+            options.push((tr!("config.add_suppress_joint", name = &j.name), json!({ "joint": j.id })));
+        }
+    }
+    let folder_counts = folder_name_counts(app);
+    for group in &app.session.doc.timeline_groups {
+        let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressFolder(group.id));
+        if !columns.contains(&key) {
+            let base = tr!("config.add_suppress_folder", name = &group.name);
+            let duplicate = folder_counts.get(group.name.as_str()).copied().unwrap_or(0) > 1;
+            let label = if duplicate { format!("{base} (#{})", group.id) } else { base };
+            options.push((label, json!({ "folder": group.id })));
+        }
+    }
+    drop(folder_counts);
     for body in &app.session.model.state().bodies {
         for kind in ["material", "appearance"] {
             if !columns.contains(&format!("{kind}:{}", body.name)) {
@@ -492,14 +551,15 @@ fn column_menu(
     let filter = &mut rule_editor.column_filter;
     let was_open = rule_editor.column_menu_open;
     let face_appearance = solidcraft_ui_text::tr_label("Face Appearance");
-    let shown = ui_kit::add_column_button(ui, |ui| {
+    let filter_handle = if swapped { "dialog:menu:Add Row:filter" } else { "dialog:menu:Add Column:filter" };
+    let draw_menu = |ui: &mut egui::Ui| {
         // A design has many parameters, features and bodies: a filter narrows the list as the
         // Parameters dialog's does. It takes focus as the menu opens, so typing filters at once.
         let search = ui_kit::menu_filter(ui, ui.make_persistent_id("config_column_filter"), filter, "Filter");
         if !was_open {
             search.request_focus();
         }
-        crate::scenario::publish_handle("dialog:menu:Add Column:filter", search.rect.center());
+        crate::scenario::publish_handle(filter_handle, search.rect.center());
         let query = filter.trim().to_lowercase();
         let matching: Vec<&(String, Value)> = options.iter().filter(|(label, _)| query.is_empty() || label.to_lowercase().contains(&query)).collect();
         // Enter with one match left picks it, as in the command search.
@@ -509,73 +569,88 @@ fn column_menu(
         }
         let faces = query.is_empty() || face_appearance.to_lowercase().contains(&query);
         if matching.is_empty() && !faces {
-            ui_kit::text(ui, solidcraft_ui_text::tr("config.column_filter_empty"), ui_kit::Text::Note("column_filter_empty"));
+            ui_kit::text(ui, tr!("config.column_filter_empty"), ui_kit::Text::Note("column_filter_empty"));
         }
         // The popup remembers its size: once the filter has emptied the list, a list that fills
         // again would be clipped to that small height, so a list that scrolls takes the full one.
         let list_height = solidcraft_theme::Tokens::get().space_24 * 12.0;
         egui::ScrollArea::vertical().max_height(list_height).min_scrolled_height(list_height).show(ui, |ui| {
-            for (label, p) in &matching {
-                if ui_kit::button(ui, label.as_str(), ui_kit::Button::Normal).clicked() {
-                    pick = Some(p.clone());
-                    ui.close();
-                }
+            let choices: Vec<_> = matching
+                .iter()
+                .enumerate()
+                .map(|(index, (label, params))| ui_kit::Item::action(&format!("column:{index}"), label, "").with(params.clone()))
+                .collect();
+            let output = ui_kit::Menu::items(ui, ui.make_persistent_id("config_column_choices"), &choices, !was_open);
+            if let Some(picked) = output.picked {
+                pick = picked.params;
+            }
+            if output.close {
+                ui.close();
             }
             if !faces {
                 return;
             }
-            ui_kit::action_menu(ui, "Face Appearance", |ui| {
-                ui_kit::text(
-                    ui,
-                    solidcraft_ui_text::tr_label("Semantic faces share their appearance across instances."),
-                    ui_kit::Text::Note("semantic_faces"),
-                );
+            let face_button = ui_kit::text_button(ui, "Face Appearance", true);
+            let bodies = if face_button.clicked() || ui_kit::Menu::response_is_open(&face_button) {
                 let state = app.session.model.state();
+                let mut bodies = Vec::new();
                 for body in &state.bodies {
                     if body.body.is_mesh() {
                         continue;
                     }
-                    ui_kit::action_menu(ui, &format!("Faces on {}", body.name), |ui| {
-                        // Measured once per body, at the same tolerance: this menu is drawn again
-                        // every frame while it is open, and measuring meshes the whole body.
-                        if let Ok(faces) = body.joint_faces() {
-                            let mut seen = std::collections::BTreeSet::new();
-                            let mesh = body.mesh();
-                            let mut points = std::collections::BTreeMap::new();
-                            for (triangle, index) in mesh.triangles.iter().zip(&mesh.tri_face) {
-                                if let std::collections::btree_map::Entry::Vacant(entry) = points.entry(*index as usize)
-                                    && let Some([a, b, c]) = mesh.tri(triangle)
-                                {
-                                    entry.insert((a + b + c) * (1. / 3.));
-                                }
-                            }
-                            for face in faces.iter() {
-                                // A curved face centroid can lie on another surface.
-                                // Pick an interior triangle point on this actual face.
-                                let Some(point) = points.get(&face.index).copied() else { continue };
-                                let Ok(target) = app.session.doc.configuration_face_target(body, face.index, point) else { continue };
-                                let supported = if target.certificate.is_some() {
-                                    // Capture read this exact face's current source certificate.
-                                    // Enumerate its pieces once in the command, not per menu face.
-                                    app.session.doc.certify_config_face(&target).is_ok()
-                                } else {
-                                    app.session.doc.configuration_face_indices(body, &target).is_ok()
-                                };
-                                if !supported || !seen.insert(target.name.clone()) {
-                                    continue;
-                                }
-                                let Some((_, role)) = solidcraft_engine::doc::persistent_name::split_feature(&target.name) else { continue };
-                                if ui_kit::button(ui, role, ui_kit::Button::Normal).clicked() {
-                                    pick = Some(json!({"face_appearance":{"target":target}}));
-                                    ui.close();
-                                }
+                    let body_id = format!("faces:{}", body.name);
+                    let mut face_items = Vec::new();
+                    if ui_kit::Menu::branch_open(ui.ctx(), face_button.id.with("shared_menu"), &body_id)
+                        && let Ok(faces) = body.joint_faces()
+                    {
+                        let mut seen = std::collections::BTreeSet::new();
+                        let mesh = body.mesh();
+                        let mut points = std::collections::BTreeMap::new();
+                        for (triangle, index) in mesh.triangles.iter().zip(&mesh.tri_face) {
+                            if let std::collections::btree_map::Entry::Vacant(entry) = points.entry(*index as usize)
+                                && let Some([a, b, c]) = mesh.tri(triangle)
+                            {
+                                entry.insert((a + b + c) * (1. / 3.));
                             }
                         }
-                    });
+                        for face in faces.iter() {
+                            // A curved face centroid can lie on another surface.
+                            // Pick an interior triangle point on this actual face.
+                            let Some(point) = points.get(&face.index).copied() else { continue };
+                            let Ok(target) = app.session.doc.configuration_face_target(body, face.index, point) else { continue };
+                            let supported = if target.certificate.is_some() {
+                                // Capture read this exact face's current source certificate.
+                                // Enumerate its pieces once in the command, not per menu face.
+                                app.session.doc.certify_config_face(&target).is_ok()
+                            } else {
+                                app.session.doc.configuration_face_indices(body, &target).is_ok()
+                            };
+                            if !supported || !seen.insert(target.name.clone()) {
+                                continue;
+                            }
+                            let Some((_, role)) = solidcraft_engine::doc::persistent_name::split_feature(&target.name) else { continue };
+                            face_items.push(
+                                ui_kit::Item::action(&format!("face:{}:{}", body.name, face.index), role, "")
+                                    .with(json!({"face_appearance":{"target":target}})),
+                            );
+                        }
+                    }
+                    let mut entry = ui_kit::Item::lazy_submenu(&body_id, &format!("Faces on {}", body.name), "");
+                    entry.children = face_items;
+                    entry.tip = Some(solidcraft_ui_text::tr_label("Semantic faces share their appearance across instances.").to_string());
+                    bodies.push(entry);
                 }
-            });
+                bodies
+            } else {
+                Vec::new()
+            };
+            if let Some(picked) = ui_kit::Menu::button_items(&face_button, &bodies) {
+                pick = picked.params;
+                ui.close();
+            }
         });
-    });
+    };
+    let shown = if swapped { ui_kit::add_row_button(ui, draw_menu) } else { ui_kit::add_column_button(ui, draw_menu) };
     rule_editor.column_menu_open = shown.is_some();
     if shown.is_none() {
         rule_editor.column_filter.clear();
@@ -589,6 +664,10 @@ fn column_menu(
                     json!({ "params": [n] })
                 } else if let Some(n) = p.get("feature") {
                     json!({ "features": [n] })
+                } else if let Some(n) = p.get("joint") {
+                    json!({ "joints": [n] })
+                } else if let Some(n) = p.get("folder") {
+                    json!({ "folders": [n] })
                 } else if let Some(n) = p.get("material") {
                     json!({ "materials": [n] })
                 } else if let Some(n) = p.get("component_appearance") {
@@ -705,8 +784,7 @@ fn status_controls(
         *error = app.run_heavy("config.activate", json!({"row":name})).err();
     }
     // The other way round: the row takes the design's current values (T-686).
-    let update = ui_kit::button(ui, solidcraft_ui_text::tr("config.update"), ui_kit::Button::Small)
-        .backing_on_hover_text(solidcraft_ui_text::tr("config.update_tip"));
+    let update = ui_kit::button(ui, tr!("config.update"), ui_kit::Button::Small).backing_on_hover_text(tr!("config.update_tip"));
     crate::scenario::publish_handle(&format!("config:update:{name}"), update.rect.center());
     if update.clicked() {
         match app.run("config.update_from_design", json!({"row":name})) {
@@ -747,7 +825,7 @@ fn value_cell(
     };
     let tab_target = [ui_kit::CellKey::Next, ui_kit::CellKey::Previous].into_iter().any(|key| goes(key).is_some());
     let (kind, _) = column_parts(column);
-    if kind == "suppress" {
+    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
         let (response, toggled) = suppress_box(ui, column, value);
         crate::scenario::publish_handle(&format!("config:cell:{name}:{column}"), response.rect.center());
         if let Some(on) = toggled {
@@ -806,6 +884,42 @@ fn value_cell(
     }
 }
 
+/// Configuration name label with double-click-to-rename inline editor, shared between the
+/// rows table and the columns table header. Returns `Some((old, new))` when a rename commits.
+fn config_name_cell(app: &mut SolveApp, ui: &mut egui::Ui, name: &str, rule_editor: &mut configuration_rules_ui::Editor) -> Option<(String, String)> {
+    match &mut rule_editor.renaming {
+        Some((old, new)) if old == name => {
+            let id = ui.make_persistent_id(("configuration_rename", name));
+            let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+            let response = ui_kit::cell_editor(ui, id, new, "Name", false);
+            crate::scenario::publish_handle(&format!("config:rename:{name}"), response.rect.center());
+            if ui_kit::text_edit_escape_owner(ui.ctx()) == Some(response.id) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                app.esc_handled = true;
+                rule_editor.renaming = None;
+                return None;
+            }
+            let entered = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if response.lost_focus() || entered {
+                let rename = (old.clone(), new.trim().to_owned());
+                rule_editor.renaming = None;
+                return (!rename.1.is_empty() && rename.1 != rename.0).then_some(rename);
+            } else if !response.has_focus() {
+                response.request_focus();
+            }
+            None
+        }
+        _ => {
+            let response = ui_kit::name_cell_with_hint(ui, name, true, solidcraft_ui_text::tr_label("Double-click to rename"));
+            crate::scenario::publish_handle(&format!("config:name:{name}"), response.rect.center());
+            if response.double_clicked() {
+                rule_editor.renaming = Some((name.to_owned(), name.to_owned()));
+            }
+            None
+        }
+    }
+}
+
 /// What the swapped table shows: the table, `config.table`'s answer, each column's heading
 /// (`labels[0]` is the Configuration heading, the last the actions') and the materials offered.
 struct Shown<'a> {
@@ -836,16 +950,18 @@ fn swapped_table(
         + gap
         + ui_kit::ContentWidth::button(ui, "Apply")
         + gap
-        + ui_kit::ContentWidth::button(ui, solidcraft_ui_text::tr("config.update")))
+        + ui_kit::ContentWidth::button(ui, tr!("config.update")))
     .max(ui_kit::ContentWidth::button(ui, "Activate"))
         + gap
         + t.control_height
         // The Active pill's own padding, beyond its label.
         + t.space_24 * 2.0;
-    let keys: Vec<String> =
+    let mut keys: Vec<String> =
         std::iter::once(SWAPPED_ITEM_KEY.to_owned()).chain(tb.rows.iter().map(|(name, _)| format!("{SWAPPED_ROW_KEY}{name}"))).collect();
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let dragged = column_widths(ui.ctx(), &key_refs);
+    let dragged = {
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        column_widths(ui.ctx(), &key_refs)
+    };
     let mut columns = vec![
         ui_kit::Column::new("", 1.2).flex().min_content_width(item_width + t.space_24).manual_width(dragged.first().copied().flatten()).frozen(),
     ];
@@ -853,7 +969,7 @@ fn swapped_table(
         let width = (ui_kit::ContentWidth::name(ui, name) + t.space_24).max(status_width).max(ui_kit::row_height() * 2.0 + t.space_24);
         columns.push(ui_kit::Column::new(name, 1.0).flex().min_content_width(width).manual_width(dragged.get(index + 1).copied().flatten()));
     }
-    columns.push(ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height + t.space_12));
+    columns.push(ui_kit::Column::new("", 0.0).icon_only().min_content_width(t.control_height).frozen_right());
     let cells = egui::Id::unique("configuration_cells");
     let names: Vec<&str> = tb.rows.iter().map(|(name, _)| name.as_str()).collect();
     // `config` indexes the configurations (the table's rows), `item` its columns.
@@ -870,10 +986,21 @@ fn swapped_table(
     };
     // A keyboard move may land in a row off screen: build every row until it has.
     let landing = names.iter().any(|name| ui_kit::landing_in_row(ui.ctx(), cells, name));
-    ui_kit::table_custom(ui, "configuration_table_swapped", &columns, solidcraft_ui_text::tr("manage.empty"), |ui, table| {
+    ui_kit::table_custom(ui, "configuration_table_swapped", &columns, tr!("manage.empty"), |ui, table| {
+        let mut add_config = false;
+        let mut pending_rename = None;
         table.headers_resizable(ui, widths_by_index(), |ui, index| {
             if let Some(name) = names.get(index.wrapping_sub(1)) {
-                ui_kit::text(ui, name, ui_kit::Text::NameCell(true));
+                if let Some(rename) = config_name_cell(app, ui, name, rule_editor) {
+                    pending_rename = Some(rename);
+                }
+            } else if index == names.len() + 1 {
+                let add = ui_kit::plus_button(ui, "Add configuration");
+                crate::scenario::publish_handle("dialog:table:configuration_table_swapped:add", add.rect.center());
+                crate::scenario::publish_rect("dialog:table:configuration_table_swapped:add", add.rect);
+                if add.clicked() {
+                    add_config = true;
+                }
             }
             true
         });
@@ -883,10 +1010,16 @@ fn swapped_table(
                 row.cell(|ui| {
                     let active = tb.active.as_deref() == Some(*name);
                     status_controls(app, ui, name, active, matches, error, rule_editor);
-                    if ui_kit::bin_button(ui, solidcraft_ui_text::tr("config.delete_configuration")).clicked() {
+                    if ui_kit::bin_button(ui, tr!("config.delete_configuration")).clicked() {
                         // Its cells are drawn after this one: an edit in one of them goes with it,
                         // rather than making the configuration again as the cell is left.
                         rule_editor.drafts.retain(|(row, _), _| row.as_str() != *name);
+                        if rule_editor.renaming.as_ref().is_some_and(|(old, _)| old.as_str() == *name) {
+                            rule_editor.renaming = None;
+                        }
+                        if pending_rename.as_ref().is_some_and(|(old, _)| old.as_str() == *name) {
+                            pending_rename = None;
+                        }
                         *error = app.run("config.row", json!({"name":name,"delete":true})).err();
                     }
                 });
@@ -913,15 +1046,31 @@ fn swapped_table(
                 });
             });
         }
-        if table.add_prompt(ui, "Add configuration", "A new configuration, a copy of the active one").clicked() {
+        // Run after value cells so a same-frame click commits any focused draft before renaming or copying.
+        let mut active_name = tb.active.clone();
+        if let Some((old, new)) = pending_rename {
+            let old_key = format!("{SWAPPED_ROW_KEY}{old}");
+            let new_key = format!("{SWAPPED_ROW_KEY}{new}");
+            *error = app.run("config.row", json!({"name":old,"rename":new})).err();
+            if error.is_none() {
+                if active_name.as_deref() == Some(old.as_str()) {
+                    active_name = Some(new);
+                }
+                if let Some(slot) = keys.iter_mut().find(|k| *k == &old_key) {
+                    *slot = new_key;
+                }
+            }
+        }
+        if add_config {
             let name = (tb.rows.len() + 1..).map(|k| format!("Configuration{k}")).find(|n| !tb.rows.iter().any(|r| &r.0 == n)).unwrap_or_default();
             let mut params = json!({"name":name});
-            if let Some(active) = &tb.active {
+            if let Some(active) = &active_name {
                 params["from"] = json!(active);
             }
             *error = app.run("config.row", params).err();
         }
     });
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     remember_column_widths(ui.ctx(), &key_refs);
 }
 

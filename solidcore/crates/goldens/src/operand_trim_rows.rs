@@ -1092,10 +1092,21 @@ mod local_operation {
 
     /// The trims of [`CASES`]' bodies whose kernel bound is over their edge's tolerance and
     /// which the mean-value certifier proves instead (#22037): edge 89 of the four `fc`
-    /// cases (bound 6.4e-3, proved 9.0e-7, tolerance 1e-5), and two each of `gen0000`,
-    /// `gen0031`, `gen0041` and `gen0070` (bounds 8.5e-4 to 1.9e-2, proved at most 2.6e-6,
-    /// tolerances 1e-5 and 2e-5). A change in the kernel's enclosure shows here.
-    const MEAN_VALUE_CERTIFIED: usize = 12;
+    /// cases, a UV line on a B-spline face (bound 6.4e-3, proved 9.0e-7, tolerance 1e-5).
+    /// A change in the kernel's enclosure shows here.
+    ///
+    /// Ten more were counted here until the kernel's bound took a piece whose box crosses a
+    /// knot line of a plain net below `C^1` by a sliver to the second order as well
+    /// (tangency-labs/solidcraft#25065): each is within its tolerance by the kernel's own
+    /// bound since, as the mean-value certifier had proved it (at most 2.6e-6). Their
+    /// bounds before and now, and their tolerances: `gen0000` edge 27 (2.8e-3, 7.4e-7,
+    /// 2e-5) and edge 39 (4.3e-3, 7.4e-7, 2e-5); `gen0031` edge 27 (2.5e-3, 7.4e-7, 2e-5)
+    /// and edge 39 (8.5e-4, 7.4e-7, 1e-5); `gen0041` edge 27 (1.3e-2, 1.0e-8, 1e-5) and
+    /// edge 30 (1.4e-3, 9.1e-9, 1e-5); `gen0070` edge 36 (1.2e-3, 2.1e-6, 2e-5) and edge 39
+    /// (1.9e-2, 1.0e-8, 1e-5); and `gen0050`, whose revolved circle's side round the axis
+    /// is turned on as its torus (#14370), edge 23 (3.5e-4, 6.8e-9, 1e-5) and edge 24
+    /// (2.5e-4, 1.3e-6, 2e-5).
+    const MEAN_VALUE_CERTIFIED: usize = 4;
 
     /// The cases whose input model's `check_brep` level 2 reports lines of its own, with
     /// their count: `Solids/nurb_fillet.smb`'s B-spline surface discontinuity across a knot
@@ -1214,7 +1225,7 @@ mod feature_executive {
 /// * **trims on edges**: every trim each written body holds lies on its edge within the
 ///   edge's tolerance ([`crate::trims_on_edges`], rounded interval arithmetic), so each
 ///   added trim is the edge's own.
-mod trim_blocks {
+pub(crate) mod trim_blocks {
     use super::digest;
     use crate::trim_hook::with_hook;
     use crate::trims_on_edges::{certify_brep, TrimCertificate};
@@ -1224,10 +1235,11 @@ mod trim_blocks {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    struct Row {
-        case: &'static str,
-        new: u64,
-        main: u64,
+    /// A row: its case, this branch's output digest and main's with trims cleared.
+    pub(crate) struct Row {
+        pub(crate) case: &'static str,
+        pub(crate) new: u64,
+        pub(crate) main: u64,
     }
 
     fn clear_trims(b: &mut Brep) {
@@ -1238,7 +1250,7 @@ mod trim_blocks {
     }
 
     /// Certifies `rows` of `runner`'s unit (see the module docs): the trims certified.
-    fn certify(runner: &dyn UnitDiff, rows: &[Row]) -> usize {
+    pub(crate) fn certify(runner: &dyn UnitDiff, rows: &[Row]) -> usize {
         let mut trims = 0;
         for row in rows {
             let case = crate::case::regression_case(runner, row.case);

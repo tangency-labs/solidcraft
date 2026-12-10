@@ -1,7 +1,7 @@
 use super::*;
 
 fn app() -> SolveApp {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
     let mut app = SolveApp::new(session, crate::Services::default());
     app.home.open = false;
@@ -24,6 +24,98 @@ fn frame_events(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event
             show(app, ui)
         });
     output.textures_delta.clear();
+}
+
+#[test]
+fn body_rename_reuses_the_published_model_scene() {
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    app.run("component.create", json!({"name": "Support"})).unwrap();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]})).unwrap();
+    frame(&mut app, &ctx);
+    let builds = app.viewport.scenes_built;
+    assert!(builds > 0);
+    let slots = app.viewport.palette.lock().unwrap().slots("Body1").unwrap();
+    let mesh = app.session.world_state().unwrap().body("Body1").unwrap().mesh();
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        app.run(command, params).unwrap();
+        frame(&mut app, &ctx);
+        assert_eq!(app.viewport.scenes_built, builds, "{command} rebuilt the model scene");
+        assert_eq!(app.viewport.palette.lock().unwrap().slots(name), Some(slots));
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key(name));
+        assert!(std::sync::Arc::ptr_eq(&app.session.world_state().unwrap().body(name).unwrap().mesh(), &mesh));
+    }
+}
+
+#[test]
+fn rename_keeps_instance_rows_in_each_view() {
+    let mut session = solidcraft_engine_app::session();
+    let component = session.execute("component.create", &json!({"name": "Support"})).unwrap()["component"].as_u64().unwrap();
+    session.execute("solid.cylinder", &json!({"radius": 10, "height": 20, "body_name": "Sleeve"})).unwrap();
+    session.execute("component.activate", &json!({"component": 0})).unwrap();
+    session.execute("occurrence.copy", &json!({"component": component, "translate": [40, 0, 0]})).unwrap();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.home.open = false;
+    app.set_origin_shown(false);
+    app.viewport.suspend_refinement = true;
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    let ctx = crate::fonts::test_context();
+    let mut views = [ViewScenes::default(), ViewScenes::default()];
+    let mut original_rows = Vec::new();
+    for view in &mut views {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), 2);
+        original_rows.push(rows);
+        view.swap(&mut app.viewport);
+    }
+    let builds = app.viewport.scenes_built;
+    app.run("body.rename", json!({"body": "Sleeve", "name": "Bushing"})).unwrap();
+    for (view, old_rows) in views.iter_mut().zip(original_rows) {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), old_rows.len());
+        for (old, row) in old_rows.iter() {
+            let new = format!("Bushing{}", old.strip_prefix("Sleeve").unwrap());
+            assert_eq!(rows.get(&new), Some(row));
+            assert!(!rows.contains_key(old));
+        }
+        assert_eq!(app.viewport.scenes_built, builds);
+        view.swap(&mut app.viewport);
+    }
+}
+
+#[test]
+fn rename_into_a_hidden_group_rebuilds_the_scene() {
+    use solidcraft_engine::doc::{BrowserEntry, BrowserGroup};
+
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    // The group kept a body name after that body was removed from the design.
+    std::sync::Arc::make_mut(&mut app.session.doc).browser_groups.push(BrowserGroup {
+        id: 42,
+        name: "Hidden".into(),
+        folder: "bodies".into(),
+        items: vec![BrowserEntry::item("Panel")],
+        ..Default::default()
+    });
+    app.session.visibility.hidden_folders.push("c0/g42".into());
+    frame(&mut app, &ctx);
+    assert!(app.viewport.body_lines.lock().unwrap().contains_key("Body1"));
+    let before = app.viewport.scenes_built;
+
+    app.run("body.rename", json!({"body": "Body1", "name": "Panel"})).unwrap();
+    assert!(app.session.body_name_change().is_some());
+    assert!(!app.session.body_visible("Panel"));
+    frame(&mut app, &ctx);
+    assert_eq!(app.viewport.scenes_built, before + 1);
+    assert!(app.viewport.body_lines.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -122,6 +214,33 @@ fn shadow_cache_follows_visibility_and_world_up() {
 }
 
 #[test]
+fn projected_shadow_visibility_reuses_model_batches_and_projection_geometry() {
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    app.preferences.ground_shadow_style = crate::prefs::GroundShadowStyle::Projected;
+    frame(&mut app, &ctx);
+    let model_key = app.viewport.key;
+    let state = app.session.world_state().unwrap();
+    let projection = shadow_geometry(&app, &state).projection.unwrap();
+    app.viewport.slot.lock().unwrap().take();
+    for pitch in [-0.7, 0.7] {
+        app.cam.pitch = pitch;
+        frame(&mut app, &ctx);
+        assert_eq!(app.viewport.key, model_key);
+        assert!(app.viewport.slot.lock().unwrap().is_none());
+        assert!(std::sync::Arc::ptr_eq(&projection, &shadow_geometry(&app, &state).projection.unwrap()));
+    }
+    app.ui.ground_shadow = false;
+    frame(&mut app, &ctx);
+    assert!(app.viewport.slot.lock().unwrap().is_none());
+    assert!(app.viewport.sketch_slot.lock().unwrap().take().unwrap().projected_shadow.is_none());
+    app.ui.ground_shadow = true;
+    frame(&mut app, &ctx);
+    assert!(app.viewport.slot.lock().unwrap().is_none());
+    assert!(std::sync::Arc::ptr_eq(&projection, &shadow_geometry(&app, &state).projection.unwrap()));
+}
+
+#[test]
 fn face_feedback_reuses_geometry_but_retains_fresh_pick_points() {
     let mut app = app();
     app.viewport.hover = Some(Hit::Face { body: "Body1".into(), index: 0, point: Vec3::new(10.0, 0.0, 5.0) });
@@ -147,7 +266,7 @@ fn face_feedback_reuses_geometry_but_retains_fresh_pick_points() {
 /// new hover used to dominate the frame; cached membership must still follow real edits.
 #[test]
 fn active_assembly_membership_is_reused_and_follows_edits_and_activation() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let a = s.execute("component.create", &json!({"name":"A"})).unwrap()["component"].as_u64().unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     s.execute("component.create", &json!({"name":"Child"})).unwrap();
@@ -198,7 +317,7 @@ fn opening_does_not_draw_bodies_before_their_meshes_are_shown() {
 /// never by copying the whole world first.
 #[test]
 fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for k in 0..5 {
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[20 * k, 0, 0],"operation":"new"})).unwrap();
     }
@@ -235,7 +354,7 @@ fn opening_shows_the_bodies_meshed_so_far_in_order_adding_to_the_picture_before(
 /// minute.
 #[test]
 fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -258,7 +377,7 @@ fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies()
 /// thread: counted over the bodies shown so far, it was the part's only copy.
 #[test]
 fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -280,7 +399,7 @@ fn a_copy_shown_before_its_parts_other_copies_is_still_drawn_as_an_instance() {
 /// moved every point of its part's mesh (a second for a hundred copies of a large assembly).
 #[test]
 fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap()["component"].clone();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -301,7 +420,7 @@ fn opening_works_out_each_placed_copys_box_off_the_window_thread() {
 }
 
 fn wireframe_cylinder() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
     s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":10})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -497,7 +616,7 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
 
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     // With yaw = 0, pitch = 0, Camera::back() is -Y, so the eye sits at (0, -80, 0) looking along +Y.
     // Place a body strictly behind the origin along the view ray (y in [30, 40]).
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 30, -5], "operation": "new"})).unwrap();

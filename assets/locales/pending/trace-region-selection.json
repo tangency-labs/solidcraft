@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.trace_empty_hint": "Click a shape to select the first region. {modifier}+click adds or removes regions.",
+    "browser.trace_regions_hint": "{modifier}+click adds or removes a region. {shift} follows the selection settings."
+  },
+  "ar": {
+    "browser.trace_empty_hint": "انقر شكلاً لتحديد المنطقة الأولى. يضيف {modifier}+النقر مناطق أو يزيلها.",
+    "browser.trace_regions_hint": "يضيف {modifier}+النقر منطقة أو يزيلها. يتبع {shift} إعدادات التحديد."
+  },
+  "de": {
+    "browser.trace_empty_hint": "Klicken Sie auf eine Form, um den ersten Bereich auszuwählen. {modifier}+Klick fügt Bereiche hinzu oder entfernt sie.",
+    "browser.trace_regions_hint": "{modifier}+Klick fügt einen Bereich hinzu oder entfernt ihn. {shift} folgt den Auswahleinstellungen."
+  },
+  "fr": {
+    "browser.trace_empty_hint": "Cliquez sur une forme pour sélectionner la première région. {modifier}+clic ajoute ou retire des régions.",
+    "browser.trace_regions_hint": "{modifier}+clic ajoute ou retire une région. {shift} suit les réglages de sélection."
+  },
+  "he": {
+    "browser.trace_empty_hint": "לחץ על צורה לבחירת האזור הראשון. {modifier}+לחיצה מוסיף או מסיר אזורים.",
+    "browser.trace_regions_hint": "{modifier}+לחיצה מוסיף או מסיר אזור. {shift} פועל לפי הגדרות הבחירה."
+  },
+  "ja": {
+    "browser.trace_empty_hint": "図形をクリックして最初の領域を選択します。{modifier}+クリックで領域を追加または解除します。",
+    "browser.trace_regions_hint": "{modifier}+クリックで領域を追加または解除します。{shift} は選択設定に従います。"
+  },
+  "ko": {
+    "browser.trace_empty_hint": "도형을 클릭하여 첫 영역을 선택하세요. {modifier}+클릭으로 영역을 추가하거나 제거합니다.",
+    "browser.trace_regions_hint": "{modifier}+클릭으로 영역을 추가하거나 제거합니다. {shift}는 선택 설정을 따릅니다."
+  },
+  "vi": {
+    "browser.trace_empty_hint": "Nhấp vào hình để chọn vùng đầu tiên. {modifier}+nhấp để thêm hoặc bỏ vùng.",
+    "browser.trace_regions_hint": "{modifier}+nhấp để thêm hoặc bỏ vùng. {shift} tuân theo cài đặt chọn."
+  },
+  "zh": {
+    "browser.trace_empty_hint": "单击形状以选择第一个区域。{modifier}+单击可添加或移除区域。",
+    "browser.trace_regions_hint": "{modifier}+单击可添加或移除区域。{shift} 遵循选择设置。"
+  }
+}

@@ -3,8 +3,7 @@
     "issue-2349-teardrop-full-r0.5": "tangency-labs/solidcore#2349: the closed round's first span is off the true round by 7.9e-4 against a 4e-5 edge tolerance; the curved-spine mitre and both exact pcurves remain unimplemented",
     "issue-2349-teardrop-full-r3": "tangency-labs/solidcore#2349: the closed-angle mitre is not certified; tangency-labs/solidcore#2404 tracks the refusal size whose fresh build fails validity",
     "private-upstream-rollover-404-cyl-on-box1-edge12-r2": "tangency-labs/solidcraft#13694: fails in the rollover (1001) once the WR-682 surface-plane trace is taken; main's default built it, and the trace's curves agree with the two-points intersector's to the tolerance, so the cause is not found yet",
-    "radius-supported-at-limit-accepted": "tangency-labs/solidcore#3245: at the minimum radius the result depends on rounding: the round and its end arcs lie r(sqrt(2) - 1) = 3.3e-5 from the corner they replace, inside the 5e-5 of the corner vertex's and the fillet's tolerances, so whether the end arcs are imprinted (and the trim closes) flips with ulp-level changes",
-    "stubs4-delete-edge-sphere_diff_3cylinders-e2-r0.5": "tangency-labs/solidcore#3053: with every fix off the round builds a body that is not closed (29 vertices, 44 edges, 9 faces, mass status 1007), where it was refused with status 1001"
+    "radius-supported-at-limit-accepted": "tangency-labs/solidcore#3245: at the minimum radius the result depends on rounding: the round and its end arcs lie r(sqrt(2) - 1) = 3.3e-5 from the corner they replace, inside the 5e-5 of the corner vertex's and the fillet's tolerances, so whether the end arcs are imprinted (and the trim closes) flips with ulp-level changes"
   },
   "boolean.api_brep": {
     "wr614_strip_difference_d1.5e-05": "tangency-labs/solidcore#1794: box A [-2,2]x[16,20]x[0,4] and a 4 mm cube B turned atan(0.1) whose face lies 1.5e-5 off A's face at its corner edge, past the 1e-5 tolerance, so neither the strip rule (WR-614) nor the speck skip (WR-619) applies; A minus B has no solid region (8 faces, volume 0) where the exact difference is 64 - 20.2 d^2 = 63.999999995455",
@@ -14,11 +13,7 @@
     "wr614_strip_measured_union_d1.5e-05": "tangency-labs/solidcore#1794: box A [-2,2]x[16,20]x[0,4] and a 4 mm cube B turned atan(0.1) whose face lies 1.5e-5 off A's face at its corner edge, past the 1e-5 tolerance, so neither the strip rule (WR-614) nor the speck skip (WR-619) applies; the union has no solid region (12 faces, not manifold, volume 0) where the exact union is 128 - 20.2 d^2 = 127.999999995455",
     "wr614_strip_union_d1.5e-05": "tangency-labs/solidcore#1794: box A [-2,2]x[16,20]x[0,4] and a 4 mm cube B turned atan(0.1) whose face lies 1.5e-5 off A's face at its corner edge, past the 1e-5 tolerance, so neither the strip rule (WR-614) nor the speck skip (WR-619) applies; the union has no solid region (12 faces, not manifold, volume 0) where the exact union is 128 - 20.2 d^2 = 127.999999995455"
   },
-  "curve.curve_p3": {
-    "gen0607": "tangency-labs/solidcraft#14238: LocalCurveSolve promotes OutOfBounds to a false ProjectedMinimize answer; at u=1.3597372198696087, the returned v=0.0332576668152633 gives distance 37.30470092694143, while feasible v=0.03 gives 37.24417446150419; the free derivative is positive"
-  },
   "offset.offset_executive_p1": {
-    "extend_bilinear_huge": "tangency-labs/solidcore#3000: a 5e8 extension of a bilinear sheet extends 3 of 4 sides; the opposite side's diameter is rounded on the whole net and reads as collapsed",
     "gen0004": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
     "gen0008": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.932 of the margin and is reported built; the second surface's rational extension reaches 0.989 of the margin and is reported built",
     "gen0009": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
@@ -32,7 +27,6 @@
     "gen0037": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.782 of the margin and is reported built",
     "gen0058": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0075": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.804 of the margin and is reported built; the second surface's rational extension reaches 0.940 of the margin and is reported built",
-    "gen0078": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0079": "tangency-labs/solidcore#3079: the second surface's rational extension reaches 0.871 of the margin and is reported built",
     "gen0081": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.900 of the margin and is reported built",
     "gen0083": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
@@ -60,18 +54,18 @@
     "gen0179": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.964 of the margin and is reported built",
     "gen0182": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0197": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.629 of the margin and is reported built",
-    "gen0214": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
+    "gen0214": "tangency-labs/solidcraft#18025: the second surface's extension to the 5e7 margin, about 5e13 its size, merges its own knots in the knot fixup (port invariant)",
     "gen0215": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0222": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.814 of the margin and is reported built",
     "gen0225": "tangency-labs/solidcore#3079: the second surface's rational extension reaches 0.796 of the margin and is reported built",
     "gen0228": "tangency-labs/solidcore#3057: extended by the margin on every side, the v sides certified on the box the u sides grew; the v sides reach 4e-5 and 7e-5 of the margin at the face",
-    "gen0231": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
+    "gen0231": "tangency-labs/solidcraft#18025: the second surface's extension to the 5e7 margin, about 5e13 its size, merges its own knots in the knot fixup (port invariant)",
     "gen0237": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0241": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.729 of the margin and is reported built",
     "gen0242": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0257": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0275": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
-    "gen0280": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
+    "gen0280": "tangency-labs/solidcraft#18025: the first surface's extension to the 5e7 margin, about 5e13 its size, merges its own knots in the knot fixup (port invariant)",
     "gen0287": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0289": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.869 of the margin and is reported built",
     "gen0291": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
@@ -82,11 +76,8 @@
     "gen0337": "tangency-labs/solidcore#3079: the first surface is refused naming a size that builds at 0.714 of it",
     "gen0351": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
     "gen0362": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
-    "gen0371": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
-    "gen0373": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0378": "tangency-labs/solidcore#3057: extended by the margin on every side, the v sides certified on the box the u sides grew; the v sides reach 1e-6 and 2e-6 of the margin at the face, and UMax reads as collapsed on a 1e-6 side",
     "gen0383": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
-    "gen0393": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0397": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.818 of the margin and is reported built; the second surface's rational extension reaches 0.842 of the margin and is reported built",
     "gen0398": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0429": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.378 of the margin and is reported built; the second surface's rational extension reaches 0.824 of the margin and is reported built",
@@ -95,14 +86,13 @@
     "gen0457": "tangency-labs/solidcore#3079: the first surface is refused naming a size that builds at 0.592 of it; the second surface's rational extension reaches 0.783 of the margin and is reported built",
     "gen0462": "tangency-labs/solidcore#3079: the second surface's rational extension reaches 0.614 of the margin and is reported built",
     "gen0466": "tangency-labs/solidcore#3079: the second surface's rational extension reaches 0.332 of the margin and is reported built",
-    "gen0471": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused; the second surface is refused naming a size that is itself refused",
     "gen0475": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
     "gen0481": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.843 of the margin and is reported built; the second surface's rational extension reaches 0.931 of the margin and is reported built",
     "gen0486": "tangency-labs/solidcore#3079: the first surface's rational extension reaches 0.493 of the margin and is reported built",
     "gen0496": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
-    "gen0504": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
+    "gen0504": "tangency-labs/solidcraft#18025: the second surface's extension to the 5e7 margin, about 5e13 its size, merges its own knots in the knot fixup (port invariant)",
     "gen0520": "tangency-labs/solidcore#3079: the second surface is refused naming a size that builds at 0.257 of it",
-    "gen0522": "tangency-labs/solidcore#3079: the second surface is refused naming a size that is itself refused",
+    "gen0522": "tangency-labs/solidcraft#18025: the second surface's extension to the 5e7 margin, about 5e13 its size, merges its own knots in the knot fixup (port invariant)",
     "gen0526": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
     "gen0539": "tangency-labs/solidcore#3079: the second surface's rational extension reaches 0.775 of the margin and is reported built",
     "gen0546": "tangency-labs/solidcore#3079: the first surface is refused naming a size that is itself refused",
@@ -140,7 +130,8 @@
     "pe_Fillet_cyl_on_box_w_fillet2_f2_d0_in_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (9 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
     "pe_Fillet_cyl_on_box_w_fillet2_f2_d0_out_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (11 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
     "pe_Fillet_cyl_on_box_w_fillet_f1_d0_out_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (7 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
-    "shell_file_problemShell15_face0_extend": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (12 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)"
+    "shell_file_problemShell15_face0_extend": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (12 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
+    "shell_file_problemShell4_face2_round": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (5 lines, the first SmBrep::Test #59 Tolerance)"
   },
   "surface.offset_surface": {
     "dome_pole_d0_2_p2": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
@@ -259,7 +250,6 @@
     "matrix_0069": "tangency-labs/solidcraft#20483: Minimize (global solve, request 2) reports distance 1.8559503668674195 at UV (3.5225152313052512, 1.0), but in-domain UV (3.5225152313052512, 0.715) has distance 1.8380912524520208 (tolerance 2.1396832703821572e-6)",
     "matrix_0073": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.4105131319246949 at UV (1.147435361293327, 0.8513834766779502), but in-domain UV (0.9575942249470337, 0.27707851669644784) has distance 1.8816719651487352 (tolerance 1e-6)",
     "matrix_0145": "tangency-labs/solidcraft#13684: Maximize (global solve, request 3) reports distance 4.982786247968119 at UV (0.09825702552529117, -0.09646148151175561), but in-domain UV (0.31060484129721067, -0.07021739189951326) has distance 5.059942199239781 (tolerance 4.9999999999999996e-6)",
-    "matrix_0157": "tangency-labs/solidcraft#13684: Maximize (global solve, request 0) reports distance 16.13297320984438 at UV (-0.1505693906308223, -1.331314025272456), but in-domain UV (2.414549284932049, -1.5395205044011937) has distance 18.211879739675922 (tolerance 1.0686933662500936e-5)",
     "matrix_0192": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 7.772514213706254 at UV (0.9141666666666667, 0.7425), but in-domain UV (0.905, 0.76) has distance 7.777414918050223 (tolerance 1e-6)",
     "matrix_0205": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 1.1052309477980449 at UV (1.3325615125204988, 0.8596684199171385), but in-domain UV (2.1356725627088466, 0.5433317869753472) has distance 2.0134149635707366 (tolerance 3e-6)",
     "matrix_0211": "tangency-labs/solidcraft#13684: Maximize (global solve, request 2) reports distance 3.411602641492657e-05 at UV (0.45869701625137493, 0.9585895126410106), but in-domain UV (0.22639876106029588, 0.045409712464322925) has distance 0.00040755591448143945 (tolerance 5.086406955734793e-10)",
@@ -293,7 +283,6 @@
     "matrix_0746": "tangency-labs/solidcraft#13684: Maximize (global solve, request 2) reports distance 9.103952923843497 at UV (0.5934054084504684, 0.1291670451371345), but in-domain UV (0.8918181750486323, 0.42466752239799627) has distance 16.375325219660166 (tolerance 4.958048834599617e-6)",
     "matrix_0801": "tangency-labs/solidcraft#13684: Maximize (global solve, request 2) reports distance 2.5626332694884217 at UV (3.6887377223064757, 0.5600556408520767), but in-domain UV (-0.03356662438791558, -0.3986561902094734) has distance 10.95669587150895 (tolerance 1.8018293622116102e-5)",
     "matrix_0808": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.21092456965923967 at UV (7.198369623435741, 0.0), but in-domain UV (38.84853882358461, 1.0) has distance 3.0333993468772413 (tolerance 1e-6)",
-    "matrix_0818": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.3277038119085103 at UV (1.3621047376957414, 0.1424422609307845), but in-domain UV (0.10253917110647226, 2.4172336845764884) has distance 4.478199656836732 (tolerance 9.033078099988248e-6)",
     "matrix_0849": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.6712752070396529 at UV (0.6245159367218878, 0.8512004705783088), but in-domain UV (0.8204334766355009, 0.85218714437416) has distance 0.7540485899773516 (tolerance 4e-6)",
     "matrix_0947": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.8374113889496897 at UV (-0.25773332266019805, 0.9847964740107855), but in-domain UV (-0.9729383360716582, 1.2598237926256342) has distance 1.2389274299685138 (tolerance 4.9999999999999996e-6)",
     "matrix_1032": "tangency-labs/solidcraft#20483: Signed3dDirectedMaximize (global solve, request 1) reaches 3.6926422940334627 along the direction at UV (1.8062080095010546, 0.662034899291057), but in-domain UV (1.513266607029414, 0.662034899291057) reaches 3.719333247322898 (tolerance 4e-6)",
@@ -301,12 +290,7 @@
     "matrix_1125": "tangency-labs/solidcraft#13684: Maximize (global solve, request 1) reports distance 0.1266881765792206 at UV (0.393863056123387, 0.9954951307865824), but in-domain UV (0.83, 0.0) has distance 6.335513040798186 (tolerance 1e-6)",
     "matrix_1150": "tangency-labs/solidcraft#13684: Maximize (global solve, request 2) reports distance 1.1330865843701148 at UV (0.0, 0.16730417188445612), but in-domain UV (0.5, 1.0) has distance 9.643160461769599 (tolerance 4.026559571554449e-6)",
     "matrix_1156": "tangency-labs/solidcraft#13684: Maximize (global solve, request 3) reports distance 4.315800424404778 at UV (-0.47881421600201257, 0.5265388054762941), but in-domain UV (0.15784348883999977, 1.0) has distance 6.717541291701532 (tolerance 5.1669591320558375e-6)",
-    "matrix_1159": "tangency-labs/solidcraft#13684: Maximize (global solve, request 3) reports distance 2.7214535605520735 at UV (-0.7069237558242389, 1.3814246627294304), but in-domain UV (1.6445341391984636, 0.46493799963991744) has distance 4.658479552706846 (tolerance 7.405860618617964e-6)",
-    "matrix_1172": "tangency-labs/solidcraft#13684: Maximize (global solve, request 2) reports distance 2.5923314297476456 at UV (1.7188229933615204, -0.7852549438526029), but in-domain UV (-0.892570860103362, 2.7793727164530573) has distance 9.998702249686483 (tolerance 1.4949696649974397e-5)",
-    "matrix_1177": "tangency-labs/solidcraft#13684: Maximize (global solve, request 3) reports distance 7.927029669776537 at UV (0.0, -1.9394466044540457), but in-domain UV (1.0, 0.7660017608625576) has distance 14.7437180487783 (tolerance 4.9999999999999996e-6)",
-    "plane_scale_1.0_solver_4_35": "tangency-labs/solidcraft#13684: Maximize (global solve, request 0) reports distance 2.23606797749979 at UV (0.0, 0.4), but in-domain UV (1.0, 1.0) has distance 2.891366458960192 (tolerance 1e-6)",
-    "plane_scale_100000000.0_solver_4_60": "tangency-labs/solidcraft#13684: Maximize (global solve, request 0) reports distance 223606797.74997896 at UV (0.0, 0.4), but in-domain UV (1.0, 1.0) has distance 289136645.8960192 (tolerance 1e2)",
-    "plane_scale_1e-08_solver_4_10": "tangency-labs/solidcraft#13684: Maximize (global solve, request 0) reports distance 2.2360679774997898e-08 at UV (0.0, 0.4), but in-domain UV (1.0, 1.0) has distance 2.8913664589601922e-08 (tolerance 1e-14)"
+    "matrix_1177": "tangency-labs/solidcraft#13684: Maximize (global solve, request 3) reports distance 7.927029669776537 at UV (0.0, -1.9394466044540457), but in-domain UV (1.0, 0.7660017608625576) has distance 14.7437180487783 (tolerance 4.9999999999999996e-6)"
   },
   "surface.volume_p2": {
     "gen0106": "tangency-labs/solidcraft#16502: the unbend pseudo box (unexpanded boxes of the 12 mapped box edges, through a twist) is not an enclosure: 200k samples per mapped edge reach 3.3e-4 below its interval 1 and 1.3e-6 above its interval 2, before and after the twist Duw sign fix, which moves the box by up to 1.07e-6"
@@ -316,13 +300,5 @@
     "gen0019": "tangency-labs/solidcore#2981: tilted disk returns three non-collinear straight boundary carriers; an affine image of the semicircle-and-diameter boundary has only one",
     "gen0073": "tangency-labs/solidcore#2981: tilted disk returns three non-collinear straight boundary carriers; an affine image of the semicircle-and-diameter boundary has only one",
     "gen0078": "tangency-labs/solidcore#2981: tilted disk returns three non-collinear straight boundary carriers; an affine image of the semicircle-and-diameter boundary has only one"
-  },
-  "topology.brep_mirror": {
-    "mat0076": "tangency-labs/solidcraft#17271: transform_matrix reports success from a Level-2-valid input but produces an invalid body (17 geometric reports, including the main's unchanged 3D loop gap 3.419267465560401 > 2.1633192809335735e-5); not a valid transformed solid"
-  },
-  "topology.brep_planar_section": {
-    "upstream_torus_a_plane0": "tangency-labs/solidcraft#19274: the plane at the torus' bounding box touches it at one point; the tangent curve tracer returns a curve 0.175 long through that point (inside the 0.01 tolerance) where the section is that point, and without the tracer the section was empty",
-    "upstream_torus_a_plane6": "tangency-labs/solidcraft#19274: the plane at the torus' bounding box touches it at one point; the tangent curve tracer returns a curve 0.175 long through that point (inside the 0.01 tolerance) where the section is that point, and without the tracer the section was empty",
-    "upstream_torus_c_plane0": "tangency-labs/solidcraft#19274: the plane at the torus' bounding box touches it at one point; the tangent curve tracer returns a curve 0.175 long through that point (inside the 0.01 tolerance) where the section is that point, and without the tracer the section was empty"
   }
 }

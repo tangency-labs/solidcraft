@@ -16,11 +16,11 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::sketch::LinkSource;
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
 use crate::selection::{EDGES, FACES, SKETCH_LINES, SelInput, items};
-use crate::ui_kit;
-use crate::ui_kit::{expr_row, hint_row};
+use crate::tool_form::Field;
 
 /// The command the dialog runs.
 pub const COMMAND: &str = "surface.offset_curve";
@@ -54,10 +54,11 @@ pub fn inputs() -> Vec<SelInput> {
 }
 
 /// The rows after the picks: Distance, Tolerance and Flip. True when Enter was pressed in a field.
-pub fn rows(ui: &mut egui::Ui, o: &mut OffsetCurveOpts) -> bool {
-    let mut enter = expr_row(ui, "Distance", &mut o.distance);
-    enter |= hint_row(ui, "Tolerance", &mut o.tolerance, solidcraft_ui_text::tr("ui.offset_curve_tolerance_hint"));
-    ui_kit::options(ui, "offset_curve_options", &mut [("Flip", &mut o.flip)]);
+pub(crate) fn rows(host: &mut impl ToolBody, o: &mut OffsetCurveOpts) -> bool {
+    let hint = solidcraft_ui_text::tr("ui.offset_curve_tolerance_hint");
+    let mut enter = render(host, [Field::expr("distance", "Distance", &mut o.distance, "")]);
+    enter |= render(host, [Field::expr("tolerance", "Tolerance", &mut o.tolerance, hint)]);
+    render(host, [Field::section("offset_curve_options", "Options", true, vec![Field::toggle("flip", "Flip", &mut o.flip)])]);
     enter
 }
 

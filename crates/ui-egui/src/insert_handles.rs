@@ -3,8 +3,9 @@
 //! knob above it to turn (Shift snaps to 15 degrees). They change the same X, Y, Scale and Angle
 //! the window shows.
 
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Sense, Stroke, Vec2 as Screen, vec2};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -44,7 +45,7 @@ fn half(p: &Place) -> Option<Vec2> {
 }
 
 fn turn(v: Vec2, degrees: f64) -> Vec2 {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -81,7 +82,7 @@ fn place_of(app: &SolveApp) -> Option<Place> {
 }
 
 /// The placement window's drawing, with its handles. A drag on them edits the window's values.
-pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
+pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj, camera_drag: Option<egui::Id>) {
     let Some(place) = place_of(app) else {
         app.viewport.insert_drag = None;
         return;
@@ -117,16 +118,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         parts.push((egui::Rect::from_center_size(*c, Screen::splat(HANDLE * 3.0)), Part::Corner(u, v), egui::CursorIcon::ResizeNwSe));
     }
     parts.push((egui::Rect::from_center_size(knob, Screen::splat(HANDLE * 3.0)), Part::Turn, egui::CursorIcon::Crosshair));
+    if camera_drag.is_some() {
+        app.viewport.insert_drag = None;
+    }
     for (i, (rect, part, cursor)) in parts.into_iter().enumerate() {
-        let response = ui.interact(rect, egui::Id::unique(("sc_insert_handle", i)), Sense::drag()).on_hover_cursor(cursor);
+        let response = crate::motion::handle(ui, rect, egui::Id::unique(("sc_insert_handle", i)), Sense::drag());
         crate::scenario::publish_handle(&format!("insert:handle:{i}"), rect.center());
-        if response.drag_started()
+        if let Some(viewport) = camera_drag {
+            // A camera gesture on the primary button can start over a handle. Give the viewport
+            // the drag so navigation keeps receiving it when the pointer leaves the handle.
+            if response.dragged_by(egui::PointerButton::Primary) {
+                ui.ctx().set_dragged_id(viewport);
+            }
+            continue;
+        }
+        let response = response.on_hover_cursor(cursor);
+        if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(from) = response.interact_pointer_pos().and_then(|p| pointer_on_sketch(&plane, proj, p))
         {
             app.viewport.insert_drag = Some(Drag { part, from, at: (place.x, place.y, place.scale, place.angle) });
         }
         // The release frame carries the last move too: it counts, or a quick drag stops short.
-        if (response.dragged() || response.drag_stopped())
+        if (response.dragged_by(egui::PointerButton::Primary) || response.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(drag) = app.viewport.insert_drag.clone()
             && drag.part == part
             && let Some(p) =
@@ -199,8 +212,14 @@ mod tests {
             scale: 1.0,
             angle: 0.0,
             natural: Some((20.0, 10.0)),
+            dpi: 96.0,
+            measured_dpi: 96.0,
             middle: Some((40.0, 25.0)),
             align: Align::Middle,
+            simplify: 0.0,
+            group: false,
+            auto: false,
+            auto_value: None,
         }
     }
 

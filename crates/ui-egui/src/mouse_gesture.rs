@@ -21,6 +21,7 @@
 //! any of them: how many tools and in which place, clockwise from the top.
 
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
@@ -176,7 +177,7 @@ pub(crate) fn label_of(id: &str) -> Option<String> {
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
         "repeat" => Some(match &app.last_command {
-            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo"),
+            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
@@ -190,7 +191,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
                 "render.camera.fit" => "render.radial_fit",
                 _ => "render.radial_compare",
             };
-            Some(cmd(app, id, app.tr(key)))
+            Some(cmd(app, id, app.tr_by_id(key)))
         }
         _ => match ACTIONS.iter().find(|(i, _, _)| *i == id) {
             Some((i, label, icon)) => Some(act(i, label, icon)),
@@ -278,7 +279,7 @@ pub(crate) fn sector(d: Vec2, n: usize) -> Option<usize> {
         return None;
     }
     let step = 360.0 / n as f32;
-    let a = d.x.atan2(-d.y).to_degrees();
+    let a = d.x.det_atan2(-d.y).to_degrees();
     let k = ((a + 360.0 + step / 2.0) / step).floor() as i64;
     Some(k.rem_euclid(n as i64) as usize)
 }
@@ -364,7 +365,7 @@ pub(crate) fn paint(painter: &Painter, c: Pos2, scale: f32, studio: Studio, item
         zone(painter, c, hub, ring, mid - step / 2.0 + gap / 2.0, mid + step / 2.0 - gap / 2.0, fill, edge);
         if !item.icon.is_empty() {
             let a = mid.to_radians();
-            let at = c + vec2(a.sin(), -a.cos()) * (hub + ring) / 2.0;
+            let at = c + vec2(a.det_sin(), -a.det_cos()) * (hub + ring) / 2.0;
             let ink = if item.enabled { t.icon } else { t.border };
             let side = (24.0 * scale).max(12.0);
             crate::icons::paint_icon(painter, Rect::from_center_size(at, vec2(side, side)), &item.icon, f32::from(ink.a()) / 255.0);
@@ -392,7 +393,7 @@ pub(crate) fn paint(painter: &Painter, c: Pos2, scale: f32, studio: Studio, item
 fn zone(painter: &Painter, c: Pos2, inner: f32, outer: f32, a0: f32, a1: f32, fill: Color32, edge: Color32) {
     let at = |deg: f32, r: f32| {
         let a = deg.to_radians();
-        c + vec2(a.sin(), -a.cos()) * r
+        c + vec2(a.det_sin(), -a.det_cos()) * r
     };
     let steps = (((a1 - a0) / 3.0).ceil() as usize).clamp(2, 120);
     let mut mesh = Mesh::default();
@@ -486,6 +487,10 @@ fn track(app: &mut SolveApp, ctx: &egui::Context) {
     if pressed {
         app.gesture.used = false;
         app.gesture.press = (app.gesture.wheel.is_none() && app.viewport.mouse.is_some()).then_some(pos);
+    }
+    // A press on a free part turns the part (`occurrence_rotate`): no ring for it.
+    if crate::occurrence_rotate::holds(app) {
+        app.gesture.press = None;
     }
     // Held and moved far enough: the ring opens where the button went down, whatever the pointer
     // carries (a tool or a dialog in progress included).
@@ -682,9 +687,9 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             let mut list = config.tools(studio);
             let catalog = catalog();
             let mut op: Option<Op> = None;
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_min_width(330.0);
+            crate::ui_kit::settings_pair(
+                ui,
+                |ui| {
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {}/{}",
@@ -695,77 +700,94 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                         .size(t.font_small)
                         .color(t.text_dim),
                     );
-                    for i in 0..list.len() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}", i + 1));
-                            let shown = label_of(&list[i]).unwrap_or_default();
-                            ui.scope(|ui| {
-                                ui.set_max_width(200.0);
-                                let picker = crate::ui_kit::dropdown_menu_with_close_behavior(
-                                    ui,
-                                    ("gesture_tool", i),
-                                    &shown,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        let filter_id = ui.scope_id().with("filter");
-                                        let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
-                                        crate::ui_kit::text_field(ui, &mut filter, solidcraft_ui_text::tr_label("Filter…"));
-                                        ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
-                                        let needle = filter.trim().to_lowercase();
-                                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                            for (id, label) in &catalog {
-                                                if !needle.is_empty()
-                                                    && !label.to_lowercase().contains(&needle)
-                                                    && !id.to_lowercase().contains(&needle)
-                                                {
-                                                    continue;
+                    let tool_labels: Vec<_> = list.iter().filter_map(|tool| label_of(tool)).collect();
+                    let tool_labels: Vec<_> = tool_labels.iter().map(String::as_str).collect();
+                    let columns = [
+                        crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Position"), 0.0),
+                        crate::ui_kit::Column::new(tr!("prefs.structure.tools"), 1.0)
+                            .flex()
+                            .min_content_width(crate::ui_kit::ContentWidth::dropdown(ui, &tool_labels)),
+                        crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 0.0).min_content_width(
+                            ["↑", "↓", "×"].iter().map(|label| crate::ui_kit::ContentWidth::button(ui, label)).sum::<f32>() + t.space_8 * 2.0,
+                        ),
+                    ];
+                    crate::ui_kit::table_custom(ui, "gesture_tools", &columns, "", |ui, table| {
+                        table.headers(ui, |_, _| false);
+                        for (i, tool) in list.iter().enumerate() {
+                            table.row(ui, &i.to_string(), false, |row| {
+                                row.cell(|ui| crate::ui_kit::text(ui, &(i + 1).to_string(), crate::ui_kit::Text::Cell));
+                                let shown = label_of(tool).unwrap_or_default();
+                                row.cell(|ui| {
+                                    let picker = crate::ui_kit::dropdown_menu_with_close_behavior(
+                                        ui,
+                                        ("gesture_tool", i),
+                                        &shown,
+                                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                                        |ui| {
+                                            let filter_id = ui.scope_id().with("filter");
+                                            let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
+                                            crate::ui_kit::text_field(ui, &mut filter, solidcraft_ui_text::tr_label("Filter…"));
+                                            ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+                                            let needle = filter.trim().to_lowercase();
+                                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                                for (id, label) in &catalog {
+                                                    if !needle.is_empty()
+                                                        && !label.to_lowercase().contains(&needle)
+                                                        && !id.to_lowercase().contains(&needle)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let taken = list.contains(id) && *id != list[i];
+                                                    let r = ui
+                                                        .add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, label, *id == list[i]))
+                                                        .inner;
+                                                    if r.clicked() {
+                                                        op = Some(Op::Set(i, id.clone()));
+                                                        ui.close();
+                                                    }
                                                 }
-                                                let taken = list.contains(id) && *id != list[i];
-                                                let r =
-                                                    ui.add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, label, *id == list[i])).inner;
-                                                if r.clicked() {
-                                                    op = Some(Op::Set(i, id.clone()));
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    },
-                                );
-                                crate::scenario::publish_target(&format!("gestures:tool:{i}"), picker.rect);
+                                            });
+                                        },
+                                    );
+                                    crate::scenario::publish_target(&format!("gestures:tool:{i}"), picker.rect);
+                                });
+                                row.cell(|ui| {
+                                    if crate::ui_kit::button(ui, "↑", crate::ui_kit::Button::Enabled(i > 0)).clicked() {
+                                        op = Some(Op::Up(i));
+                                    }
+                                    if crate::ui_kit::button(ui, "↓", crate::ui_kit::Button::Enabled(i + 1 < list.len())).clicked() {
+                                        op = Some(Op::Down(i));
+                                    }
+                                    if crate::ui_kit::button(ui, "×", crate::ui_kit::Button::Enabled(list.len() > 1)).clicked() {
+                                        op = Some(Op::Remove(i));
+                                    }
+                                });
                             });
-                            if crate::ui_kit::button(ui, "↑", crate::ui_kit::Button::Enabled(i > 0)).clicked() {
-                                op = Some(Op::Up(i));
-                            }
-                            if crate::ui_kit::button(ui, "↓", crate::ui_kit::Button::Enabled(i + 1 < list.len())).clicked() {
-                                op = Some(Op::Down(i));
-                            }
-                            if crate::ui_kit::button(ui, "×", crate::ui_kit::Button::Enabled(list.len() > 1)).clicked() {
-                                op = Some(Op::Remove(i));
-                            }
-                        });
-                    }
+                        }
+                    });
                     if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Add a tool"), crate::ui_kit::Button::Enabled(list.len() < MAX_TOOLS))
                         .clicked()
                     {
                         op = Some(Op::Add);
                     }
-                });
-                ui.separator();
-                // The ring as it will look, a little smaller.
-                let scale = 0.62;
-                let side = 2.0 * RING * scale + 8.0;
-                let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-                // Every tool as available, whatever the design allows now.
-                let preview: Vec<Item> = list
-                    .iter()
-                    .filter_map(|id| item(app, id))
-                    .map(|mut i| {
-                        i.enabled = true;
-                        i
-                    })
-                    .collect();
-                paint(&ui.painter_at(r), r.center(), scale, studio, &preview, None, t);
-            });
+                },
+                |ui, ()| {
+                    // The ring as it will look, a little smaller.
+                    let scale = 0.62;
+                    let side = 2.0 * RING * scale + 8.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                    // Every tool as available, whatever the design allows now.
+                    let preview: Vec<Item> = list
+                        .iter()
+                        .filter_map(|id| item(app, id))
+                        .map(|mut i| {
+                            i.enabled = true;
+                            i
+                        })
+                        .collect();
+                    paint(&ui.painter_at(r), r.center(), scale, studio, &preview, None, t);
+                },
+            );
             if let Some(op) = op
                 && apply(&mut list, op)
             {
@@ -780,6 +802,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::pos2;
 
     fn app() -> SolveApp {
@@ -803,7 +826,7 @@ mod tests {
             // Walk the whole circle: every zone is met, none is missing, and each is the same size.
             for deg in 0..3600 {
                 let a = (deg as f32 / 10.0).to_radians();
-                let k = sector(vec2(a.sin(), -a.cos()) * (HUB + 10.0), n).expect("outside the hub");
+                let k = sector(vec2(a.det_sin(), -a.det_cos()) * (HUB + 10.0), n).expect("outside the hub");
                 seen[k] += 1;
             }
             let (lo, hi) = (seen.iter().min().copied().unwrap_or(0), seen.iter().max().copied().unwrap_or(0));
@@ -948,6 +971,7 @@ mod tests {
 
     #[test]
     fn a_studio_uses_its_defaults_until_the_person_changes_them() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         assert!(!config.enabled, "gestures start off");
         assert_eq!(config.tools(Studio::Part), PART.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -963,6 +987,7 @@ mod tests {
 
     #[test]
     fn a_hand_edited_list_is_cleaned_before_it_is_used() {
+        solidcraft_engine_app::install();
         let mut config = Config::default();
         let many: Vec<String> = (0..40).map(|_| "undo".to_string()).chain(catalog().into_iter().map(|(id, _)| id)).collect();
         config.set_tools(Studio::Mesh, many);
@@ -1087,6 +1112,7 @@ mod tests {
 
     #[test]
     fn the_editor_changes_how_many_tools_and_where_they_sit() {
+        solidcraft_engine_app::install();
         let mut list: Vec<String> = ["solid.extrude", "undo", "solid.hole"].iter().map(|s| s.to_string()).collect();
         assert!(apply(&mut list, Op::Down(0)));
         assert_eq!(list, ["undo", "solid.extrude", "solid.hole"]);
@@ -1113,6 +1139,7 @@ mod tests {
 
     #[test]
     fn the_catalog_offers_real_tools_once_each() {
+        solidcraft_engine_app::install();
         let catalog = catalog();
         assert!(catalog.len() > 50);
         let mut ids: Vec<&str> = catalog.iter().map(|(i, _)| i.as_str()).collect();
@@ -1124,7 +1151,7 @@ mod tests {
         for studio in Studio::ALL {
             for id in studio.defaults() {
                 // Shipped rings also contain planned actions and Render editors without toolbar destinations.
-                let offered = solidcraft_engine::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
+                let offered = solidcraft_engine_app::find_command(id).is_none_or(|spec| spec.planned.is_none() && !spec.tab.is_empty());
                 assert_eq!(catalog.iter().any(|(i, _)| i == id), offered, "{studio:?}: `{id}` must follow the catalog's toolbar-tool policy");
             }
         }
@@ -1250,11 +1277,11 @@ mod tests {
         assert_eq!(items(&app, Studio::Part).len(), 5);
         // 72 degrees a zone: the second (Delete) is centred at 72 degrees, to the right and up a
         // little. Delete needs a selection, so it is off: nothing is taken and the ring stays.
-        let dir = vec2((72.0_f32).to_radians().sin(), -(72.0_f32).to_radians().cos());
+        let dir = vec2((72.0_f32).to_radians().det_sin(), -(72.0_f32).to_radians().det_cos());
         drag(&mut app, &[PRESS, PRESS + dir * 20.0, PRESS + dir * 200.0], false);
         assert!(is_open(&app), "the zone's tool is off");
         // The third (Create Sketch) is centred at 144 degrees: to the right and down.
-        let dir = vec2((144.0_f32).to_radians().sin(), -(144.0_f32).to_radians().cos());
+        let dir = vec2((144.0_f32).to_radians().det_sin(), -(144.0_f32).to_radians().det_cos());
         let mut app = gesture_app();
         app.preferences
             .mouse_gestures
@@ -1264,7 +1291,7 @@ mod tests {
     }
 
     /// A design with a selected flat face, on a ring holding `tools`, the first at the top (#12406).
-    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, solidcore_record::Vec3) {
+    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, cad_values::Vec3) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.cylinder", serde_json::json!({"diameter": 30, "height": 20})).unwrap();
@@ -1289,6 +1316,7 @@ mod tests {
 
     #[test]
     fn the_standard_views_and_look_at_can_go_on_a_ring() {
+        solidcraft_engine_app::install();
         use solidcraft_engine::geom::Vec3Geom as _;
         let offered = catalog();
         for id in ["view.front", "view.back", "view.left", "view.right", "view.top", "view.bottom", "view.isometric", "ui.lookAt"] {

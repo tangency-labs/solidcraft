@@ -2,7 +2,8 @@
 //! follow parameter changes, and are refused when they cannot be read (user report: a cylinder
 //! with `base: ["basin_width/2", …]` silently landed at the origin).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
@@ -81,8 +82,8 @@ fn cylinder_axis_expressions_follow_parameters() {
 
 /// Inside a component turned a quarter turn about Z, an axis of expressions is turned into the
 /// component's frame (#18822), as `[x, y, z]` or `{x, y, z}`, landing where the same direction
-/// given as numbers lands. X, Y or Z by name stays the component's own axis, as before, for the
-/// cylinder, the cone and the coil alike.
+/// given as numbers lands. An axis named X, Y or Z turns like the unit vector it names (#21098),
+/// for the cylinder, the cone and the coil alike.
 #[test]
 fn cylinder_axis_forms_turn_with_a_turned_component() {
     let world_box_of = |cmd: &str, params: Value| {
@@ -104,20 +105,24 @@ fn cylinder_axis_forms_turn_with_a_turned_component() {
     for axis in [json!(["0", "-sin(t)", "-cos(t)"]), json!({"x": "0", "y": "-sin(t)", "z": "-cos(t)"}), json!([0, "-sin(t) * sqrt(2)", -1])] {
         assert!(same(world_box(axis.clone()), slant), "{axis}: {:?} vs {slant:?}", world_box(axis.clone()));
     }
-    // The component's X is the world's Y after the quarter turn; its Y is the world's -X.
-    let own_x = world_box(json!([0, 1, 0]));
-    assert!(own_x.1[1] > 9.0 && own_x.1[0] < 1.5, "{own_x:?}");
+    // An axis named X, Y or Z turns like the unit vector it names (#21098).
+    let world_x = world_box(json!([1, 0, 0]));
+    assert!(world_x.1[0] > 9.0 && world_x.1[1] < 1.5, "{world_x:?}");
     for axis in [json!("X"), json!(" x ")] {
-        assert!(same(world_box(axis.clone()), own_x), "{axis}: {:?} vs {own_x:?}", world_box(axis.clone()));
+        assert!(same(world_box(axis.clone()), world_x), "{axis}: {:?} vs {world_x:?}", world_box(axis.clone()));
+    }
+    let world_y = world_box(json!([0, 1, 0]));
+    for axis in [json!("Y"), json!(" y ")] {
+        assert!(same(world_box(axis.clone()), world_y), "{axis}: {:?} vs {world_y:?}", world_box(axis.clone()));
     }
     let cone = |axis: Value| world_box_of("solid.cone", json!({"radius": 2, "top_radius": 1, "height": 10, "axis": axis, "body_name": "C"}));
-    assert!(same(cone(json!("X")), cone(json!([0, 1, 0]))), "{:?} vs {:?}", cone(json!("X")), cone(json!([0, 1, 0])));
-    assert!(same(cone(json!(" y ")), cone(json!([-1, 0, 0]))), "{:?}", cone(json!(" y ")));
+    assert!(same(cone(json!("X")), cone(json!([1, 0, 0]))), "{:?} vs {:?}", cone(json!("X")), cone(json!([1, 0, 0])));
+    assert!(same(cone(json!(" y ")), cone(json!([0, 1, 0]))), "{:?}", cone(json!(" y ")));
     let coil = |axis: Value| {
         world_box_of("solid.coil", json!({"diameter": 10, "revolutions": 2, "pitch": 5, "section_size": 1, "axis": axis, "body_name": "C"}))
     };
-    let (named, numbers) = (coil(json!("X")), coil(json!([0, 1, 0])));
-    assert!(named.1[1] > 9.0 && numbers.1[1] > 9.0, "{named:?} vs {numbers:?}");
+    let (named, numbers) = (coil(json!("X")), coil(json!([1, 0, 0])));
+    assert!(named.1[0] > 9.0 && numbers.1[0] > 9.0, "{named:?} vs {numbers:?}");
 }
 
 /// An axis that uses no parameter is saved normalized, as numbers, whatever form it was given
@@ -600,4 +605,48 @@ fn hole_direction_turned_zero_names_the_direction() {
     let error = s.model.results.iter().find(|r| r.name == "H").and_then(|r| r.error.clone());
     let says = format!("{changed:?} {error:?}");
     assert!(says.contains("the direction is zero") && !says.contains("axis"), "{says}");
+}
+
+/// A Wedge (#23228) has the prismatoid volume `width / 6 (A0 + 4 Am + A1)` and a box's counts, or
+/// a triangular prism's when one span has no length; its sizes and corner follow parameters and
+/// survive a save; an unordered span and an apex are refused.
+#[test]
+fn wedge_measures_its_prismatoid_and_follows_parameters() {
+    let prismatoid = |[dx, dy, dz]: [f64; 3], wx: f64, wz: f64| dy / 6.0 * (dx * dz + (dx + wx) * (dz + wz) + wx * wz);
+    let counts = |s: &Session, body: &str| {
+        let m = solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap();
+        (m.volume, [m.faces, m.edges, m.vertices])
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "40 mm"}));
+    let wedge = json!({"length": "L", "width": 20, "height": 15, "top_x_min": 10, "top_x_max": 30, "top_z_min": 3, "top_z_max": 12,
+        "corner": ["L / 8", "-2", "7"], "body_name": "W"});
+    run(&mut s, "solid.wedge", wedge);
+    let (v, n) = counts(&s, "W");
+    assert!((v - prismatoid([40.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [6, 12, 8]);
+    let (lo, hi) = bbox(&s, "W");
+    assert!(near(lo, [5.0, -2.0, 7.0]) && near(hi, [45.0, 18.0, 22.0]), "{lo:?} {hi:?}");
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "60 mm"}));
+    let (v, _) = counts(&s, "W");
+    assert!((v - prismatoid([60.0, 20.0, 15.0], 20.0, 9.0)).abs() < 1e-9 * v, "{v}");
+    assert!(near(bbox(&s, "W").0, [7.5, -2.0, 7.0]));
+    let s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((counts(&s2, "W").0 - v).abs() < 1e-9 * v);
+
+    // The top collapsed to the edge at x = 0: the right triangle 40 by 20, 15 thick.
+    let prism = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 0, "top_x_max": 0, "top_z_min": 0, "top_z_max": 15,
+        "body_name": "T"});
+    run(&mut s, "solid.wedge", prism);
+    let (v, n) = counts(&s, "T");
+    assert!((v - 6000.0).abs() < 1e-9 * v, "{v}");
+    assert_eq!(n, [5, 9, 6]);
+
+    let unordered = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 30, "top_x_max": 10, "top_z_min": 0, "top_z_max": 15});
+    let apex = json!({"length": 40, "width": 20, "height": 15, "top_x_min": 5, "top_x_max": 5, "top_z_min": 5, "top_z_max": 5});
+    let features = s.doc.features.len();
+    for bad in [unordered, apex] {
+        assert!(s.execute("solid.wedge", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused wedge adds no feature");
 }

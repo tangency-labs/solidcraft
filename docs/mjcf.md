@@ -12,6 +12,7 @@ more than URDF, so the model keeps what a URDF has to drop:
 - A joint that closes a loop is kept as an equality constraint. URDF is a tree and leaves it out.
 - Motion links (gears, rack and pinion, screws) are equality constraints between two joints.
 
+- **Desktop:** **File → Export MJCF…**, then a name and a place for the `.xml`
 - **Commands:** `file.export_mjcf {"path": "robot.xml"}`, or `file.export {"path": "robot.xml",
   "format": "mjcf"}`
 - **MCP:** the `export` tool with `format: "mjcf"`
@@ -79,7 +80,19 @@ match.
   there: MuJoCo leaves a joint whose `range` is one value free.
 - **Dynamics** ([Joint dynamics](urdf.md#joint-dynamics)): the damping and friction saved for a
   joint's value are its `damping` and `frictionloss`. A ball joint has one of each: those of its
-  last value, with a warning if the others differ. Effort and velocity limits are not written.
+  last value, with a warning if the others differ. The effort saved is the joint's motor's limit
+  (below). MJCF has no velocity limit, so a saved velocity is not written.
+
+## Actuators
+
+Each `hinge` and `slide` that moves on its own gets a `motor` of the same name in `<actuator>`. Its
+control is the torque (N m) or force (N) on the joint, and its `ctrlrange` is ± the effort saved
+in [Joint dynamics](urdf.md#joint-dynamics); with none saved, the control has no limit. A control of
+0 is no force, so until something sets the controls the model moves as it would without motors.
+Drive a joint from Python with `data.ctrl[model.actuator("Hinge").id] = 2.0`.
+
+There is no motor on a joint that a motion link drives, on one held at a single value, or on a ball
+joint: the first two would fight the constraint that moves or holds them.
 
 ## Motion links
 
@@ -103,10 +116,23 @@ close a loop becomes an `<equality>` constraint between the bodies of its two si
 | Ball | one `connect` at its centre |
 | Any other | left out, with a warning |
 
+## Linked sub-assemblies, pose and report
+
+- `expand_linked: true` expands linked child documents as for the URDF
+  ([Linked sub-assemblies](urdf.md#linked-sub-assemblies)): joints, limits, actuators, motion
+  links (as `joint` constraints, per child) and mass overrides, named by the occurrence path
+  and sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). Off by default; the output is then
+  unchanged.
+- `pose` is `current` (default) or `reference`. `reference` places the model with every joint at
+  zero (motion links applied, limits respected) instead of at the saved values, and `ref` follows.
+  A loop constraint (`weld`, `connect`) still holds the pose the design has now, so with `pose:
+  reference` the export warns that the loop is not closed at zero.
+- With `expand_linked` or `pose` the reply carries a `report` with `expanded`, `skipped` (with
+  reasons) and `welded`; without them it has none.
+
 ## Not covered
 
-- A menu entry.
-- Actuators, sensors, and effort and velocity limits.
+- Sensors, velocity limits, and actuators other than a torque or force `motor` (position or velocity servos), or on ball joints.
 - Decals and other pictures on the model.
 - Joint motion inside the copies of a component placed several times.
 - MJCF import.

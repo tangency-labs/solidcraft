@@ -61,10 +61,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-#[cfg(test)]
-#[path = "material_card_persistence_tests.rs"]
-mod persistence_tests;
-
 fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
@@ -266,13 +262,18 @@ fn move_uses(s: &mut Session, from: &str, to: &str) {
     let d = s.doc_mut();
     let bodies: Vec<String> = d.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(from)).map(|(b, _)| b.clone()).collect();
     for b in bodies {
-        if to == DEFAULT_MATERIAL {
+        if to == DEFAULT_MATERIAL && !d.has_copy_material_lineage(&b) {
             d.materials.remove(&b);
         } else {
             d.materials.insert(b, to.to_string());
         }
     }
+    // Rows another snapshot shares are copied only when one of their cells names `from`.
     for row in &mut d.configs.rows {
+        if !row.cells.iter().zip(&columns).any(|(cell, material)| *material && cell.trim().eq_ignore_ascii_case(from)) {
+            continue;
+        }
+        let row = std::sync::Arc::make_mut(row);
         for (cell, material) in row.cells.iter_mut().zip(&columns) {
             if *material && cell.trim().eq_ignore_ascii_case(from) {
                 *cell = to.to_string();

@@ -47,10 +47,12 @@
 //! hostile: sizes are capped and every evaluation checked; nothing here panics.
 
 use crate::bspline::{SplineError, SplineResult, invalid};
-use crate::fill::{Band, Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, loop_frame};
+use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, loop_frame};
 use crate::fill_general::Station;
+use crate::fill_solve::Band;
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 
 /// Most spans of the height field across the box's longer side.
 pub const MAX_MATCHED_SPANS: usize = 128;
@@ -316,7 +318,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
-    let mut band = Band::new(n, 3 * cu + 3);
+    let mut band = Band::new(n, 3 * cu + 3)?;
     let mut rhs = vec![0.0; n];
     let add = |terms: &[(usize, f64)], value: f64, weight: f64, band: &mut Band, rhs: &mut Vec<f64>| {
         let w2 = weight * weight;
@@ -380,7 +382,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
     }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.add_energy(&mut band, lambda);
-    band.solve(rhs)
+    band.solve(rhs).map_err(Into::into)
 }
 
 /// What a fitted grid achieves at the rows: the deviation from the loop, the normal's angle to
@@ -397,7 +399,7 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
         let up = (1.0 + hu * hu + hv * hv).sqrt();
         let normal = (f.n - f.x * hu - f.y * hv) * (1.0 / up);
         if let Some((_, nn)) = row.gradient {
-            let a = normal.dot(nn).clamp(-1.0, 1.0).acos();
+            let a = normal.dot(nn).clamp(-1.0, 1.0).det_acos();
             ang_all = ang_all.max(a);
             if row.to_clash >= reach {
                 ang = ang.max(a);
