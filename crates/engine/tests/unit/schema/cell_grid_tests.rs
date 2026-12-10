@@ -1,7 +1,6 @@
 use solidcraft_derive::json;
 
 use super::CellGridParams;
-use crate::Session;
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{input_schema_for, output_schema_for};
@@ -80,7 +79,7 @@ fn the_contract_refuses_what_the_handler_refuses() {
 
 #[test]
 fn the_reply_is_a_feature_result() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (id, p) in [
         ("solid.box", json!({"length": 30, "width": 30, "height": 3, "body_name": "Plate"})),
         ("sketch.create", json!({"plane": "XY", "name": "Field"})),

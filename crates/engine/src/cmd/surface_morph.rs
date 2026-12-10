@@ -68,10 +68,10 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("direction")
                 .and_then(direction3)
                 .ok_or_else(|| bad(cmd, "`direction` [dx, dy, dz] is required when `projection` is \"direction\""))?;
-            if !solidcraft_kernel::services::morph::is_valid_direction([d.x, d.y, d.z]) {
+            if !solidcraft_kernel::morph::direction_valid([d.x, d.y, d.z])? {
                 return Err(bad(cmd, "`direction` must be a non-zero finite vector"));
             }
-            MorphProjection::Direction { dir: [d.x, d.y, d.z] }
+            MorphProjection::Direction { dir: d.into() }
         }
         Some(other) => return Err(bad(cmd, format!("unknown `projection` `{other}` (expected `normal` or `direction`)"))),
     };

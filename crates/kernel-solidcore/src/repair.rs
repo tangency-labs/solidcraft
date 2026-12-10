@@ -455,6 +455,20 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
 /// its volume proved positive), which proves the body's volume negative. Known limit: a solid with
 /// voids (several shells) is left as it is.
 fn turned_outward(body: &Body) -> Option<Body> {
+    // Tried on this record before and not turned: a function of the record alone
+    // (`crate::validation::Known`).
+    if crate::validation::tried(body).outward {
+        return None;
+    }
+    let turned = turned_outward_of(body);
+    if turned.is_none() && crate::validation::settled(body) {
+        crate::validation::know(body, |k| k.tried.outward = true);
+    }
+    turned
+}
+
+/// [`turned_outward`], run.
+fn turned_outward_of(body: &Body) -> Option<Body> {
     let r = body.record();
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
@@ -990,6 +1004,7 @@ fn patch_holes(body: Body, holes: &mut [Hole], repair_gap: f64) -> Result<(Body,
 mod tests {
     use super::*;
     use crate::{box_solid, copy_faces, measure, stitch, transform};
+    use cad_geom::det::DetMath;
 
     /// The six faces of a 10 × 20 × 30 box, each its own surface body: bottom, top, then the sides.
     fn box_faces() -> Vec<Body> {
@@ -1569,7 +1584,7 @@ mod tests {
                 let iy = k / cols;
                 let x = ix as f64 * 10.0 + (iy % 5) as f64 * 0.3;
                 let y = iy as f64 * 10.0 + (ix % 7) as f64 * 0.3;
-                let z = 2.0 * (ix as f64 * 0.1).sin() + 1.5 * (iy as f64 * 0.1).cos();
+                let z = 2.0 * (ix as f64 * 0.1).det_sin() + 1.5 * (iy as f64 * 0.1).det_cos();
                 if k.is_multiple_of(16) && k + 1 < n {
                     // Genuine gap pair within 0.1 mm across two distinct faces.
                     edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
@@ -1707,7 +1722,7 @@ mod tests {
                     face.domain = [[u0, u1], [v0, v1]];
                     let uv0 = project(a);
                     let uv1 = project(b);
-                    let len = ((uv1[0] - uv0[0]).powi(2) + (uv1[1] - uv0[1]).powi(2)).sqrt();
+                    let len = ((uv1[0] - uv0[0]).det_powi(2) + (uv1[1] - uv0[1]).det_powi(2)).sqrt();
                     let nu = [-(uv1[1] - uv0[1]) / len, (uv1[0] - uv0[0]) / len];
                     let lerp = |s: f64| [uv0[0] + s * (uv1[0] - uv0[0]), uv0[1] + s * (uv1[1] - uv0[1])];
                     let spike = |s: f64, d: f64| {
@@ -1983,7 +1998,7 @@ mod tests {
         }
 
         let shift_rad = -0.0005_f64;
-        let (s, c) = shift_rad.sin_cos();
+        let (s, c) = shift_rad.det_sin_cos();
         for f in &mut record.faces {
             if !matches!(f.surface, Surface::Cylinder { .. }) {
                 continue;
@@ -2012,7 +2027,7 @@ mod tests {
                 (0.0, std::f64::consts::TAU, 0.0, 20.0)
             };
             let uv_of = |p: [f64; 3]| -> [f64; 2] {
-                let a = (p[1].atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+                let a = (p[1].det_atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
                 [u_min + a * (u_period / std::f64::consts::TAU), v_min + (p[2] / 20.0) * v_period]
             };
             f.surface = surf;
@@ -2116,7 +2131,7 @@ mod tests {
         let y_rot = [-x_rot[1], x_rot[0], 0.0];
 
         let pt_at = |ang: f64, w: f64| -> [f64; 4] {
-            let (c, s) = (ang.cos(), ang.sin());
+            let (c, s) = (ang.det_cos(), ang.det_sin());
             let p = [
                 frame.origin[0] + (radius / w) * (c * x_rot[0] + s * y_rot[0]),
                 frame.origin[1] + (radius / w) * (c * x_rot[1] + s * y_rot[1]),
@@ -2139,7 +2154,7 @@ mod tests {
             let (a, b) = (arc[0], arc[1]);
             let mid = 0.5 * (a + b);
             let half = 0.5 * (b - a);
-            bad_h.push(pt_at(mid, half.cos()));
+            bad_h.push(pt_at(mid, half.det_cos()));
             bad_h.push(pt_at(b, 1.0));
         }
         let [t0, t1] = rec.edges[ei].interval;

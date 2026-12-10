@@ -10,7 +10,7 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Value {
 }
 
 fn crossing_blocks() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"corner":[48.5,-48.5,0],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
     s
@@ -64,7 +64,7 @@ fn finger_joint_cuts_long_overlap_without_removing_surrounding_material() {
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
     for clearance in [0.0, 0.2] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", &json!({"corner":[-200,0,0],"length":450,"width":9.5,"height":254,"body_name":"A","operation":"new"}));
         run(&mut s, "solid.box", &json!({"corner":[148,-100,0],"length":14,"width":254,"height":254,"body_name":"B","operation":"new"}));
         let before = (volume(&s, "A"), volume(&s, "B"));
@@ -118,7 +118,7 @@ fn finger_joint_inversion_and_edge_offset_keep_three_pairs_and_exact_geometry() 
 
 #[test]
 fn finger_joint_accepts_crossing_blocks_with_a_small_extra_overhang() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"length":50,"width":3,"height":50,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"corner":[48.5,-48.5,0],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
 
@@ -256,7 +256,7 @@ fn finger_joint_rejects_bad_counts_and_ambiguous_intersections() {
     assert!(s.execute("solid.finger_joint", &json!({"bodies":["A","B"],"count":0})).is_err());
     assert_eq!(s.doc.features.len(), 2);
 
-    let mut ambiguous = Session::default();
+    let mut ambiguous = crate::session();
     run(&mut ambiguous, "solid.box", &json!({"length":10,"width":3,"height":3,"body_name":"A","operation":"new"}));
     run(&mut ambiguous, "solid.box", &json!({"corner":[4,-3,0],"length":3,"width":10,"height":3,"body_name":"B","operation":"new"}));
     let before = solidcraft_kernel::measure(&ambiguous.model.state().body("A").unwrap().body).unwrap().volume;
@@ -284,7 +284,7 @@ fn no_overlap_after(s: &Session) {
 }
 
 fn joined(a: Value, b: Value) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let mut a = a;
     a["body_name"] = json!("A");
     a["operation"] = json!("new");
@@ -297,7 +297,7 @@ fn joined(a: Value, b: Value) -> Session {
 }
 
 fn angled_crossing_blocks() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"center":[0,0,25],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
     run(&mut s, "solid.move", &json!({"bodies":["B"],"axis":[0,0,1],"angle":"60 deg"}));
@@ -365,7 +365,7 @@ fn finger_joint_clearance_expands_perpendicular_cuts_on_angled_plates() {
 
 #[test]
 fn finger_joint_angled_cuts_go_through_the_plate() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":30,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"center":[0,0,0],"length":3,"width":100,"height":90,"body_name":"B","operation":"new"}));
     run(&mut s, "solid.move", &json!({"bodies":["B"],"axis":[0,0,1],"angle":"60 deg"}));
@@ -477,7 +477,7 @@ fn finger_joint_zero_clearance_does_not_cut_outside_a_stepped_overlap_footprint(
 fn finger_joint_accepts_sloped_overlap_with_rectangular_cuts() {
     for (bodies, inverted) in [(["A", "B"], false), (["A", "B"], true), (["B", "A"], false), (["B", "A"], true)] {
         for clearance in [0.0, 0.2] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
             run(&mut s, "solid.box", &json!({"center":[0,0,25],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
             run(&mut s, "solid.move", &json!({"bodies":["B"],"axis":[0,1,0],"angle":"20 deg"}));
@@ -550,7 +550,7 @@ fn finger_joint_redefine_keeps_identity_and_undo_restores_the_original() {
 }
 
 fn three_plate_joint(short_last: bool) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
     for (name, x, height) in [("B", 20.0, if short_last { 50.0 } else { 7.0 }), ("C", 70.0, if short_last { 7.0 } else { 50.0 })] {
         run(&mut s, "solid.box", &json!({"corner":[x,-48.5,0],"length":3,"width":100,"height":height,"body_name":name,"operation":"new"}));
@@ -576,7 +576,7 @@ fn finger_joint_multiple_bodies_follow_the_same_order_as_separate_pairs() {
 }
 
 fn three_axis_joint() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"corner":[-50,-50,-1.5],"length":100,"width":100,"height":3,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"corner":[-1.5,-50,-50],"length":3,"width":100,"height":100,"body_name":"B","operation":"new"}));
     run(&mut s, "solid.box", &json!({"corner":[-50,-1.5,-50],"length":100,"width":3,"height":100,"body_name":"C","operation":"new"}));
@@ -668,7 +668,7 @@ fn finger_joint_after_angled_joint_uses_exact_plate_normals() {
     use cad_values::Vec3;
     use solidcraft_kernel::PointClass::Inside;
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", &json!({"corner":[-250,0,0],"length":500,"width":9.5,"height":254,"body_name":"A","operation":"new"}));
     run(&mut s, "solid.box", &json!({"center":[0,0,127],"length":14,"width":254,"height":254,"body_name":"B","operation":"new"}));
     run(&mut s, "solid.move", &json!({"bodies":["B"],"axis":[0,0,1],"angle":"35 deg"}));

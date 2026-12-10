@@ -268,6 +268,89 @@ pub fn warp_rail_station(
         .map_err(refused)
 }
 
+/// A plane a railed loft's stations keep: a point of it and its unit normal
+/// ([`solidcore::sweep::loft_rails::side_planes::SidePlane`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidePlane {
+    /// A point of the plane.
+    pub origin: [f64; 3],
+    /// Its unit normal.
+    pub normal: [f64; 3],
+}
+
+/// The planes a loft's stations keep, as the kernel's railed loft finds them
+/// ([`solidcore::sweep::loft_rails::loft_side_planes`]): a side whose edge lies in one plane in
+/// every section, kept when one of one or two rails lies in it. `columns[k][s]` is curve
+/// `k` of section `s` (a column's curves on one degree and knots), `rails` each guide rail's
+/// control points, `size` the loft's size (the diagonal of its sections' control points). For an
+/// application that makes a loft's stations and moves them with [`move_rail_station`]. It never
+/// refuses a loft: a curve not valid or a value not finite keeps no plane.
+#[must_use]
+pub fn loft_side_planes(
+    columns: &[Vec<super::LoftCurve>],
+    rails: &[Vec<[f64; 3]>],
+    size: f64,
+) -> Vec<SidePlane> {
+    let v = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let rails: Vec<Vec<Vec3>> = rails.iter().map(|r| r.iter().map(v).collect()).collect();
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    solidcore::sweep::loft_rails::loft_side_planes(columns, &rails, size)
+        .into_iter()
+        .map(|p| SidePlane {
+            origin: arr(p.origin),
+            normal: arr(p.normal),
+        })
+        .collect()
+}
+
+/// A loft station's curves moved so that the points one or two guide rails guide land on them,
+/// as the kernel's railed loft moves its own stations
+/// ([`solidcore::sweep::loft_rails::move_rail_station`]): `pairs` holds each guided point with
+/// its rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
+/// loft's unit direction there, `size` the loft's size, `planes` the planes the loft keeps
+/// ([`loft_side_planes`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: a value not finite, a direction or a plane's normal
+/// not of unit length, planes in more than two directions, rails through the station's middle
+/// or meeting. A station whose rails ask sizes that cannot keep every plane (the rails crossing
+/// one, a way the chord does not run, two almost parallel planes sized apart), decided from the
+/// geometry before the move is built, is turned, as without them.
+pub fn move_rail_station(
+    station: &[super::LoftCurve],
+    pairs: &[([f64; 3], [f64; 3])],
+    middle: [f64; 3],
+    dir: [f64; 3],
+    fit: RailFit,
+    size: f64,
+    planes: &[SidePlane],
+) -> Result<Vec<super::LoftCurve>> {
+    use solidcore::sweep::loft_rails::side_planes::SidePlane as KernelPlane;
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    let planes: Vec<KernelPlane> = planes
+        .iter()
+        .map(|p| KernelPlane {
+            origin: v(p.origin),
+            normal: v(p.normal),
+        })
+        .collect();
+    let fit = match fit {
+        RailFit::Scale => KernelRailFit::Scale,
+        RailFit::Stretch => KernelRailFit::Stretch,
+    };
+    solidcore::sweep::loft_rails::move_rail_station(
+        station,
+        &pairs,
+        v(middle),
+        v(dir),
+        fit,
+        size,
+        &planes,
+    )
+    .map_err(refused)
+}
+
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
 /// them, its knots spaced as the points are in order), as ops' [`Curve::Nurbs`] with unit weights.
 ///

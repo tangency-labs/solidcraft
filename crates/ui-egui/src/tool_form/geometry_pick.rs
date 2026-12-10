@@ -53,7 +53,17 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 let key = format!("{}:{index}", pick.label);
                 // A saved pick that finds nothing any more reads in the error colour (#26245).
                 let ink = if index < list.missing { t.form_error } else { t.form_ink };
-                let row = kit::list_row_inked(ui, &key, &(list.label)(index), ink);
+                // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
+                let row = match list.turn.and_then(|turn| turn(index)) {
+                    Some(degrees) => {
+                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                        if let Some(degrees) = turned {
+                            out.turned = Some((index, degrees));
+                        }
+                        row
+                    }
+                    None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
+                };
                 if row.hovered() {
                     out.hovered = Some(index);
                 }

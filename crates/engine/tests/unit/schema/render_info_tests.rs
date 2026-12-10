@@ -2,7 +2,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{AgingDescription, EffectsDescription, NoParams, RenderBackends, RenderSceneInfo};
-use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -45,7 +44,7 @@ fn render_information_replies_with_its_schemas() {
             assert_eq!(scene, json!({"bodies": [], "bounds": null, "overlays": false}));
         }
     }
-    let s = &mut Session::default();
+    let s = &mut crate::session();
     let backends = s.execute("render.backends", &json!({})).unwrap_or_default();
     assert_eq!((&backends["schema_version"], &backends["default_backend"]), (&json!(1), &json!("builtin")), "{backends}");
     assert_eq!(backends["backends"].as_array().map(Vec::len), Some(1), "{backends}");
@@ -61,7 +60,7 @@ fn render_information_replies_with_its_schemas() {
 fn any_key_is_refused_in_every_mode() {
     for (id, _) in commands() {
         let p = json!({"verbose": true});
-        let off = Session::default().execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let off = crate::session().execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(off.contains("empty"), "{id}: {off}");
         let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string());
         assert!(strict.is_some_and(|e| e.contains("`verbose`")), "{id}");
