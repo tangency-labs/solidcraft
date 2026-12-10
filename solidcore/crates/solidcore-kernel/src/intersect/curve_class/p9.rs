@@ -940,6 +940,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
         }
+        // A seam is a chart cut. An exact defining surface proved disjoint
+        // from its analytic curve contributes no crossing, even inside the
+        // intersection search band. Keep material-edge contact rules unchanged.
+        if ordinary && edge.seam.is_some() {
+            if let (Some(target), Some((support, _))) = (
+                NativeSupport::curve(target, &edge.interval),
+                self.native_foreign_support(),
+            ) {
+                if target.outside_definition(support) {
+                    return Ok((Vec::new(), tolerance));
+                }
+            }
+        }
         // A chart endpoint proved off the source must not replace an interior CCI root.
         let mut excluded_target_ends = [false; 2];
         if ordinary && edge.seam.is_some() {
