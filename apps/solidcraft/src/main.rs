@@ -1162,8 +1162,19 @@ fn hidden_title_bar_ignores_clicks(alpha: f64) -> bool {
     alpha.is_nan() || alpha <= 0.0
 }
 
-fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services {
+fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::window::Window>, folder: &DialogFolder) -> Services {
     let parent = rfd::AsyncFileDialog::new().set_parent(cc);
+    // On Windows a file chooser with no owner window opens on any monitor and falls behind the
+    // main window (#28888). Our own runner's `CreationContext` has no window, so the chooser takes
+    // the window the runner made. Windows only: on Linux an X11 parent under XWayland opens the
+    // portal's X11 chooser, which loses the cursor (#10159).
+    #[cfg(windows)]
+    let parent = match native_window {
+        Some(window) => parent.set_parent(window),
+        None => parent,
+    };
+    #[cfg(not(windows))]
+    let _ = native_window;
     // The file chooser that opens may not be the desktop's own: the user is told when it does
     // not (#10159).
     #[cfg(target_os = "linux")]
@@ -2400,7 +2411,7 @@ fn main() -> eframe::Result {
         // now, so the answer is there when a file is opened (#10159).
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
-        let mut app = SolveApp::new(Session::default(), services(cc, &dialog_folder));
+        let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL picked among every backend (the standard GPU startup): the
         // system title bar after all, as an OpenGL-only start gets it (#22530, #2063).
