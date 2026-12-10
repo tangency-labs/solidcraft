@@ -6128,7 +6128,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(!can.face_origin.contains(&45));
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': imported as surfaces: ")), "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': left out: ") && w.contains("face #45")), "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    // Only the lid is not imported: the recovery read left it out, so it is named; the solid is not lost.
+    let lost: Vec<&str> = imp.warnings.iter().map(String::as_str).filter(|w| w.contains("not imported")).collect();
+    assert_eq!(lost, ["solid 'Can': face #45 not imported: excluded while recovering the remaining faces"], "{:?}", imp.warnings);
     // The bottom, the wall and the cavity's ball.
     let mut kept = can.face_origin.clone();
     kept.sort_unstable();

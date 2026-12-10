@@ -579,6 +579,14 @@ fn record_part_with(
         let (body, of_record, split) = smlib_body(r, enclosing_first).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
         (body, of_record, split)
     };
+    // Conversion may split a face, but losing one must enter the existing named
+    // face recovery path so the import warning carries its STEP entity id.
+    let retained: std::collections::HashSet<usize> = of_record.iter().copied().collect();
+    for (face, origin) in face_origin.iter().enumerate() {
+        if !retained.contains(&face) {
+            return Err(Failure { read: false, msg: format!("face #{origin}: kernel conversion did not retain the face") });
+        }
+    }
     // The file's faces are the record's, however many faces SMLib's body has.
     let file_faces = face_origin.len();
     let face_origin = of_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<Vec<u64>>>().ok_or_else(renumbered)?;
@@ -713,7 +721,9 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         }
         match f.record.clone().map_err(KernelError::Failed).and_then(Body::from_record) {
             Ok(b) => pieces.push((f.face, b)),
-            Err(e) => notes.push(Note::LeftOut(format!("left out: {}", e.to_string().trim_start_matches("the operation failed: ")))),
+            Err(e) => {
+                notes.push(Note::LeftOut(format!("left out: face #{}: {}", f.face, e.to_string().trim_start_matches("the operation failed: "))))
+            }
         }
     }
     let mut why = refused.msg.clone();

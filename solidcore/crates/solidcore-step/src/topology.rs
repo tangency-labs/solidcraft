@@ -613,7 +613,33 @@ fn read_at<'a>(
         skipped |= any;
         shells.push(faces);
     }
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    // Check provenance after all cleanup, including faces deliberately left out by a
+    // recovery read. A successful build must never hide a missing source face.
+    let expected = item_shells(ex, item)?.0.into_iter().map(|s| shell_faces(ex, s).map(|(fs, _)| fs)).collect::<R<Vec<_>>>()?;
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).and_then(
+        |mut solid| {
+            let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            for f in expected.into_iter().flatten() {
+                let mut source = f;
+                for _ in 0..=MAX_NESTING {
+                    let e = entity(ex, source)?;
+                    if e.name() != "ORIENTED_FACE" {
+                        break;
+                    }
+                    source = rid(e.params().get(2), "oriented face element")?;
+                }
+                if !imported.contains(&source) {
+                    let reason = if left_out.contains(&f) || left_out.contains(&source) {
+                        "excluded while recovering the remaining faces"
+                    } else {
+                        "not retained by shell assembly"
+                    };
+                    solid.notes.push(format!("face #{source} not imported: {reason}"));
+                }
+            }
+            Ok(solid)
+        },
+    );
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }

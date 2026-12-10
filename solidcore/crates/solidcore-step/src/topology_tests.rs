@@ -8284,87 +8284,7 @@ fn the_floor_of_a_hole_narrower_than_the_tolerance_is_kept() {
 /// when the profile is a general curve (a parabolic barrel), with valid solids and exact volumes.
 #[test]
 fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
-    let build_halves = |profile: [([f64; 2], f64); 3], meridian_circle: Option<(f64, f64, f64)>| -> p21::Exchange {
-        let mut w = W::default();
-        let s2 = std::f64::consts::FRAC_1_SQRT_2;
-        let ([r0, z0], w0) = profile[0];
-        let ([r1, z1], w1) = profile[1];
-        let ([r2, z2], w2) = profile[2];
-        let va = w.vertex([r0, 0.0, z0]);
-        let vb = w.vertex([-r0, 0.0, z0]);
-        let vc = w.vertex([r2, 0.0, z2]);
-        let vd = w.vertex([-r2, 0.0, z2]);
-        let c_bot = w.circle([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r0);
-        let c_top = w.circle([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r2);
-        let e1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c_bot},.T.)"));
-        let e2 = w.add(format!("EDGE_CURVE('',#{vb},#{va},#{c_bot},.T.)"));
-        let e3 = w.add(format!("EDGE_CURVE('',#{vc},#{vd},#{c_top},.T.)"));
-        let e4 = w.add(format!("EDGE_CURVE('',#{vd},#{vc},#{c_top},.T.)"));
-        let meridian_curve = |w: &mut W, sign: f64| {
-            if let Some((rc, zc, rad)) = meridian_circle {
-                // Circle in the xz-plane centred at (sign * rc, 0, zc), sweeping from z0 to z2.
-                return w.circle([sign * rc, 0.0, zc], [0.0, -sign, 0.0], [sign, 0.0, 0.0], rad);
-            }
-            let p0 = w.pt([sign * r0, 0.0, z0]);
-            let p1 = w.pt([sign * r1, 0.0, z1]);
-            let p2 = w.pt([sign * r2, 0.0, z2]);
-            if (w1 - 1.0).abs() < 1e-12 {
-                w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
-            } else {
-                w.add(format!(
-                    "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({},{},{}))REPRESENTATION_ITEM(''))",
-                    real(w0),
-                    real(w1),
-                    real(w2)
-                ))
-            }
-        };
-        let sc0 = meridian_curve(&mut w, 1.0);
-        let sc1 = meridian_curve(&mut w, -1.0);
-        let s0 = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{sc0},.T.)"));
-        let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
-
-        let half_surface = |w: &mut W, sign: f64| {
-            let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
-            let mut rows = Vec::new();
-            let mut wrows = Vec::new();
-            for (ux, uy, wu) in dir_xy {
-                let mut rpts = Vec::new();
-                let mut rwts = Vec::new();
-                for ([r, z], wv) in profile {
-                    let pid = w.pt([sign * ux * r, sign * uy * r, z]);
-                    rpts.push(format!("#{pid}"));
-                    rwts.push(real(wu * wv));
-                }
-                rows.push(format!("({})", rpts.join(",")));
-                wrows.push(format!("({})", rwts.join(",")));
-            }
-            w.add(format!(
-                "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,3),(3,3),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
-                rows.join(","),
-                wrows.join(",")
-            ))
-        };
-        let sf0 = half_surface(&mut w, 1.0);
-        let sf1 = half_surface(&mut w, -1.0);
-        let b0_es = [w.oe(e1, true), w.oe(s1, true), w.oe(e3, false), w.oe(s0, false)];
-        let b1_es = [w.oe(e2, true), w.oe(s0, true), w.oe(e4, false), w.oe(s1, false)];
-        let b0 = w.bound(&b0_es, true, true);
-        let b1 = w.bound(&b1_es, true, true);
-        let f0 = w.face(&[b0], sf0, true);
-        let f1 = w.face(&[b1], sf1, true);
-        let p_bot = w.plane([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let p_top = w.plane([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        let b_bot_es = [w.oe(e2, false), w.oe(e1, false)];
-        let b_top_es = [w.oe(e3, true), w.oe(e4, true)];
-        let b_bot = w.bound(&b_bot_es, true, true);
-        let b_top = w.bound(&b_top_es, true, true);
-        let f_bot = w.face(&[b_bot], p_bot, false);
-        let f_top = w.face(&[b_top], p_top, true);
-        let shell = closed_shell(&mut w, &[f0, f1, f_bot, f_top]);
-        let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
-        w.file(&[solid])
-    };
+    let build_halves = |profile, circle| revolution_half_fixture(profile, circle, false);
 
     // 1. Straight-profile rational B-spline cylinder halves (R = 20, H = 30).
     let cyl = one_solid(&build_halves([([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)], None));
@@ -9081,6 +9001,361 @@ fn a_round_pocket_whose_wall_the_file_leaves_out_gets_it_back() {
     }
 }
 
+/// Formula-generated exact half-revolution walls and planar caps.
+/// `transpose` swaps the parameter directions and compensates the face sense.
+fn revolution_half_fixture(profile: [([f64; 2], f64); 3], meridian_circle: Option<(f64, f64, f64)>, transpose: bool) -> p21::Exchange {
+    let mut w = W::default();
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let ([r0, z0], w0) = profile[0];
+    let ([r1, z1], w1) = profile[1];
+    let ([r2, z2], w2) = profile[2];
+    let va = w.vertex([r0, 0.0, z0]);
+    let vb = w.vertex([-r0, 0.0, z0]);
+    let vc = w.vertex([r2, 0.0, z2]);
+    let vd = w.vertex([-r2, 0.0, z2]);
+    let c_bot = w.circle([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r0);
+    let c_top = w.circle([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r2);
+    let e1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c_bot},.T.)"));
+    let e2 = w.add(format!("EDGE_CURVE('',#{vb},#{va},#{c_bot},.T.)"));
+    let e3 = w.add(format!("EDGE_CURVE('',#{vc},#{vd},#{c_top},.T.)"));
+    let e4 = w.add(format!("EDGE_CURVE('',#{vd},#{vc},#{c_top},.T.)"));
+    let meridian_curve = |w: &mut W, sign: f64| {
+        if let Some((rc, zc, rad)) = meridian_circle {
+            // Circle in the xz-plane centred at (sign * rc, 0, zc), sweeping from z0 to z2.
+            return w.circle([sign * rc, 0.0, zc], [0.0, -sign, 0.0], [sign, 0.0, 0.0], rad);
+        }
+        let p0 = w.pt([sign * r0, 0.0, z0]);
+        let p1 = w.pt([sign * r1, 0.0, z1]);
+        let p2 = w.pt([sign * r2, 0.0, z2]);
+        if (w1 - 1.0).abs() < 1e-12 {
+            w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
+        } else {
+            w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({},{},{}))REPRESENTATION_ITEM(''))",
+                real(w0),
+                real(w1),
+                real(w2)
+            ))
+        }
+    };
+    let sc0 = meridian_curve(&mut w, 1.0);
+    let sc1 = meridian_curve(&mut w, -1.0);
+    let s0 = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{sc0},.T.)"));
+    let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
+
+    let half_surface = |w: &mut W, sign: f64| {
+        let dir_xy = [(1.0, 0.0, 1.0), (1.0, 1.0, s2), (0.0, 1.0, 1.0), (-1.0, 1.0, s2), (-1.0, 0.0, 1.0)];
+        let mut rows = Vec::new();
+        let mut wrows = Vec::new();
+        for (ux, uy, wu) in dir_xy {
+            let mut rpts = Vec::new();
+            let mut rwts = Vec::new();
+            for ([r, z], wv) in profile {
+                let pid = w.pt([sign * ux * r, sign * uy * r, z]);
+                rpts.push(format!("#{pid}"));
+                rwts.push(real(wu * wv));
+            }
+            rows.push(format!("({})", rpts.join(",")));
+            wrows.push(format!("({})", rwts.join(",")));
+        }
+        if transpose {
+            let transpose_rows = |rows: Vec<String>| {
+                let cells: Vec<Vec<&str>> = rows.iter().map(|r| r.trim_matches(['(', ')']).split(',').collect()).collect();
+                (0..3).map(|j| format!("({})", cells.iter().map(|r| r[j]).collect::<Vec<_>>().join(","))).collect::<Vec<_>>()
+            };
+            rows = transpose_rows(rows);
+            wrows = transpose_rows(wrows);
+        }
+        let (um, vm, uk, vk) = if transpose { ("3,3", "3,2,3", "0.,1.", "0.,0.5,1.") } else { ("3,2,3", "3,3", "0.,0.5,1.", "0.,1.") };
+        w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(({um}),({vm}),({uk}),({vk}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","), wrows.join(",")
+        ))
+    };
+    let sf0 = half_surface(&mut w, 1.0);
+    let sf1 = half_surface(&mut w, -1.0);
+    let b0_es = [w.oe(e1, true), w.oe(s1, true), w.oe(e3, false), w.oe(s0, false)];
+    let b1_es = [w.oe(e2, true), w.oe(s0, true), w.oe(e4, false), w.oe(s1, false)];
+    let b0 = w.bound(&b0_es, true, true);
+    let b1 = w.bound(&b1_es, true, true);
+    let f0 = w.face(&[b0], sf0, !transpose);
+    let f1 = w.face(&[b1], sf1, !transpose);
+    let p_bot = w.plane([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let p_top = w.plane([0.0, 0.0, z2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let b_bot_es = [w.oe(e2, false), w.oe(e1, false)];
+    let b_top_es = [w.oe(e3, true), w.oe(e4, true)];
+    let b_bot = w.bound(&b_bot_es, true, true);
+    let b_top = w.bound(&b_top_es, true, true);
+    let f_bot = w.face(&[b_bot], p_bot, false);
+    let f_top = w.face(&[b_top], p_top, true);
+    let shell = closed_shell(&mut w, &[f0, f1, f_bot, f_top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+    w.file(&[solid])
+}
+
+fn revolution_sector_fixture(
+    profile: [([f64; 2], f64); 3],
+    meridian_circle: Option<(f64, f64, f64)>,
+    transpose: bool,
+    angles: [f64; 2],
+    loop_start: usize,
+    full_circle: bool,
+    unit_spans: bool,
+) -> p21::Exchange {
+    let mut w = W::default();
+    use solidcore::math::det::{cos, sin};
+    let [a, b] = angles;
+    let point = |r: f64, t: f64, z: f64| [r * cos(t), r * sin(t), z];
+    let ([r0, z0], w0) = profile[0];
+    let ([r1, z1], w1) = profile[1];
+    let ([r2, z2], w2) = profile[2];
+    let va = w.vertex(point(r0, a, z0));
+    let vb = w.vertex(point(r0, b, z0));
+    let vc = w.vertex(point(r2, a, z2));
+    let vd = w.vertex(point(r2, b, z2));
+    let angular_curve = |w: &mut W, radius: f64, z: f64| {
+        if !unit_spans {
+            return w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        }
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..9 {
+            let weight = if i % 2 == 0 { 1.0 } else { std::f64::consts::FRAC_1_SQRT_2 };
+            let t = f64::from(i) * PI / 4.0;
+            let p = w.pt([radius * cos(t) / weight, radius * sin(t) / weight, z]);
+            points.push(format!("#{p}"));
+            weights.push(real(weight));
+        }
+        w.add(format!("(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,1.,2.,3.,4.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))", points.join(","), weights.join(",")))
+    };
+    let c_bot = angular_curve(&mut w, r0, z0);
+    let c_top = angular_curve(&mut w, r2, z2);
+    let e1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c_bot},.T.)"));
+    let vmid = w.vertex(point(r2, if unit_spans { (a + b) / 2.0 } else { 0.0 }, z2));
+    let e3 = w.add(format!("EDGE_CURVE('',#{vc},#{vmid},#{c_top},.T.)"));
+    let e5 = w.add(format!("EDGE_CURVE('',#{vmid},#{vd},#{c_top},.T.)"));
+    let meridian_curve = |w: &mut W, t: f64| {
+        if let Some((rc, zc, rad)) = meridian_circle {
+            // Circle in the xz-plane centred at (sign * rc, 0, zc), sweeping from z0 to z2.
+            return w.circle(point(rc, t, zc), [sin(t), -cos(t), 0.0], [cos(t), sin(t), 0.0], rad);
+        }
+        let p0 = w.pt(point(r0, t, z0));
+        let p1 = w.pt(point(r1, t, z1));
+        let p2 = w.pt(point(r2, t, z2));
+        if (w1 - 1.0).abs() < 1e-12 {
+            w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
+        } else {
+            w.add(format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({},{},{}))REPRESENTATION_ITEM(''))",
+                real(w0),
+                real(w1),
+                real(w2)
+            ))
+        }
+    };
+    let sc0 = meridian_curve(&mut w, a);
+    let sc1 = meridian_curve(&mut w, b);
+    let s0 = w.add(format!("EDGE_CURVE('',#{va},#{vc},#{sc0},.T.)"));
+    let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
+
+    let half_surface = |w: &mut W, start: f64, end: f64| {
+        let (start, end, count) = if full_circle { (0.0, 2.0 * PI, 9) } else { (start, end, 5) };
+        let step = (end - start) / f64::from(count - 1);
+        let dir_xy: Vec<_> = (0..count)
+            .map(|i| {
+                let t = start + f64::from(i) * step;
+                let weight = if i % 2 == 0 { 1.0 } else { cos(step) };
+                (cos(t) / weight, sin(t) / weight, weight)
+            })
+            .collect();
+        let mut rows = Vec::new();
+        let mut wrows = Vec::new();
+        for (ux, uy, wu) in dir_xy {
+            let mut rpts = Vec::new();
+            let mut rwts = Vec::new();
+            for ([r, z], wv) in profile {
+                let pid = w.pt([ux * r, uy * r, z]);
+                rpts.push(format!("#{pid}"));
+                rwts.push(real(wu * wv));
+            }
+            rows.push(format!("({})", rpts.join(",")));
+            wrows.push(format!("({})", rwts.join(",")));
+        }
+        if transpose {
+            let transpose_rows = |rows: Vec<String>| {
+                let cells: Vec<Vec<&str>> = rows.iter().map(|r| r.trim_matches(['(', ')']).split(',').collect()).collect();
+                (0..3).map(|j| format!("({})", cells.iter().map(|r| r[j]).collect::<Vec<_>>().join(","))).collect::<Vec<_>>()
+            };
+            rows = transpose_rows(rows);
+            wrows = transpose_rows(wrows);
+        }
+        let (cm, ck) = if unit_spans {
+            ("3,2,2,2,3", "0.,1.,2.,3.,4.")
+        } else if full_circle {
+            ("3,2,2,2,3", "0.,0.25,0.5,0.75,1.")
+        } else {
+            ("3,2,3", "0.,0.5,1.")
+        };
+        let (uc, vc) = if full_circle && transpose {
+            (".F.", ".T.")
+        } else if full_circle {
+            (".T.", ".F.")
+        } else {
+            (".F.", ".F.")
+        };
+        let (um, vm, uk, vk) = if transpose { ("3,3", cm, "0.,1.5707963267948966", ck) } else { (cm, "3,3", ck, "0.,1.5707963267948966") };
+        w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,{uc},{vc},.F.)B_SPLINE_SURFACE_WITH_KNOTS(({um}),({vm}),({uk}),({vk}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","), wrows.join(",")
+        ))
+    };
+    let sf0 = half_surface(&mut w, a, b);
+    let mut b0_es = [w.oe(s1, true), w.oe(e5, false), w.oe(e3, false), w.oe(s0, false), w.oe(e1, true)];
+    b0_es.rotate_left(loop_start);
+    let b0 = w.bound(&b0_es, true, true);
+    let f0 = w.face(&[b0], sf0, !transpose);
+    let pb = [0.0, 0.0, z0];
+    let pt = [0.0, 0.0, z2];
+    let vbase = w.vertex(pb);
+    let vtop = w.vertex(pt);
+    let lb0 = w.line_edge((vbase, pb), (va, point(r0, a, z0)), true, 1.0);
+    let lb1 = w.line_edge((vbase, pb), (vb, point(r0, b, z0)), true, 1.0);
+    let lt0 = w.line_edge((vtop, pt), (vc, point(r2, a, z2)), true, 1.0);
+    let lt1 = w.line_edge((vtop, pt), (vd, point(r2, b, z2)), true, 1.0);
+    let axis_edge = w.line_edge((vbase, pb), (vtop, pt), true, 1.0);
+    let p_bot = w.plane(pb, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let p_top = w.plane(pt, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let b_bot_es = [w.oe(e1, false), w.oe(lb0, false), w.oe(lb1, true)];
+    let b_top_es = [w.oe(e3, true), w.oe(e5, true), w.oe(lt1, false), w.oe(lt0, true)];
+    let b_bot = w.bound(&b_bot_es, true, true);
+    let b_top = w.bound(&b_top_es, true, true);
+    let f_bot = w.face(&[b_bot], p_bot, false);
+    let f_top = w.face(&[b_top], p_top, true);
+    let p_a = w.plane(pb, [sin(a), -cos(a), 0.0], [cos(a), sin(a), 0.0]);
+    let p_b = w.plane(pb, [sin(b), -cos(b), 0.0], [cos(b), sin(b), 0.0]);
+    let a_es = [w.oe(lb0, true), w.oe(s0, true), w.oe(lt0, false), w.oe(axis_edge, false)];
+    let b_es = [w.oe(axis_edge, true), w.oe(lt1, true), w.oe(s1, false), w.oe(lb1, false)];
+    let a_bound = w.bound(&a_es, true, true);
+    let b_bound = w.bound(&b_es, true, true);
+    let f_a = w.face(&[a_bound], p_a, true);
+    let f_b = w.face(&[b_bound], p_b, false);
+    let shell = closed_shell(&mut w, &[f0, f_bot, f_top, f_a, f_b]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+    // Rigidly rotate the formula-generated points and directions: +Z becomes +Y.
+    w.s =
+        w.s.lines()
+            .map(|line| {
+                for tag in ["CARTESIAN_POINT('',(", "DIRECTION('',("] {
+                    if let Some((prefix, tail)) = line.split_once(tag) {
+                        let (coords, suffix) = tail.split_once(')').unwrap();
+                        let c: Vec<f64> = coords.split(',').map(|n| n.parse().unwrap()).collect();
+                        return format!("{prefix}{tag}{},{},{}){suffix}\n", real(c[0]), real(c[2]), real(-c[1]));
+                    }
+                }
+                format!("{line}\n")
+            })
+            .collect();
+    w.file(&[solid])
+}
+
+/// Swapping u and v reverses the surface normal. Negating same_sense preserves
+/// the same material and boundary: a closed cylinder or parabolic barrel.
+#[test]
+fn rational_revolution_transposed_halves_remain_closed() {
+    for bulge in [20.0, 24.0] {
+        let ex = revolution_half_fixture([([20.0, 0.0], 1.0), ([bulge, 15.0], 1.0), ([20.0, 30.0], 1.0)], None, true);
+        let solid = one_solid(&ex);
+        let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+        assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// Exact quarter-round meridian, with a 195-degree sector crossing angle zero.
+#[test]
+fn rational_revolution_quarter_round_crosses_zero() {
+    for loop_start in 0..5 {
+        for angles in [[-2.4, 1.0], [-1.0, 2.4], [-3.0, 0.4], [-0.4, 3.0], [-2.0, 1.4]] {
+            let ex = revolution_sector_fixture(
+                [([15.0, 0.0], 1.0), ([15.0, 10.0], std::f64::consts::FRAC_1_SQRT_2), ([5.0, 10.0], 1.0)],
+                Some((5.0, 0.0, 10.0)),
+                true,
+                angles,
+                loop_start,
+                false,
+                false,
+            );
+            let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
+            let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
+            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+            assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
+            let eval = SurfaceEval::new(&mapped).unwrap();
+            let start = eval.project(v3(source.point(0.5, 0.0).unwrap()), None, f64::INFINITY).unwrap();
+            let end = eval.project(v3(source.point(0.5, 1.0).unwrap()), None, f64::INFINITY).unwrap();
+            // The recognized angle crosses zero, rather than merely the source spline's parameter.
+            assert!(start[0] > PI && end[0] > 0.0 && end[0] < PI);
+            let solid = one_solid(&ex);
+            let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+            assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+        }
+    }
+}
+
+/// A full-circle source trimmed across zero, with inner radii of 5–10% of
+/// the meridian radius. All dimensions are synthetic.
+#[test]
+fn rational_revolution_near_axis_full_circle_crosses_zero() {
+    for inner in [0.5, 0.8, 1.0] {
+        for loop_start in 0..5 {
+            let ex = revolution_sector_fixture(
+                [([inner + 10.0, 0.0], 1.0), ([inner + 10.0, 10.0], std::f64::consts::FRAC_1_SQRT_2), ([inner, 10.0], 1.0)],
+                Some((inner, 0.0, 10.0)),
+                true,
+                [-2.4, 1.0],
+                loop_start,
+                true,
+                false,
+            );
+            let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
+            let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
+            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+            assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
+            let solid = one_solid(&ex);
+            let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+            assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+        }
+    }
+}
+
+/// Four unit angular knot spans; the long sector ends on the source seam.
+#[test]
+fn rational_revolution_full_circle_sector_ends_on_seam() {
+    for inset in [0.0, 1e-14] {
+        for angles in [[-1.7 * PI, -inset], [0.3 * PI, 2.0 * PI - inset]] {
+            for loop_start in 0..5 {
+                let ex = revolution_sector_fixture(
+                    [([14.0, 0.0], 1.0), ([14.0, 9.0], std::f64::consts::FRAC_1_SQRT_2), ([5.0, 9.0], 1.0)],
+                    Some((5.0, 0.0, 9.0)),
+                    true,
+                    angles,
+                    loop_start,
+                    true,
+                    true,
+                );
+                let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
+                let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
+                let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+                let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+                assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
+                let solid = one_solid(&ex);
+                let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+                assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+            }
+        }
+    }
+}
+
 /// Control lines whose reversal has equal-length steps (`[A, B, A, A]`) or a multi-point zigzag
 /// within `tol` are straightened by the chord-straightening pass within `tol`, while keeping every
 /// point within `tol` of the original control net and clearing non-monotonicity checks.
@@ -9248,6 +9523,31 @@ fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
         assert!((vol - expected_vol).abs() / expected_vol < 1e-6, "deg={deg}: vol {vol} vs {expected_vol}");
         assert!((area - expected_area).abs() / expected_area < 1e-6, "deg={deg}: area {area} vs {expected_area}");
     }
+}
+
+/// The recovery API must name even an unreadable face it was asked to omit.
+#[test]
+fn an_unbuildable_face_left_out_is_named_in_import_notes() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    let mut w = W::default();
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    // A plane without a boundary cannot determine a finite face extent.
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bad = w.face(&[], plane, true);
+    faces.push(bad);
+    let shell = closed_shell(&mut w, &faces);
+    let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let ex = w.file(&[item]);
+    let failure = read_solid(&ex, item, units::Context::default()).unwrap_err();
+    assert!(failure.contains(&format!("face #{bad}")), "{failure}");
+    let skip = HashSet::from([bad]);
+    let solid = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &skip).unwrap();
+    assert!(solid.notes.iter().any(|n| n.contains(&format!("face #{bad} not imported:"))), "{:?}", solid.notes);
 }
 
 /// An upper half-tube sector straddling the torus's U=0 seam. Its boundary consists of
