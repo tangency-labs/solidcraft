@@ -272,6 +272,26 @@ fn drivable_updates_when_rigid_group_or_joint_locks_pair() {
     assert_eq!(drivable(&h), [axis], "rigid group locks B and C together");
 }
 
+/// A joint's mark is sized to the parts it joins after each click, while the frame is drawn, and
+/// makes no mesh of a placed part for it: a moved copy of the part's every triangle.
+#[test]
+fn sizing_the_joints_marks_makes_no_mesh_of_the_placed_parts() {
+    let mut h = Harness::new();
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| h.app.run(id, p).unwrap());
+    h.app.run("joint.as_built", json!({"type": "rigid", "name": "Glue", "a": "A:1", "b": "B:1"})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component": "B", "translate": [0, 100, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    assert_eq!(drawn(&h), [(id(&h, "Glue"), false)]);
+    let world = h.app.session.world_state().unwrap();
+    let placed: Vec<_> = world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_none()).collect();
+    assert!(!placed.is_empty(), "the copy is drawn from its part's own triangles");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let _ = crate::dialogs_assembly::joint_glyph_plan(&h.app, &crate::viewport::projection(&h.app, rect));
+    assert!(placed.iter().all(|b| b.cached_mesh().is_none()), "no moved copy is made");
+    // The same box as the meshes': the copy stands 100 mm along Y from its part.
+    let bounds = crate::dialogs_assembly::occurrence_bounds(&h.app.session, &[copy]);
+    assert!((bounds.min.y - 100.0).abs() < 1e-6 && (bounds.size().x - 20.0).abs() < 1e-6, "{bounds:?}");
+}
+
 /// Components A (grounded) and B joined by a revolute "Hinge", and C held by a rigid "Glue".
 fn harness() -> Harness {
     let mut h = Harness::new();
