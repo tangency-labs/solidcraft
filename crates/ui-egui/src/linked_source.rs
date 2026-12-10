@@ -328,7 +328,7 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
 /// one run, so they come in as one undo step (#9743); one that cannot be read holds up no other,
 /// keeps its bodies and is tried again next time.
 pub(crate) fn update_changed(app: &mut SolveApp) {
-    if app.docs.keep_saved_links_on_open {
+    if app.docs.keep_saved_links_on_open || app.session.read_only {
         return;
     }
     let links = query_links(&mut app.session, app.preferences.update_changed_links);
@@ -2142,6 +2142,86 @@ mod tests {
         let prompt = app.link_folders_prompt.first().cloned().expect("outside stale link asks once");
         assert_eq!(prompt.folders, std::slice::from_ref(&folder));
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A design opened with `read_only: true` does not auto-refresh changed linked components on
+    /// open or `document.activate`, so it stays clean and closes cleanly via `document.close` (#30071).
+    #[test]
+    fn a_read_only_design_never_updates_changed_links_on_open_or_activate_and_closes_cleanly() {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let part = root.join("part.solidcraft");
+        let assy = root.join("assembly.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let mut maker = SolveApp::new(Session::default(), Default::default());
+        maker.run("component.insert_design", json!({"path": part})).unwrap();
+        maker.run("file.save", json!({"path": assy})).unwrap();
+        drop(maker);
+        // Modify the linked part on disk so the saved assembly has a stale same-folder link.
+        save_part(&part, [10.0, 20.0, 30.0], true);
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = crate::file_load::Request::new(&assy.to_string_lossy(), crate::file_load::Kind::Open);
+        request.options.insert("read_only".into(), json!(true));
+        request.reply = Some(std::sync::mpsc::channel().0);
+        crate::file_load::begin_request(&mut app, request).unwrap();
+        settle(&mut app);
+
+        assert!(app.session.read_only, "opened read-only");
+        assert!(app.file_load.idle(), "read-only open must not start unasked link updates");
+        assert!(!app.session.is_dirty(), "read-only open must stay clean");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "saved assembly geometry kept: {}", volume(&app));
+        assert!(out_of_date(&mut app), "link stays out of date without unasked reload");
+
+        // Switch to another tab and come back via `document.activate`: still no unasked update.
+        let assy_id = app.session.document_id.clone();
+        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        crate::documents::command(&mut app, "document.activate", &json!({"document_id": assy_id})).unwrap();
+        assert!(app.file_load.idle(), "document.activate on read-only tab must not start unasked link updates");
+        assert!(!app.session.is_dirty(), "read-only tab stays clean after document.activate");
+        let listed = crate::documents::command(&mut app, "document.list", &json!({})).unwrap();
+        let entry = listed["documents"].as_array().unwrap().iter().find(|d| d["document_id"] == assy_id).unwrap();
+        assert_eq!(entry["dirty"], json!(false), "{listed}");
+
+        let closed = crate::documents::close_clean(&mut app, &json!({"document_id": assy_id})).unwrap();
+        assert_eq!(closed["closed_document_id"], json!(assy_id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reusing a clean already-open tab via `doc.open {read_only: true}` marks the tab read-only
+    /// before switching to it, so `update_changed` does not fire and dirty the tab (#30071).
+    #[test]
+    fn reusing_a_clean_open_tab_as_read_only_does_not_auto_update_changed_links() {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-ro-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let part = root.join("part.solidcraft");
+        let assy = root.join("assembly.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let mut maker = SolveApp::new(Session::default(), Default::default());
+        maker.run("component.insert_design", json!({"path": part})).unwrap();
+        maker.run("file.save", json!({"path": assy})).unwrap();
+        drop(maker);
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &assy, true);
+        let assy_id = app.session.document_id.clone();
+        assert!(!app.session.is_dirty());
+        crate::documents::open_tab(&mut app, Session::default()).unwrap();
+        // Part changes while the assembly tab is in the background.
+        save_part(&part, [10.0, 20.0, 30.0], true);
+
+        let reply = crate::documents::run_in_new_tab(&mut app, "doc.open", json!({"path": assy, "read_only": true})).unwrap();
+        assert_eq!(reply["read_only"], json!(true));
+        assert!(app.session.read_only);
+        assert!(app.file_load.idle(), "switching into reused tab as read-only must not start unasked link updates");
+        assert!(!app.session.is_dirty(), "reused read-only tab must stay clean");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "saved assembly geometry kept: {}", volume(&app));
+
+        let closed = crate::documents::close_clean(&mut app, &json!({"document_id": assy_id})).unwrap();
+        assert_eq!(closed["closed_document_id"], json!(assy_id));
         let _ = std::fs::remove_dir_all(root);
     }
 }

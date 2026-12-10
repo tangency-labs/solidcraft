@@ -6746,7 +6746,6 @@ version = "0.60.1"
 dependencies = [
  "cad-geom",
  "cad-values",
- "solidcore-record",
  "solidcraft-feature-sheet-metal",
  "solidcraft-geom",
  "solidcraft-kernel",
