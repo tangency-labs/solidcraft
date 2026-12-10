@@ -1,3 +1,6 @@
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
 #[test]
 fn secondary_alignment_panel_is_available_for_joint_creation() {
     let mut app = two_boxes();
@@ -58,8 +61,8 @@ fn coderabbit_review_alignment_resolves_component_origin_datums_and_rejects_nest
     let mut app = two_boxes();
     let occurrence = app.session.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
     for (selection, kind, field, item) in [
-        (Sel::Axis { name: format!("o:{occurrence}/origin/X") }, "origin_axis", "axis", "X"),
-        (Sel::Plane { name: format!("o:{occurrence}/origin/YZ") }, "origin_plane", "plane", "YZ"),
+        (Sel::Axis { name: format!("o:{occurrence}/origin/X"), feature: None }, "origin_axis", "axis", "X"),
+        (Sel::Plane { name: format!("o:{occurrence}/origin/YZ"), feature: None }, "origin_plane", "plane", "YZ"),
     ] {
         let reference =
             alignment_pick(&app.session, &selection, false).expect("a top-level component origin datum is a persistent alignment reference");
@@ -81,13 +84,14 @@ fn coderabbit_review_alignment_resolves_component_origin_datums_and_rejects_nest
         app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     }
     let parent = app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
-    for selection in
-        [Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X") }, Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ") }]
-    {
+    for selection in [
+        Sel::Axis { name: format!("o:{parent}/{occurrence}/origin/X"), feature: None },
+        Sel::Plane { name: format!("o:{parent}/{occurrence}/origin/YZ"), feature: None },
+    ] {
         assert!(alignment_pick(&app.session, &selection, false).is_err(), "nested datums remain outside the supported scope");
     }
-    assert_eq!(alignment_pick(&app.session, &Sel::Axis { name: "X".into() }, false).unwrap()["occurrence"], 0);
-    assert_eq!(alignment_pick(&app.session, &Sel::Plane { name: "YZ".into() }, false).unwrap()["occurrence"], 0);
+    assert_eq!(alignment_pick(&app.session, &Sel::Axis { name: "X".into(), feature: None }, false).unwrap()["occurrence"], 0);
+    assert_eq!(alignment_pick(&app.session, &Sel::Plane { name: "YZ".into(), feature: None }, false).unwrap()["occurrence"], 0);
 }
 
 #[test]
@@ -703,8 +707,8 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
     for (side, good, bad) in [(2, "B", "A"), (3, "A", "B")] {
         d.active = side;
         for sel in [
-            Sel::Axis { name: format!("{good}Axis") },
-            Sel::Plane { name: format!("{good}Plane") },
+            Sel::Axis { name: format!("{good}Axis"), feature: None },
+            Sel::Plane { name: format!("{good}Plane"), feature: None },
             Sel::ExternalSketchCurve { sketch: features[3 - side], id: curves[3 - side].clone() },
         ] {
             assert!(
@@ -717,19 +721,29 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
             );
         }
         for sel in [
-            Sel::Axis { name: format!("{bad}Axis") },
-            Sel::Plane { name: format!("{bad}Plane") },
+            Sel::Axis { name: format!("{bad}Axis"), feature: None },
+            Sel::Plane { name: format!("{bad}Plane"), feature: None },
             Sel::ExternalSketchCurve { sketch: features[side - 2], id: curves[side - 2].clone() },
-            Sel::Axis { name: "X".into() },
+            Sel::Axis { name: "X".into(), feature: None },
         ] {
             assert!(!alignment_accepts(&app.session, &d, &sel));
         }
+    }
+    // A pick with an id is the construction it names, though an older design calls it after an
+    // origin axis or plane.
+    for (name, origin, axis) in [("BAxis", "X", true), ("BPlane", "XY", false)] {
+        let id = app.session.doc.find_feature(name).unwrap().id;
+        app.session.doc_mut().features.iter_mut().find(|f| f.id == id).unwrap().name = origin.into();
+        let sel = if axis { Sel::Axis { name: origin.into(), feature: Some(id) } } else { Sel::Plane { name: origin.into(), feature: Some(id) } };
+        let pick = alignment_pick(&app.session, &sel, false).unwrap();
+        assert_eq!(pick["reference"], json!({"type": if axis { "construction" } else { "construction_plane" }, "feature": id}));
+        assert_eq!(pick["occurrence"], json!(occ(&app, "B")));
     }
     d.active = 2;
     let a = occ(&app, "A");
     let b = occ(&app, "B");
     app.session.doc_mut().occurrences.iter_mut().find(|o| o.id == b).unwrap().parent = a;
-    assert!(!alignment_accepts(&app.session, &d, &Sel::Axis { name: "BAxis".into() }));
+    assert!(!alignment_accepts(&app.session, &d, &Sel::Axis { name: "BAxis".into(), feature: None }));
 }
 
 fn settle_alignment_preview(h: &mut crate::scenario::Harness) {
@@ -2365,8 +2379,10 @@ fn body_of_a_further_instance_is_its_own_occurrence() {
 /// Round edges snap to their centre; straight ones are not circles.
 #[test]
 fn circles_from_edge_polylines() {
-    let pts: Vec<Vec3> =
-        (0..=24).map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU).map(|t| Vec3::new(5.0 + 3.0 * t.cos(), 2.0 + 3.0 * t.sin(), 7.0)).collect();
+    let pts: Vec<Vec3> = (0..=24)
+        .map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU)
+        .map(|t| Vec3::new(5.0 + 3.0 * t.det_cos(), 2.0 + 3.0 * t.det_sin(), 7.0))
+        .collect();
     let (c, n) = circle_of(&pts).unwrap();
     assert!(c.dist(Vec3::new(5.0, 2.0, 7.0)) < 1e-9 && n.cross(Vec3::Z).len() < 1e-9);
     let line: Vec<Vec3> = (0..10).map(|i| Vec3::new(f64::from(i), 0.0, 0.0)).collect();
@@ -2621,9 +2637,9 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
 
     // A component plane or axis of a grounded part is a side on that part, as a face is.
     for (a, b) in [
-        (Sel::Plane { name: "A/XY".into() }, face(&app, 25.0, 5.0)),
-        (face(&app, 5.0, 5.0), Sel::Axis { name: "B/Z".into() }),
-        (Sel::Plane { name: "A/XZ".into() }, Sel::Axis { name: "B/X".into() }),
+        (Sel::Plane { name: "A/XY".into(), feature: None }, face(&app, 25.0, 5.0)),
+        (face(&app, 5.0, 5.0), Sel::Axis { name: "B/Z".into(), feature: None }),
+        (Sel::Plane { name: "A/XZ".into(), feature: None }, Sel::Axis { name: "B/X".into(), feature: None }),
     ] {
         let held = note(&mut app, a.clone(), b.clone()).unwrap_or_else(|| panic!("{a:?} and {b:?} are both on grounded parts"));
         assert_eq!((held.why.as_str(), held.occurrence), (both.as_str(), occ(&app, "B")), "{a:?}, {b:?}");
@@ -2640,7 +2656,7 @@ fn grounded_note_covers_datum_picks_the_root_and_edits() {
     app.run("occurrence.ground", json!({"occurrence": a, "grounded": false})).unwrap();
     let (root_face, a_face, b_face) = (face(&app, 5.0, 45.0), face(&app, 5.0, 5.0), face(&app, 25.0, 5.0));
     assert_eq!(note(&mut app, root_face, a_face), None);
-    assert_eq!(note(&mut app, Sel::Plane { name: "A/XY".into() }, b_face), None);
+    assert_eq!(note(&mut app, Sel::Plane { name: "A/XY".into(), feature: None }, b_face), None);
     app.run("occurrence.ground", json!({"occurrence": a, "grounded": true})).unwrap();
 
     // An edit that leaves the joint not holding says why in Messages, as a new joint does.
@@ -3466,7 +3482,7 @@ fn four_bar() -> SolveApp {
     let (p0, o4) = ([0.0, 20.0], [45.0, 0.0]);
     // The rocker pin: where the coupler (50 from the crank pin) meets the rocker (40 from O4).
     let (dx, dy) = (o4[0] - p0[0], o4[1] - p0[1]);
-    let l = f64::hypot(dx, dy);
+    let l = det::hypot(dx, dy);
     let a = (2500.0 - 1600.0 + l * l) / (2.0 * l);
     let h = (2500.0 - a * a).sqrt();
     let q0 = [p0[0] + dx * a / l - dy * h / l, p0[1] + dy * a / l + dx * h / l];
@@ -4071,8 +4087,8 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the dialog stays open") };
     // The door's face 4 mm off its hinge line meets the block's corner (80, 30) opening, and the
     // face through its hinge line the corner (60, 50) a turn back the other way.
-    let max = (30f64.atan2(80.0) - (4.0 / 80f64.hypot(30.0)).asin()).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let max = (30f64.det_atan2(80.0) - (4.0 / 80f64.det_hypot(30.0)).det_asin()).to_degrees();
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let (lo, hi) = (((min * 10.0) - 1e-6).ceil() / 10.0, ((max * 10.0) + 1e-6).floor() / 10.0);
     assert_eq!(f.limits[0], (true, num(lo, "deg"), num(hi, "deg")), "{:?}", f.found);
     assert!(f.found[0].contains("Door:1") && f.found[0].contains("Block:1") && f.found[0].lines().count() == 2, "{:?}", f.found);
@@ -4733,7 +4749,7 @@ fn joint_dialog_picks_origin_plane_and_axis() {
     // 1. Pick origin plane XY in the Joint dialog.
     app.start("joint.create");
     let mut d = app.dialog.clone().unwrap();
-    let plane_sel = Sel::Plane { name: "XY".into() };
+    let plane_sel = Sel::Plane { name: "XY".into(), feature: None };
     let snap_plane = snap_of(&app.session, &plane_sel).expect("snap for XY plane");
     assert_eq!(snap_plane.kind, SnapKind::FaceCenter);
     assert_eq!(snap_plane.z, Vec3::Z);
@@ -4754,7 +4770,7 @@ fn joint_dialog_picks_origin_plane_and_axis() {
     let mut app = two_boxes();
     app.start("joint.create");
     let mut d = app.dialog.clone().unwrap();
-    let axis_sel = Sel::Axis { name: "Z".into() };
+    let axis_sel = Sel::Axis { name: "Z".into(), feature: None };
     let snap_axis = snap_of(&app.session, &axis_sel).expect("snap for Z axis");
     assert_eq!(snap_axis.kind, SnapKind::EdgeMid);
     assert_eq!(snap_axis.z, Vec3::Z);
@@ -4789,7 +4805,7 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let plane_joint_id = j_plane["joint"].as_u64().unwrap();
     let edit_plane = edit_joint(&app, plane_joint_id).unwrap();
-    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into() }]);
+    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into(), feature: None }]);
     let cmds = apply_commands(&app, &edit_plane).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
     app.run("joint.delete", json!({"joint": plane_joint_id})).unwrap();
@@ -4816,7 +4832,7 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let axis_joint_id = j_axis["joint"].as_u64().unwrap();
     let edit_axis = edit_joint(&app, axis_joint_id).unwrap();
-    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into() }]);
+    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into(), feature: None }]);
     let cmds = apply_commands(&app, &edit_axis).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
 }
@@ -5008,8 +5024,8 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     app.preview.interaction.as_mut().unwrap().to_document.clear();
     let before = app.session.doc.clone();
     for (hit, at, z) in [
-        (crate::viewport::Hit::Axis { name: "MovingAxis".into() }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
-        (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
+        (crate::viewport::Hit::Axis { name: "MovingAxis".into(), feature: None }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
+        (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO, feature: None }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
         (
             crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None },
             Vec3::new(40.0, 15.0, 0.0),

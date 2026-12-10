@@ -247,7 +247,7 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
-    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "continuity", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "construction", "continuity", "sketch"]);
     assert_keys(input_schema_for::<CenterlineParams>(), &["curves", "sketch", "value"]);
     assert_keys(input_schema_for::<InfiniteLineParams>(), &["curves", "sketch", "value"]);
     // The texts go into the sketch being edited; `sketch` only picks what `created` compares.

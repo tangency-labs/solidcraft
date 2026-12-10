@@ -1805,7 +1805,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle plane XY
     h.step(&json!({"click": {"handle": "row:XY"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "XY"), "V hides XY plane");
     h.step(&json!({"key": "V"})).unwrap();
@@ -1813,7 +1813,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle axis Z
     h.step(&json!({"click": {"handle": "row:Z"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "Z".into() }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "Z"), "V hides Z axis");
     h.step(&json!({"key": "V"})).unwrap();
@@ -2271,7 +2271,11 @@ fn construction_plane_row_opens_its_menu() {
     );
     let reset = menu["items"].as_array().unwrap().iter().find(|i| i["label"] == "Reset Size").unwrap();
     assert_eq!(reset["enabled"], false, "a plane never resized has no size to reset: {reset}");
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Plane { name: "Cut".into() }], "the right-click picks the plane");
+    assert_eq!(
+        h.app.session.selection,
+        vec![solidcraft_engine::Sel::Plane { name: "Cut".into(), feature: Some(id) }],
+        "the right-click picks the plane"
+    );
     context_menu::close(&mut h.app);
 
     let t = Target::Plane { id };
@@ -2908,6 +2912,143 @@ fn a_browser_move_cannot_include_a_locked_sibling() {
     assert!(can_move("Other"));
 }
 
+/// Runs the Delete of `row`'s Browser menu as a click on it does, through its check and, when
+/// asked, its confirmation.
+fn delete_from_menu(h: &mut crate::scenario::Harness, row: &Target) {
+    let item = find(&context_menu::items(&h.app, row), "Delete");
+    assert!(item.enabled, "Delete on {row:?}");
+    context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            crate::delete::confirm(&mut h.app, true);
+        }
+        h.frames(1);
+    }
+}
+
+fn shown_bodies(app: &SolveApp, names: &[&str]) -> Vec<String> {
+    let world = crate::open_meshing::session_world(&app.session);
+    names.iter().filter(|name| world.body(name).is_some()).map(|name| name.to_string()).collect()
+}
+
+/// A design with the bodies One, Two, Other and Free and a sketch, Base.
+fn bodies_and_sketch() -> (crate::scenario::Harness, u64) {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("One", 0), ("Two", 20), ("Other", 40), ("Free", 60)] {
+        h.app.run("solid.box", json!({"body_name":name,"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new"})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, -40], "p1": [20, -20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Base").map(|f| f.id).unwrap();
+    h.frames(2);
+    (h, sketch)
+}
+
+/// #29449: Delete on a selected Browser body deletes what the Del key deletes: every selected
+/// body, a selected sketch with them, and not a locked body; one Undo brings them back. A row
+/// outside the selection deletes only itself.
+#[test]
+fn browser_body_delete_takes_the_selection_as_the_del_key_does() {
+    let all = ["One", "Two", "Other", "Free"];
+    for (locked, sketch_too, clicked, gone) in [
+        (None, false, "Two", vec!["One", "Two"]),
+        (Some("One"), false, "Two", vec!["Two", "Other"]),
+        (None, true, "One", vec!["One", "Two"]),
+        (None, false, "Free", vec!["Free"]),
+    ] {
+        let (mut h, sketch) = bodies_and_sketch();
+        let mut items = vec![json!({"type": "body", "name": "One"}), json!({"type": "body", "name": "Two"})];
+        if locked.is_some() {
+            items.push(json!({"type": "body", "name": "Other"}));
+        }
+        if sketch_too {
+            items.push(json!({"type": "feature", "id": sketch}));
+        }
+        if let Some(name) = locked {
+            h.app.session.visibility.locked_bodies.push(name.into());
+        }
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        let case = format!("clicked {clicked}, locked {locked:?}, sketch {sketch_too}");
+        delete_from_menu(&mut h, &Target::Body { name: clicked.into() });
+        let kept: Vec<String> = all.iter().filter(|name| !gone.contains(name)).map(|name| name.to_string()).collect();
+        assert_eq!(shown_bodies(&h.app, &all), kept, "{case}: {:?}", h.app.status);
+        let has_sketch = |h: &crate::scenario::Harness| h.app.session.doc.features.iter().any(|f| f.id == sketch);
+        assert_eq!(has_sketch(&h), !sketch_too, "{case}: the sketch goes with the bodies");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(shown_bodies(&h.app, &all), all, "{case}: one Undo");
+        assert!(has_sketch(&h), "{case}: Undo brings the sketch back");
+    }
+    // A whole-body selection goes as its scope, as the Del key sends it, not as a list of names.
+    let (mut h, _) = bodies_and_sketch();
+    select_every_shown_body(&mut h.app);
+    let delete = find(&context_menu::items(&h.app, &Target::Body { name: "Two".into() }), "Delete");
+    assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)));
+    assert_eq!(delete.params.as_ref().unwrap()["all_bodies"], json!(true));
+}
+
+/// #29449: Remove on a selected Browser body removes every selected body that is not locked, in
+/// one step; a row outside the selection removes only itself.
+#[test]
+fn browser_body_remove_takes_every_selected_body() {
+    for (clicked, locked, expected) in [("Two", None, vec!["One", "Two"]), ("Other", None, vec!["Other"]), ("Two", Some("One"), vec!["Two", "Other"])]
+    {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        if let Some(name) = locked {
+            app.session.visibility.locked_bodies.push(name.into());
+            let all = ["One", "Two", "Other"].map(|name| json!({"type": "body", "name": name}));
+            app.run("select.set", json!({ "items": all })).unwrap();
+        }
+        let remove = find(&context_menu::items(&app, &Target::Body { name: clicked.into() }), "Remove");
+        assert_eq!(remove.params.as_ref().unwrap()["bodies"], json!(expected), "Remove on {clicked}, locked {locked:?}");
+        assert!(remove.enabled);
+    }
+    let mut app = appearance_selection_app();
+    let before = app.session.undo.len();
+    act(&mut app, &Target::Body { name: "Two".into() }, "Remove");
+    assert_eq!(shown_bodies(&app, &["One", "Two", "Other"]), ["Other"], "{:?}", app.status);
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown_bodies(&app, &["One", "Two", "Other"]), ["One", "Two", "Other"]);
+}
+
+/// Three components, Base, Lid and Pin, each with its body.
+fn three_parts() -> (crate::scenario::Harness, Vec<u64>) {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+        h.app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids = h.app.session.doc.components.iter().map(|c| c.id).collect();
+    h.frames(2);
+    (h, ids)
+}
+
+/// #29449: Delete on a selected placement's row, or on a picked component's row, deletes every
+/// selected part, as the Del key does; a row outside the selection deletes only its own.
+#[test]
+fn browser_part_delete_takes_every_selected_part() {
+    let placed = |h: &crate::scenario::Harness, ids: &[u64]| ids.iter().map(|id| h.app.session.doc.occurrence_of(*id).is_some()).collect::<Vec<_>>();
+    for (by_component, clicked, expected) in [(false, 1, [false, false, true]), (false, 2, [true, true, false]), (true, 1, [false, false, true])] {
+        let (mut h, ids) = three_parts();
+        let paths: Vec<Vec<u64>> = ids.iter().map(|id| h.app.session.doc.first_path(*id)).collect();
+        let row = if by_component {
+            h.app.tree.picked_components = ids[..2].to_vec();
+            Target::Component { id: ids[clicked] }
+        } else {
+            let items: Vec<_> = paths[..2].iter().map(|path| json!({"type": "occurrence", "path": path})).collect();
+            h.app.run("select.set", json!({ "items": items })).unwrap();
+            Target::Occurrence { path: paths[clicked].clone() }
+        };
+        delete_from_menu(&mut h, &row);
+        assert_eq!(placed(&h, &ids), expected, "{row:?}: {:?}", h.app.status);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(placed(&h, &ids), [true, true, true], "{row:?}: one Undo");
+    }
+}
+
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every
 /// selected body; a row outside the selection, or a lone selected one, opens it with that row only.
 #[test]
@@ -2922,7 +3063,7 @@ fn mesh_export_from_a_selected_browser_body_takes_the_selected_bodies() {
         for (clicked, selected, expected) in &cases {
             let mut app = appearance_selection_app();
             // Send to Slicer needs a way to start a program.
-            app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+            app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
             let items: Vec<_> = selected.iter().map(|name| json!({"type":"body","name":name})).collect();
             app.run("select.set", json!({ "items": items })).unwrap();
             let item = find(&context_menu::items(&app, &Target::Body { name: (*clicked).into() }), label);

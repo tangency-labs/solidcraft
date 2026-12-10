@@ -4,6 +4,7 @@
 //! places the box by its corner or centre, the Cylinder and Cone dialogs by their base and the
 //! Sphere and Torus dialogs by their centre, typed or picked.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
@@ -305,7 +306,7 @@ fn a_saved_design_that_keeps_a_radius_opens_and_edits_it_as_made() {
     h.frames(2);
     let before = volume(&mut h.app.session);
     let pi = std::f64::consts::PI;
-    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.powi(3);
+    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.det_powi(3);
     assert!((before - (pi * 25.0 * 10.0 + ball_volume)).abs() < 1e-3 * before, "{before}");
     let [pin, ball] = [0, 1].map(|i| h.app.session.doc.features[i].id);
     for (id, want, kept) in
@@ -459,7 +460,7 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
         .run("solid.coil", json!({"axis":{"origin":["axis_x",0,0],"dir":[0,0,1]},"diameter":20,"section_size":1,"revolutions":1,"pitch":8}))
         .unwrap();
     let id = made["feature"].as_u64().unwrap();
-    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }];
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
@@ -477,7 +478,9 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
 #[test]
 fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     let mut h = design("mm");
-    h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap();
+    let spin = h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
     h.app.run("parameters.add", json!({"name":"offset","expression":"40 mm"})).unwrap();
     let reply = h
         .app
@@ -492,15 +495,15 @@ fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into() }]);
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) }]);
     assert_eq!(d.extra["reversed"], true);
-    assert_eq!(d.extra["axis"], "Spin");
+    assert_eq!(d.extra["axis"], spin.to_string());
     type_into(&mut h, "pitch", "10");
     ok(&mut h);
     match &h.app.session.doc.feature(id).unwrap().kind {
         solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
             assert_eq!(base[0].as_str(), "offset");
-            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { name }) if name.as_ref() == "Spin"));
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -530,7 +533,7 @@ fn editing_a_coil_keeps_its_explicit_world_axis_and_saved_base() {
     assert_eq!(command(&d)["base"], json!(["offset", 0.0, 0.0]));
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None });
     assert_eq!(command(&d)["axis"], json!({"type":"world","axis":"Y"}));
     assert_eq!(command(&d)["base"], json!([0.0, 0.0, 0.0]));
 }
@@ -554,7 +557,7 @@ fn editing_a_coil_keeps_a_saved_sketch_coordinate_axis() {
         h.app.edit_feature(id);
         h.frames(3);
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into() }]);
+        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into(), feature: None }]);
         let commands = apply_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["params"]["axis"], json!({"type":"sketch_axis","axis":axis}));
         type_into(&mut h, "pitch", "10");
@@ -623,7 +626,7 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], saved_axis);
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None });
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], json!({"type":"world","axis":"Z"}));
     h.app.dialog = Some(d);
     h.frames(2);

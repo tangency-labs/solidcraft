@@ -58,7 +58,10 @@ command that was running and didn't finish.
 - `SOLIDCRAFT_WATCHDOG=0` turns this off. A launch with the control channel (`--control` or
   `SOLIDCRAFT_CONTROL_PORT`) runs without it, so scripts and agents see the crash;
   `SOLIDCRAFT_WATCHDOG=1` keeps it on there too.
-- The crash still leaves its report, listed in Crash Reports as any other.
+- An unclean-exit report includes the process exit code or signal when available. Windows and
+  Linux get it from the watchdog. On macOS the report can include a signal recorded by the
+  native crash handler. The report text shows the value, and `report.json` stores it in
+  `exit_status` as `{"code": 1}` or `{"signal": 9}`, for example.
 
 ## Where they are
 

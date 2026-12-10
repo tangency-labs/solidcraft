@@ -633,6 +633,18 @@ pub fn ray_meets_box(
     )
 }
 
+/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to the
+/// rounding of working it out, through [`Extent3d::may_reach_point`]: `false` only when it lies
+/// farther than that, with a margin for rounding, on some axis. Conservative (`true`) on an empty
+/// box, numbers that are not finite, a negative `reach` and huge coordinates.
+#[must_use]
+pub fn point_may_reach_box(min: [f64; 3], max: [f64; 3], point: [f64; 3], reach: f64) -> bool {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z)
+        .may_reach_point(vec3(point), reach)
+}
+
 /// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
 /// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
 /// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
@@ -1438,5 +1450,16 @@ mod tests {
             ),
             Some(0.0)
         );
+    }
+
+    /// The box test is the kernel's ([`Extent3d::may_reach_point`], tested there), on the box
+    /// and point as given (#29324).
+    #[test]
+    fn point_may_reach_box_forwards_to_the_kernel() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        assert!(point_may_reach_box(min, max, [11.0, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [11.1, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [5.0, 5.0, -2.0], 1.0));
+        assert!(point_may_reach_box(min, max, [f64::NAN, 5.0, 5.0], 1.0));
     }
 }
