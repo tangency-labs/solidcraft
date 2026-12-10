@@ -65,7 +65,7 @@
     "cmd.sketch.group.properties": "Proprietà del gruppo",
     "cmd.sketch.group.ungroup": "Separa",
     "cmd.sketch_blend_curve3d": "Curva di raccordo 3D",
-    "cmd.sketch_constraint_pierce": "Foratura",
+    "cmd.sketch_constraint_pierce": "Attraversamento",
     "cmd.sketch_set_color": "Colore dello schizzo",
     "cmd.solid.cam": "Camma di sollevamento",
     "cmd.solid.loft.handles": "Maniglie del loft",
