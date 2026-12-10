@@ -5901,6 +5901,13 @@ impl Session {
         result
     }
 
+    /// [`Session::scratch`] for a motion trace that may be wanted no more before its end: once
+    /// `stop` is stopped it ends at its next sample. Between samples, so no kernel call is cut
+    /// short while it fills a cache the design shares.
+    pub fn scratch_until(&self, stop: solidcraft_kernel::Stop) -> Session {
+        Session { stop, ..self.scratch() }
+    }
+
     /// [`Session::scratch`], showing the drawing open as this session does: a deferred drawing held
     /// since its last update keeps its views' last lines. The copy a sheet export runs on beside the
     /// window.
