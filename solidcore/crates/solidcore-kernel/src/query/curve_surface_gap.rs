@@ -12741,6 +12741,101 @@ mod tests {
         assert_eq!(right[2], quarter[2]);
     }
 
+    /// #24801: a curve and a trim that are Bézier chains on different breakpoints (a
+    /// boolean's trim on a bore's cylinder has 110 segments against its edge curve's 39) are
+    /// bounded span by span on the union of their breakpoints, not left to the bisection. The
+    /// cylinder side's row under a polyline trim with a breakpoint added in each span (`t` and
+    /// `u` the middles: the same map) is bounded under `1e-9`, at least the gap; moved `1e-3`
+    /// off the side it still shows its gap. On the plane `S(u, v) = (0, v, u)`, a straight
+    /// curve with a breakpoint at `0.4` against a trim with breakpoints at `0.25` and `0.7`,
+    /// each the same line at the same speed, is bounded under `1e-9`; a trim whose breakpoint
+    /// at `0.25` is moved `0.1` along `u` shows that gap. A trim on another parameter range is
+    /// left to the bisection.
+    #[test]
+    fn a_composed_trim_on_other_breakpoints_than_its_curve_is_bounded_on_their_union() {
+        let (k, _, net, row) = side_row();
+        let v1 = net.v[net.v.len() - 1];
+        let (cn, _) = exact_curve_data(&Curve::from(row), false).unwrap().unwrap();
+        let breaks = distinct_knots(&cn.u);
+        let us = distinct_knots(&net.u);
+        // (a degree 1 chain through `pts` (homogeneous) at the breakpoints `at`)
+        let chain = |at: &[f64], pts: &[[f64; 4]]| {
+            let mut u = vec![at[0]];
+            u.extend_from_slice(at);
+            u.push(at[at.len() - 1]);
+            NurbsCurve {
+                p: 1,
+                n: pts.len(),
+                u,
+                pw: pts.concat(),
+            }
+        };
+        let (mut at, mut pts) = (Vec::new(), Vec::new());
+        for j in 0..breaks.len() - 1 {
+            at.extend([breaks[j], 0.5 * (breaks[j] + breaks[j + 1])]);
+            pts.extend([[us[j], v1, 0.0, 1.0], [0.5 * (us[j] + us[j + 1]), v1, 0.0, 1.0]]);
+        }
+        at.push(breaks[breaks.len() - 1]);
+        pts.push([us[us.len() - 1], v1, 0.0, 1.0]);
+        let fine = chain(&at, &pts);
+        assert_ne!(distinct_knots(&fine.u), breaks);
+        let range = [0.0, 1.0];
+        let g = composed_trim_gap_bound(&k, &cn, &fine, &net, range)
+            .unwrap()
+            .unwrap();
+        assert!(g <= 1e-9, "{g:e}");
+        assert!(g >= sampled_data_gap(&cn, &fine, &net, range, 1000));
+        let (mn, _) = exact_curve_data(&Curve::from(moved(&cn, 1e-3)), false)
+            .unwrap()
+            .unwrap();
+        let h = composed_trim_gap_bound(&k, &mn, &fine, &net, range)
+            .unwrap()
+            .unwrap();
+        let seen = sampled_data_gap(&mn, &fine, &net, range, 1000);
+        assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
+
+        // the plane `x = 0`, `u` knots `0, 1, 2, 3, 10`, degree 1 both ways
+        let mut pw = Vec::new();
+        for z in [0.0, 1.0, 2.0, 3.0, 10.0] {
+            for v in [0.0, 1.0] {
+                pw.extend_from_slice(&[0.0, v, z, 1.0]);
+            }
+        }
+        let plane = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 5,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 2.0, 3.0, 10.0, 10.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw,
+        };
+        // (`u = z = 0.25 + 2.5 t` on both)
+        let line = |t: f64| 0.25 + 2.5 * t;
+        let curve = chain(
+            &[0.0, 0.4, 1.0],
+            &[0.0, 0.4, 1.0].map(|t| [0.0, 0.5, line(t), 1.0]),
+        );
+        let trim_at = |t: f64, off: f64| [line(t) + off, 0.5, 0.0, 1.0];
+        let ts = [0.0, 0.25, 0.7, 1.0];
+        let trim = chain(&ts, &ts.map(|t| trim_at(t, 0.0)));
+        let g = composed_trim_gap_bound(&k, &curve, &trim, &plane, range)
+            .unwrap()
+            .unwrap();
+        assert!(g <= 1e-9, "{g:e}");
+        assert!(g >= sampled_data_gap(&curve, &trim, &plane, range, 1000));
+        let bent = chain(&ts, &ts.map(|t| trim_at(t, if t == 0.25 { 0.1 } else { 0.0 })));
+        let g = composed_trim_gap_bound(&k, &curve, &bent, &plane, range)
+            .unwrap()
+            .unwrap();
+        let seen = sampled_data_gap(&curve, &bent, &plane, range, 1000);
+        assert!(seen >= 0.1 - 1e-9 && g >= seen, "{g:e} against {seen:e}");
+        // (another range: `[0, 0.9]` against the curve's `[0, 1]`)
+        let short = chain(&[0.0, 0.9], &[trim_at(0.0, 0.0), trim_at(0.9, 0.0)]);
+        let g = composed_trim_gap_bound(&k, &curve, &short, &plane, range).unwrap();
+        assert_eq!(g, None);
+    }
+
     /// #20373: the extrudes' other side trims run against the side's `u` (from its end to an
     /// ulp from its start), with the circle running the row backwards: still bounded by the
     /// control points at once, and a trim backwards against a curve forwards still shows its
