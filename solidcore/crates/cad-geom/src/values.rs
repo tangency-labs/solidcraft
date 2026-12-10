@@ -250,6 +250,32 @@ impl Aabb3 {
             && self.min.z <= o.max.z
             && o.min.z <= self.max.z
     }
+    /// The box around `points` moved by `m` (rows 0-2 the images of the axes, row 3 the
+    /// translation, as in [`crate::affine`]), without making the moved points. Each coordinate
+    /// is summed `x a + y b + z c + t`, in that order, the order an application moves a placed
+    /// mesh's points in, so the box is the moved mesh's to the bit
+    /// ([`crate::affine::apply_point`] adds `t` first and may differ in the last bit). There is
+    /// no shortcut for the identity: a move turns `-0.0` into `0.0`. A point that moves to a
+    /// number not finite is skipped, as [`Aabb3::add`] skips it.
+    #[must_use]
+    pub fn of_moved(points: &[Vec3], m: &[[f64; 4]; 4]) -> Aabb3 {
+        let [
+            [ax, ay, az, _],
+            [bx, by, bz, _],
+            [cx, cy, cz, _],
+            [tx, ty, tz, _],
+        ] = *m;
+        points
+            .iter()
+            .map(|p| {
+                Vec3::new(
+                    ax * p.x + bx * p.y + cx * p.z + tx,
+                    ay * p.x + by * p.y + cy * p.z + ty,
+                    az * p.x + bz * p.y + cz * p.z + tz,
+                )
+            })
+            .collect()
+    }
 }
 
 /// The box around the finite points (non-finite ones are skipped, as [`Aabb3::add`] does).

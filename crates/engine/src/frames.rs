@@ -291,8 +291,7 @@ fn frame_at(
     let mut placements: Vec<String> = Vec::new();
     for wb in &world.bodies {
         let Some((_, own, m)) = f.bodies(s).iter().find(|(w, _, _)| *w == wb.name) else { continue };
-        let mesh = wb.mesh();
-        let bb = mesh.bounds();
+        let bb = placed_box(wb).unwrap_or_else(|| wb.mesh().bounds());
         let tol = (bb.diagonal() * 1e-3).max(1e-3);
         if p.x < bb.min.x - tol
             || p.y < bb.min.y - tol
@@ -303,6 +302,7 @@ fn frame_at(
         {
             continue;
         }
+        let mesh = wb.mesh();
         let d = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).map(|[a, b, c]| tri_dist(p, a, b, c)).fold(f64::INFINITY, f64::min);
         if d > tol {
             continue;
@@ -330,6 +330,19 @@ fn frame_at(
         *shown = placements;
     }
     best.map(|(_, m, names)| (m, names))
+}
+
+/// For a placed body whose moved copy of its mesh is not made yet, `wb.mesh().bounds()` without
+/// making it (#28851): the box of the shared mesh's points moved as `mesh()` moves them
+/// (`Aabb3::of_moved`), so it is the same to the bit. `None` for any other body, whose box is
+/// read from `mesh()`. Not `ModelBody::mesh_bounds`, which takes a placement within 1e-12 of the
+/// identity for the identity.
+fn placed_box(wb: &solidcraft_doc::ModelBody) -> Option<solidcraft_geom::Aabb3> {
+    if wb.cached_mesh().is_some() || wb.placed_definition().is_none() {
+        return None;
+    }
+    let (mesh, m) = wb.mesh_in_place();
+    Some(solidcraft_geom::Aabb3::of_moved(&mesh.positions, &m))
 }
 
 fn tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {

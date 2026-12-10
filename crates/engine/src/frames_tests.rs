@@ -2062,3 +2062,82 @@ fn vertex_chamfer_refuses_multi_body_picks_and_targets_moved_body() {
     assert_eq!(body_volume(&s, "Base block"), BLOCK);
     assert!((body_volume(&s, "Cap block") - (BLOCK - 4.5)).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
 }
+
+/// A pick reads each placed body's mesh box without making its moved mesh (#28851).
+mod placed_mesh_box {
+    use super::*;
+    use crate::frames::placed_box;
+
+    fn bits(b: solidcraft_geom::Aabb3) -> [u64; 6] {
+        [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits)
+    }
+
+    /// Component Rack: a pin patterned 6 x 6, placed where it is defined, twice turned and
+    /// shifted at random (fixed seed), and once shifted by 5e-13 mm (a twin of the first).
+    fn racks() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Rack"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6, "base": [0, 0, 0], "body_name": "Pin"}));
+        let grid = json!({"bodies": ["Pin"], "dir1": [1, 0, 0], "count1": 6, "spacing1": 10, "dir2": [0, 1, 0], "count2": 6, "spacing2": 10});
+        run(&mut s, "solid.pattern.rectangular", grid);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let mut seed = 28851_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let place = |s: &mut Session, mut mv: Value| {
+            let o = run(s, "occurrence.copy", json!({"component": "Rack"}))["occurrence"].as_u64().unwrap();
+            mv["occurrence"] = json!(o);
+            mv["move_grounded"] = json!(true);
+            run(s, "occurrence.move", mv);
+        };
+        for _ in 0..2 {
+            let translate = [300.0 + 100.0 * next(), 300.0 + 100.0 * next(), 100.0 * next()];
+            let (angle, axis) = (360.0 * next(), [next() - 0.5, next() - 0.5, 1.0]);
+            place(&mut s, json!({"translate": translate, "angle": angle, "axis": axis}));
+        }
+        place(&mut s, json!({"translate": [5e-13, 0, 0]}));
+        s
+    }
+
+    /// The box is `mesh().bounds()` (the old read) to the bit, worked out without the moved
+    /// copy, for every world body.
+    #[test]
+    fn the_box_is_the_moved_meshs_to_the_bit() {
+        let s = racks();
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 36 * 4);
+        let (mut placed, mut others) = (0, Vec::new());
+        for wb in &world.bodies {
+            let moved = wb.placed_definition().is_some() && wb.cached_mesh().is_none();
+            if !moved {
+                others.push(format!("{} (placed {}, meshed {})", wb.name, wb.placed_definition().is_some(), wb.cached_mesh().is_some()));
+            }
+            let new = placed_box(wb);
+            assert_eq!(new.is_some(), moved, "{}", wb.name);
+            if moved {
+                assert!(wb.cached_mesh().is_none(), "{}: moved copy made", wb.name);
+                placed += 1;
+            }
+            let old = wb.mesh().bounds();
+            assert_eq!(bits(new.unwrap_or(old)), bits(old), "{}", wb.name);
+        }
+        println!("boxes read without a moved copy: {placed} of {}; the others: {others:?}", world.bodies.len());
+        assert!(placed >= 100, "{placed}: {others:?}");
+    }
+
+    /// A pick makes the moved meshes of the bodies under it only, not of every placed body.
+    #[test]
+    fn a_pick_moves_the_meshes_of_the_bodies_under_it_only() {
+        let mut s = racks();
+        let world = s.world_state().unwrap();
+        let unmade: Vec<bool> = world.bodies.iter().map(|b| b.cached_mesh().is_none()).collect();
+        let reply = run(&mut s, "inspect.curvature_comb", json!({"edges": [[3, 0, 6]]}));
+        assert_eq!(reply["combs"].as_array().map(Vec::len), Some(1), "{reply}");
+        let made = world.bodies.iter().zip(&unmade).filter(|(b, unmade)| **unmade && b.cached_mesh().is_some()).count();
+        // Before: every one of them (the old read made each body's mesh).
+        let before = unmade.iter().filter(|u| **u).count();
+        assert!(before >= 36 * 3 && (1..=2).contains(&made), "{made} of {before} made");
+    }
+}
