@@ -954,7 +954,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("Parts")).unwrap();
         std::fs::write(dir.join("Parts").join("plate.sc"), b"{}").unwrap();
         let design = dir.join("assembly.sc").to_string_lossy().into_owned();
-        for typed in [dir.to_string_lossy().to_lowercase(), dir.to_string_lossy().to_uppercase()] {
+        for typed in [dir.to_string_lossy().to_ascii_lowercase(), dir.to_string_lossy().to_ascii_uppercase()] {
             let part = Path::new(&typed).join("parts").join("plate.sc");
             assert_eq!(stored(Some(&design), &part), "parts/plate.sc", "{}", part.display());
             assert!(inside_design_folder(Some(&design), &part), "{}", part.display());
