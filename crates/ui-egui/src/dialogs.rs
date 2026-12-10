@@ -10237,7 +10237,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     match sels(d, 0).first() {
                         Some(Sel::Plane { name, feature }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))),
                         // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
-                        Some(face @ Sel::Face { .. }) if offset_plane_fixed(d) => {
+                        Some(face @ Sel::Face { .. }) if plane_face_fixed(d) => {
                             let mut base = plane_arg(app, Some(face))?;
                             base["fixed"] = json!(true);
                             base
@@ -10439,7 +10439,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     None => plane_arg(app, sels(d, 0).first())?,
                 };
                 // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
-                if angle_plane_fixed(d)
+                if plane_face_fixed(d)
                     && let Some(face) = p["base"].as_object_mut()
                 {
                     face.insert("fixed".into(), json!(true));
@@ -11297,8 +11297,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if k == crate::dialogs_new_component::NAME {
                 continue;
             }
-            // Plane at Angle's "Use fixed plane" goes on the face pick (`base`, above).
-            if matches!(d.kind, Kind::AnglePlane { .. }) && (k == ANGLE_FIXED_FACE || k == ANGLE_FIXED_OFFER) {
+            // "Use fixed plane" goes on the face pick (`base`, above).
+            if takes_fixed_face(&d.kind) && (k == FIXED_FACE || k == FIXED_OFFER) {
                 continue;
             }
             // Join goes with bodies, the copy's kind and whether it follows with components.
@@ -11312,7 +11312,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
-            if matches!(d.kind, Kind::OffsetPlane { .. }) && (k == "keep_origin" || k == OFFSET_FIXED_FACE) {
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -12385,45 +12385,72 @@ pub(crate) fn offset_base_sketch(s: &Session, sel: &Sel) -> Option<u64> {
     s.doc.feature(*id).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id)
 }
 
-/// The face an Offset Plane dialog was told to use as a fixed plane ("Use fixed plane"), kept in
-/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
-pub(crate) const OFFSET_FIXED_FACE: &str = "fixed_face";
+/// The face an Offset Plane or Plane at Angle dialog was told to use as a fixed plane ("Use fixed
+/// plane"), kept in `extra` as the pick it was chosen for: picking another face drops the choice
+/// (#29494).
+pub(crate) const FIXED_FACE: &str = "fixed_face";
+
+/// The face whose refusal the panel last saw: "Use fixed plane" shows once the refusal has stood a
+/// frame with that face picked.
+const FIXED_OFFER: &str = "fixed_offer";
 
 /// What the command says when a face can't keep an attachment and a fixed plane would do: the
 /// refusal that "Use fixed plane" answers.
 const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
 
-/// The Offset Plane's Plane pick when it is a face, as `extra` keeps it.
-fn offset_plane_face(d: &Dialog) -> Option<Value> {
+/// The commands whose Plane pick (the first input) can be a face taken as a fixed plane.
+fn takes_fixed_face(kind: &Kind) -> bool {
+    matches!(kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
+}
+
+/// The Plane pick when it is a face, as `extra` keeps it.
+fn fixed_plane_face(d: &Dialog) -> Option<Value> {
+    if !takes_fixed_face(&d.kind) {
+        return None;
+    }
     sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
 }
 
-/// Whether the Offset Plane's picked face goes to the command as a fixed plane.
-pub(crate) fn offset_plane_fixed(d: &Dialog) -> bool {
-    offset_plane_face(d).is_some_and(|face| d.extra.get(OFFSET_FIXED_FACE) == Some(&face))
+/// Whether the picked face goes to the command as a fixed plane.
+pub(crate) fn plane_face_fixed(d: &Dialog) -> bool {
+    fixed_plane_face(d).is_some_and(|face| d.extra.get(FIXED_FACE) == Some(&face))
 }
 
-/// Offset Plane on a face whose history can't name it: OK is refused with a fixed plane named as
-/// the way out, and the panel offers it as Create Sketch does ("Use fixed plane"). Once chosen, the
-/// refusal is cleared, OK offsets the plane from the face's plane as it is now, and the panel says
-/// so (#29494).
-pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+/// Offset Plane or Plane at Angle on a face whose history can't name it: the preview or OK is
+/// refused with a fixed plane named as the way out, and the panel offers it as Create Sketch does
+/// ("Use fixed plane"). Once chosen, the refusal is cleared, the plane is made from the face's
+/// plane as it is now, and the panel says so (#29494).
+pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     use crate::tool_form::Field;
     use tool_body::render;
-    // An edited plane keeps the base it was made from (`extra.base`): no face pick to fix.
-    if !matches!(d.kind, Kind::OffsetPlane { .. }) || d.extra.contains_key("base") {
+    // An edited plane made from a fixed plane keeps it (`extra.base`): no face pick to fix.
+    if !takes_fixed_face(&d.kind) || d.extra.contains_key("base") {
         return;
     }
-    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.offset_plane_use_fixed_plane_explained"));
-    if offset_plane_fixed(d) {
+    // What a fixed plane does, in the command's own words.
+    let explanation = if matches!(d.kind, Kind::AnglePlane { .. }) {
+        tr!("ui.angle_plane_use_fixed_plane_explained")
+    } else {
+        tr!("ui.offset_plane_use_fixed_plane_explained")
+    };
+    let explained = || Field::hint("fixed_plane_explanation", explanation);
+    if plane_face_fixed(d) {
+        d.extra.remove(FIXED_OFFER);
         render(host, [explained()]);
         return;
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
-    d.extra.remove(OFFSET_FIXED_FACE);
-    let Some(face) = offset_plane_face(d) else { return };
-    // Offset Plane has no live preview: the refusal comes on OK, and stays while the picks do.
-    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
+    d.extra.remove(FIXED_FACE);
+    let refused = d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    let Some(face) = fixed_plane_face(d).filter(|_| refused) else {
+        d.extra.remove(FIXED_OFFER);
+        return;
+    };
+    // A live preview's refusal (Plane at Angle) can still be the one for the face picked before,
+    // until the next frame previews the new pick: the button waits for a refusal that stands a
+    // frame with this face.
+    if d.extra.insert(FIXED_OFFER.into(), face.clone()).as_ref() != Some(&face) {
+        host.request_repaint();
         return;
     }
     render(
@@ -12434,7 +12461,7 @@ pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut
     let mut use_fixed = false;
     render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
     if use_fixed {
-        d.extra.insert(OFFSET_FIXED_FACE.into(), face);
+        d.extra.insert(FIXED_FACE.into(), face);
         d.error = None;
     }
 }
@@ -12453,74 +12480,6 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
-}
-
-/// The face a Plane at Angle dialog was told to use as a fixed plane ("Use fixed plane"), kept in
-/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
-pub(crate) const ANGLE_FIXED_FACE: &str = "fixed_face";
-
-/// The face whose refusal the Plane at Angle panel last saw: "Use fixed plane" shows once the
-/// refusal has stood a frame with that face picked.
-const ANGLE_FIXED_OFFER: &str = "fixed_offer";
-
-/// What a construction-plane command says when a face can't keep an attachment and a fixed plane
-/// would do: the refusal that "Use fixed plane" answers.
-const ATTACHMENT_FIXED_REMEDY: &str = "\"fixed\": true to the face pick";
-
-/// The Plane at Angle's Plane pick when it is a face, as `extra` keeps it.
-fn angle_plane_face(d: &Dialog) -> Option<Value> {
-    if !matches!(d.kind, Kind::AnglePlane { .. }) {
-        return None;
-    }
-    sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
-}
-
-/// Whether the Plane at Angle's picked face goes to the command as a fixed plane.
-pub(crate) fn angle_plane_fixed(d: &Dialog) -> bool {
-    angle_plane_face(d).is_some_and(|face| d.extra.get(ANGLE_FIXED_FACE) == Some(&face))
-}
-
-/// Plane at Angle on a face whose history can't name it: the preview (or OK) is refused with a
-/// fixed plane named as the way out, and the panel offers it as Create Sketch does ("Use fixed
-/// plane"). Once chosen, the refusal is cleared and the plane turns from the face's plane as it
-/// is now, and the panel says so (#29494).
-pub(crate) fn angle_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
-    use crate::tool_form::Field;
-    use tool_body::render;
-    // An edited plane made from a fixed plane keeps it (`extra.base`): no face pick to fix.
-    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.extra.contains_key("base") {
-        return;
-    }
-    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.angle_plane_use_fixed_plane_explained"));
-    if angle_plane_fixed(d) {
-        d.extra.remove(ANGLE_FIXED_OFFER);
-        render(host, [explained()]);
-        return;
-    }
-    // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
-    d.extra.remove(ANGLE_FIXED_FACE);
-    let refused = d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(ATTACHMENT_FIXED_REMEDY));
-    let Some(face) = angle_plane_face(d).filter(|_| refused) else {
-        d.extra.remove(ANGLE_FIXED_OFFER);
-        return;
-    };
-    // The preview's refusal can still be the one for the face picked before, until the next frame
-    // previews the new pick: the button waits for a refusal that stands a frame with this face.
-    if d.extra.insert(ANGLE_FIXED_OFFER.into(), face.clone()).as_ref() != Some(&face) {
-        host.request_repaint();
-        return;
-    }
-    render(
-        host,
-        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
-    );
-    render(host, [explained()]);
-    let mut use_fixed = false;
-    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-    if use_fixed {
-        d.extra.insert(ANGLE_FIXED_FACE.into(), face);
-        d.error = None;
-    }
 }
 
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
