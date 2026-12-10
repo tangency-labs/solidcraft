@@ -78,7 +78,7 @@ use crate::topology::edge::{self, SetCurveOptions};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p1::UvTrimCurveArg;
 use crate::topology::edgeuse::p2 as eu2;
-use crate::topology::edgeuse::p3::{get_or_create_uv_trim_curve, normalized_evaluate};
+use crate::topology::edgeuse::p3::{get_or_create_uv_trim_curve, normalized_evaluate_read_only};
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{shell, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
@@ -253,6 +253,45 @@ fn apex_point(axis: Axis, [r, z]: [f64; 2], at: Point3) -> Point3 {
     let w = at - axis.origin;
     let radial = (w - axis.dir * w.dot(axis.dir)).unitize_or_z();
     axis.origin + axis.dir * z + radial * r
+}
+
+/// A ring chamfer's sharp circle can lie past the natural domain of a STEP support.
+/// The profile intersection gives both the plane's search box and the height on a cone.
+fn apex_domain(
+    k: &Kernel,
+    support: &Surface,
+    center: Point3,
+    radius: f64,
+    tol: f64,
+) -> Result<Extent2d> {
+    let mut domain = support.natural_uv_domain_with_nurb(k)?;
+    match support.kind() {
+        SurfaceKind::Plane(plane) => {
+            let uv = plane.project_point_to_uv_domain(center);
+            let scale = plane.uv_scale();
+            let u = (radius + tol) / scale.x.abs();
+            let v = (radius + tol) / scale.y.abs();
+            domain.add_point(Point2::new(uv.x - u, uv.y - v));
+            domain.add_point(Point2::new(uv.x + u, uv.y + v));
+        }
+        SurfaceKind::Cone(cone) => {
+            let origin = cone.canonical().origin;
+            let height = (center - origin.origin()).dot(origin.z_axis());
+            let step = support.step_uv_domain_with_nurb(k)?;
+            // Leave room for the solver on the far side of the intersection.
+            let end = if height < step.min().y {
+                height - tol
+            } else if height > step.max().y {
+                height + tol
+            } else {
+                return Ok(domain);
+            };
+            domain
+                .add_point(cone.convert_uv_from_step_to_nurbs(k, Point2::new(step.mid().x, end))?);
+        }
+        _ => return Err(defect("a ring chamfer apex has plane or cone supports")),
+    }
+    Ok(domain)
 }
 
 fn profile_point(axis: &Axis, p: Point3) -> [f64; 2] {
@@ -759,9 +798,29 @@ impl RingFilletRemoval {
     /// may make UV trim curves on `b`.
     fn plan(&mut self, k: &Kernel, b: &mut Brep) -> Result<()> {
         self.collect_ring_topology(k, b)?;
-        self.intersect_tangent_surfaces(k, b)?;
-        self.find_side_edge_extension(k, b, 0)?;
-        self.find_side_edge_extension(k, b, 1)
+        self.plan_sharp_edge(k, b)
+    }
+
+    fn plan_sharp_edge(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
+        let faces = [self.tan_face(0)?, self.tan_face(1)?];
+        // The sharp edge lies off the trimmed faces. Copy their supports without their
+        // owners, so planning can open the analytic windows without editing the body.
+        let mut supports = [
+            face_surface(b, faces[0])?.clone(),
+            face_surface(b, faces[1])?.clone(),
+        ];
+        if let (Some(axis), Some([radius, height])) = (self.axis, self.apex) {
+            let center = axis.origin + axis.dir * height;
+            for (face, support) in faces.into_iter().zip(&mut supports) {
+                let domain = apex_domain(k, support, center, radius, self.tol_3d)?;
+                super::chain_edit::extend_support(k, face, support, domain)?;
+            }
+        }
+        self.intersect_tangent_surfaces(k, b, &supports)?;
+        for (ii, support) in supports.iter().enumerate() {
+            self.find_side_edge_extension(k, b, ii, support)?;
+        }
+        Ok(())
     }
 
     /// Not upstream: whether `face` is a ring chamfer, decided from its geometry before any
@@ -810,9 +869,7 @@ impl RingFilletRemoval {
         let Some(mut removal) = Self::ring_chamfer(k, scratch, face, tol_3d)? else {
             return Ok(None);
         };
-        removal.intersect_tangent_surfaces(k, scratch)?;
-        removal.find_side_edge_extension(k, scratch, 0)?;
-        removal.find_side_edge_extension(k, scratch, 1)?;
+        removal.plan_sharp_edge(k, scratch)?;
         Ok(Some(PlannedChamferRing(removal)))
     }
 
@@ -977,25 +1034,23 @@ impl RingFilletRemoval {
     /// run on to it), or where the curve starts when neither tangent face has a seam at
     /// the rail.
     #[allow(clippy::too_many_lines)]
-    fn intersect_tangent_surfaces(&mut self, k: &Kernel, b: &mut Brep) -> Result<()> {
+    fn intersect_tangent_surfaces(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        supports: &[Surface; 2],
+    ) -> Result<()> {
         let tol = self.tol_3d;
-        let ssi = {
-            // (not upstream, #18575) copies without their faces (the copy constructor resets
-            // the owner): the sharp edge lies where the fillet was, off both faces, so the
-            // solve is of the untrimmed surfaces, and a face-owned surface's cache made
-            // without its face is not ported
-            let surf0 = face_surface(b, self.tan_face(0)?)?.clone();
-            let surf1 = face_surface(b, self.tan_face(1)?)?.clone();
-            surf0.global_surface_intersect(
-                k,
-                &surf0.natural_uv_domain_with_nurb(k)?,
-                &surf1,
-                &surf1.natural_uv_domain_with_nurb(k)?,
-                [true, true],
-                Some(tol / 4.0),
-                Some(deg_to_rad(20.0)),
-            )?
-        };
+        let [surf0, surf1] = supports;
+        let ssi = surf0.global_surface_intersect(
+            k,
+            &surf0.natural_uv_domain_with_nurb(k)?,
+            surf1,
+            &surf1.natural_uv_domain_with_nurb(k)?,
+            [true, true],
+            Some(tol / 4.0),
+            Some(deg_to_rad(20.0)),
+        )?;
         let mut curves_3d: Vec<Option<Curve>> = ssi.curves_3d.into_iter().map(Some).collect();
 
         // The rails' samples, and how far apart the rails are: a sharp edge lies within a
@@ -1009,7 +1064,7 @@ impl RingFilletRemoval {
             )?;
             for kk in 0..NUM_SAMPLES {
                 let t = (f64::from(kk) + 0.5) / f64::from(NUM_SAMPLES);
-                pts.push(normalized_evaluate(k, b, prim, t, false, false, true)?.point);
+                pts.push(normalized_evaluate_read_only(k, b, prim, t, false, false)?.point);
             }
         }
         let mut chord = 0.0;
@@ -1253,10 +1308,7 @@ impl RingFilletRemoval {
             )?;
         }
         let ivl = sharp.natural_interval();
-        for ii in 0..2 {
-            let face = self.tan_face(ii)?;
-            // (a copy without its face, as the intersection's)
-            let surf = face_surface(b, face)?.clone();
+        for (ii, surf) in supports.iter().enumerate() {
             let natural = surf.natural_uv_domain_with_nurb(k)?;
             for kk in 0..=16u32 {
                 let p = sharp.evaluate_point(k, ivl.evaluate(f64::from(kk) / 16.0))?;
@@ -1271,7 +1323,7 @@ impl RingFilletRemoval {
                 .tan_domains
                 .get_mut(ii)
                 .ok_or_else(|| null("side index"))? =
-                Some(super::chain_edit::support_domain(k, &surf, &sharp)?);
+                Some(super::chain_edit::support_domain(k, surf, &sharp)?);
         }
         self.new_edge_curve = Some(sharp);
         Ok(())
@@ -1413,12 +1465,17 @@ impl RingFilletRemoval {
     /// on to the new vertex, on its own curve (found by `IntersectTangentSurfaces`) and
     /// on its UV trims, each continued along its own line. A UV trim that does not reach
     /// a point of the face's surface at the new vertex fails the removal.
-    fn find_side_edge_extension(&mut self, k: &Kernel, b: &Brep, which_side: usize) -> Result<()> {
+    fn find_side_edge_extension(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        which_side: usize,
+        surf: &Surface,
+    ) -> Result<()> {
         let Some(side) = self.side_edge(which_side) else {
             return Ok(());
         };
         let tol = self.tol_3d;
-        let surf = face_surface(b, self.tan_face(which_side)?)?;
         let new_t = *self
             .side_params
             .get(which_side)
@@ -1958,10 +2015,12 @@ mod tests {
         (k, b, chamfer)
     }
 
-    /// A ring chamfer whose sharp edge cannot be built gets the ring removal's own refusal,
-    /// not the four-sided removal's (of a three-edged face); the B-rep is left as it was.
+    /// The chamfer's retained supports meet beyond their trimmed domains at r 20, z 15.
     #[test]
-    fn a_ring_chamfer_whose_sharp_edge_is_refused_gets_the_ring_removals_refusal() {
+    fn a_ring_chamfer_continues_its_supports_to_the_sharp_circle() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+
         // premises: a ring chamfer, apex (20, 15); the four-sided removal refuses it otherwise
         let (k, b, chamfer) = boss_with_a_chamfer_past_its_top();
         let tol = crate::topology::face::p2::tolerance(&b, chamfer).unwrap();
@@ -1986,17 +2045,25 @@ mod tests {
         );
 
         let (mut k, mut b, chamfer) = boss_with_a_chamfer_past_its_top();
-        let before = (trimmed_uses(&b), b.face_list().len(), b.edge_list().len());
-        let refusal =
-            crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, chamfer, None)
-                .unwrap_err();
+        crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, chamfer, None).unwrap();
         assert_eq!(
-            refusal.blend_failure(),
-            Some(&BlendFailure::RemovalRefused(R::TangentSurfacesDoNotMeet))
+            (
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len()
+            ),
+            (3, 3, 2)
         );
-        assert!(refusal.is_refusal() && !refusal.is_defect());
-        let after = (trimmed_uses(&b), b.face_list().len(), b.edge_list().len());
-        assert_eq!(before, after);
+        let attrs = PropertyAttributes {
+            store: &AttributeStore::default(),
+            key_of: &|_| ObjectKey(0),
+        };
+        let measured = brep_volume(&k, &mut b, 1e-8, &attrs).unwrap();
+        let expected = 20.0 * 20.0 * 15.0 * PI;
+        assert!(
+            (measured - expected).abs() < 1e-5,
+            "{measured} vs {expected}"
+        );
     }
 
     /// A plate (r 20, z 0 to 10) with a drafted hole (r 3 at z -1 to r 3.2 at z 11) countersunk

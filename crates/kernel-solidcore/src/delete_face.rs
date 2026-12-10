@@ -1810,6 +1810,10 @@ mod tests {
         let healed = delete_faces(&imported, &chamfers).unwrap();
         let record = healed.record();
         assert_eq!((record.faces.len(), record.edges.len(), record.vertices.len(), record.shells.len()), (4, 6, 4, 1));
+        assert_eq!(cylinder_faces(&healed).len(), 2);
+        for radius in [6.0, 12.0] {
+            assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
+        }
         assert!(crate::failing_check(&healed).unwrap().is_none());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
