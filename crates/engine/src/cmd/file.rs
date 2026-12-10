@@ -2530,7 +2530,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2643,18 +2643,19 @@ pub(super) struct OpenedEvaluation {
 }
 
 impl OpenedEvaluation {
-    /// The kept evaluation of `doc`, the design read from `path`, before anything changes it.
-    /// `None` when the file keeps a model this build takes (`has_model`, or a signed file, whose
-    /// signature covers no cache), or no local cache is kept. One an earlier build kept is taken
-    /// only in a window (`windowed`) and as [`stale_model_taken`] says: a script's open evaluates
-    /// with this build.
-    pub(super) fn find(path: &str, doc: &Document, has_model: bool, windowed: bool) -> Option<Self> {
+    /// The kept evaluation of the design read from `path`, named by what its file holds
+    /// (`content`, [`solidcraft_io::DesignFile::content`]): the design is never written out
+    /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
+    /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
+    /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
+    /// [`stale_model_taken`] says: a script's open evaluates with this build.
+    pub(super) fn find(path: &str, content: Option<&str>, has_model: bool, windowed: bool) -> Option<Self> {
         if has_model {
             return None;
         }
         let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
         let file = super::design_link::absolute(std::path::Path::new(path));
-        let key = solidcraft_io::ImportCache::design_key(doc.to_json().as_bytes(), &file.to_string_lossy());
+        let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
             Some((model, true)) => (Some(model), true),
             Some((model, false)) if windowed && stale_model_taken() => (Some(model), false),
