@@ -827,21 +827,26 @@ pub enum NotifyArg {
 
 /// What [`ArenaNotifyState::seed`] has visited, for the tests of the callers that must not
 /// seed a whole B-rep for each edit they make (solidcraft#15786). Compiled only for tests.
+/// Counted on the thread that seeds: `cargo test` runs a crate's tests side by side in one
+/// process, and a process-wide counter would mix in the seedings of every other test that
+/// touched a B-rep while the measuring test ran (#29786).
 #[cfg(test)]
 pub(crate) mod seeded {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::cell::Cell;
 
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static ENTITIES: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) fn note(entities: usize) {
-        CALLS.fetch_add(1, Relaxed);
-        ENTITIES.fetch_add(entities as u64, Relaxed);
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+        static ENTITIES: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// The calls and the entities they visited since the last [`take`].
+    pub(crate) fn note(entities: usize) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        ENTITIES.with(|c| c.set(c.get() + entities as u64));
+    }
+
+    /// The calls and the entities this thread visited since the last [`take`].
     pub(crate) fn take() -> (u64, u64) {
-        (CALLS.swap(0, Relaxed), ENTITIES.swap(0, Relaxed))
+        (CALLS.with(|c| c.replace(0)), ENTITIES.with(|c| c.replace(0)))
     }
 }
 

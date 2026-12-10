@@ -1547,6 +1547,13 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 static READS: std::sync::OnceLock<Mutex<LruCache<LinkReadKey, LinkRead>>> = std::sync::OnceLock::new();
 const READS_SIZE: usize = 256;
 
+/// Tests that insert into [`READS`] and read it back across several operations take this lock,
+/// so the 320-entry burst of `lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads`
+/// cannot evict their entries while they run (#29786). Taken before [`FILE_DIGEST_TEST_LOCK`],
+/// never the other way round.
+#[cfg(test)]
+static READS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn reads_cache() -> &'static Mutex<LruCache<LinkReadKey, LinkRead>> {
     READS.get_or_init(|| Mutex::new(LruCache::new(READS_SIZE)))
 }
@@ -10298,6 +10305,8 @@ mod tests {
     /// face names, materials, appearances, placement transforms, cold reload and Update Links.
     #[test]
     fn insert_design_of_step_backed_part_uses_native_records_without_step_roundtrip_or_meshing() {
+        // The "unchanged" verdicts below rest on this test's READS cache entries (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-native-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12339,6 +12348,9 @@ mod tests {
 
     #[test]
     fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
+        // The burst below fills and evicts the process-global READS cache: no other test may
+        // rely on its entries while it runs (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
         let mut small = LruCache::new(2);
         small.insert("a".to_string(), 1usize);
@@ -12799,6 +12811,8 @@ mod tests {
 
     #[test]
     fn unchanged_read_tracks_mesh_digest_without_retaining_mesh_buffers() {
+        // The hit assertions below read back the entry this test inserted into READS (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-mesh-digest-{}", std::process::id()));
         let file = dir.join("mesh_part.sc");
         let kind = FeatureKind::Import {
