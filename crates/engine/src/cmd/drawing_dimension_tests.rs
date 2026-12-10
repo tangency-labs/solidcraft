@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
 use cad_values::{Vec2, Vec3};
@@ -535,7 +536,7 @@ fn a_point_on_a_curved_edge_finds_it_between_its_chords() {
     run(&mut s, "solid.fillet", json!({"edges": [[80, 20, 30]], "radius": 5, "body": "Box"}));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     let rim = |radius: f64, degrees: f64| {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         json!([40.0 + radius * cos, 0.0, 15.0 + radius * sin])
     };
     // The hole's rim is one closed edge, and every point on it names that edge.
@@ -547,7 +548,7 @@ fn a_point_on_a_curved_edge_finds_it_between_its_chords() {
     }
     assert_eq!(named.len(), 1, "{named:?}");
     assert!(refused(&mut s, json!({"view": ids::encode(view), "kind": {"radial": {"edge": rim(7.0, 20.0)}}})).contains("no edge"));
-    let (sin, cos) = 45f64.to_radians().sin_cos();
+    let (sin, cos) = 45f64.to_radians().det_sin_cos();
     reads(&add(&mut s, view, json!({"radial": {"edge": [75.0 + 5.0 * cos, 0.0, 25.0 + 5.0 * sin]}})), 5.0, "R5.00");
     reads(&add(&mut s, view, json!({"length": {"edge": [74.99, 0, 30]}})), 75.0, "75.00");
 }
@@ -567,7 +568,7 @@ fn a_round_edge_seen_edge_on_reads_the_length_of_its_line() {
     run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 4, "body": "Box"}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 42, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
-    let (sin, cos) = 45f64.to_radians().sin_cos();
+    let (sin, cos) = 45f64.to_radians().det_sin_cos();
     let boss_end = json!({"body": "Box", "index": round_index(&s, [100.0, 20.0, 15.0], 5.0)});
     reads(&add(&mut s, view, json!({"length": {"edge": boss_end}})), 10.0, "10.00");
     reads(&add(&mut s, view, json!({"length": {"edge": boss_end, "direction": "vertical"}})), 10.0, "10.00");
@@ -621,7 +622,7 @@ fn a_round_edge_seen_edge_on_measures_angles_and_linear_distances() {
     assert!(par.contains("parallel"), "{par}");
 
     // Face-on hole rim is still not a line and stays refused as "isn't straight".
-    let (sin, cos) = 45f64.to_radians().sin_cos();
+    let (sin, cos) = 45f64.to_radians().det_sin_cos();
     let face_on = json!([15.0 + 1.5 * cos, 0.0, 3.0 + 1.5 * sin]);
     let err = refused(&mut s, json!({"view": ids::encode(view), "kind": {"angle": {"a": plate_bottom, "b": face_on}}}));
     assert!(err.contains("isn't straight"), "{err}");
@@ -1132,7 +1133,7 @@ fn an_ordinate_leader_from_a_round_edges_extreme_starts_a_gap_clear_of_it() {
         let body = &state.bodies[0].body;
         (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).find(|p| (p.z - 10.0).abs() < 1e-9).unwrap()
     };
-    let turn = -seam.y.atan2(seam.x).to_degrees();
+    let turn = -seam.y.det_atan2(seam.x).to_degrees();
     run(&mut s, "solid.move", json!({"bodies": ["Box"], "axis": [0, 0, 1], "angle": turn, "origin": [0, 0, 0]}));
     let (mut s, view) = drawn_from(s, NamedView::Top);
     let rim = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 10.0], 20.0)}});
@@ -1576,7 +1577,7 @@ fn a_cylinders_diameter_is_read_between_its_silhouettes() {
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 42, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     // 30° round from the boss's top, away from where its two half faces meet.
-    let on_boss = [90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().cos()];
+    let on_boss = [90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().det_cos()];
     let boss = add(&mut s, view, json!({"cylinder": {"face": on_boss}}));
     reads(&boss, 10.0, "Ø10.00");
     assert_eq!((boss["exact"].clone(), boss["foreshortened"].clone()), (json!(true), json!(false)), "{boss}");
@@ -1601,7 +1602,7 @@ fn a_cylinders_diameter_is_read_between_its_silhouettes() {
     }
     let v = ids::encode(view);
     let cylinder = |face: Value| json!({"view": v, "kind": {"cylinder": {"face": face}}});
-    let on_fillet = [40.0, 4.0 - 4.0 * 45f64.to_radians().cos(), 26.0 + 4.0 * 45f64.to_radians().sin()];
+    let on_fillet = [40.0, 4.0 - 4.0 * 45f64.to_radians().det_cos(), 26.0 + 4.0 * 45f64.to_radians().det_sin()];
     let cases = [
         (cylinder(json!([40, 0, 10])), "isn't a cylinder"),
         (cylinder(json!(on_fillet)), "isn't a whole cylinder in this view"),
@@ -1754,7 +1755,7 @@ fn a_cones_angle_is_read_between_its_silhouettes() {
         run(s, "solid.cylinder", base);
         run(s, "solid.chamfer", json!({"edges": [[x + 10.0, 20, 20]], "distance": across, "distance2": down, "body": name}));
         let (r, turn) = (10.0 - across / 2.0, -std::f64::consts::FRAC_PI_4);
-        [x + r * turn.cos(), 20.0 + r * turn.sin(), 20.0 - down / 2.0]
+        [x + r * turn.det_cos(), 20.0 + r * turn.det_sin(), 20.0 - down / 2.0]
     };
     let (even, steep, flat) = (pin(&mut s, 140.0, "Even", 2.0, 2.0), pin(&mut s, 180.0, "Steep", 1.0, 3.0), pin(&mut s, 220.0, "Flat", 3.0, 1.0));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
@@ -1766,8 +1767,8 @@ fn a_cones_angle_is_read_between_its_silhouettes() {
     reads_near(&square, 90.0, "90.00°");
     let saved = square["record"]["kind"]["cone"]["face"].clone();
     assert!(saved["body"] == "Even" && saved["name"].as_str().is_some_and(|n| !n.is_empty()), "{saved}");
-    reads_near(&add(&mut s, view, json!({"cone": {"face": steep}})), 2.0 * (1f64 / 3.0).atan().to_degrees(), "36.87°");
-    reads_near(&add(&mut s, view, json!({"cone": {"face": flat}})), 2.0 * 3f64.atan().to_degrees(), "143.13°");
+    reads_near(&add(&mut s, view, json!({"cone": {"face": steep}})), 2.0 * (1f64 / 3.0).det_atan().to_degrees(), "36.87°");
+    reads_near(&add(&mut s, view, json!({"cone": {"face": flat}})), 2.0 * 3f64.det_atan().to_degrees(), "143.13°");
     let id = square["dimension"].clone();
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let p = json!({"dimension": id, "set": {"direction": "horizontal"}});
@@ -1804,7 +1805,7 @@ fn two_cylinders_read_between_the_silhouettes_given() {
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 42, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     // Each 30° round from its boss's top, away from where its two half faces meet.
-    let on = |r: f64, z: f64| json!([90.0, 20.0 + r * 30f64.to_radians().sin(), z + r * 30f64.to_radians().cos()]);
+    let on = |r: f64, z: f64| json!([90.0, 20.0 + r * 30f64.to_radians().det_sin(), z + r * 30f64.to_radians().det_cos()]);
     let (big, small) = (on(5.0, 15.0), on(3.0, 25.0));
     let between = |a: &str, b: &str| json!({"silhouettes": {"a": {"face": big, "side": a}, "b": {"face": small, "side": b}}});
     for (a, b, value) in [("near", "near", 2.0), ("near", "far", 8.0), ("far", "near", 12.0), ("far", "far", 18.0)] {
@@ -1829,7 +1830,7 @@ fn two_cylinders_read_between_the_silhouettes_given() {
     let v = ids::encode(view);
     let with =
         |b: Value, side: &str| json!({"view": v, "kind": {"silhouettes": {"a": {"face": big, "side": "near"}, "b": {"face": b, "side": side}}}});
-    let on_fillet = [40.0, 4.0 - 4.0 * 45f64.to_radians().cos(), 26.0 + 4.0 * 45f64.to_radians().sin()];
+    let on_fillet = [40.0, 4.0 - 4.0 * 45f64.to_radians().det_cos(), 26.0 + 4.0 * 45f64.to_radians().det_sin()];
     let halves = json!({"view": v, "kind": {"silhouettes": {"a": {"face": big, "side": "near"}, "b": {"face": other_half, "side": "far"},
         "direction": "vertical"}}});
     let cases = [
@@ -2580,7 +2581,7 @@ fn a_bad_repair_pick_changes_nothing() {
         run(&mut s, "solid.cylinder", boss);
     }
     run(&mut s, "drawing.open", drawing.clone());
-    let on = |r: f64, z: f64| json!([90.0, 20.0 + r * 30f64.to_radians().sin(), z + r * 30f64.to_radians().cos()]);
+    let on = |r: f64, z: f64| json!([90.0, 20.0 + r * 30f64.to_radians().det_sin(), z + r * 30f64.to_radians().det_cos()]);
     let between = json!({"silhouettes": {"a": {"face": on(5.0, 15.0), "side": "near"}, "b": {"face": on(3.0, 25.0), "side": "near"}}});
     let silhouettes = add(&mut s, view, between)["dimension"].clone();
     let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
@@ -3522,6 +3523,39 @@ fn renaming_the_plate_keeps_its_five_dimensions() {
     read_as(&mut s, &five, PLATE);
 }
 
+/// Redo and a drawing's own undo after a rename: the five dimensions still name the body as the
+/// model does.
+#[test]
+fn a_renamed_plates_dimensions_survive_redo_and_drawing_undo() {
+    let (mut s, _, five) = plate_with_five();
+    in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.redo", json!({}));
+    let named_base = |s: &mut Session| {
+        for (added, value) in five.iter().zip(PLATE).take(4) {
+            let read = run(s, INSPECT, json!({"dimension": added["dimension"]}));
+            assert_eq!(read["status"], "ok", "{value}: {read}");
+            assert!(!read["record"]["kind"].to_string().contains("Plate"), "{read}");
+        }
+    };
+    named_base(&mut s);
+    // The drawing's last step, which added the fifth, was saved while the body was still the plate.
+    run(&mut s, "edit.undo", json!({}));
+    named_base(&mut s);
+}
+
+/// A body name with a line break is refused, as the drawing's references could not keep it: the
+/// five dimensions still read as the plate's.
+#[test]
+fn a_rename_to_a_name_with_a_line_break_is_refused() {
+    let (mut s, _, five) = plate_with_five();
+    let refused = crate::drawing_scene::tests::with_the_model(&mut s, |s| {
+        s.execute("body.rename", &json!({"body": "Plate", "name": "Base\nPlate"})).expect_err("a line break in a body name")
+    });
+    assert!(refused.to_string().contains("control characters"), "{refused}");
+    read_as(&mut s, &five, PLATE);
+}
+
 /// A point of a reply, `[x, y]`.
 fn xy(v: &Value) -> Vec2 {
     Vec2::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
@@ -4402,8 +4436,8 @@ fn sectioned_cylinder_views() -> (Session, u64, u64, u64, [f64; 3], [f64; 3]) {
     )
     .unwrap();
     let angle = 30f64.to_radians();
-    let on_boss = [90.0, 20.0 - 5.0 * angle.sin(), 15.0 + 5.0 * angle.cos()];
-    let on_bore = [30.0 + 6.0 * angle.cos(), 20.0 - 6.0 * angle.sin(), 15.0];
+    let on_boss = [90.0, 20.0 - 5.0 * angle.det_sin(), 15.0 + 5.0 * angle.det_cos()];
+    let on_bore = [30.0 + 6.0 * angle.det_cos(), 20.0 - 6.0 * angle.det_sin(), 15.0];
     (s, top, front, section, on_boss, on_bore)
 }
 
@@ -4918,8 +4952,8 @@ fn a_piping_elbow_dimensions_axis_to_axis_across_occurrences_at_arbitrary_angle(
     let angle_deg: f64 = 57.3;
     let angle = angle_deg.to_radians();
     let leg_len = 100.0;
-    let p2_x = leg_len * angle.cos();
-    let p2_z = leg_len * angle.sin();
+    let p2_x = leg_len * angle.det_cos();
+    let p2_z = leg_len * angle.det_sin();
 
     // Pipe 1 (horizontal along -X, leaving a 20 mm elbow gap before P1 = (0, 0, 0)).
     let occ1 = run(&mut s, "component.create", json!({"name": "Pipe1"}))["occurrence"].clone();

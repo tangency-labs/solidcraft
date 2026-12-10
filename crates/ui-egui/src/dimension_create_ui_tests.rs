@@ -1,5 +1,6 @@
 //! Dimension creation is an editable draft, accepted by the real focused value field.
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -2192,7 +2193,7 @@ fn midpoint_pairs_dimension_sketch_and_projected_model_edges() {
                 .expect("each pick remains a midpoint");
             assert_eq!(sk.curves[l].link.is_some(), expected);
         }
-        let measured = ((first[0] - second[0]).powi(2) + (first[1] - second[1]).powi(2)).sqrt();
+        let measured = ((first[0] - second[0]).det_powi(2) + (first[1] - second[1]).det_powi(2)).sqrt();
         assert!((solidcraft_engine::sketch::measure_dimension(sk, &c.kind).unwrap() - measured).abs() < 1e-6);
         assert_eq!(h.app.session.undo.len(), undo + 1);
         h.app.run("edit.undo", json!({})).unwrap();
@@ -2879,7 +2880,7 @@ fn a_dimension_on_a_text_says_the_text_is_placed_in_edit_text() {
         .iter()
         .filter(|c| c["type"] == "line" && c["link"].is_string())
         .map(|c| (xy(&c["start_at"]), xy(&c["end_at"])))
-        .max_by(|(a, b), (c, d)| (b[0] - a[0]).hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).hypot(d[1] - c[1])))
+        .max_by(|(a, b), (c, d)| (b[0] - a[0]).det_hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).det_hypot(d[1] - c[1])))
         .expect("the letter I has straight edges");
     let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
     h.step(&json!({"click":{"world":[mid[0],mid[1],0]}})).unwrap();
@@ -3497,6 +3498,55 @@ fn click_menu_row(h: &mut Harness, id: &str) {
 
 fn menu_open(h: &mut Harness) -> bool {
     h.call("ui.menu", json!({}))["result"]["open"] == json!(true)
+}
+
+/// #29334: placing a dimension from a line to a parallel construction line, the half of a
+/// revolve profile, the menu offers Switch to Diameter as it does for a circle; the row places a
+/// diameter about that line. It starts as a distance, as it did ("Changes a default: no"), and a
+/// line across the reference gets no row.
+#[test]
+fn a_line_to_construction_line_dimension_switches_to_a_diameter_while_placed() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[15, 0], [15, 30]], "ids": ["side"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[-10, -5], [-10, 35]], "ids": ["axis"]})).unwrap();
+    h.app.run("sketch.construction", json!({"curves": ["axis"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[25, 0], [45, 20]], "ids": ["slant"]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = cad_values::Vec3::new(15.0, 15.0, 0.0);
+    h.settle();
+
+    // A line across the reference: an angle, no switch.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 5]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [-10, 25]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), None, "a slanted line has no diameter about the axis");
+    crate::dim_view::cancel();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+
+    // The parallel side: a distance first, then the menu's row makes it a diameter.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [15, 22]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [-10, 8]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false), "it starts as a distance: {:?}", h.app.tool.as_ref().map(|t| &t.picks));
+    let menu = right_click_menu(&mut h, [8.0, 40.0]);
+    assert_eq!(menu[0], ("ui.togglePlacementDiameter".to_owned(), "Switch to Diameter".to_owned()), "{menu:?}");
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::LinearDiameter { value, .. }) if (*value - 50.0).abs() < 1e-6),
+        "{:?}",
+        sketch_dimensions(&h)
+    );
+    crate::dim_view::cancel();
 }
 
 /// #26227, #26649: while placing a dimension on a circle or arc, a right-click on the view opens

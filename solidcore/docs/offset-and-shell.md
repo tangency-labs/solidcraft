@@ -767,6 +767,18 @@ then each other feature on its own. Each cap's rim is taken out where the cap an
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
 
+On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
+at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
+the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
+falls inside the enlarged bore, the material edge must follow the walls' intersection, not the
+old seam's endpoint.
+`offset_executive/spline_seams.rs` places the **cavity's** chart in the middle of the widest run
+of knot spans proved clear of all the adjacent bores: the projected control hull of each span
+stays outside the enlarged bore by more than the wall thickness plus the input tolerance.
+`surface/spline_seam.rs` splits and rejoins the spline by knot insertion [11, §§5.2–5.3].
+A crease is not a chart cut; it is never moved. Without a proved free strip the face keeps
+its chart. The outer operand of the difference keeps its own chart in either case.
+
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
 `symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.

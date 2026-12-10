@@ -4,6 +4,7 @@
 //! component into its frame, and every evaluation wrote every imported STEP file out again to
 //! fingerprint it, so each sketch command took longer the more parts were inserted.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -450,7 +451,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
                 let solution = joints::solve(&doc, &snapshot.state());
                 assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "{solution:?}");
                 let point = apply_point(&solution.world[&occurrence], Vec3::new(5.0, 0.0, 10.0));
-                assert!(point.dist(Vec3::new(5.0 * angle.cos(), 5.0 * angle.sin(), 10.0)) < 1e-9);
+                assert!(point.dist(Vec3::new(5.0 * angle.det_cos(), 5.0 * angle.det_sin(), 10.0)) < 1e-9);
                 doc.apply_joint_solution(&solution);
             }
         }
@@ -2139,6 +2140,39 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
     assert!((volume(&model, &board) - 100_000.0).abs() < 1e-6, "{}", volume(&model, &board));
 }
 
+/// A placement takes the next item id, but builds nothing: the shared evaluation's proof must
+/// keep the model rather than evaluate the whole timeline again for every copy (#1147).
+#[test]
+fn adding_a_placement_keeps_the_placement_reuse_proof() {
+    let mut doc = Document::new("adding a placement");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let cube = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Cube"),
+        )
+        .unwrap();
+    doc.feature_mut(cube).unwrap().component = comp;
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    let state = model.state();
+    let next_id = doc.next_id;
+    let occurrence = Arc::make_mut(&mut doc).add_occurrence(comp, 0, rigid(Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+    assert!(occurrence >= next_id && doc.next_id > next_id, "the placement took a new id");
+    assert!(!model.evaluate_shared(&doc), "adding a placement must keep the placement proof");
+    assert_eq!(model.last_recomputed, 0);
+    assert!(Arc::ptr_eq(&state, &model.state()), "the evaluated model is kept");
+}
+
 /// A root design with two 10 x 10 x 4 mm plates, "Plate" at the origin and "Other" 30 mm along Y,
 /// and a sketch on origin plane `plane` of the rectangle `profile` spans (opposite corners, in mm):
 /// (the plate part, the other part, the sketch).
@@ -2229,6 +2263,7 @@ fn a_revolve_to_its_own_part_keeps_its_result_when_another_part_moves() {
         join_profile_arcs: false,
         join_profile_curves: false,
         to: Some(serde_json::from_value(serde_json::json!([5.0, 5.0, 4.0])).unwrap()),
+        to_ref: None,
     };
     let revolve = add_named(&mut doc, kind);
     let mut model = Model::new();
@@ -4717,7 +4752,7 @@ fn a_hole_into_a_rim_still_bores_its_sheet_beside_far_ones() {
     // It takes the bore's cylinder through the plate's 60: π (d/2)² 60 = 106.03 mm³ (to 2 %, as on
     // main).
     let removed = whole - volume(&work.model, &near);
-    let bore = std::f64::consts::PI * (d / 2.0).powi(2) * 60.0;
+    let bore = std::f64::consts::PI * (d / 2.0).det_powi(2) * 60.0;
     assert!((removed - bore).abs() < 0.02 * bore, "removed {removed} of {bore}");
 }
 
@@ -5751,7 +5786,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     let work = counted(|| {
         let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
         let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
-        let expected = std::f64::consts::PI * 1.5_f64.powi(2) * (2.0 + reach.top);
+        let expected = std::f64::consts::PI * 1.5_f64.det_powi(2) * (2.0 + reach.top);
         assert!((volume - expected).abs() < 1e-6, "{volume}");
     });
     assert_eq!(work.run_on_probes, 1);
@@ -7881,6 +7916,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevB"),
         )
@@ -7951,6 +7987,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevC"),
         )
@@ -10172,6 +10209,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevRoot"),
         )
@@ -10444,6 +10482,12 @@ fn renaming_reached_component_invalidates_its_cache_key() {
     let err_rolled = rolled.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
     assert!(err_rolled.contains("RenamedWhileRolled"), "expected rolled miss naming RenamedWhileRolled, got: {err_rolled}");
     assert!(rolled.last_recomputed >= 1);
+
+    // So must the model's own result, when the model that failed it evaluates the renamed design.
+    model.evaluate(&doc);
+    let err_live = model.result(cut).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err_live.contains("RenamedWhileRolled"), "expected the live error naming RenamedWhileRolled, got: {err_live}");
+    assert!(model.last_recomputed >= 1);
 }
 
 /// Adding a missing destination component for a `BodyTransfer` must invalidate its cached refusal
@@ -13635,8 +13679,8 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
     let work = counted(|| {
         assert!(join_pieces_added(&before, &after_first_plain).is_empty());
         assert_eq!(join_pieces_added(&before, &after_first_two), vec![("Dup".to_string(), 2)]);
-        super::note_cut_cavity(&before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
-        super::note_cut_cavity(&before, &after_first_cavity, cut_feature, &mut warn_cavity);
+        super::note_cut_cavity(&doc, &before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
+        super::note_cut_cavity(&doc, &before, &after_first_cavity, cut_feature, &mut warn_cavity);
     });
     assert_eq!(work.body_searches, 0, "indexed notice helpers must not linearly scan bodies: {work:?}");
     assert!(warn_plain.is_none(), "first match has no cavity: {warn_plain:?}");
@@ -13878,7 +13922,7 @@ fn bench_multibody_cut_join_eval_scaling() {
     let helper_counts = counted(|| {
         for _ in 0..200 {
             let mut warn = None;
-            super::note_cut_cavity(&before, &after, cut_feature, &mut warn);
+            super::note_cut_cavity(&full_doc, &before, &after, cut_feature, &mut warn);
             assert!(warn.is_none());
             assert!(join_pieces_added(&before, &after).is_empty());
         }
@@ -14609,6 +14653,7 @@ END-ISO-10303-21;\n";
 mod chain_order_tests {
     use super::*;
     use crate::eval::chain_order as eval_chain_order;
+    use cad_geom::det::DetMath;
     use solidcraft_sketch::CurveKind;
 
     /// Verbatim pre-optimization [`SolvedSketch::chain_order`] for bit-identical parity and A+B benchmarking.
@@ -14716,8 +14761,8 @@ mod chain_order_tests {
             let mut batch = sketch.batch();
             for i in 0..n {
                 let id = format!("c{i}");
-                let p_lo = Vec2::new(offset.x + i as f64 * 10.0, offset.y + (i as f64 * 0.3).sin());
-                let p_hi = Vec2::new(offset.x + (i + 1) as f64 * 10.0, offset.y + ((i + 1) as f64 * 0.3).sin());
+                let p_lo = Vec2::new(offset.x + i as f64 * 10.0, offset.y + (i as f64 * 0.3).det_sin());
+                let p_hi = Vec2::new(offset.x + (i + 1) as f64 * 10.0, offset.y + ((i + 1) as f64 * 0.3).det_sin());
                 // Straddle 2 * tol cell boundaries with controlled sub-tolerance jitter.
                 let dx = if i.is_multiple_of(3) { jitter } else { -jitter };
                 let dy = if i.is_multiple_of(2) { -jitter * 0.5 } else { jitter * 0.5 };
@@ -14876,8 +14921,8 @@ mod chain_order_tests {
         // 2. Shuffled 3D open chain with boundary-straddling jitter and exact == joint distance.
         let mut open_3d: Vec<Item> = (0..50usize)
             .map(|i| {
-                let p0 = Vec3::new(i as f64 * 5.0 - 1e-4, (i as f64 * 0.2).sin() * 3.0, (i as f64 * 0.15).cos() * 2.0);
-                let p1 = Vec3::new((i + 1) as f64 * 5.0 - 1e-4, ((i + 1) as f64 * 0.2).sin() * 3.0, ((i + 1) as f64 * 0.15).cos() * 2.0);
+                let p0 = Vec3::new(i as f64 * 5.0 - 1e-4, (i as f64 * 0.2).det_sin() * 3.0, (i as f64 * 0.15).det_cos() * 2.0);
+                let p1 = Vec3::new((i + 1) as f64 * 5.0 - 1e-4, ((i + 1) as f64 * 0.2).det_sin() * 3.0, ((i + 1) as f64 * 0.15).det_cos() * 2.0);
                 // Exact `== joint` gap on every 5th joint, sub-joint jitter elsewhere.
                 let gap = if i.is_multiple_of(5) { Vec3::new(joint, 0.0, 0.0) } else { Vec3::new(0.3 * joint, -0.2 * joint, 0.2 * joint) };
                 let seg = if !i.is_multiple_of(2) { (p1, p0 + gap) } else { (p0 + gap, p1) };
@@ -14895,8 +14940,8 @@ mod chain_order_tests {
             .map(|i| {
                 let a0 = (i as f64) * std::f64::consts::TAU / (ring_n as f64);
                 let a1 = ((i + 1) % ring_n) as f64 * std::f64::consts::TAU / (ring_n as f64);
-                let p0 = Vec3::new(a0.cos() * 10.0, a0.sin() * 10.0, a0.cos() * 2.0);
-                let p1 = Vec3::new(a1.cos() * 10.0, a1.sin() * 10.0, a1.cos() * 2.0);
+                let p0 = Vec3::new(a0.det_cos() * 10.0, a0.det_sin() * 10.0, a0.det_cos() * 2.0);
+                let p1 = Vec3::new(a1.det_cos() * 10.0, a1.det_sin() * 10.0, a1.det_cos() * 2.0);
                 (i, Some(if i.is_multiple_of(3) { (p1, p0) } else { (p0, p1) }))
             })
             .collect();
@@ -15011,8 +15056,8 @@ mod chain_order_tests {
         for n in [1024usize, 4096] {
             let chain: Vec<(usize, (Vec3, Vec3))> = (0..n)
                 .map(|i| {
-                    let p0 = Vec3::new(i as f64 * 5.0, (i as f64 * 0.1).sin() * 10.0, (i as f64 * 0.07).cos() * 10.0);
-                    let p1 = Vec3::new((i + 1) as f64 * 5.0, ((i + 1) as f64 * 0.1).sin() * 10.0, ((i + 1) as f64 * 0.07).cos() * 10.0);
+                    let p0 = Vec3::new(i as f64 * 5.0, (i as f64 * 0.1).det_sin() * 10.0, (i as f64 * 0.07).det_cos() * 10.0);
+                    let p1 = Vec3::new((i + 1) as f64 * 5.0, ((i + 1) as f64 * 0.1).det_sin() * 10.0, ((i + 1) as f64 * 0.07).det_cos() * 10.0);
                     (i, if !i.is_multiple_of(2) { (p1, p0) } else { (p0, p1) })
                 })
                 .collect();
@@ -15524,7 +15569,7 @@ mod plan_mesh_once_tests {
         let mut rng = Rng(seed);
         for i in 0..random {
             let at = Vec3::new(rng.between(-100.0, 100.0), rng.between(-100.0, 100.0), rng.between(-100.0, 100.0));
-            let scale = 10f64.powf(rng.between(-1.0, 3.0));
+            let scale = 10f64.det_powf(rng.between(-1.0, 3.0));
             let body = match i % 4 {
                 0 => {
                     kernel::box_solid(at, at + Vec3::new(scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0)))
@@ -16419,4 +16464,104 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
     assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
     assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
+}
+
+thread_local! {
+    static OFFSETS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The body offsets written out on this thread for a placement digest.
+pub(super) fn count_offsets_written() {
+    OFFSETS_WRITTEN.with(|c| c.set(c.get() + 1));
+}
+
+/// The body offsets `f` writes out on this thread.
+fn offsets_written(f: impl FnOnce()) -> usize {
+    OFFSETS_WRITTEN.with(|c| c.set(0));
+    f();
+    OFFSETS_WRITTEN.with(Cell::get)
+}
+
+/// Sketches of a placed part projecting a sketch of the design each hash every body offset in
+/// their digest. Written out for each of them, an evaluation from the cache cost the offsets times
+/// the sketches (#28850); a walk writes them once, and each digest keeps its bits.
+#[test]
+fn a_walk_writes_the_body_offsets_once_however_many_sketches_read_placements() {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    let design = |sketches: usize| {
+        let mut doc = Document::new("offsets");
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        place(&mut doc, part, rigid(Vec3::new(30.0, -5.0, 2.0), Vec3::ZERO, Vec3::Z, 0.3));
+        blocks_with_cuts(&mut doc, part, 6, 0);
+        let source = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("Source")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        for (k, b) in model.state().bodies.iter().enumerate() {
+            doc.body_offsets.insert(b.name.clone(), rigid(Vec3::new(k as f64, 1.0, 0.0), Vec3::ZERO, Vec3::Z, 0.1 * k as f64));
+        }
+        let curve = doc.sketch(source).unwrap().curves[0].id.clone();
+        let link = LinkSource::SketchCurve { sketch: source, curve };
+        let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &model.state(), &Plane::XY, LinkKind::Project, &link).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..sketches {
+            let mut sk = Sketch::new();
+            sk.add_link(LinkKind::Project, link.clone(), &resolved.geom).unwrap();
+            let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+            doc.feature_mut(id).unwrap().component = part;
+            ids.push(id);
+        }
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        (doc, model, ids)
+    };
+    let written = |sketches: usize| {
+        let (doc, mut model, _) = design(sketches);
+        let n = offsets_written(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0);
+        n
+    };
+    let (few, many) = (written(2), written(12));
+    assert!(few >= 1, "no sketch read the body offsets");
+    assert_eq!(few, many, "the offsets were written {few} times for 2 sketches, {many} for 12");
+
+    // A walk gives each sketch the digest the offsets written out for it gave: those of a walk
+    // over another document, which writes them for each feature, as every walk did before.
+    let (doc, model, ids) = design(12);
+    let copy = doc.clone();
+    let digests = |components: &super::FeatureComponents| -> Vec<u64> {
+        ids.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), components)).collect()
+    };
+    let (mut shared, mut each) = (Vec::new(), Vec::new());
+    let once = offsets_written(|| shared = digests(&super::FeatureComponents::new(&doc)));
+    let per_feature = offsets_written(|| each = digests(&super::FeatureComponents::new(&copy)));
+    assert!(shared.iter().all(|&d| d != 0));
+    assert_eq!(shared, each);
+    assert_eq!((once, per_feature), (1, ids.len()));
+}
+
+/// #29636: an Import feature's warning names every refused solid first and never cuts one off;
+/// the other warnings follow, three of them and how many more.
+#[test]
+fn an_import_warning_names_every_refused_solid_first() {
+    let warnings = [
+        "property `material property` has no text value; skipped",
+        "solid 'Witness': 8 control points moved",
+        "solid 'Witness': imported as surfaces: the outer shell is not closed",
+        "a note",
+        "another note",
+        "solid 'Body143': not imported: the outer shell is not closed",
+        "solid 'Body7': not imported: pcurves failed on 1 of 241 faces",
+    ];
+    assert_eq!(
+        crate::eval::import_warning(&warnings).as_deref(),
+        Some(concat!(
+            "solid 'Body143': not imported: the outer shell is not closed; ",
+            "solid 'Body7': not imported: pcurves failed on 1 of 241 faces; ",
+            "property `material property` has no text value; skipped; solid 'Witness': 8 control points moved; ",
+            "solid 'Witness': imported as surfaces: the outer shell is not closed (+2 more)"
+        ))
+    );
+    // nothing refused: the first three as before
+    assert_eq!(crate::eval::import_warning(&["a", "b", "c", "d"]).as_deref(), Some("a; b; c (+1 more)"));
+    assert_eq!(crate::eval::import_warning::<&str>(&[]), None);
 }
