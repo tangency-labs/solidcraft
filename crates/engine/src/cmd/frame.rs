@@ -511,8 +511,8 @@ fn member_group(s: &Session, cmd: &str, p: &Value, at: &str, several: bool) -> R
         Some(_) => Some(
             str_(p, "body_name")
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && n.chars().count() <= 128)
-                .ok_or_else(|| bad(cmd, format!("{at}`body_name` must be 1…128 characters")))?
+                .filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n))
+                .ok_or_else(|| bad(cmd, format!("{at}`body_name` must be 1…128 characters, without control characters")))?
                 .to_string(),
         ),
     };
@@ -656,8 +656,8 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
         Some(_) => Some(
             str_(p, "body_name")
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && n.chars().count() <= 128)
-                .ok_or_else(|| bad(cmd, "`body_name` must be 1…128 characters"))?
+                .filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n))
+                .ok_or_else(|| bad(cmd, "`body_name` must be 1…128 characters, without control characters"))?
                 .to_string(),
         ),
     };
@@ -758,9 +758,10 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
         Some(Value::Object(m)) if m.len() <= frame::MAX_MEMBERS => m
             .iter()
             .map(|(line, v)| {
-                let name = v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 128);
+                let name =
+                    v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n));
                 name.map(|n| (line.clone(), n.to_string()))
-                    .ok_or_else(|| bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters")))
+                    .ok_or_else(|| bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters, without control characters")))
             })
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, format!("`names` must map up to {} line ids to names", frame::MAX_MEMBERS))),
