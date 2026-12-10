@@ -3821,6 +3821,16 @@ impl Blocked {
                 *h = [last[0] - TAU, h[1].max(last[1] - TAU)];
             }
         }
+        // The first arc, run back from 0 by the one it took in, may now reach over the arcs
+        // after it: those are part of it, not the start of a gap.
+        let mut joined: Vec<[f64; 2]> = Vec::new();
+        for [a, b] in merged {
+            match joined.last_mut() {
+                Some(last) if a <= last[1] => last[1] = last[1].max(b),
+                _ => joined.push([a, b]),
+            }
+        }
+        let merged = joined;
         let first = *merged.first()?;
         let mut best: Option<(f64, f64)> = None;
         for (k, m) in merged.iter().enumerate() {
@@ -3837,6 +3847,24 @@ impl Blocked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An arc that runs past the whole turn over the first arcs takes them in, and with them
+    /// every arc its far end reaches: [−30°, 120°] over [0°, 6°] and [30°, 36°]. Beside
+    /// [150°, 290°] that leaves 120° to 150° and 290° to 330° clear, so the widest clear range
+    /// has its middle at 310°. The arc at 30° was left standing as the start of a range from
+    /// 36° to 150°, whose middle, 93°, lies in the first arc (found in review of #7075).
+    #[test]
+    fn the_widest_clear_range_is_clear_of_an_arc_that_wraps_over_others() {
+        let arcs: Vec<[f64; 2]> = [[-30.0_f64, 120.0], [0.0, 6.0], [30.0, 36.0], [150.0, 290.0]].iter().map(|a| a.map(f64::to_radians)).collect();
+        for turn in 0..4 {
+            let mut arcs = arcs.clone();
+            arcs.rotate_left(turn);
+            let blocked = Blocked { arcs };
+            let middle = blocked.widest_clear().unwrap();
+            assert!(blocked.clear(middle), "{turn}: {} degrees lies in an arc", middle.to_degrees());
+            assert!((middle - 310.0_f64.to_radians()).abs() < 1e-12, "{turn}: {} degrees", middle.to_degrees());
+        }
+    }
 
     #[test]
     fn a_spline_rim_with_an_excursion_between_eighths_is_not_a_pole() {
