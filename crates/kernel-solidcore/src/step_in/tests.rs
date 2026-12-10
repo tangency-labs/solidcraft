@@ -3318,6 +3318,23 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
 }
 
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        let first = imp.bodies[0].body.display_of.as_ref().unwrap();
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, b.body.display_of.as_ref().unwrap())));
+    }
+}
+
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
 /// comes in as a surface body of the faces that read, with no "open body" warning on top (as
 /// `a_refused_solid_comes_in_as_a_surface_body_of_the_faces_that_read`).
