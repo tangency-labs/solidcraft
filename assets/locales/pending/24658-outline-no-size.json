@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.outline_no_size": "This outline has no size of its own to dimension: pick an edge, or the outline of a cylinder, a cone or a sphere."
+  }
+}

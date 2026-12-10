@@ -1272,7 +1272,10 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.
 fn rod_dimensioning() -> Harness {
-    side_on_dimensioning(&[("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))], &[(140.0, 177.0), (140.0, 183.0)])
+    side_on_dimensioning(
+        &[("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))],
+        &[(140.0, 177.0), (140.0, 183.0)],
+    )
 }
 
 /// The part `make` builds, seen in a 1:2 front view centred at (140, 180) on A3, with the
@@ -1343,24 +1346,32 @@ fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
     }
 }
 
-/// One outline of a torus has no size a drawing dimension reads off it: the tool waits for a second
-/// line, as for a fillet's quarter round (#27328), rather than refuse it as no cylinder (#24658).
+/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
+/// with it: the tool doesn't pick it and says why, rather than refuse it as no cylinder (#24658) or
+/// wait for a second line that can never make a dimension. Its other outline is refused the same
+/// way, and a click on the sheet then places nothing.
 #[test]
-fn dimension_tool_waits_for_a_second_line_after_a_torus_outline() {
-    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+fn dimension_tool_refuses_a_torus_outline_saying_why() {
+    use crate::drawing_workspace::dimension::picked_shapes;
     let ring = json!({"major": 30, "minor": 8, "operation": "new", "body_name": "Ring"});
     let mut h = side_on_dimensioning(&[("solid.torus", ring)], &[(140.0, 184.0), (121.0, 180.0)]);
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    let says = |h: &Harness| h.app.status.as_ref().map(|s| s.0.clone());
+    let no_size = Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
     click_paper(&mut h, 140.0, 184.0);
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
-    assert_eq!(refusal(&h.app), None);
+    assert!(picked_shapes(&h.app).is_empty(), "the top outline isn't picked");
+    assert_eq!(says(&h), no_size);
+    h.app.status = None;
+    click_paper(&mut h, 121.0, 180.0);
+    assert!(picked_shapes(&h.app).is_empty(), "nor is the side outline");
+    assert_eq!(says(&h), no_size);
     click_paper(&mut h, 140.0, 215.0);
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "nothing is placed");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.second")));
 }
 
 /// A sphere seen in a view is dimensioned by its outline: a whole ball's gives SØ20, the dome on the
-/// end of a Ø16 rod (part of a sphere of radius 10) SR10 (#24658).
+/// end of a Ø16 rod (part of a sphere of radius 10) SR10 (#24658). Its text goes where the click
+/// that places it is, wherever that is round the outline.
 #[test]
 fn dimension_tool_dimensions_a_sphere_from_its_outline() {
     use crate::drawing_workspace::dimension::refusal;
@@ -1371,15 +1382,26 @@ fn dimension_tool_dimensions_a_sphere_from_its_outline() {
         ("solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"})),
         ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
     ];
-    for (make, outline, kind, text) in [(&ball[..], (135.0, 180.0), "sphere", "SØ20.00"), (&dome[..], (130.0, 180.0), "sphere", "SR10.00")] {
-        let mut h = side_on_dimensioning(make, &[outline]);
-        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
-        click_paper(&mut h, outline.0 as f32, outline.1 as f32);
-        assert_eq!(refusal(&h.app), None, "{text}");
-        click_paper(&mut h, 100.0, 200.0);
-        let read = added_dimension(&mut h, &before);
-        assert!(read["record"]["kind"][kind].is_object(), "{read}");
-        assert_eq!(read["text"], text, "{read}");
+    for (whole_or_part, make, outline, text) in
+        [("a whole ball", &ball[..], (135.0, 180.0), "SØ20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
+    {
+        for place in [(100.0f32, 200.0f32), (110.0, 160.0), (140.0, 215.0)] {
+            let mut h = side_on_dimensioning(make, &[outline]);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            click_paper(&mut h, outline.0 as f32, outline.1 as f32);
+            assert_eq!(refusal(&h.app), None, "{whole_or_part}");
+            click_paper(&mut h, place.0, place.1);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["sphere"].is_object(), "{whole_or_part}: {read}");
+            assert_eq!(read["text"], text, "{whole_or_part}: {read}");
+            // The text's box, on paper, holds the click or lies within a text height of it.
+            let corners: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["text_boxes"][0].clone()).unwrap();
+            let (xs, ys): (Vec<f64>, Vec<f64>) = corners.iter().map(|c| (c[0], c[1])).unzip();
+            let near = |v: f64, lo: f64, hi: f64| v >= lo - 4.0 && v <= hi + 4.0;
+            let (x0, x1) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
+            let (y0, y1) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
+            assert!(near(place.0 as f64, x0, x1) && near(place.1 as f64, y0, y1), "{whole_or_part}, placed at {place:?}: text box {corners:?}");
+        }
     }
 }
 

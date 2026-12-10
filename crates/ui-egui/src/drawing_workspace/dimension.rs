@@ -1,9 +1,11 @@
 //! The Drawing workspace's Dimension tool, as the sketch's: pick one edge of a view for its length,
 //! or a circle's or an arc's radius or diameter; pick a second for the distance between the two, or
-//! the angle between two lines that aren't parallel. A cylinder seen side on shows no circle: one of
-//! its two outline lines, or both, gives its diameter. The outline of only part of a cylinder, such
-//! as a rounded corner, has no diameter: picked with another outline it gives the distance between
-//! them. Once the picks say what it measures, the
+//! the angle between two lines that aren't parallel. A curved face seen side on shows no circle: one
+//! of its two outline lines, or both, gives a cylinder's diameter, a cone's included angle or a
+//! sphere's SØ or SR, by the surface the face lies on in the model. The outline of only part of a
+//! cylinder, such as a rounded corner, has no diameter: picked with another outline it gives the
+//! distance between them. An outline of any other surface, such as a torus, has no size of its own
+//! and is not picked, with a reason. Once the picks say what it measures, the
 //! dimension follows the pointer until a click on the sheet, or Enter, places it, horizontal, vertical or
 //! aligned by where the pointer is ([`linear_axis`], the sketch tool's rule) and
 //! an angle in the sector the pointer is in ([`in_sector`]). A click on another
@@ -11,7 +13,7 @@
 //!
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
 //! and never drives it. The preview is `drawing.dimension.add` itself, dry run with the pointer as
-//! its place (`line_through_mm`, or a radius's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
+//! its place (`line_through_mm`, or a radius's or a sphere's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
 use cad_values::{Seg2, Vec2};
@@ -90,10 +92,10 @@ impl Draft {
         matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
-    /// Whether the picks are one outline that measures nothing alone, such as one of part of a
-    /// cylinder (a fillet's quarter round, #27328) or of a torus: it waits for a second line.
+    /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
+    /// measures nothing alone: it waits for a second line to measure to (#27328).
     fn waits_for_second(&self) -> bool {
-        !self.overall && matches!(self.picks.as_slice(), [one] if one.is_outline() && outline_kind(std::slice::from_ref(one)).is_none())
+        !self.overall && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -142,9 +144,10 @@ pub(crate) struct Picked {
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
     outline: Option<DrawingOutline>,
-    /// For an outline, the curved surface its face lies on, read off the model's face once at the
-    /// click ([`with_outline`]): what one outline measures ([`outline_kind`]). None for an edge, a
-    /// hover, or a face on a surface no dimension reads off its outline (a torus).
+    /// For an outline, the curved surface its face lies on, read off the face of the model its view
+    /// draws once at the click ([`with_outline`]): what one outline measures ([`outline_kind`]).
+    /// None for an edge or a hover; an outline whose face is on no such surface (a torus) is not
+    /// picked.
     round: Option<RoundFace>,
 }
 
@@ -508,15 +511,15 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> R
     )))
 }
 
-/// `picked` with its outline read ([`Picked::outline`]): for an outline, the cylinder its face
-/// lies on in `view` and which of its silhouettes the picked stroke is, from a point in the
-/// stroke's middle. Read once at the click, since a hover need not know.
+/// `picked` with its outline read: for an outline, the surface its face lies on ([`Picked::round`])
+/// and, on a cylinder, the cylinder as `view` shows it and which of its silhouettes the picked
+/// stroke is ([`Picked::outline`]), from a point in the stroke's middle; both on the model the view
+/// draws. Read once at the click, since a hover need not know.
 fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let outline = at.and_then(|at| solidcraft_engine::cmd::drawing_outline(&app.session, view, &picked.body, face, &picked.path, at));
-    let pick = EdgePick::Index { body: picked.body.clone(), index: face };
-    let round = app.session.doc.face_round(&app.session.model, &pick, &picked.path);
+    let round = solidcraft_engine::cmd::drawing_face_round(&app.session, view, &picked.body, face, &picked.path);
     Picked { outline, round, ..picked }
 }
 
@@ -551,9 +554,9 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
     let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
-    // A radius's text goes where the pointer is, its leader turned to it; the others' line or arc
-    // passes through the pointer, their text on it, as a sketch dimension's line does.
-    let drag = if kind.get("radial").is_some() { "text_to_mm" } else { "line_through_mm" };
+    // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
+    // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
+    let drag = if kind.get("radial").is_some() || kind.get("sphere").is_some() { "text_to_mm" } else { "line_through_mm" };
     let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
     params[drag] = json!([at.x, at.y]);
     Some(params)
@@ -678,6 +681,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             hit => hit,
         };
         let hit = hit.map(|(view, picked)| (view, with_outline(app, view, picked)));
+        // An outline of a face on no surface the tool reads a size off (a torus) has none of its own
+        // and pairs with no second line: it is not picked, and the status bar says why.
+        let hit = match hit {
+            Some((_, picked)) if picked.is_outline() && picked.round.is_none() => {
+                app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
+                None
+            }
+            hit => hit,
+        };
         match (&mut draft, hit) {
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, preview: None }),

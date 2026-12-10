@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
@@ -1221,6 +1221,16 @@ pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at
         }
     };
     Some(Outline { seen, way })
+}
+
+/// The curved surface face `face` (as [`outline`] names it) lies on, read on the model view `view`
+/// draws, as `drawing.dimension.add` measures it there: a cylinder, a cone or a sphere, else none
+/// (a torus, a flat face, a pick that finds no face, a view that can't be read).
+pub fn face_round(s: &Session, view: u64, body: &str, face: usize, path: &[u64]) -> Option<RoundFace> {
+    let d = s.drawing(ADD).ok()?;
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let from = sessions.of_view(d, view);
+    from.doc.face_round(&from.model, &EdgePick::Index { body: body.to_owned(), index: face }, path)
 }
 
 /// How a command's answer says where a reference stands with the model: the status's word, why
