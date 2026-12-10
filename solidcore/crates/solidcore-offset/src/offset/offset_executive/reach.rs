@@ -2832,6 +2832,44 @@ fn corner_with_quadric(
     line_with_quadric(planes_line(p, a, b, tangent_sine), q, tolerance)
 }
 
+/// A whole cylinder section bounds every corner on it, including a near-tangent
+/// meeting with another cylinder. For axis `a` and plane normal `n`, with `a·n`
+/// certified nonzero, the section is an ellipse centred at
+/// `c = o + a ((P-o)·n)/(a·n)`. Its semi-axes are `r` and
+/// `r |a| |n| / |a·n|`, so every section point is within
+/// `|c-p| + r |a| |n| / |a·n|` of `p`, by the triangle inequality.
+/// Axis and normal need not be unit. All arithmetic is enclosed; no existence
+/// of a three-surface meeting is assumed. Parallel or uncertified sections and
+/// nonfinite bounds return `None`.
+fn circular_section_reach(p: Vec3, plane: Tangent, q: &Implicit) -> Option<f64> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    if tan_angle != 0.0 || radius < 0.0 {
+        return None;
+    }
+    let o = Dv::constant(origin);
+    let a = Dv::constant(axis);
+    let n = Dv::constant(plane.raw);
+    let divisor = a.dot(n);
+    if !divisor.excludes_zero() {
+        return None;
+    }
+    let t = Dv::constant(plane.point).sub(o).dot(n) / divisor;
+    let delta = o.add(a.scale(t)).sub(Dv::constant(p));
+    // Use the lower bound on |a·n| so the quotient encloses the major radius.
+    let major =
+        Ivl::from(radius) * a.dot(a).v.sqrt() * n.dot(n).v.sqrt() / Ivl::from(divisor.v.mig());
+    let reach = (delta.dot(delta).v.sqrt() + major).hi;
+    reach.is_finite().then_some(reach)
+}
+
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
 /// cylinder `q` and a cone on its axis line), meet at a corner, from the vertex `p`: where
 /// the line of `a` and their radical plane `radical` meets `q` ([`quadric::Radical`],
@@ -4216,7 +4254,16 @@ fn corner(
                 // a plane); a quadric third falls through to the surfaces' own constructions
                 (_, [_, _, ..], []) => {
                     let faces = [at.own, Some(*fc), Some(*fd)];
-                    match kept_straight_edge_corner(b, at, p, is_moved, faces, three)? {
+                    let section = match (planes.as_slice(), quadrics.as_slice()) {
+                        (&[plane], [q, r]) => circular_section_reach(p, plane, q)
+                            .or_else(|| circular_section_reach(p, plane, r))
+                            .map(CornerMeeting::Within),
+                        _ => None,
+                    };
+                    match match section {
+                        Some(bound) => Some(bound),
+                        None => kept_straight_edge_corner(b, at, p, is_moved, faces, three)?,
+                    } {
                         Some(CornerMeeting::Within(reach)) => Some(reach),
                         Some(CornerMeeting::Nowhere) => None,
                         Some(CornerMeeting::Uncertified) => return Err(refuse()),
@@ -4906,6 +4953,53 @@ mod tests {
             room.is_some_and(|r| (8.00005..8.0001).contains(&r)),
             "{room:?}"
         );
+    }
+
+    #[test]
+    fn a_cylinder_section_bounds_near_tangent_rim_corners() {
+        let q = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 20.0,
+            tan_angle: 0.0,
+        };
+        for distance in [2.4, 16.0] {
+            let plane = Tangent {
+                point: Vec3::new(0.0, 0.0, 60.0 + distance),
+                raw: Vec3::Z,
+                normal: Vec3::Z,
+            };
+            let bound = circular_section_reach(Vec3::new(20.0, 0.0, 60.0), plane, &q).unwrap();
+            assert!(bound >= distance && bound < 50.0);
+        }
+    }
+
+    #[test]
+    fn tilted_cylinder_sections_enclose_their_farthest_points() {
+        // At p = c = 0, the farthest distance is the major semi-axis.
+        // Tilted axis: |a|=5, |n|=1, a·n=4, r=2 => 5/2.
+        // Tilted plane and nonunit axis: |a|=2, |n|=5, a·n=8 => 5/2.
+        for (axis, raw) in [
+            (Vec3::new(0.0, 3.0, 4.0), Vec3::Z),
+            (Vec3::new(0.0, 0.0, 2.0), Vec3::new(3.0, 0.0, 4.0)),
+        ] {
+            let q = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis,
+                radius: 2.0,
+                tan_angle: 0.0,
+            };
+            let plane = Tangent {
+                point: Vec3::ZERO,
+                normal: raw / raw.length(),
+                raw,
+            };
+            let bound = circular_section_reach(Vec3::ZERO, plane, &q).unwrap();
+            assert!(
+                bound.is_finite() && bound >= 2.5 && bound < 2.500_001,
+                "{bound}"
+            );
+        }
     }
 
     fn plane_at_x(x: f64) -> Surface {
