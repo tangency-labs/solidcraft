@@ -470,3 +470,102 @@ Two questions are for the maintainers:
 - **Community features** are in the MVP, with site sign-in for publishing, likes, comments and makes (section 9).
 - **Per-author signing keys** come later. v1 identifies trusted developers by their GitHub account or organization (section 7).
 - **Also decided here, open to comment:** build attestations are recorded and checked in the index build and in review, not inside the app, in v1; Custom is GitHub only in v1; the "could not check" notice for a stale revocation list appears after 30 days; the high-risk grants in section 6 start with folder writes, the `file` group, settings, other plugins and raised limits; the capability names and formats of the later kinds are placeholders for their own proposals.
+
+## Amendment 1: view navigators as a data kind (`navigators@0.1`)
+
+| | |
+|---|---|
+| Status | Proposed, open for comment. It grows the plugin API, so nothing is built before the owner says yes. |
+| Proposed | 2026-12-09 |
+| Follows | Section 2.2, "Later kinds": a new kind is data, behind its own capability, with its own small proposal |
+
+### Why
+
+SolidCraft already lets a person draw any body of a design as the view navigator: Preferences › Navigation › View navigator › **Custom** keeps a snapshot of the body (at most 10,000 triangles, with its face colours and edges), and a click on one of its faces looks straight at that face. But the snapshot lives only in that person's preferences and settings profile. Someone who models a good navigator, a labelled cube, a die, a small house or a cat tree, has no way to give it to anyone else: `themes@0.1` carries colours only, and nothing else in a package can carry a shape. A navigator is a natural Workshop item, and also something a larger plugin wants to bring along with the rest of its look.
+
+### What changes
+
+A package can carry view navigators: data files with the same snapshot the Custom navigator stores. While the package is turned on, its navigators are offered beside **Signed axes** and **Custom**. Nothing is chosen for the person: installing or turning on a package never changes their navigator. A package with only navigators has no runtime and runs no code, so it is a Theme on the Workshop (section 2.2), with the short approval screen and nothing to grant.
+
+### The manifest
+
+`capabilities` lists `"navigators@0.1"`. Each entry of `navigators`:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | Lowercase letters, digits and `-`, unique in the package. The preference names it `plugin:<package-id>/<id>`. |
+| `source` | yes | A `.json` file name in the package's folder (lowercase, no folders). |
+
+A package declares at most 8 navigators. Each file is at most 1 MiB.
+
+```json
+{
+  "id": "cat-tree-navigator",
+  "name": "Cat tree navigator",
+  "version": "1.0.0",
+  "capabilities": ["navigators@0.1"],
+  "navigators": [{"id": "cat-tree", "source": "cat-tree.json"}]
+}
+```
+
+### The navigator file
+
+```json
+{
+  "format": "solidcraft-navigator/1",
+  "name": "Cat tree",
+  "body": { "...": "the Custom navigator's snapshot, as Preferences keeps it" },
+  "texture": "modeled",
+  "views": {"12": {"look": [0, -1, 0], "up": [0, 0, 1]}},
+  "anchors": {"perch": [0, 0, 1], "door": [0, -0.52, 0.16]}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format` | `solidcraft-navigator/1` |
+| `name` | What the navigator list shows, at most 80 characters on one line |
+| `body` | The snapshot the Custom navigator already stores: its points, triangles, the face each triangle belongs to, its edges, its colour and its face colours. The same reader reads it, with the same limits: at most 10,000 triangles, and its thinnest width at least a fifth of its widest. |
+| `texture` | Optional, `modeled` (the default: the body's own colours, the point of a shared navigator) or `themed` (the theme's navigator colours). The person's own texture choice overrides it. |
+| `views` | Optional. A face (by its number in the snapshot) mapped to the direction a click on it looks along, `look`, and optionally which way is up, `up`, both in the body's own axes. A face not listed looks straight at itself, as the Custom navigator does today. This lets a curved face, or letters standing on a face, choose a view. |
+| `anchors` | Optional, at most 16 named points in the body's own coordinates, such as a perch or a doorway. Names are 1 to 32 lowercase letters, digits, `-` and `_`. This amendment only keeps and lists them; a later amendment to [RFC 0015](0015-plugin-ui-workspaces.md) can hand their on-screen positions to the same package's overlay, so a view overlay can play on the navigator. |
+
+**Making one.** A new command `view.navigator_export` writes the file from a body of the open design, with the same checks the Custom navigator makes: `{"body": "Body1", "name": "Cat tree", "path": "cat-tree.json"}`. The CLI and MCP run it too, so a navigator can be made from a `.sc` file in a script. The host never opens a design file from a package: a package carries the snapshot, not a design to be rebuilt.
+
+### What people see
+
+- **Preferences › Navigation › View navigator** and the navigator's right-click menu list each available package navigator after Signed axes and Custom, by its `name`, with the package's name beside it.
+- Choosing one draws it at once. The orbit and roll arrows, the Home button, the fit setting and a click on a face work as they do for Custom.
+- `view.navigator {"style": "plugin:cat-tree-navigator/cat-tree"}` chooses it from a script, and `navigator_style` saves it. Asking for a navigator that is not available is refused with an error, as an unknown style is today.
+- The package's card in Preferences › Plugins has a line "Navigators: <names>", and the install review lists them.
+
+### When a navigator is not available
+
+The rule themes follow. A chosen package navigator stays chosen while its package is on. When the package is turned off or removed, or its file can't be read, the signed axes are drawn and the status bar says which navigator is not available, once. Turning the package back on lists the navigator again; the signed axes stay until the person chooses it again. A saved `navigator_style` naming a package this SolidCraft doesn't have loads as signed axes, so settings profiles travel safely.
+
+### Headless and the web
+
+Navigators are drawn only in a window. In the CLI, over MCP and in tests nothing is drawn, nothing is read until it is chosen, and `view.navigator` still sets and reports the preference. `plugin check` reads every navigator file with the host's reader and reports a file it refuses, with the reason. The web build draws them the same way, since the Custom navigator already works there.
+
+### Versions
+
+`navigators@0.1` is additive: a host without it refuses the package with the usual "update SolidCraft or the plugin" message, and the Workshop doesn't offer it to an older host (section 5). The manifest field is optional, so existing packages are unchanged.
+
+### Tests
+
+1. A package with one navigator lists it in Preferences and in the navigator's menu while it is on, and not while it is off.
+2. Installing or turning on the package leaves the person's navigator as it was.
+3. Choosing it draws the body with its face colours; a click on a face listed in `views` looks along that face's `look` with its `up`, and a face not listed looks straight at itself.
+4. A file over 10,000 triangles, too thin, over 1 MiB, or with a `views` face the snapshot doesn't have, an anchor name that breaks the rules, or more than 16 anchors, is not offered, and `plugin check` names the reason.
+5. Turning the package off draws the signed axes and says so once; turning it back on lists it without choosing it.
+6. A settings profile naming a package navigator loads as signed axes on a machine without the package.
+7. `view.navigator_export` writes a file from a body that the Custom navigator accepts, refuses one it refuses, and the written file reads back to the same drawing.
+8. `view.navigator` chooses a package navigator headlessly and reports it; an unavailable one is refused with an error.
+9. A package with navigators and no runtime installs with nothing to grant and runs no code.
+10. A host without `navigators@0.1` refuses the package with the update message.
+
+### Not in this amendment
+
+- Handing anchors to an overlay (an RFC 0015 amendment, as above).
+- A navigator that moves or animates by itself; a navigator is a still body, and the view turns it.
+- Choosing a navigator for the person from a package. The person always chooses.
