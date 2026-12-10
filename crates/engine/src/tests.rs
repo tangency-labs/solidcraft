@@ -8507,6 +8507,7 @@ fn hole_to_a_point_of_a_parts_sketch_ends_where_the_part_puts_it() {
 /// part's frame, and so does a To Object point of a sketch in the same part (#29553): the part's
 /// 40 x 30 x 20 box moved up 100, a point on its top and a point 10 mm up in the part give a
 /// 10 mm hole, 4 pi 10 mm³. Read in the root's frame, the point would be 90 mm behind the start.
+/// The same for a hole placed by its position on the box's top.
 #[test]
 fn hole_at_a_parts_sketch_points_to_a_point_of_that_part_starts_in_its_frame() {
     let mut s = Session::default();
@@ -8525,6 +8526,11 @@ fn hole_at_a_parts_sketch_points_to_a_point_of_that_part_starts_in_its_frame() {
     let v0 = alpha(&mut s);
     run(&mut s, "solid.hole", json!({"sketch": "Spots", "diameter": 4, "to": {"sketch": mark, "point": point}}));
     assert!(rel(v0 - alpha(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", (v0 - alpha(&mut s)) / (4.0 * PI));
+    // A hole placed on the box's top where it is shown (the pick kept in the box's frame) to the
+    // same point: 10 mm deep too.
+    let v1 = alpha(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 120], "diameter": 4, "to": {"sketch": mark, "point": point}}));
+    assert!(rel(v1 - alpha(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", (v1 - alpha(&mut s)) / (4.0 * PI));
 }
 
 /// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
