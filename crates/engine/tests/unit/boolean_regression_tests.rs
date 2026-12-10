@@ -2903,6 +2903,28 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
         let open = s.execute(command, params).unwrap();
         assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{command}: {open}");
     }
+
+    // A Combine that cuts with a 4 mm cube lying wholly inside the plot leaves a 64 mm³ cavity and
+    // says so, and so does its Mirror; a cube that pokes out of the top face says nothing.
+    let combine = |top: f64| {
+        let mut s = plot();
+        s.execute(
+            "solid.box",
+            &json!({"corner": [3, -12, top - 4.0], "length": 4, "width": 4, "height": 4, "operation": "new", "body_name": "Magnet"}),
+        )
+        .unwrap();
+        let cut = s.execute("solid.combine", &json!({"target": "Plot", "tools": ["Magnet"], "operation": "cut"})).unwrap();
+        (s, cut)
+    };
+    let (mut s, closed) = combine(7.0);
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(2));
+    let note = closed["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("closed cavity inside `Plot`") && note.contains("64"), "{closed}");
+    let copy = s.execute("solid.mirror", &json!({"features": ["Combine1"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{copy}");
+    assert!(copy["warning"].as_str().unwrap_or_default().contains("closed cavity inside `Plot`"), "{copy}");
+    let (_, open) = combine(12.0);
+    assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{open}");
 }
 
 /// Issue #10: fuzzer seed 73. Extrude an arc-sided profile, fillet two top edges, then join a box.
