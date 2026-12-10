@@ -128,6 +128,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
+         remove_joint_track?: {joint, index} (remove a saved degree of freedom track without changing other keys); \
          configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
@@ -1129,9 +1130,26 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
+    let remove_joint_track = p
+        .get("remove_joint_track")
+        .map(|raw| serde_json::from_value::<crate::schema::motion::MotionStudyJointTrack>(raw.clone()).map_err(|e| bad(cmd, e.to_string())))
+        .transpose()?;
+    if let Some(remove) = remove_joint_track {
+        if p.get("keys").is_some() {
+            return Err(bad(cmd, "remove_joint_track and keys are mutually exclusive"));
+        }
+        let current = cur_study.ok_or_else(|| bad(cmd, "remove_joint_track requires an existing study"))?;
+        keys.clone_from(&current.keys);
+        let before = keys.len();
+        keys.retain(|key| (key.joint, key.index) != (remove.joint, remove.index));
+        if keys.len() == before {
+            return Err(bad(cmd, "the joint track no longer exists"));
+        }
+    }
+    let replaces_keys = p.get("keys").is_some() || p.get("remove_joint_track").is_some();
     let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
     let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
-    let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let eff_keys = if replaces_keys { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
         id: 0,
         name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
@@ -1168,7 +1186,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(n) = steps {
                 m.steps = n;
             }
-            if p.get("keys").is_some() {
+            if replaces_keys {
                 m.keys = keys;
             }
             if let Some(cs) = configs {

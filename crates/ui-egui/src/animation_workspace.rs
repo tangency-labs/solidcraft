@@ -9,6 +9,9 @@ use solidcraft_engine::panels::Direction;
 use solidcraft_theme::Tokens;
 use solidcraft_views::ViewKind;
 use std::sync::{Arc, mpsc};
+
+#[path = "animation_movement_tools.rs"]
+mod movement_tools;
 use std::time::Duration;
 
 pub(crate) fn enabled() -> bool {
@@ -87,6 +90,7 @@ pub(crate) struct State {
     playing: bool,
     looping: bool,
     timeline_panel: TimelinePanel,
+    pending_track_delete: Option<movement_tools::PendingDelete>,
     pending: Option<(PoseKey, mpsc::Receiver<Result<Pose, String>>)>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
@@ -434,7 +438,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if top > domain.top() {
         ui.add_space(top - domain.top());
     }
-    let sources = &app.session.doc.assembly;
+    let source_doc = Arc::clone(&app.session.doc);
+    let sources = &source_doc.assembly;
     let clips: Vec<_> = sources
         .studies
         .iter()
@@ -465,6 +470,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let panel = state.timeline_panel;
     let floating = panel.floating_origin.is_some();
     let band = panel.rect(bounds, &t);
+    let mut study_action = None;
+    let mut new_study = false;
     let frame = chrome.edge_frame(t.toolbar).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
     let shown = chrome
         .area(id.with("animation_timeline_bottom"))
@@ -575,6 +582,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             .backing_on_hover_text(selected_text);
                             crate::scenario::publish_handle("animation:clips", menu.rect.center());
                         });
+                        let new = ui_kit::text_button(ui, tr!(app, "animation.tracks.new_study"), idle && !state.playing);
+                        crate::scenario::publish_target("animation:tracks:new-study", new.rect);
+                        new_study = new.clicked();
                         if matches!(state.selected, Some(Clip::Exploded(_))) {
                             ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
                         }
@@ -603,6 +613,12 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            if let Some(Clip::Study(id)) = state.selected
+                                && let Some(study) = sources.studies.iter().find(|study| study.id == id)
+                            {
+                                study_action =
+                                    ui.add_enabled_ui(idle && !state.playing, |ui| movement_tools::show(app, ui, &source_doc, study)).inner;
+                            }
                             let mut model_keys = Vec::new();
                             let tracks: Vec<KeyTrack<'_>> = match state.selected {
                                 Some(Clip::Study(id)) => {
@@ -674,6 +690,32 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let steps = shown.inner;
     crate::scenario::publish_rect("animation:timeline:band", band);
     crate::shell::register_panel(app, if floating { FLOATING_TIMELINE } else { TIMELINE_PANEL }, Some(band));
+    if new_study {
+        match app.run("motion.study", json!({})) {
+            Ok(reply) => {
+                if let Some(id) = reply.get("study").and_then(Value::as_u64) {
+                    state.selected = Some(Clip::Study(id));
+                    state.cursor = 0.0;
+                    state.playing = false;
+                    state.shown = None;
+                    state.failed = None;
+                    state.pending_track_delete = None;
+                    ui.ctx().request_repaint();
+                }
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
+    match study_action {
+        Some(movement_tools::Action::Edit) => open_timeline(app, state.selected, state.cursor),
+        Some(movement_tools::Action::Delete(delete)) => state.pending_track_delete = Some(delete),
+        None => {}
+    }
+    let track_study = match state.selected {
+        Some(Clip::Study(study)) => Some(study),
+        _ => None,
+    };
+    movement_tools::confirm(app, ui.ctx(), track_study, &mut state.pending_track_delete);
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }

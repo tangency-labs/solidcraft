@@ -1,0 +1,72 @@
+{
+  "en": {
+    "animation.tracks.add": "Add track",
+    "animation.tracks.edit": "Edit track",
+    "animation.tracks.delete": "Delete track",
+    "animation.tracks.new_study": "New study",
+    "animation.tracks.delete_help": "This removes the track and its animation keys, not the CAD object, joint, light or view. You can undo it."
+  },
+  "es": {
+    "animation.tracks.add": "Añadir pista",
+    "animation.tracks.edit": "Editar pista",
+    "animation.tracks.delete": "Eliminar pista",
+    "animation.tracks.new_study": "Nuevo estudio",
+    "animation.tracks.delete_help": "Se eliminan la pista y sus claves de animación, no el objeto, la unión, la luz ni la vista de CAD. Puedes deshacerlo."
+  },
+  "ca": {
+    "animation.tracks.add": "Afegeix una pista",
+    "animation.tracks.edit": "Edita la pista",
+    "animation.tracks.delete": "Suprimeix la pista",
+    "animation.tracks.new_study": "Estudi nou",
+    "animation.tracks.delete_help": "Això suprimeix la pista i les seves claus d’animació, no l’objecte, l’articulació, la llum ni la vista de CAD. Ho pots desfer."
+  },
+  "ar": {
+    "animation.tracks.add": "إضافة مسار",
+    "animation.tracks.edit": "تحرير المسار",
+    "animation.tracks.delete": "حذف المسار",
+    "animation.tracks.new_study": "دراسة جديدة",
+    "animation.tracks.delete_help": "يُحذف المسار ومفاتيح الحركة فيه، لا العنصر أو المفصل أو الضوء أو منظر CAD. يمكنك التراجع عن ذلك."
+  },
+  "he": {
+    "animation.tracks.add": "הוספת מסלול",
+    "animation.tracks.edit": "עריכת מסלול",
+    "animation.tracks.delete": "מחיקת מסלול",
+    "animation.tracks.new_study": "מחקר חדש",
+    "animation.tracks.delete_help": "פעולה זו מסירה את המסלול ואת מפתחות ההנפשה שלו, לא את אובייקט ה‑CAD, המפרק, התאורה או התצוגה. ניתן לבטל אותה."
+  },
+  "ja": {
+    "animation.tracks.add": "トラックを追加",
+    "animation.tracks.edit": "トラックを編集",
+    "animation.tracks.delete": "トラックを削除",
+    "animation.tracks.new_study": "新規スタディ",
+    "animation.tracks.delete_help": "削除されるのはトラックとそのアニメーションキーです。CAD のオブジェクト、ジョイント、ライト、ビューは残ります。この操作は元に戻せます。"
+  },
+  "vi": {
+    "animation.tracks.add": "Thêm rãnh",
+    "animation.tracks.edit": "Sửa rãnh",
+    "animation.tracks.delete": "Xóa rãnh",
+    "animation.tracks.new_study": "Nghiên cứu mới",
+    "animation.tracks.delete_help": "Thao tác này xóa rãnh và các khóa chuyển động của rãnh, không xóa đối tượng CAD, khớp, đèn hay góc nhìn. Bạn có thể hoàn tác."
+  },
+  "zh": {
+    "animation.tracks.add": "添加轨道",
+    "animation.tracks.edit": "编辑轨道",
+    "animation.tracks.delete": "删除轨道",
+    "animation.tracks.new_study": "新建研究",
+    "animation.tracks.delete_help": "此操作只删除轨道及其动画关键帧，不会删除 CAD 对象、关节、灯光或视图。可以撤销。"
+  },
+  "de": {
+    "animation.tracks.add": "Spur hinzufügen",
+    "animation.tracks.edit": "Spur bearbeiten",
+    "animation.tracks.delete": "Spur löschen",
+    "animation.tracks.new_study": "Neue Studie",
+    "animation.tracks.delete_help": "Nur die Spur und ihre Animationsschlüssel werden entfernt, nicht das CAD-Objekt, Gelenk, Licht oder die Ansicht. Der Vorgang lässt sich rückgängig machen."
+  },
+  "ko": {
+    "animation.tracks.add": "트랙 추가",
+    "animation.tracks.edit": "트랙 편집",
+    "animation.tracks.delete": "트랙 삭제",
+    "animation.tracks.new_study": "새 스터디",
+    "animation.tracks.delete_help": "트랙과 애니메이션 키만 삭제됩니다. CAD 객체, 조인트, 조명, 뷰는 유지되며 실행을 취소할 수 있습니다."
+  }
+}

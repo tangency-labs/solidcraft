@@ -2473,6 +2473,62 @@ fn motion_play_records_pending_joint_bases_across_steps_contact_and_errors() {
 }
 
 #[test]
+fn motion_removing_one_joint_track_preserves_other_tracks_and_is_undoable() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "dist0", "expression": "5 mm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": [0, "dist0"], "name": "Cyl"}),
+    );
+    let id = run(
+        &mut s,
+        "motion.study",
+        json!({"name":"Two moving axes","steps":24,"keys":[
+            {"joint":"Cyl","index":0,"points":[[0,0],[24,12]]},
+            {"joint":"Cyl","index":1,"points":[[0,"dist0"],[12.25,8],[24,11]],"easings":["ease_in_out","step"]}
+        ]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    assert_eq!(before.keys[1].points[1].0, 12.25);
+    let joint = before.keys[0].joint;
+    let undo = s.undo.len();
+    let remove = json!({"study":id,"remove_joint_track":{"joint":joint,"index":0}});
+    run(&mut s, "motion.study", remove.clone());
+    let after = &s.doc.assembly.studies[0];
+    assert_eq!(after.id, id);
+    assert_eq!(after.keys, [before.keys[1].clone()]);
+    assert_eq!(s.doc.assembly.joints[0].id, joint);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(s.execute("motion.study", &remove).is_err());
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(&loaded.assembly.studies[0], after);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}
+
+#[test]
+fn an_empty_motion_study_does_not_author_a_camera_or_move_a_joint() {
+    let mut s = rail();
+    let values = s.doc.assembly.joints[0].values.clone();
+    let id = run(&mut s, "motion.study", json!({}))["study"].as_u64().unwrap();
+    let study = &s.doc.assembly.studies[0];
+    assert!(study.keys.is_empty());
+    run(&mut s, "motion.play", json!({"study":id,"step":4}));
+    assert_eq!(s.doc.assembly.joints[0].values, values);
+}
+
+#[test]
 fn motion_play_cylindrical_keying_one_dof_preserves_other_dof_expr() {
     let mut s = Session::default();
     for (name, x) in [("A", 0), ("B", 20)] {
