@@ -2029,3 +2029,142 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     }
     assert_eq!(plate_faces.len(), 7);
 }
+
+/// Each record face of `b` as Parting Draft's sorting takes it: planes with their exact outward
+/// normal, cylinders with their axis, anything else as other.
+fn parting_surfaces(
+    b: &Body,
+    record: &Brep,
+    order: &Order,
+) -> Vec<solidcore_ops::parting_draft::Surface> {
+    use solidcore_ops::parting_draft::Surface as S;
+    (0..order.faces.len())
+        .map(|i| match &record.faces[i].surface {
+            Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. } => {
+                match b.face_plane_normal(order, i).unwrap() {
+                    Some(n) => S::Plane {
+                        normal: n.value,
+                        point: *origin,
+                    },
+                    None => S::Other,
+                }
+            }
+            Surface::Cylinder { frame, radius } => {
+                let [x, y] = [frame.x_axis, frame.y_axis];
+                let axis = [
+                    x[1] * y[2] - x[2] * y[1],
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ];
+                S::Cylinder {
+                    origin: frame.origin,
+                    axis,
+                    radius: *radius,
+                }
+            }
+            _ => S::Other,
+        })
+        .collect()
+}
+
+/// Parting Draft's sorting of a 40 × 30 × 20 block about the origin, parted on YZ (the pull
+/// along x): with nothing else, the four sides along x are drafted and the two ends left alone,
+/// on both sides. A Ø6 hole along z at x = 5 runs across the pull and is refused as a hole on
+/// the side it is on; kept undrafted, it is kept and the sides still drafted. Through the
+/// parting plane (x = 0) the same hole is cut through its axis and has natural draft. A slot
+/// through the block between x = 3 and 7 leaves its far face (x = 7, facing back at the plane)
+/// over material: an undercut.
+#[test]
+fn parting_draft_sorts_a_block_s_faces_by_what_the_draft_does_with_them() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::parting_draft::{Done, Parting, Pull, Why};
+    all_fixes();
+    let yz = Parting {
+        origin: [0.0; 3],
+        normal: [1.0, 0.0, 0.0],
+        on_plane: 1e-9,
+    };
+    let pull = |side: f64| Pull {
+        side,
+        angle: 1.0_f64.to_radians(),
+        size: 54.0,
+    };
+    let block = || make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let side = |b: &Body, s: f64, kept: &[usize]| {
+        let (record, order) = b.to_record().unwrap();
+        let surfaces = parting_surfaces(b, &record, &order);
+        (
+            b.parting_draft_side(&order, &surfaces, &yz, &pull(s), kept)
+                .unwrap(),
+            surfaces,
+        )
+    };
+    let count = |done: &[Done], d: Done| done.iter().filter(|x| **x == d).count();
+
+    let b = block();
+    for s in [1.0, -1.0] {
+        let (r, _) = side(&b, s, &[]);
+        assert!(r.refused.is_empty(), "{:?}", r.refused);
+        assert_eq!(
+            (
+                count(&r.done, Done::Drafted),
+                count(&r.done, Done::LeftAlone)
+            ),
+            (4, 2),
+            "{:?}",
+            r.done
+        );
+    }
+
+    let hole_at = |x: f64| {
+        let hole = make_cylinder([x, 0.0, -15.0], 3.0, 30.0).unwrap();
+        boolean(block(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let b = hole_at(5.0);
+    let (r, surfaces) = side(&b, 1.0, &[]);
+    let holes: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(
+                surfaces[i],
+                solidcore_ops::parting_draft::Surface::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert!(
+        !holes.is_empty()
+            && r.refused
+                .iter()
+                .all(|(i, w)| holes.contains(i) && *w == Why::HoleAcross),
+        "{:?}",
+        r.refused
+    );
+    assert!(!r.refused.is_empty());
+    let (kept, _) = side(&b, 1.0, &holes);
+    assert!(kept.refused.is_empty(), "{:?}", kept.refused);
+    assert!(
+        holes.iter().all(|&i| kept.done[i] == Done::Kept) && count(&kept.done, Done::Drafted) == 4,
+        "{:?}",
+        kept.done
+    );
+
+    let b = hole_at(0.0);
+    let (r, _) = side(&b, 1.0, &[]);
+    assert!(r.refused.is_empty(), "{:?}", r.refused);
+    assert!(count(&r.done, Done::NaturalDraft) >= 1, "{:?}", r.done);
+
+    let slot = make_box([3.0, -20.0, -5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (r, surfaces) = side(&b, 1.0, &[]);
+    let far = (0..surfaces.len()).find(|&i| {
+        matches!(surfaces[i], solidcore_ops::parting_draft::Surface::Plane { normal, point } if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        far.is_some_and(|f| r.refused.contains(&(f, Why::Undercut))),
+        "{far:?} {:?}",
+        r.refused
+    );
+}

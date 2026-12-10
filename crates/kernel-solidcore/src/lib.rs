@@ -174,6 +174,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+pub mod parting_draft;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
