@@ -74,3 +74,21 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
         Which::Stub => false,
     }
 }
+
+/// `error` with `words` said after its own ([`KernelError::failed_and`]; a refusal of the input or
+/// the size, and a fold, say them after their own words). It keeps its kind and, in a build with a
+/// kernel, its code ([`code_for`]).
+#[must_use]
+pub fn and_said(error: KernelError, words: &str) -> KernelError {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::failure::and_said(error, words),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => match error {
+            KernelError::Invalid(m) => KernelError::Invalid(m + words),
+            KernelError::TooLarge(m) => KernelError::TooLarge(m + words),
+            KernelError::WallFolds { op, largest, at } => KernelError::WallFolds { op: op + words, largest, at },
+            e => e.failed_and(words),
+        },
+    }
+}
