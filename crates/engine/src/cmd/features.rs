@@ -1285,6 +1285,16 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
+    // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
+    // one with a control character leaves a design that does not save once an Emboss keeps it.
+    let mut given_names =
+        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
+        return Err(EngineError::Other(format!(
+            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
+            super::browser::MAX_BODY_NAME
+        )));
+    }
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
@@ -4505,7 +4515,7 @@ pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
         {
             Some(solidcraft_doc::plain(bodies))
         }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
         FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
         _ => None,
     }
@@ -4547,13 +4557,20 @@ pub(super) fn copy_keeps_appearance_for(
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (copy, source) in pairs {
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
-        if !(same_source && s.doc.appearances.bodies.contains_key(&copy)) {
-            if let Some(look) = s.doc.appearances.bodies.get(&source).cloned() {
-                s.doc_mut().appearances.bodies.insert(copy.clone(), look);
-            } else if !same_source {
+        if !same_source {
+            let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
+            let next_look = s.doc.appearances.bodies.get(&source).cloned();
+            if let Some(look) = &next_look {
+                if previous_look.as_ref() != Some(look) {
+                    s.doc_mut().appearances.bodies.insert(copy.clone(), look.clone());
+                    appearance_changes.push((copy.clone(), previous_look));
+                }
+            } else if previous_look.is_some() {
                 s.doc_mut().appearances.bodies.remove(&copy);
+                appearance_changes.push((copy.clone(), previous_look));
             }
         }
         // A new copy, or one whose source changed, takes the source's edge lines and triangle
@@ -4576,6 +4593,11 @@ pub(super) fn copy_keeps_appearance_for(
         if !same_source && let Some(shape) = s.doc.collision_shapes.get(&source).copied() {
             s.doc_mut().collision_shapes.insert(copy, shape);
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(name, old)| (name.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     Ok(())
 }
@@ -5610,6 +5632,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
+    }
+    if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
