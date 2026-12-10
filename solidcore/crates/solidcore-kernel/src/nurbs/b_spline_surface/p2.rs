@@ -1089,13 +1089,14 @@ impl BSplineSurface {
                 let x_unit = x_vec / radius;
                 let y_vec = axis_dir.cross(x_unit);
                 let ref_frame = Axis2Placement::new(center, x_unit, y_vec);
-                let mut cir = BSplineCurve::create_circle_segment(
+                let mut cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
 
                 // If we have a cylinder, reparametrize it with arc length
@@ -1207,13 +1208,14 @@ impl BSplineSurface {
                     .unitize()
                     .map_err(|_| unitize_status())?;
                 let ref_frame = Axis2Placement::new(center, x_vec, y_vec);
-                let cir = BSplineCurve::create_circle_segment(
+                let cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
                 cir.polygon(&cir.natural_interval())?
             };
@@ -2860,6 +2862,55 @@ mod tests {
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the
+    /// end meridian open at the requested angle rather than snapping it onto the start
+    /// meridian via `DEFAULT_ANGLE_TOL = 0.01` deg, while 360 deg still closes exactly.
+    #[test]
+    fn revolved_surface_keeps_near_full_turn_open() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(30.0, 0.0, -5.0),
+            Point3::new(30.0, 0.0, 5.0),
+        )
+        .unwrap();
+        for angle_deg in [359.995_f64, 359.999, 359.9999] {
+            let rev = BSplineSurface::create_surf_of_revolution(
+                &k,
+                &line,
+                Point3::ZERO,
+                Vec3::Z,
+                angle_deg,
+                false,
+                None,
+            )
+            .unwrap();
+            let dom = rev.natural_uv_domain();
+            let p_start = rev.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+            let p_end = rev.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+            let want_slit = 2.0 * 30.0 * det::sin((360.0 - angle_deg).to_radians() * 0.5);
+            let got_slit = p_start.distance(p_end);
+            assert!(
+                (got_slit - want_slit).abs() < 1e-10,
+                "angle {angle_deg}: slit {got_slit:e} != expected {want_slit:e}"
+            );
+        }
+        let full = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let dom = full.natural_uv_domain();
+        let p_start = full.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+        let p_end = full.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+        assert_eq!(p_start, p_end, "360 deg revolution must close exactly");
     }
 
     /// #30032: revolving a large semicircle whose south pole sits at the world origin (radius at

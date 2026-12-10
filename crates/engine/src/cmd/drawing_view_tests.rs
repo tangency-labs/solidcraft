@@ -2885,6 +2885,20 @@ fn an_exploded_view_leaves_the_design_and_its_parts_list_rows() {
     assert!((width(&mut s, view) - 40.0).abs() < 1e-6);
 }
 
+/// Two exploded views may share a name. A view asked for that name is refused with both ids, as
+/// `explode.show` refuses it, instead of drawing whichever comes first; each id still works.
+#[test]
+fn an_exploded_view_name_two_views_share_is_refused_with_their_ids() {
+    let (mut s, view, [_, second], apart) = exploded_pair();
+    let made = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": second, "translate": [60, 0, 0]}]}));
+    let further = made["view"].as_u64().unwrap();
+    let why = edit_refused(&mut s, view, json!({"exploded": "Apart"}));
+    assert!(why.contains("ambiguous") && why.contains(&format!("{apart}, {further}")), "{why}");
+    assert!((width(&mut s, view) - 40.0).abs() < 1e-6);
+    edit_view(&mut s, view, json!({"exploded": further}));
+    assert!((width(&mut s, view) - 100.0).abs() < 1e-6);
+}
+
 /// A projected view draws its parent's exploded view, naming it, and is among the edit's followers;
 /// then it sets `assembled`, and draws assembled whatever its parent draws.
 #[test]
