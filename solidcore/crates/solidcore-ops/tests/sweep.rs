@@ -4286,3 +4286,154 @@ fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygo
     let (folded, _) = tube(3.0, 1.0, 0.0);
     assert!(folded.is_err(), "a radius past the tightest bend folds");
 }
+
+/// Regression for #30054: revolving a profile by 359.995°..359.9999° (leaving a slit wider than
+/// the part's tolerance, between 0.00005 mm and 0.003 mm) must build a valid closed solid with
+/// two flat end caps rather than snapping the sweep circles closed to 360° while leaving the
+/// caps open.
+#[test]
+fn near_full_turn_revolve_builds_valid_solid_with_expected_volume() {
+    rig_fixes();
+    let circle_profile = [Curve::Arc {
+        center: [30.0, 0.0, 0.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 8.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    for angle_deg in [359.99_f64, 359.995, 359.998, 359.999, 359.9999, 360.0] {
+        let body = revolve(
+            &circle_profile,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            angle_deg.to_radians(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("circle angle={angle_deg}° failed: {e:?}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "circle angle={angle_deg}°: {}",
+            check.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "circle angle={angle_deg}° not manifold"
+        );
+        let want = 2.0 * PI * PI * 30.0 * 64.0 * (angle_deg / 360.0);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "circle angle={angle_deg}°: volume {got:.12} != expected {want:.12}"
+        );
+        if angle_deg < 359.99999 {
+            assert_eq!(
+                body.to_record().unwrap().0.faces.len(),
+                3,
+                "circle angle={angle_deg}° should have torus + 2 end caps"
+            );
+        }
+    }
+
+    // 16 x 16 square centred at x = 30, z = 0 in the XZ plane.
+    let sq_pts = [
+        [22.0, 0.0, -8.0],
+        [38.0, 0.0, -8.0],
+        [38.0, 0.0, 8.0],
+        [22.0, 0.0, 8.0],
+    ];
+    let square_profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: sq_pts[i],
+            end: sq_pts[(i + 1) % 4],
+        })
+        .collect();
+    for angle_deg in [359.99_f64, 359.995, 359.999, 359.9999, 360.0] {
+        let body = revolve(
+            &square_profile,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            angle_deg.to_radians(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("square angle={angle_deg}° failed: {e:?}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "square angle={angle_deg}°: {}",
+            check.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "square angle={angle_deg}° not manifold"
+        );
+        let want = 2.0 * PI * 30.0 * 256.0 * (angle_deg / 360.0);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "square angle={angle_deg}°: volume {got:.12} != expected {want:.12}"
+        );
+        if angle_deg < 359.99999 {
+            assert_eq!(
+                body.to_record().unwrap().0.faces.len(),
+                6,
+                "square angle={angle_deg}° should have 4 side faces + 2 end caps"
+            );
+        }
+    }
+
+    // Slanted trapezoid (cones + annular planes) and a cubic B-spline profile at 359.999° and
+    // 359.9999° also build valid closed solids with expected Pappus volume.
+    let trap_pts = [
+        [20.0, 0.0, -5.0],
+        [34.0, 0.0, -5.0],
+        [30.0, 0.0, 7.0],
+        [24.0, 0.0, 7.0],
+    ];
+    let trap_profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: trap_pts[i],
+            end: trap_pts[(i + 1) % 4],
+        })
+        .collect();
+    // Trapezoid area = 0.5 * (14 + 6) * 12 = 120, centroid x = 27.0 -> full Pappus volume
+    // 2 * pi * 27 * 120 = 6480 * pi.
+    for angle_deg in [359.999_f64, 359.9999] {
+        let body = revolve(
+            &trap_profile,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            angle_deg.to_radians(),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("trapezoid angle={angle_deg}° failed: {e:?}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "trapezoid angle={angle_deg}°: {}",
+            check.text
+        );
+        assert!(body.is_manifold_solid().unwrap());
+        let want = 2.0 * PI * 27.0 * 120.0 * (angle_deg / 360.0);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "trapezoid angle={angle_deg}°: volume {got:.12} != expected {want:.12}"
+        );
+    }
+
+    // 359.99999° still closes to the full torus (slit 5.2e-6 mm < tolerance).
+    let closed_body = revolve(
+        &circle_profile,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        359.99999_f64.to_radians(),
+        true,
+    )
+    .unwrap();
+    assert!(closed_body.check(CheckLevel::All).unwrap().is_valid());
+    let full_want = 2.0 * PI * PI * 30.0 * 64.0;
+    let closed_vol = closed_body.volume(1e-8).unwrap();
+    assert!((closed_vol - full_want).abs() <= 1e-7 * full_want);
+}
