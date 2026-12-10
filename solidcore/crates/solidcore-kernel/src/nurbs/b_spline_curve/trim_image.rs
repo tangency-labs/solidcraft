@@ -83,15 +83,13 @@
 
 use std::collections::VecDeque;
 
-use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, curve_derivs_over_about, NurbsCurve,
-};
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, ders_basis, span, Nurbs};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+use crate::nurbs::curve_enclosure::{curve_derivs_over, curve_derivs_over_about, NurbsCurve};
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The operation path for cancellation.
