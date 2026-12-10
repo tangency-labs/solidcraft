@@ -164,6 +164,7 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
     brep: &mut impl IntersectorBrepP2<O>,
     intersections: &mut [FacePairIntersection<O>],
 ) -> Result<usize> {
+    crate::profile::profile_scope!(k, "boolean::merge_runs_beside_edges");
     // the pairs that cut a face of each open B-spline edge, by the edge's operand and the
     // edge, with the handle the edge was first listed under; each pair with whether the
     // other operand's face is exact
