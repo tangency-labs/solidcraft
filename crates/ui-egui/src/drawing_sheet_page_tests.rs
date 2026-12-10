@@ -767,6 +767,32 @@ fn the_selected_object_shows_its_options_and_a_dimensions_apply() {
     assert!(crate::drawing_workspace::placing_note(&h.app));
 }
 
+/// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
+/// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
+#[test]
+fn the_edit_view_card_takes_a_scale_typed_as_a_number_or_a_fraction() {
+    let (mut h, front) = plate_sheet();
+    let scale = |h: &mut Harness| h.app.run("drawing.view.inspect", json!({"view": front})).unwrap()["settings"]["scale"]["value"].clone();
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let on_view = [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0];
+    h.step(&json!({"click": on_view})).unwrap();
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Edit View");
+    let message = "Type the scale as 1:2, as a number such as 3 or 0.5, or as a fraction such as 1/4.";
+    for (typed, applied) in [("3", "3:1"), ("1/4", "1:4"), ("x", "1:4")] {
+        let field = crate::scenario::rect_of("dialog:Scale").expect("the Scale field").center();
+        h.step(&json!({"click": [field.x, field.y]})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": typed})).unwrap();
+        h.frames(2);
+        assert_eq!(h.widget(message).is_some(), typed == "x", "{typed:?}: the message shows only for text it can't read");
+        let apply = h.widget("Apply").unwrap();
+        h.step(&json!({"click": apply})).unwrap();
+        h.frames(4);
+        assert_eq!(scale(&mut h), applied, "{typed:?}");
+    }
+}
+
 /// A double-click on a text cell of the title block edits what it shows, in the box a dimension's
 /// text is typed in: Enter keeps the text over the cell's own value in one undo step, and nothing
 /// typed shows the cell's own value again. The projection symbol's cell has no text to edit.
