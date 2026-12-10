@@ -4817,3 +4817,37 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
     }
 }
+
+/// Joining a bevelled tongue into a spline arc wall across its planar-to-BSpline seam
+/// keeps vertex images within the proto vertex's absorbed ball as one solid instead of failing
+/// in merge with a duplicate vertex or unmerged closed-loop edge.
+/// Joining a bevelled tongue (`y = -5 + 5e-10`) into a spline arc wall across its
+/// planar-to-BSpline seam keeps vertex images within the proto vertex's absorbed ball as one solid
+/// instead of failing in `make_faceuse` when a closed-loop partner edge leaves `vertex_mate`
+/// broken or the second vertex image outside vertex tolerance.
+#[test]
+fn spline_arc_seam_join_tongue_builds_one_solid() {
+    let script = include_str!("../../../../examples/regressions/spline_arc_seam_join_tongue.json");
+    let s = replay(script);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let wall = &state.body("Wall").unwrap().body;
+    let validity = wall.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+    assert_eq!(wall.shell_count(), 1);
+
+    let v_joined = solidcraft_kernel::measure(wall).unwrap().volume;
+    let s_int = replay(&script.replace("\"operation\": \"join\"", "\"operation\": \"intersect\""));
+    assert!(
+        s_int.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s_int.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+    );
+    let v_int = volume(&s_int, "Wall");
+    // Analytical trapezoidal prism `Tongue`: area = (6.4 + 4.0) / 2 * 1.9 = 9.88 mm², volume = 29.64 mm³.
+    // The bevel overhang outside `Wall`'s cubic Bezier arc (`≈ 1155.9780 mm³`) adds ≈ 0.2352 mm³.
+    let v_sum = 1155.978048 + 29.64;
+    assert!(v_joined > 1156.2 && v_joined < 1156.3 && (v_joined + v_int - v_sum).abs() < 1e-4, "unexpected join={v_joined} intersect={v_int}");
+}
