@@ -826,8 +826,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some((choice, _)) = orientation_row {
             chosen_dim_orientation = choice;
         }
-        crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
+        let mut dim_controls = orientation_row.map(|(_, area)| area);
         if let Some(on) = dim_auto {
+            let top = ui.next_widget_position().y;
             dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
                 ui,
                 "dimension_auto_place",
@@ -835,7 +836,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 on,
                 tr!("ui.palette_dimension_auto_place_tip"),
             );
+            // A click on it leaves a value being typed open, as the orientation row does.
+            let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+            dim_controls = Some(dim_controls.map_or(row, |area| area.union(row)));
         }
+        crate::dim_view::set_palette_orientation_rect(dim_controls);
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
@@ -1008,6 +1013,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if dim_auto_clicked && let Some(on) = dim_auto {
         crate::dim_view::set_auto_place(!on);
+        crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);

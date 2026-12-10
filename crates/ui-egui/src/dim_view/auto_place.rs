@@ -49,11 +49,6 @@ const ROW: f64 = 2.0;
 /// value moves out a row before it changes sides.
 const OTHER_SIDE: f64 = 3.0;
 
-/// The extra cost of a linear dimension inside what it measures: drawing standards dimension
-/// interior features from the periphery and avoid dimensioning through the object, so inside
-/// is taken only when every spot outside breaks a hard rule.
-const INSIDE: f64 = 1000.0;
-
 /// The stored (frame-relative) text positions to try for `frame`, in the order a drafter would
 /// try them: on the side the pointer is (`pointer`, stored form) at the usual distance, then
 /// further out in rows, then the other side, then inside what it measures; a value too wide for
@@ -80,7 +75,8 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
                 out.extend([Vec2::new(beside, side * off), Vec2::new(-beside, side * off)]);
             }
             // Inside: on the measured span itself, for a gap or an opening with room inside;
-            // last of all (see [`INSIDE`]).
+            // last of all: drawing standards dimension from the periphery and avoid dimensioning
+            // through the object, so [`choose`] takes it only when no spot outside is allowed.
             out.push(Vec2::new(0.0, 0.0));
         }
         DimFrame::Radial { radius, .. } => {
@@ -139,7 +135,9 @@ pub(super) fn choose(
     same_frame: &dyn Fn(Vec2) -> bool,
     scene: &Scene,
 ) -> Option<Vec2> {
-    let mut best: Option<(f64, Vec2)> = None;
+    // Outside spots first; inside only when every spot outside breaks a hard rule, however
+    // costly the outside ones are (a crowded sketch must not pull the value between the lines).
+    let (mut best, mut best_inside): (Option<(f64, Vec2)>, Option<(f64, Vec2)>) = (None, None);
     for (rank, spot) in candidates(frame, pointer, px, half).into_iter().enumerate() {
         if !same_frame(spot) {
             continue;
@@ -151,12 +149,13 @@ pub(super) fn choose(
         // The pointer's side is the user's choice: the other side only when a row or two
         // further out on it is no better.
         let other_side = linear && !inside && (spot.y < 0.0) != (pointer.y < 0.0);
-        let cost = cost + 0.5 * rank as f64 + if inside { INSIDE } else { 0.0 } + if other_side { OTHER_SIDE } else { 0.0 };
-        if best.is_none_or(|(b, _)| cost < b) {
-            best = Some((cost, spot));
+        let cost = cost + 0.5 * rank as f64 + if other_side { OTHER_SIDE } else { 0.0 };
+        let tier = if inside { &mut best_inside } else { &mut best };
+        if tier.is_none_or(|(b, _)| cost < b) {
+            *tier = Some((cost, spot));
         }
     }
-    best.map(|(_, spot)| spot)
+    best.or(best_inside).map(|(_, spot)| spot)
 }
 
 /// The cost of laying the dimension out as `lay`, or None when it breaks a hard rule.
@@ -173,7 +172,11 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
     for line in dimension {
         let pts = screen(line)?;
         for w in pts.windows(2) {
-            if scene.lines.iter().any(|(s, _)| segs_cross(w[0], w[1], s[0], s[1])) {
+            // Nor through another value: a dimension line stops short of its own value, so a new
+            // one could otherwise pass through that gap and over the value.
+            if scene.lines.iter().any(|(s, _)| segs_cross(w[0], w[1], s[0], s[1]))
+                || scene.texts.iter().any(|r| seg_hits_rect(w[0], w[1], r.expand(size.y * 0.25)))
+            {
                 return None;
             }
             cost += 4.0 * crossings(w[0], w[1], scene.curves) as f64;
@@ -316,6 +319,34 @@ mod tests {
         let walls = [([Pos2::new(-50.0, 12.0), Pos2::new(150.0, 12.0)], false), ([Pos2::new(-50.0, -12.0), Pos2::new(150.0, -12.0)], false)];
         let scene = Scene { texts: &[], lines: &walls, curves: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
+    }
+
+    /// #29994 review: a crowded outside still beats inside. Three hundred short curves cross
+    /// every outside row but stop short of the measured span, so each outside spot costs far
+    /// more than the old fixed premium on inside (1000); inside must still wait until no spot
+    /// outside is allowed at all.
+    #[test]
+    fn inside_waits_however_crowded_the_outside_is() {
+        let hatch: Vec<Vec<Pos2>> = (0..300)
+            .flat_map(|i| {
+                let x = i as f32 / 3.0;
+                [vec![Pos2::new(x, 8.0), Pos2::new(x, 200.0)], vec![Pos2::new(x, -8.0), Pos2::new(x, -200.0)]]
+            })
+            .collect();
+        let scene = Scene { texts: &[], lines: &[], curves: &hatch };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0));
+        assert!(spot.is_some_and(|s| s.y.abs() > 1.0), "outside, not inside: {spot:?}");
+    }
+
+    /// #29994 review: a new dimension line must not run through another value. A dimension
+    /// line stops short of its own value, so another's could pass through that gap: a value
+    /// sitting on the usual row's dimension line, away from the new value itself, sends the new
+    /// one a row further out.
+    #[test]
+    fn a_dimension_line_never_runs_through_another_value() {
+        let value = [Rect::from_center_size(Pos2::new(10.0, 25.0), egui::vec2(8.0, 8.0))];
+        let scene = Scene { texts: &value, lines: &[], curves: &[] };
+        assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 45.0)));
     }
 
     /// Stored positions decode back to the sketch points they came from.

@@ -431,6 +431,8 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         PLACEMENT.with(|preview| *preview.borrow_mut() = None);
         RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
+        // Added at once, so where Automatic placement showed it is where it goes (#29994).
+        apply_auto_spot(&param, &mut params);
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
@@ -951,7 +953,7 @@ thread_local! {
     static AUTO_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The spot Automatic placement chose for the dimension being placed, as drawn this frame:
     /// its parameter (or constraint id, when driven) and the sketch point its value goes to.
-    static AUTO_SPOT: RefCell<Option<(String, Vec2)>> = const { RefCell::new(None) };
+    static AUTO_SPOT: RefCell<Option<(String, Vec2, Option<&'static str>)>> = const { RefCell::new(None) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
@@ -967,7 +969,8 @@ pub(crate) fn set_palette_orientation_rect(rect: Option<Rect>) {
     PALETTE_ORIENTATION_RECT.with(|r| r.set(rect));
 }
 
-/// Whether `pos` lies on the Sketch Palette's Dimension orientation row or its open list (#26398).
+/// Whether `pos` lies on the Sketch Palette's Dimension orientation row or its open list (#26398),
+/// or on its Automatic placement row (#29994): a click there leaves a value being typed open.
 pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
     PALETTE_ORIENTATION_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
 }
@@ -1601,10 +1604,31 @@ pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
 
-/// The sketch point Automatic placement chose this frame for the dimension being placed, by
-/// its parameter (`key`); None when it is off or kept the pointer's spot.
-fn auto_spot(key: &str) -> Option<Vec2> {
-    AUTO_SPOT.with(|s| s.borrow().as_ref().filter(|(k, _)| k == key).map(|(_, at)| *at))
+/// Puts the spot Automatic placement chose this frame for the dimension being placed (by its
+/// parameter, `key`) into `params`, the command that adds it; nothing when it is off or kept the
+/// pointer's spot. A linear dimension in Auto orientation also takes the measurement it showed:
+/// the command reads Auto's axis from where the value is, and the chosen spot must not turn a
+/// horizontal distance aligned or the other way round.
+fn apply_auto_spot(key: &str, params: &mut serde_json::Value) {
+    AUTO_SPOT.with(|s| {
+        if let Some((_, at, measured)) = s.borrow().as_ref().filter(|(k, _, _)| k == key) {
+            params["text_at"] = json!([at.x, at.y]);
+            if let Some(orientation) = measured.filter(|_| params.get("orientation").is_none() && params.get("type").is_none()) {
+                params["orientation"] = json!(orientation);
+            }
+        }
+    });
+}
+
+/// The orientation that keeps a linear dimension measuring as `kind` does, for
+/// [`apply_auto_spot`].
+fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
+    match kind {
+        ConstraintKind::DistanceX { .. } => Some("horizontal"),
+        ConstraintKind::DistanceY { .. } => Some("vertical"),
+        ConstraintKind::Distance { .. } | ConstraintKind::Length { .. } => Some("aligned"),
+        _ => None,
+    }
 }
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1720,6 +1744,27 @@ pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
 pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plane, p: Pos2) -> Option<Vec2> {
     let (o, d) = proj.ray(p);
     plane.intersect_ray(o, d).map(|w| plane.to_local(w))
+}
+
+thread_local! {
+    /// The press under way was found off every value (see [`decline_value_drag`]).
+    static VALUE_DRAG_DECLINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The Dimension tool's press under way did not start on a value: it stays the tool's until it
+/// is let go, rather than being tested again on every frame of its drag.
+pub(crate) fn decline_value_drag() {
+    VALUE_DRAG_DECLINED.set(true);
+}
+
+/// Whether [`decline_value_drag`] was called for the press under way.
+pub(crate) fn value_drag_declined() -> bool {
+    VALUE_DRAG_DECLINED.get()
+}
+
+/// The press was let go: the next one may start a value drag again.
+pub(crate) fn forget_declined_value_drag() {
+    VALUE_DRAG_DECLINED.set(false);
 }
 
 pub fn drag_end() {
@@ -1973,7 +2018,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 text = Some(spot);
             }
             let key = draft.as_ref().map(|(param, _)| param.clone());
-            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot.map(|spot| auto_place::decode(&frame, spot))));
+            let measured = linear_orientation(&c.kind);
+            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot).map(|(k, spot)| (k, auto_place::decode(&frame, spot), measured)));
         }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
@@ -2780,9 +2826,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
                     let mut params = draft.params(&submitted);
-                    if let Some(at) = auto_spot(&e.param) {
-                        params["text_at"] = json!([at.x, at.y]);
-                    }
+                    apply_auto_spot(&e.param, &mut params);
                     draft
                         .evaluate(app, &submitted)
                         .and_then(|_| app.run("sketch.dimension", params).map_err(|err| shown_error("sketch.dimension", &err)))
@@ -2951,6 +2995,25 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 
 #[cfg(test)]
 mod tests {
+    /// #29994 review: a spot Automatic placement chose goes into the command with the
+    /// measurement the draft showed, for the driven dimension added at once as for a typed one;
+    /// an orientation or type the user chose stays, and another dimension's spot is not used.
+    #[test]
+    fn an_automatic_spot_carries_the_shown_measurement() {
+        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(100.0, 200.0), Some("horizontal"))));
+        let mut p = json!({"entities": ["l1"], "driven": true});
+        apply_auto_spot("d1", &mut p);
+        assert_eq!(p["text_at"], json!([100.0, 200.0]));
+        assert_eq!(p["orientation"], json!("horizontal"));
+        let mut chosen = json!({"orientation": "aligned"});
+        apply_auto_spot("d1", &mut chosen);
+        assert_eq!(chosen["orientation"], json!("aligned"), "an explicit choice stays");
+        let mut other = json!({});
+        apply_auto_spot("d2", &mut other);
+        assert!(other.get("text_at").is_none(), "another dimension's spot is not used");
+        AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
+
     use super::*;
 
     #[test]

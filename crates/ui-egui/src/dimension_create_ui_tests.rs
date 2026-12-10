@@ -530,6 +530,32 @@ fn dimension_tool_drag_moves_an_existing_value_and_keeps_the_tool() {
     crate::dim_view::cancel();
 }
 
+/// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
+/// keeps the measurement the draft showed. The command reads Auto's axis from where the value
+/// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal
+/// distance into the aligned length or the other way round. From pointers all round the line,
+/// the dimension added with the option on measures what the same pointer adds with it off.
+#[test]
+fn automatic_placement_keeps_the_measurement_the_draft_showed() {
+    let kind_at = |auto: bool, at: [f64; 2]| {
+        let mut h = line([20., 20.]);
+        h.call("ui.prefs", json!({"dimension_auto_place": auto}));
+        h.frames(5);
+        let name = h.app.session.doc.next_d_name();
+        place(&mut h, &[[10., 10.]], at);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let kind = sk.constraints.iter().find(|c| c.param.as_deref() == Some(name.as_str())).map(|c| std::mem::discriminant(&c.kind));
+        crate::dim_view::cancel();
+        kind
+    };
+    for at in [[10., 32.], [24., 30.], [30., 24.], [32., 10.], [-4., 12.], [12., -4.]] {
+        let off = kind_at(false, at);
+        assert!(off.is_some(), "a dimension is added from {at:?}");
+        assert_eq!(kind_at(true, at), off, "the pointer at {at:?} adds the same measurement with Automatic placement on");
+    }
+}
+
 /// #29994: while a new dimension is under way (its first line picked), a drag on another
 /// dimension's value leaves that value where it is: the press belongs to the new dimension.
 #[test]

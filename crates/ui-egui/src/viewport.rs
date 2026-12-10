@@ -12460,7 +12460,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // In the Dimension tool, before a new dimension is under way, a drag that starts on an existing
     // dimension's value moves it as with no tool active, and the tool stays on (#29994). Its lines
     // take the drag only off sketch geometry, as for the tool's clicks. Every other press keeps
-    // #2448's rule: a press that moves is a click where it is let go.
+    // #2448's rule: a press that moves is a click where it is let go. The drag is taken only once
+    // the pointer has moved past a click's reach: a press held still past egui's click timeout
+    // also reports a drag, and its release must still open the value as a click.
+    let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let moved_from_press = ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()).is_some_and(|(o, p)| o.distance(p) > click_reach));
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
         && app.dialog.is_none()
         && !ink_drag
@@ -12468,7 +12472,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_some()
         && !held
-        && resp.drag_started_by(egui::PointerButton::Primary)
+        && resp.dragged_by(egui::PointerButton::Primary)
+        && moved_from_press
+        && crate::dim_view::dragged().is_none()
+        && !crate::dim_view::value_drag_declined()
         && let Some(a) = ui.input(|i| i.pointer.press_origin())
         && let Some(q) = active_sketch_point(app, &proj, a)
     {
@@ -12478,19 +12485,29 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
             app.viewport.tool_click = false;
+        } else {
+            // Not on a value: this press is the tool's, asked once rather than every frame.
+            crate::dim_view::decline_value_drag();
         }
     }
-    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-        && matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
-    {
-        if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+    if !ui.input(|i| i.pointer.primary_down()) {
+        crate::dim_view::forget_declined_value_drag();
+    }
+    if matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_))) {
+        let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+        if dimension_tool
+            && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
         {
             crate::dim_view::drag_to(app, q);
         }
+        // The release ends the drag whatever tool is on by then: a tool picked by key during the
+        // drag must not leave it held, to move the value again on a later drag.
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             crate::dim_view::drag_end();
-            app.viewport.tool_click = false;
+            if dimension_tool {
+                app.viewport.tool_click = false;
+            }
         }
     }
     // Dragging an annotation plane dimension's value moves its text on its plane, as in a sketch
