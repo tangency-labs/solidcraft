@@ -1141,7 +1141,9 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             return Ok(None);
         }
         let pending_edit = app.edit_in_place.pending_matches(&design);
-        let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))?;
+        let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
+            crate::documents::reuse_path_read_only(app, &design, request_read_only)
+        })?;
         Ok(reused.then_some((design, pending_edit)))
     });
     match reused {
@@ -1150,11 +1152,6 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             if pending_edit && let Some(err) = app.edit_in_place.take_attach_error() {
                 request.answer(Err(err.clone()));
                 return Some(Err(err));
-            }
-            if request.options.get("read_only").and_then(Value::as_bool) == Some(true)
-                && let Some(s) = crate::documents::session_at_mut(app, &design)
-            {
-                s.read_only = true;
             }
             let on_active = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
             // The session is already open; its saved file still gets the check the preference

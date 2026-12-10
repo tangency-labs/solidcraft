@@ -1225,6 +1225,98 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     assert!(h.app.control_answering.is_empty());
 }
 
+/// A parameter sweep rebuilds the design once per value, and a machinability check compares every
+/// face of a body with the others: both read a copy, with the answers they give here.
+#[test]
+fn a_parameter_sweep_and_a_machinability_check_read_a_copy_off_the_window_thread() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": "tall", "operation": "new", "body_name": "Tall"}))
+        .unwrap();
+    // The answers but their timing.
+    fn untimed(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for key in ["ms", "elapsed_ms", "slowest_ms"] {
+                    o.remove(key);
+                }
+                o.values_mut().for_each(untimed);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(untimed),
+            _ => {}
+        }
+    }
+    let asked = [("inspect.parameter_sweep", json!({"parameter": "tall", "values": [4, "8 mm", 0]})), ("inspect.machinability", json!({}))];
+    let doc = h.app.session.doc.clone();
+    let mut here: Vec<_> = asked.iter().map(|(id, p)| h.app.run(id, p.clone()).unwrap()).collect();
+    here.iter_mut().for_each(untimed);
+    let replies: Vec<_> = asked.iter().map(|(id, p)| ask(&tx, "engine.execute", json!({"command": id, "params": p}))).collect();
+    h.frames(1);
+    assert_eq!(h.app.control_answering.len(), 2, "both read a copy");
+    for (reply, here) in replies.iter().zip(&here) {
+        let r = reply_to(&mut h, reply);
+        let mut there = r["result"].clone();
+        untimed(&mut there);
+        assert_eq!(&there, here, "{r}");
+    }
+    assert!(h.app.control_answering.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "the design is left as it was");
+}
+
+/// Prints how long the window draws nothing while an agent sweeps a parameter of a plate with
+/// many holes, and while it checks the plate's machinability: the longest frame until the reply.
+/// Run with `--ignored --nocapture` in a `profiling` build.
+#[test]
+#[ignore = "a measure, not a check"]
+fn bench_the_window_during_an_agents_sweep() {
+    for n in [6, 12] {
+        let (mut h, tx) = agent_harness();
+        let size = 10 * n + 10;
+        h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"corner": [100, 0, 0], "length": size, "width": size, "height": "tall", "operation": "new", "body_name": "Plate"}),
+            )
+            .unwrap();
+        h.app
+            .run("solid.cylinder", json!({"base": [110, 10, -5], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "name": "Bore"}))
+            .unwrap();
+        h.app
+            .run(
+                "solid.pattern.rectangular",
+                json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+            )
+            .unwrap();
+        h.frames(3);
+        for (id, p) in
+            [("inspect.parameter_sweep", json!({"parameter": "tall", "from": 4, "to": 8, "steps": 10})), ("inspect.machinability", json!({}))]
+        {
+            let reply = ask(&tx, "engine.execute", json!({"command": id, "params": p}));
+            let asked = std::time::Instant::now();
+            let mut longest = Duration::ZERO;
+            let answer = loop {
+                let frame = std::time::Instant::now();
+                h.frames(1);
+                longest = longest.max(frame.elapsed());
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "SWEEP holes={} {id} longest_frame_ms={:.1} answered_ms={:.1}",
+                n * n,
+                longest.as_secs_f64() * 1e3,
+                asked.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
 /// With the preference off (Preferences > AI, the default) an agent's design change runs on the
 /// window thread, as before: answered in the frame it arrives.
 #[test]

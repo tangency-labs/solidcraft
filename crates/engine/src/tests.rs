@@ -8683,6 +8683,37 @@ fn revolve_two_sides_130_and_40_builds_like_40_and_130() {
     }
 }
 
+/// A through cut along a cubic sketch spline keeps one curved wall, which Shell can offset.
+#[test]
+fn a_sketch_spline_cut_keeps_one_wall_and_shells_at_two_mm() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10,15],[10,17],[30,13],[50,15]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[50,15],[50,40],[-10,40],[-10,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "cut"}));
+    let before = volume(&mut s);
+    // x(t) = -10 + 60t. The cubic's displacement from y=15 is
+    // 6t(1-t)(1-2t), odd about t=1/2: its integral over x=0..40 vanishes.
+    assert!(rel(before, 40.0 * 15.0 * 20.0) < 1e-6, "{before}");
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        assert_eq!(body.face_count(), 6, "one spline wall, three straight walls and two caps");
+        assert!(body.is_manifold_solid().unwrap());
+    }
+    run(&mut s, "solid.shell", json!({"faces": [[20,7,20]], "thickness": 2}));
+    let after = volume(&mut s);
+    // The spline stays above y=14. The cavity therefore contains the box
+    // x=2..38, y=2..12, z=2..20, strictly inside its offset walls.
+    assert!(after > 0.0 && after < before - 36.0 * 10.0 * 18.0, "{after} of {before}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.is_manifold_solid().unwrap());
+}
+
 /// Shell Inside, Outside and Both, and a tangent chain of open faces.
 #[test]
 fn shell_directions_and_tangent_chain() {

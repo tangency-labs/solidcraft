@@ -44,7 +44,10 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 /// The groups that leave what is open (the sketch, the active component, the edit), pinned at
 /// the ribbon's right end when last: labelled Exit, their own buttons never shown pressed.
 pub(crate) fn exit_panel(tab: &str, panel: &str) -> bool {
-    matches!((tab, panel), ("SKETCH", "FINISH SKETCH") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING"))
+    matches!(
+        (tab, panel),
+        ("SKETCH", "FINISH SKETCH") | (crate::workspace::ASSEMBLE_MODE_TAB, "FINISH ASSEMBLE") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")
+    )
 }
 
 /// Whether a panel of `tab` is on the ribbon now: an exit group only while there is something
@@ -1422,11 +1425,12 @@ pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
     app.tr_label(&label).to_string()
 }
 
-/// SKETCH while editing a sketch and SHEET METAL while a sheet body is active take the contextual
-/// tab style; SHEET METAL is an ordinary tab otherwise. WELDMENTS selects itself on a frame member
-/// but keeps the ordinary tab look, as MODEL has when selected.
+/// SKETCH while editing a sketch, ASSEMBLE MODE while Assemble mode runs, and SHEET METAL while a
+/// sheet body is active take the contextual tab style; SHEET METAL is an ordinary tab otherwise.
+/// WELDMENTS selects itself on a frame member but keeps the ordinary tab look, as MODEL has when
+/// selected.
 pub(crate) fn contextual_tab(app: &SolveApp, tab: &str) -> bool {
-    tab == "SKETCH" || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
+    matches!(tab, "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
 }
 
 /// The names a tab is also published under: the tabs it took over.
@@ -1496,7 +1500,8 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
                 .collect(),
             floating: Container::for_layout(app.ui.layout, Surface::Panel).floating(),
-            underline: matches!(app.ui.tab.as_str(), "SKETCH" | "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
+            underline: matches!(app.ui.tab.as_str(), "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB | "SHEET METAL")
+                .then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
         ribbon::tabs(ui, &row_data, row)
@@ -8934,7 +8939,7 @@ mod fill_width_tests {
                 for (panel, cmds, promote) in &lists {
                     let Some(rect) = crate::scenario::rect_of(&format!("panel:{tab}:{panel}")) else { continue };
                     on_bar += 1;
-                    if *panel != "FINISH SKETCH" {
+                    if !exit_panel(tab, panel) {
                         end = end.max(rect.right() + ribbon::PANEL_GAP);
                     }
                     if crate::toolbar_custom::buttons(&h.app, tab, panel, cmds, *promote).is_empty() {
@@ -9052,7 +9057,7 @@ mod fill_width_tests {
 }
 
 #[cfg(test)]
-mod sketch_return_tab_tests {
+mod mode_return_tab_tests {
     use super::*;
 
     /// #3250: finishing a sketch goes back to the tab it was started from, not always to MODEL.
@@ -9073,7 +9078,7 @@ mod sketch_return_tab_tests {
     /// A second sketch started from another tab returns to that tab, and a start tab that is
     /// not a normal toolbar tab (a stale name) falls back to MODEL.
     #[test]
-    fn sketch_return_tab_follows_each_sketch_and_falls_back_to_model() {
+    fn mode_return_tab_follows_each_sketch_and_falls_back_to_model() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         for start in ["SURFACE", "INSPECT"] {
