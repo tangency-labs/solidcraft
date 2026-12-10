@@ -561,10 +561,10 @@ pub struct UiState {
     pub layout: ui_kit::LayoutMode,
     /// Ribbon tab; SHEET METAL and the contextual SKETCH join the seven design tabs.
     pub tab: String,
-    /// The toolbar tab a sketch was started from; finishing the sketch goes back to it (#3250).
-    /// Not saved: it only lives while a sketch is open.
+    /// The toolbar tab a sketch or Assemble mode was started from; finishing goes back to it
+    /// (#3250). Not saved: it only lives while a sketch or Assemble mode is open.
     #[serde(skip)]
-    pub sketch_return_tab: Option<String>,
+    pub mode_return_tab: Option<String>,
     /// The folded ribbon's panels are open over the view (`ribbon_tabs_only`, #10112). Not saved:
     /// a tab click opens them, and a command starting or the pointer leaving closes them.
     #[serde(skip)]
@@ -643,7 +643,7 @@ impl UiState {
     /// Palette's display choices and the open ribbon state back to their defaults.
     pub(crate) fn keep_session_only(&mut self, now: &UiState) {
         let UiState {
-            sketch_return_tab,
+            mode_return_tab,
             ribbon_open,
             spline_degree,
             spline_degree_last,
@@ -654,7 +654,7 @@ impl UiState {
             sketch_open_view,
             ..
         } = now;
-        self.sketch_return_tab.clone_from(sketch_return_tab);
+        self.mode_return_tab.clone_from(mode_return_tab);
         self.ribbon_open = *ribbon_open;
         self.spline_degree.clone_from(spline_degree);
         self.spline_degree_last = *spline_degree_last;
@@ -672,7 +672,7 @@ impl Default for UiState {
             layout: Default::default(),
             tab: "MODEL".into(),
             ribbon_context: None,
-            sketch_return_tab: None,
+            mode_return_tab: None,
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
@@ -1441,6 +1441,22 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// For a host that ends the process without dropping the app: waits for the GPU work
+    /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
+    /// off can crash the graphics driver.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_gpu_work(&mut self) {
+        // One wait for both.
+        let within = std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        home::finish_pictures(&mut self.home, within);
+        if let Some(rs) = self.plugin_shaders.render_state()
+            && !solidcraft_viewport_egui::finish_tessellation(rs, within.saturating_sub(start.elapsed()))
+        {
+            log::warn!("the GPU tessellation was still compiling as the app closed");
+        }
+    }
+
     /// What a click on a face picks now, seen as the selection filter's `"face"`, `"body"` or
     /// `"component"`. In the Render workspace that is Render's own choice; elsewhere Modelling's
     /// selection mode ([`selection_mode::picks`]).
@@ -4123,7 +4139,7 @@ impl SolveApp {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
                 // Started from the Annotate tab, it stays there: its panel has Done.
-                if self.ui.tab == "SKETCH" && self.ui.sketch_return_tab.as_deref() == Some("ANNOTATE") {
+                if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
                 }
             }
@@ -6135,6 +6151,11 @@ impl SolveApp {
         }
         let mut slots = documents::live_view_picture_slots(self);
         slots.extend(view_windows::retain_picture_slots(self));
+        // The last design's picture goes with it: the blank design has the same slot, but behind
+        // the start page its view draws nothing to replace it.
+        if std::mem::take(&mut self.docs.last_closed) {
+            slots.clear();
+        }
         if let Some(state) = state
             && let Some(renderer) = state.renderer.write().callback_resources.get_mut::<solidcraft_viewport_gpu::view::Renderer>()
         {

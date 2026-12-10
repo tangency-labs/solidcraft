@@ -5570,6 +5570,70 @@ fn joint_origin_on_sketch_circle_follows_parameter_change() {
     );
 }
 
+/// A sketch's name belongs to the component that holds it (#11258). Post and Beam each hold a
+/// sketch `Hole`: a joint origin on `Hole` with no occurrence is refused with both ids, instead of
+/// taking Post's, the first; with an occurrence each part's own sketch is taken.
+#[test]
+fn a_joint_origin_on_a_sketch_name_two_parts_share_is_refused() {
+    let mut s = Session::default();
+    let mut holes = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        holes.push(run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}))["sketch"].as_u64().unwrap());
+        run(&mut s, "sketch.circle.center", json!({"center": [x + 10.0, 10], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("joint.origin", &json!({"name": "HoleCenter", "sketch": "Hole", "curve": "c1"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{}, {}", holes[0], holes[1])), "{why}");
+    for (name, part) in [("PostHole", "Post:1"), ("BeamHole", "Beam:1")] {
+        run(&mut s, "joint.origin", json!({"name": name, "occurrence": part, "sketch": "Hole", "curve": "c1"}));
+    }
+}
+
+/// Post and Beam each hold a construction plane `Mid` and an axis `Pin`, Post's made first. A
+/// joint origin on `Mid` or `Pin` on Beam takes Beam's own, not Post's; with no occurrence, or as
+/// a bare side name, from the design root that holds neither, the name is refused with both ids.
+#[test]
+fn a_joint_origin_on_a_plane_or_axis_name_two_parts_share_takes_its_parts_own() {
+    let mut s = Session::default();
+    let mut made = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+        run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Pin"}));
+        let id = |name: &str| s.doc.features.iter().rfind(|f| f.name == name).unwrap().id;
+        made.push((id("Mid"), id("Pin")));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let feature_of = |s: &Session, name: &str| match &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin.snap {
+        solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_ref() {
+            solidcraft_doc::PlaneRef::Construction { feature, .. } => feature.0,
+            other => panic!("{other:?}"),
+        },
+        solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_ref() {
+            solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Construction { feature }) => feature.0,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "joint.origin", json!({"name": "OnMid", "occurrence": "Beam:1", "plane": "Mid"}));
+    assert_eq!(feature_of(&s, "OnMid"), made[1].0, "Beam's own Mid");
+    run(&mut s, "joint.origin", json!({"name": "OnPin", "occurrence": "Beam:1", "axis": "Pin"}));
+    assert_eq!(feature_of(&s, "OnPin"), made[1].1, "Beam's own Pin");
+    for p in [json!({"name": "Any", "plane": "Mid"}), json!({"name": "Any", "axis": "Pin"})] {
+        let why = s.execute("joint.origin", &p).unwrap_err().to_string();
+        assert!(why.contains("several planes or axes"), "{p}: {why}");
+    }
+    let why = s
+        .execute("joint.create", &json!({"type": "rigid", "a": "Mid", "b": {"occurrence": "Beam:1", "face": [50, 10, 20]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains(&format!("features {}, {}", made[0].0, made[1].0)), "{why}");
+}
+
 #[test]
 fn capture_position_timeline_joint_snapshot_suppress_rollback_and_parameter_change() {
     let mut s = two_cubes();
