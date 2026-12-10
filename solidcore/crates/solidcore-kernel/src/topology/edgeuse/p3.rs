@@ -6240,7 +6240,10 @@ mod tests {
         }
 
         // Running the exact same move twice on identical geometry reuses `TrimBoundMemo` with
-        // zero additional move bisection pieces on the second pass.
+        // zero additional move bisection pieces on the second pass. (Since #24801 the composed
+        // bound settles these trims, so neither pass bisects; a bisected pair read back from
+        // the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`.)
         let (mut k, mut b1, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         let (_, mut b2, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         k.caches.clear();
@@ -6292,7 +6295,10 @@ mod tests {
         let first_pieces = k.work_counters.move_trim_bisection_pieces();
         // (#24801: the sphere's edge curves and trims are Bézier chains on different
         // breakpoints, which the composed bound now settles before the move at once, so no
-        // move bisects; the second copy's tolerances must still be the memo-free move's)
+        // move bisects; the second copy's tolerances must still be the memo-free move's. A
+        // bisected pair read back from the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`, the cutoff
+        // by `the_cutoff_before_a_move_is_a_step_of_the_tolerance_within_covered`)
         assert_eq!(
             first_pieces, 0,
             "the first move bisected {first_pieces} pieces"

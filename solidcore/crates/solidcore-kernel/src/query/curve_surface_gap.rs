@@ -3844,7 +3844,7 @@ pub(crate) fn structured_trim_gap_bound(
 ///
 /// # Errors
 ///
-/// The kernel's cancelled status (the third case polls it on each segment).
+/// The kernel's cancelled status (the third case polls it on each span).
 fn structured_trim_gap_bound_as(
     k: &Kernel,
     cn: &NurbsCurve,
@@ -3891,8 +3891,8 @@ fn structured_trim_gap_bound_as(
             }
         }
     }
-    // (#22930: a trim that is its curve taken back through the net, a Bézier chain on the
-    // curve's breakpoints, at equal parameters, so for either question)
+    // (#22930: a trim that is its curve taken back through the net, a Bézier chain over the
+    // curve's range, at equal parameters, so for either question)
     composed_trim_gap_bound(k, cn, wn, net, [lo, hi])
 }
 
@@ -5071,7 +5071,7 @@ const COMPOSED_MAX_DEGREE: usize = 32;
 ///
 /// # Errors
 ///
-/// The kernel's cancelled status, polled on each segment.
+/// The kernel's cancelled status, polled on each span.
 fn composed_trim_gap_bound(
     k: &Kernel,
     cn: &NurbsCurve,
@@ -5167,13 +5167,13 @@ fn distinct_knots(k: &[f64]) -> Vec<f64> {
 /// breakpoints `chains`, `knots` the net's distinct knots in `u` and `v`: the parts of the
 /// curve's segment and of the trim's over it ([`bezier_part`]).
 ///
-/// A trim segment that crosses a knot line of the net (a trim running round a cylinder
-/// crosses its quarter lines) is first cut where it crosses, and the curve's segment at the
+/// A trim part that crosses a knot line of the net (a trim running round a cylinder
+/// crosses its quarter lines) is first cut where it crosses, and the curve's part at the
 /// same parameter ([`split_bezier`]), so that each piece lies in one patch: scaling the whole
-/// segment into one patch instead adds the net's speed times the scaling's move, which for a
-/// segment well past the knot is far above any tolerance (about 0.2 for the trims of a ring
+/// part into one patch instead adds the net's speed times the scaling's move, which for a
+/// part well past the knot is far above any tolerance (about 0.2 for the trims of a ring
 /// of bores in a drum, whose gap is 5e-6, so each was bisected instead). At most
-/// [`COMPOSED_MAX_CUTS`] cuts per segment; a piece left across a knot is scaled into its patch
+/// [`COMPOSED_MAX_CUTS`] cuts per span; a piece left across a knot is scaled into its patch
 /// as before.
 fn composed_segment_bound(
     cn: &NurbsCurve,
@@ -5241,7 +5241,7 @@ fn bezier_part<const N: usize>(
     Some(part)
 }
 
-/// Not upstream: the most cuts [`composed_segment_bound`] makes in one segment.
+/// Not upstream: the most cuts [`composed_segment_bound`] makes in one span.
 const COMPOSED_MAX_CUTS: usize = 16;
 
 /// Not upstream: how far (a share of the span) a trim piece's hull may pass the span it lies
@@ -12893,7 +12893,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let seen = sampled_data_gap(&curve, &bent, &plane, range, 1000);
-        assert!(seen >= 0.1 - 1e-9 && g >= seen, "{g:e} against {seen:e}");
+        // (the gap is the offset, 0.1 at `t = 0.25` and falling linearly to 0 at the next
+        // breakpoints; each span's differences are linear, so their hull reaches no further)
+        assert!(
+            seen >= 0.1 - 1e-9 && g >= seen && g <= 0.1 + 1e-9,
+            "{g:e} against {seen:e}"
+        );
         // (another range: `[0, 0.9]` against the curve's `[0, 1]`)
         let short = chain(&[0.0, 0.9], &[trim_at(0.0, 0.0), trim_at(0.9, 0.0)]);
         let g = composed_trim_gap_bound(&k, &curve, &short, &plane, range).unwrap();
