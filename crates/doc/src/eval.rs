@@ -17876,7 +17876,9 @@ fn hole_tools_reaching(
                 cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
             }
         };
-        if !(near + far_depth < fr.exit) {
+        // Seats that only touch (within a micrometre, the exit being found on the faces) leave no
+        // bore either.
+        if !(near + far_depth < fr.exit - 1e-3) {
             return Err(DocError::Invalid(format!(
                 "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
                 show_mm(near),

@@ -1365,6 +1365,8 @@ fn seats_at_both_ends_that_meet_are_refused() {
     let csink = |d: f64| json!({"type": "countersink", "cs_diameter": d});
     for (near, far, depths) in [
         (cbore(6.0), json!("same"), "6 mm deep at its entry and 6 mm"),
+        // Seats that only touch leave no bore either.
+        (cbore(5.0), json!("same"), "5 mm deep at its entry and 5 mm"),
         (csink(20.0), json!("same"), "6.8 mm deep at its entry and 6.8 mm"),
         (cbore(7.0), csink(13.0), "7 mm deep at its entry and 3.3 mm"),
         (json!({}), cbore(4.0), ""),
