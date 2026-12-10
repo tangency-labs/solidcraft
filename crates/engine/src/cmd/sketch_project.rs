@@ -1406,7 +1406,17 @@ pub(super) fn relink(s: &mut Session, cmd: &str, link: &str, src: LinkSource, is
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
+        // The new source's captured sketch frames, as a new link gets them (none when it reads no
+        // sketch of another component): the old source's would no longer match it.
+        let sketch_placements = match &frame {
+            Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, *author, frame, &r.source)
+                .map_err(|e| bad(cmd, format!("{what}: {e}")))?,
+            None => Vec::new(),
+        };
         sk.set_link_source(link, r.source);
+        if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+            l.sketch_placements = sketch_placements;
+        }
         sk.set_link_lost(link, false);
         sk.set_link_wires(link, &r.wires)?;
         sk.set_link_wire_curves(link, &r.exact)?;

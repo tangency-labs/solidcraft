@@ -314,3 +314,41 @@ fn offset_curve_refusals() {
     let st = s.model.state();
     assert!(st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.is_empty());
 }
+
+/// `link` in an assembly: an offset curve of a sketch in component Work, changed to read the Mark
+/// line of a sketch in component Skeleton, captures that sketch's placement as a new link does;
+/// changed back to an edge it keeps none (the old pin would no longer match its source).
+#[test]
+fn offset_curve_link_keeps_the_sketch_placements_of_its_new_source() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Skeleton", "parent": "root", "grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let mark = s.doc.features.iter().find(|f| f.name == "Mark").unwrap().id;
+    run(&mut s, "component.create", json!({"name": "Work", "parent": "root", "grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Offsets"}));
+    let pins = |s: &Session, link: &str| -> Vec<u64> {
+        let st = s.model.state();
+        st.sketch(s.active_sketch.unwrap()).unwrap().sketch.link(link).unwrap().sketch_placements.iter().map(|p| p.sketch).collect()
+    };
+    let made = run(&mut s, "surface.offset_curve", json!({"face": [20, 15, 0], "body": "Plate", "from": {"edge": [20, 0, 0]}, "distance": 7}));
+    let link = made["link"].as_str().unwrap().to_string();
+    assert_eq!(pins(&s, &link), Vec::<u64>::new());
+    // From the Mark line, 5 toward x = 30: x = 25, 30 long, with the Mark sketch pinned.
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [30, 15, 0], "from": {"sketch": "Mark", "curve": line}, "distance": 5, "link": link}));
+    let p = &wire_points(&s, &r, 4)[0];
+    assert!(p.iter().all(|q| (q.x - 25.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{p:?}");
+    assert!((length(p) - 30.0).abs() < 1e-9);
+    assert_eq!(pins(&s, &link), vec![mark]);
+    // Back to the bottom edge, 12 in: y = 12, 40 long, and no pin left.
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [20, 15, 0], "from": {"edge": [20, 0, 0]}, "distance": 12, "link": link}));
+    let p = &wire_points(&s, &r, 4)[0];
+    assert!(p.iter().all(|q| (q.y - 12.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{p:?}");
+    assert!((length(p) - 40.0).abs() < 1e-9);
+    assert_eq!(pins(&s, &link), Vec::<u64>::new());
+}
