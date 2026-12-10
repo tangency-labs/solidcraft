@@ -4711,7 +4711,9 @@ fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
     h.call("ui.prefs", json!({"dimension_auto_place": true}));
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(3);
-    let dims = |h: &Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.iter().filter(|c| c.param.is_some()).count();
+    let dims = |h: &Harness| {
+        h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.iter().filter(|c| c.param.is_some()).count()
+    };
     let before = dims(&h);
     h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
     h.frames(2);
