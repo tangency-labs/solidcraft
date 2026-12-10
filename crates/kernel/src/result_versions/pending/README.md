@@ -11,7 +11,7 @@ never edit `BASE` or `RESULT_VERSIONS` in `../../result_versions.rs`, or another
   boolean: a cut whose flat end grazes a cylindrical face keeps the face whole (#27975)
   ```
 
-- The families are `make`, `boolean`, `blend`, `offset`, `split`, `exchange` and `surface` (`Family` in
+- The families are `make`, `boolean`, `blend`, `offset`, `split` and `exchange` (`Family` in
   `../../result_versions.rs`). A change to two families adds two files.
 
 Each file raises its family's number by one: the build reads this folder (`crates/kernel/build.rs`)

@@ -1021,10 +1021,6 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
-            // The surface operations' results are tagged with their own family
-            // (`kernel::result_versions::Family::Surface`): a model saved before carries an empty
-            // tag on them, which would hold for every build.
-            records["surface_results"] = json!(1);
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1804,9 +1800,6 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
-        if let Some(version) = self.records.get("surface_results") {
-            records["surface_results"] = version.clone();
-        }
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
@@ -1901,11 +1894,6 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
-        }
-        // A model saved before the surface operations had a result family tagged their results
-        // empty, a tag that holds for every build: it is evaluated again once.
-        if saved.records.get("surface_results").and_then(Json::as_u64) != Some(1) {
-            return Err(bad("saved model: surface results need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
@@ -2715,14 +2703,6 @@ mod tests {
         let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         untagged.records["features"][0].as_object_mut().expect("record").remove("results");
         assert!(untagged.up_to_first_changed().is_none());
-
-        // A model saved before the surface operations were tagged is evaluated again whole: its
-        // surface features carry an empty tag, which would hold for every build.
-        assert_eq!(saved.records["surface_results"], json!(1));
-        let mut before = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
-        before.records.as_object_mut().expect("records").remove("surface_results");
-        assert!(Model::adopt(&doc, &before).is_err());
-        assert!(Model::adopt(&doc, &before.up_to_first_changed().expect("tags hold")).is_err());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
