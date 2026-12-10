@@ -4193,7 +4193,9 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
     let mut features = Vec::new();
     let mut lists: [(&str, Vec<Value>); 3] = [("created_bodies", Vec::new()), ("changed_bodies", Vec::new()), ("removed_bodies", Vec::new())];
-    let mut last = Value::Null;
+    // The first feature's reply, which `feature` names: its name and warning go with it.
+    let mut first = Value::Null;
+    let (mut bodies, mut warnings) = (None, Vec::new());
     for p in &about_once(moves) {
         let reply = move_body_feature(s, p)?;
         features.push(reply.get("feature").cloned().unwrap_or(Value::Null));
@@ -4204,18 +4206,27 @@ fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
                 }
             }
         }
-        last = reply;
-    }
-    if let Some(out) = last.as_object_mut() {
-        if let Some(first) = features.first() {
-            out.insert("feature".into(), first.clone());
+        // Every body after the last move.
+        bodies = reply.get("bodies").cloned();
+        warnings.extend(reply.get("warning").and_then(Value::as_str).map(str::to_string));
+        if first.is_null() {
+            first = reply;
         }
+    }
+    if let Some(out) = first.as_object_mut() {
         out.insert("features".into(), Value::Array(features));
         for (key, list) in lists {
             out.insert(key.into(), Value::Array(list));
         }
+        if let Some(bodies) = bodies {
+            out.insert("bodies".into(), bodies);
+        }
+        // Each feature's warning: none is dropped for being another frame's.
+        if !warnings.is_empty() {
+            out.insert("warning".into(), Value::String(warnings.join(" ")));
+        }
     }
-    Ok(last)
+    Ok(first)
 }
 
 /// The occurrence paths a copying move copies (`occurrences`, root first), `None` when it names
@@ -4494,7 +4505,7 @@ pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
         {
             Some(solidcraft_doc::plain(bodies))
         }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
         FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
         _ => None,
     }
@@ -4536,13 +4547,20 @@ pub(super) fn copy_keeps_appearance_for(
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (copy, source) in pairs {
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
-        if !(same_source && s.doc.appearances.bodies.contains_key(&copy)) {
-            if let Some(look) = s.doc.appearances.bodies.get(&source).cloned() {
-                s.doc_mut().appearances.bodies.insert(copy.clone(), look);
-            } else if !same_source {
+        if !same_source {
+            let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
+            let next_look = s.doc.appearances.bodies.get(&source).cloned();
+            if let Some(look) = &next_look {
+                if previous_look.as_ref() != Some(look) {
+                    s.doc_mut().appearances.bodies.insert(copy.clone(), look.clone());
+                    appearance_changes.push((copy.clone(), previous_look));
+                }
+            } else if previous_look.is_some() {
                 s.doc_mut().appearances.bodies.remove(&copy);
+                appearance_changes.push((copy.clone(), previous_look));
             }
         }
         // A new copy, or one whose source changed, takes the source's edge lines and triangle
@@ -4565,6 +4583,11 @@ pub(super) fn copy_keeps_appearance_for(
         if !same_source && let Some(shape) = s.doc.collision_shapes.get(&source).copied() {
             s.doc_mut().collision_shapes.insert(copy, shape);
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(name, old)| (name.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     Ok(())
 }
@@ -4907,6 +4930,13 @@ fn finish_pattern(
         return Err(bad(cmd, why));
     }
     shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    // Every copy is a new placement: past the most a design holds, the last one is refused for
+    // certain, so the pattern is refused before any is placed (as a pattern of components is).
+    if s.doc.occurrences.len().saturating_add(paths.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+        return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
+    }
+    // What each placement looks up in the whole design is gathered once, not for every copy.
+    let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
     for path in &paths {
         let lost = || bad(cmd, format!("no placement {path:?}"));
         let (last, parent_path) = path.split_last().ok_or_else(lost)?;
@@ -4915,7 +4945,7 @@ fn finish_pattern(
         let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, format!("the placement {path:?} is held in a singular frame")))?;
         for m in &mats {
             let moved = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(m, &frame));
-            made.push(s.doc_mut().add_occurrence(o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
+            made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
     Ok(json!({"occurrences": made}))
@@ -5598,6 +5628,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
+    }
+    if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
@@ -8196,7 +8228,7 @@ pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft
 /// Where the viewport shows the frame of `component`: the placement the active component is
 /// worked on at, else the component's own placement in the document as shown (uncaptured moves
 /// and previewed poses included), as a mirror reads a named plane's frame.
-fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+pub(super) fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 

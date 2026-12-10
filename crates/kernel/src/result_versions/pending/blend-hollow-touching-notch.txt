@@ -1,0 +1,1 @@
+blend: a rim fillet or chamfer beside a notch that touches a closed hollow along a line keeps the hollow instead of returning it inside out (tangency-labs/solidcraft#29713)
