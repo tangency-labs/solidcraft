@@ -12945,13 +12945,46 @@ fn apart_by_union(a: &Body, b: &Body) -> bool {
 /// target would remain, when nothing of any target would remain, or when the tools meet a target
 /// and the boolean still came out empty. Only an unnamed target the tools miss altogether is
 /// removed, as an intersect with every body does (#5160).
-pub(crate) fn empty_intersection(bodies: &[&str]) -> DocError {
+pub(crate) fn empty_intersection(f: &Feature, bodies: &[&str]) -> DocError {
     let body = match bodies {
         [one] => format!("`{one}`"),
         [first, rest @ ..] => format!("`{first}` and {} more", rest.len()),
         [] => "the target body".to_string(),
     };
-    DocError::Invalid(format!("the intersection is empty: nothing of {body} would remain; check that the profile overlaps the body"))
+    DocError::Invalid(format!("the intersection is empty: nothing of {body} would remain; {} the body", overlap_check(f)))
+}
+
+/// The start of the hint that names what `f` combines with a body: its profile, or, for a
+/// Combine and a primitive, which have none, its tools.
+fn overlap_check(f: &Feature) -> &'static str {
+    match &f.kind {
+        FeatureKind::Combine { .. } => "check that the tool bodies overlap",
+        FeatureKind::Box { .. } => "check that the box overlaps",
+        FeatureKind::Cylinder { .. } => "check that the cylinder overlaps",
+        FeatureKind::Sphere { .. } => "check that the sphere overlaps",
+        FeatureKind::Torus { .. } => "check that the torus overlaps",
+        FeatureKind::Cone { .. } => "check that the cone overlaps",
+        FeatureKind::Wedge { .. } => "check that the wedge overlaps",
+        _ => "check that the profile overlaps",
+    }
+}
+
+/// `apply` (the boolean of a Combine or a primitive), with a warning when it is a cut that removes
+/// no material from any body, as an extrude cut has (#9969): `onto` names the body it should meet.
+fn warn_empty_cut(
+    st: &mut ModelState,
+    f: &Feature,
+    op: Operation,
+    onto: &str,
+    warning: &mut Option<String>,
+    apply: impl FnOnce(&mut ModelState) -> Result<()>,
+) -> Result<()> {
+    let before: Option<Vec<Body>> = (op == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+    apply(st)?;
+    if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
+        append_warning(warning, format!("the cut removes no material; {} {onto}", overlap_check(f)));
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -13373,7 +13406,7 @@ fn apply_traced_with(
                         }
                     }
                     if named || met {
-                        return Err(empty_intersection(&[target.name.as_str()]));
+                        return Err(empty_intersection(f, &[target.name.as_str()]));
                     }
                     return Ok(CutOutcome::Remove(None));
                 }
@@ -13422,7 +13455,7 @@ fn apply_traced_with(
             }
             if op == Operation::Intersect && target_idx.iter().all(|i| remove.contains(i)) {
                 let names: Vec<&str> = target_idx.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.name.as_str()).collect();
-                return Err(empty_intersection(&names));
+                return Err(empty_intersection(f, &names));
             }
             let mut i = 0;
             state.bodies.retain(|_| {
@@ -30191,7 +30224,8 @@ fn eval_feature_kind(
             let corner = box_low_corner(pivot, s, *centred);
             let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
-            apply_traced(doc, st, f, vec![crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            let tool = crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals));
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
             let axis = direction(vals, axis, "axis")?;
@@ -30199,27 +30233,28 @@ fn eval_feature_kind(
             let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
             let b = kernel::cylinder(base, axis, radius, height)?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
-            apply_traced(doc, st, f, vec![crate::lineage::cylinder_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe(doc, f, vals));
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
-            apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[])
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[]))
         }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
             let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
             let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
             let axis = direction(vals, axis, "axis")?;
             let tool = more::cone(cylinder_base(vals, st, f, base, axis)?, axis, radius, top_radius, height)?;
-            apply_traced(doc, st, f, vec![tool], *operation, &[])
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Combine { target, tools, operation, keep_tools, offset, offset_edges, offset_faces, offset_radius, placement } => {
             if tools.iter().any(|t| t == target) {
@@ -30377,7 +30412,7 @@ fn eval_feature_kind(
                     })
                     .collect::<Result<Vec<_>>>()?,
             };
-            apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0))?;
+            warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0)))?;
             if !keep_tools {
                 st.bodies.retain(|b| !tools.iter().any(|t| *t == b.name));
             }
