@@ -11917,8 +11917,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) {
                         // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
-                        if add && let Some(d) = app.dialog.as_mut() {
-                            d.add_thread_faces();
+                        if add
+                            && app.applying.is_none()
+                            && let Some(d) = app.dialog.as_mut()
+                        {
+                            d.add_thread_face(&app.session, &sel);
                         }
                         dialog_pick(app, &hit, sel);
                     }

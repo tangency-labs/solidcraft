@@ -630,55 +630,100 @@ fn ordinary_thread_face_clicks_replace_the_previous_face() {
     }
 }
 
-/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
-/// window, as a box with the add key does, so one Thread threads them all; a plain click still
-/// replaces the one face (#29692).
-#[test]
-fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+/// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
+/// face in it.
+fn three_shafts_thread() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     for (name, x) in [("First", 0.0), ("Second", 30.0), ("Third", 60.0)] {
         h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":4,"height":10,"body_name":name})).unwrap();
     }
-    h.app.run("view.fit", json!({})).unwrap();
-    h.settle();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
     h.app.session.selection.clear();
     h.step(&json!({"start":"solid.thread"})).unwrap();
     h.frames(2);
-    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    // Half way up each shaft, on the side facing the camera.
-    let (_, d) = proj.ray(proj.rect.center());
-    let across = (d.x * d.x + d.y * d.y).sqrt();
-    let at = |x: f64| proj.to_screen(Vec3::new(x - 4.0 * d.x / across, -4.0 * d.y / across, 5.0)).unwrap();
-    let mut click = |shaft: f64, modifier: Option<&str>| {
-        let p = at(shaft);
-        let mut step = json!({"click":[p.x, p.y]});
-        if let Some(m) = modifier {
-            step[m] = json!(true);
-        }
-        h.step(&step).unwrap();
-        let d = h.app.dialog.as_ref().unwrap();
-        let bodies: Vec<String> = d.inputs[0]
-            .items
-            .iter()
-            .map(|s| match s {
-                Sel::Face { body, .. } => body.clone(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        (bodies, d.inputs[0].multi)
-    };
-    assert_eq!(click(0.0, None), (vec!["First".to_string()], false));
-    assert_eq!(click(30.0, None), (vec!["Second".to_string()], false), "a plain click replaces the face");
-    assert_eq!(click(0.0, Some("ctrl")), (vec!["Second".to_string(), "First".to_string()], true));
-    assert_eq!(click(60.0, Some("shift")), (vec!["Second".to_string(), "First".to_string(), "Third".to_string()], true));
+    h
+}
+
+/// The bodies of the Thread window's faces, and whether the input takes several.
+fn thread_faces(h: &Harness) -> (Vec<String>, bool) {
     let d = h.app.dialog.as_ref().unwrap();
-    let commands = apply_commands(&h.app, d).unwrap();
+    let bodies = d.inputs[0]
+        .items
+        .iter()
+        .map(|s| match s {
+            Sel::Face { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (bodies, d.inputs[0].multi)
+}
+
+/// A click in the view on the side of the shaft at `x`, with `modifier` held.
+fn click_shaft(h: &mut Harness, x: f64, modifier: Option<&str>) -> (Vec<String>, bool) {
+    let mut step = json!({"click": {"world": [x, -4.0, 5.0]}});
+    if let Some(m) = modifier {
+        step[m] = json!(true);
+    }
+    h.step(&step).unwrap();
+    thread_faces(h)
+}
+
+fn names(bodies: &[&str]) -> Vec<String> {
+    bodies.iter().map(|b| b.to_string()).collect()
+}
+
+/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
+/// window, as a box with the add key does, so one Thread threads them all; a plain click still
+/// replaces the one face (#29692). An add click of the first face, or of the face already in,
+/// keeps a single-face thread.
+#[test]
+fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the first face, even with Ctrl");
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the same face stays");
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click replaces the face");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["single_face_selection"], true);
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "First"]), true));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("shift")), (names(&["Second", "First", "Third"]), true));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
     assert_eq!(bodies, ["Second", "First", "Third"]);
     assert!(commands[0].1.get("single_face_selection").is_none());
     // A face already in comes out again on an add click.
-    assert_eq!(click(0.0, Some("ctrl")), (vec!["Second".to_string(), "Third".to_string()], true));
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// An add pick the face input refuses (an edge) leaves the one face single, so the next plain
+/// click still replaces it (#29692).
+#[test]
+fn a_refused_add_pick_keeps_the_thread_to_one_face() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    let edge = edge_sel(&h.app.session, Vec3::new(34.0, 0.0, 10.0)).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.add_thread_face(&h.app.session, &edge);
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A face chosen with the add key from the Select Other list adds to Thread's faces, as an add
+/// click in the view does (#29692).
+#[test]
+fn a_face_added_from_select_other_joins_the_threads_faces() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    h.step(&json!({"hold": {"world": [30.0, -4.0, 5.0]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let row =
+        rows.as_array().unwrap().iter().position(|r| r["sel"]["type"] == "face" && r["sel"]["body"] == "Second").unwrap_or_else(|| panic!("{rows}"));
+    crate::select_other::choose(&mut h.app, row, true, false).unwrap();
+    assert_eq!(thread_faces(&h), (names(&["First", "Second"]), true));
     crate::dialogs::cancel(&mut h.app);
 }
 
