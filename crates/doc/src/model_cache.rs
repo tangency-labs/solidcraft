@@ -327,10 +327,53 @@ fn bad(what: &str) -> DocError {
 /// A design holding a face or edge name saved before format 14 (marked
 /// [`crate::naming::LEGACY_MARK`]): it saves without a model.
 fn has_legacy_names(doc: &Document) -> bool {
-    let mark = format!("\"{}", crate::naming::LEGACY_MARK);
-    doc.features.iter().any(|f| match &f.kind {
-        FeatureKind::Import { .. } => f.face_names.iter().any(|n| n.starts_with(crate::naming::LEGACY_MARK)),
-        _ => serde_json::to_string(f).is_ok_and(|j| j.contains(&mark)),
+    let marked = |name: &String| crate::naming::legacy_name(name).is_some();
+    // A nested pick stores its name under `name`. Only unpack a feature when such a field
+    // could be marked. The format migration identifies actual picks by their type and point.
+    let name_prefix = format!("\"name\":\"{}", crate::naming::LEGACY_MARK);
+    doc.features.iter().any(|f| {
+        if f.face_names.iter().any(marked)
+            || matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) && f.edge_names.iter().any(marked)
+        {
+            return true;
+        }
+        // A feature can reuse a joint origin picked on a face before format 14.
+        let marked_origin = |origin: &crate::joints::JointOrigin| origin.snap.face_names().into_iter().any(marked);
+        match &f.kind {
+            FeatureKind::Combine { placement, .. } if placement.iter().any(|c| marked_origin(&c.target) || marked_origin(&c.tool)) => return true,
+            FeatureKind::Align { from_frame, to_frame, .. }
+                if [from_frame, to_frame]
+                    .into_iter()
+                    .flatten()
+                    .any(|frame| matches!(frame, crate::AlignFrame::Origin { origin } if marked_origin(origin))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let encoded = match &f.kind {
+            FeatureKind::Import { .. } => return false,
+            FeatureKind::Sketch { plane, sketch } => {
+                if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
+                    || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
+                {
+                    return true;
+                }
+                // The sketch plane can contain picks. Text and its outline cannot.
+                serde_json::to_string(plane)
+            }
+            kind => serde_json::to_string(kind),
+        };
+        let Ok(encoded) = encoded else { return true };
+        if !encoded.contains(&name_prefix) {
+            return false;
+        }
+        let Ok(mut value) = crate::json_budget::from_str_bounded(&encoded, crate::json_budget::MAX_VALUE_MEMORY_BYTES) else { return true };
+        let mut found = false;
+        crate::format::visit_picked_names(&mut value, &mut |name| {
+            found |= name.as_str().and_then(crate::naming::legacy_name).is_some();
+        });
+        found
     })
 }
 
@@ -959,6 +1002,9 @@ impl Model {
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
+            }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
             }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
@@ -1723,6 +1769,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1814,6 +1863,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2327,11 +2380,62 @@ fn cache_adopted_result(
     key.reached
 }
 
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
+
+    #[test]
+    fn sketch_text_starting_with_a_question_mark_keeps_the_saved_model() {
+        let mut doc = Document::new("sketch text");
+        let mut sketch = Sketch::default();
+        let source = solidcraft_sketch::LinkSource::Text {
+            text: "?A".into(),
+            at: Vec2::ZERO,
+            height: 8.0,
+            angle: 0.0,
+            font: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        let outline = solidcraft_sketch::text_geometry("?A", Vec2::ZERO, 8.0, 0.0).unwrap();
+        sketch.add_link(solidcraft_sketch::LinkKind::Text, source, &outline).unwrap();
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_eq!(model.cache_skip_reason(&doc), None);
+        let saved = model.saved(&doc).expect("sketch text allows a model cache");
+        Model::adopt(&doc, &saved).expect("open the saved model");
+    }
+
+    #[test]
+    fn a_legacy_face_name_on_a_nested_plane_still_prevents_caching() {
+        let mut doc = Document::new("legacy sketch plane");
+        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None, centred: false };
+        let plane = PlaneRef::Offset { base: Box::new(base), distance: "2".into() };
+        doc.add_feature(FeatureKind::Sketch { plane, sketch: Sketch::new() }, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
+
+    #[test]
+    fn an_align_frame_keeps_a_legacy_face_name_from_a_joint_origin() {
+        let mut doc = Document::new("align to face");
+        let align = serde_json::from_value(json!({
+            "type": "align", "bodies": ["Body1"], "from": [0, 0, 0], "to": [1, 0, 0],
+            "to_frame": {"type": "origin", "origin": {"occurrence": 0, "snap": {
+                "type": "face_center", "pick": [1, 0, 0], "face": "?F1:top"
+            }}}
+        }))
+        .unwrap();
+        doc.add_feature(align, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
     /// from its cache names them as the evaluation did.
