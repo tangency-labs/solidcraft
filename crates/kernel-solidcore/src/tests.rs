@@ -5105,17 +5105,22 @@ fn offset_a_spline_revolved_from_a_smooth_pole() {
         assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
         let side = normal.signum();
         for d in [0.5, -0.5] {
-            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01)
-                .unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
             let m = measure(&off).unwrap();
             assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
             // the pole stays on the axis, moved the distance along it: the normal there is the
             // axis, out of the nose (-X) on the side the face's normal leaves it
-            assert!(
-                (m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4,
-                "turned {angle}, offset {d}: starts at {}",
-                m.bbox.min.x
-            );
+            assert!((m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4, "turned {angle}, offset {d}: starts at {}", m.bbox.min.x);
+            // and it is a point on the axis, not a rim about it at the same axial place: the
+            // boundary reaches the axis there (the meridians' ends), and every point of it
+            // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
+            // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
+            // much)
+            let radial = |q: &Vec3| q.y.hypot(q.z);
+            let nose: Vec<Vec3> = off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
+            assert!(nose.iter().any(|q| radial(q) < 1e-6), "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}");
+            let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
+            assert!(widest_nose < 5e-3, "turned {angle}, offset {d}: a rim of radius {widest_nose} at the nose");
             // the widest point moves along the face's normal by the distance
             let moved = m.bbox.max.z - widest;
             assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");

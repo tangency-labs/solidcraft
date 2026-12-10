@@ -71,7 +71,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
-use crate::geom::nurbs_enclosure::nurbs_partials_over_box_about;
+use crate::geom::nurbs_enclosure::{knot_cuts, nurbs_partials_over_piece_about};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Vec3;
@@ -2061,8 +2061,9 @@ impl ErrorForms {
     /// The certified bound on this patch (infinite where a denominator or the side is
     /// not certified, where a form is not finite, and where the bound is not a finite number).
     /// Weights whose products overflow leave `inf - inf` in a form, a NaN its coefficients'
-    /// extremes pass over ([`Bernstein2::is_finite`]); weights whose products underflow divide
-    /// `0 / 0`. Neither bounds anything.
+    /// extremes pass over ([`Bernstein2::is_finite`]), or square past the range in the
+    /// denominators, which would read any numerator as zero; weights whose products underflow
+    /// divide `0 / 0`. None of them bounds anything.
     fn bound(&self, d: f64) -> f64 {
         let forms_finite = [&self.e, &self.t, &self.x2, &self.side]
             .into_iter()
@@ -2076,8 +2077,15 @@ impl ErrorForms {
         if !positive(wmin) || !positive(x2) || !positive(self.side.min_coefficient()) {
             return f64::INFINITY;
         }
-        let e = self.e.max_abs_coefficient() / (wmin * wmin);
-        let tau2 = self.t.max_coefficient().max(0.0) / (x2 * wmin * wmin);
+        // the denominators themselves: finite forms whose weights square past the range divide
+        // by infinity, which would read any numerator as zero
+        let w2 = wmin * wmin;
+        let x2w2 = x2 * w2;
+        if !(positive(w2) && w2.is_finite() && positive(x2w2) && x2w2.is_finite()) {
+            return f64::INFINITY;
+        }
+        let e = self.e.max_abs_coefficient() / w2;
+        let tau2 = self.t.max_coefficient().max(0.0) / x2w2;
         let tau = tau2.sqrt();
         let bound = tau + (e + tau2) / d.abs();
         if bound.is_finite() {
@@ -2372,109 +2380,46 @@ struct ProofJob<'a> {
 /// and the splits that judge asks for (`[u, v]`).
 type Judged = (f64, [Option<f64>; 2]);
 
-/// The fewest proofs a thread of [`prove_patches`] is started for: one patch's proof takes some
-/// tenths of a millisecond, a thread's start some tens of microseconds.
-const PROOFS_PER_THREAD: usize = 16;
-
-/// A proving thread's stack: the forms are on the heap, but a plain thread's 2 MiB leaves little
-/// room for the kernel's frames.
-const PROOF_STACK: usize = 8 << 20;
-
-/// How many threads [`prove_patches`] proves `jobs` patches on: one on wasm, else as many as the
-/// machine runs at once, but no more than one for every [`PROOFS_PER_THREAD`] patches.
-fn proof_threads(jobs: usize) -> usize {
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if cfg!(target_arch = "wasm32") {
-        return 1;
-    }
-    let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
-    most.min(jobs / PROOFS_PER_THREAD).max(1)
-}
-
 /// [`patch_proof`] of every job, in the jobs' order ([`judge_patches`]).
 ///
 /// # Errors
 ///
 /// Those of [`patch_proof`].
 fn prove_patches(
+    k: &Kernel,
     jobs: &[ProofJob<'_>],
     d: f64,
     tol: f64,
     b: &Binomials,
 ) -> Result<Vec<PatchProof>> {
-    judge_patches(jobs, |j| {
+    judge_patches(k, jobs, |j| {
         patch_proof(j.spatch, j.sub, j.gpatch, d, tol, b, j.mid)
     })
 }
 
-/// `judge` of every job, in the jobs' order, on [`proof_threads`] threads. `judge` must be a
-/// function of its job alone (no kernel, no shared state): then the results are the same bit for
-/// bit on any number of threads. An error is the first in the jobs' order, the one a loop over
-/// them meets: the jobs are taken in their order, every one taken is finished, and none is taken
-/// after an error. A panic in a judgement is resumed on this thread, as a loop would raise it.
+/// `judge` of every job, in the jobs' order, worked out beside each other on the kernel's
+/// workers ([`crate::beside::work_beside`]), or one after another where that helper declines.
+/// `judge` must be a function of its job alone (no kernel, no shared state): then the results
+/// are the same bit for bit on any number of threads. An error is the first in the jobs' order,
+/// the one a loop over them meets. A panic in a judgement is raised on this thread, as a loop
+/// would raise it: the helper gives the items back to the caller, which judges them again.
 ///
 /// # Errors
 ///
 /// Those of `judge`.
 fn judge_patches<T: Send>(
+    k: &Kernel,
     jobs: &[ProofJob<'_>],
     judge: impl Fn(&ProofJob<'_>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let threads = proof_threads(jobs.len());
-    if threads <= 1 {
-        return jobs.iter().map(&judge).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let work = || {
-        let mut done = Vec::new();
-        while !stop.load(Ordering::Acquire) {
-            let i = next.fetch_add(1, Ordering::AcqRel);
-            let Some(job) = jobs.get(i) else {
-                break;
-            };
-            let judged = judge(job);
-            if judged.is_err() {
-                stop.store(true, Ordering::Release);
-            }
-            done.push((i, judged));
-        }
-        done
-    };
-    let mut slots: Vec<Option<Result<T>>> = jobs.iter().map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let work = &work;
-        // a thread that does not start leaves its share to the others
-        let workers: Vec<_> = (1..threads)
-            .filter_map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(PROOF_STACK)
-                    .spawn_scoped(scope, work)
-                    .ok()
-            })
+    if let Some(made) = crate::beside::work_beside(k, jobs.len(), |_, i| jobs.get(i).map(&judge)) {
+        // (`judge` reads no kernel, so the work each item counted is empty)
+        return made
+            .into_iter()
+            .map(|(judged, _)| judged.unwrap_or_else(|| Err(invalid("a patch was not judged"))))
             .collect();
-        let mut done = work();
-        for worker in workers {
-            match worker.join() {
-                Ok(theirs) => done.extend(theirs),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        for (i, judged) in done {
-            if let Some(slot) = slots.get_mut(i) {
-                *slot = Some(judged);
-            }
-        }
-    });
-    let mut judged = Vec::with_capacity(jobs.len());
-    for slot in slots {
-        match slot {
-            Some(one) => judged.push(one?),
-            None => return Err(invalid("a patch was not judged")),
-        }
     }
-    Ok(judged)
+    jobs.iter().map(judge).collect()
 }
 
 /// The bound [`offset_net_bound`] proves for the net `g` (its patches `gp` over the breakpoints
@@ -3005,12 +2950,12 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         }
         let (proofs, judged): (Vec<PatchProof>, Vec<Judged>) = match judge {
             Judge::Proved => {
-                let proofs = prove_patches(&jobs, d, tol, &b)?;
+                let proofs = prove_patches(k, &jobs, d, tol, &b)?;
                 let judged = proofs.iter().map(|p| (p.bound, p.splits)).collect();
                 (proofs, judged)
             }
             Judge::Sampled => {
-                let judged = judge_patches(&jobs, |j| {
+                let judged = judge_patches(k, &jobs, |j| {
                     sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
                 })?;
                 (Vec::new(), judged)
@@ -4092,17 +4037,40 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     q.hi < 0.0
 }
 
-/// The normal numerator `S_u x S_v` of `s` at `(u, v)` where it is proved not to vanish, or
-/// `None` where that fails (#28776): the partials enclosed from the net about `about` (a
-/// point near the surface there, so the rounding follows the net's size about it, not its
-/// distance from the origin), their cross product enclosed, and zero outside that box. The
-/// surface is then regular there, its normal `S_u x S_v / |S_u x S_v|` however short the
-/// numerator, and the box's middle is returned. A numerator whose box holds zero (a pole,
-/// or one below the rounding) proves nothing.
-pub(crate) fn proved_normal(s: &Nurb, u: f64, v: f64, about: Vec3) -> Option<Vec3> {
+/// The normal numerator `S_u x S_v` of `s` at `(u, v)` on the spans `sides` picks, where it is
+/// proved not to vanish, or `None` where that fails (#28776): the partials enclosed from the
+/// net about `about` (a point near the surface there, so the rounding follows the net's size
+/// about it, not its distance from the origin), their cross product enclosed, and zero outside
+/// that box. The surface is then regular there, its normal `S_u x S_v / |S_u x S_v|` however
+/// short the numerator, and the box's middle is returned. A numerator whose box holds zero (a
+/// pole, or one below the rounding) proves nothing.
+///
+/// At an interior knot the partials are the side's alone ([`Side::Left`] the span starting
+/// there, [`Side::Right`] the one ending there), as the evaluation that asks for this normal
+/// reads them: a hull over both spans would be no side's normal where the two differ.
+pub(crate) fn proved_normal(
+    s: &Nurb,
+    u: f64,
+    v: f64,
+    [u_side, v_side]: [Side; 2],
+    about: Vec3,
+) -> Option<Vec3> {
     let net = witness_net(s).ok()?;
+    // the span on `side` of `x`: `knot_cuts` gives a point on an inner knot twice, the span
+    // ending there first
+    let span = |knots: &[f64], deg: usize, n: usize, x: f64, side: Side| {
+        let cuts = knot_cuts(knots, deg, n, x, x, 0).ok()?;
+        let picked = match side {
+            Side::Right => cuts.first(),
+            Side::Left => cuts.last(),
+        };
+        picked.map(|&(_, _, k)| k)
+    };
+    let ku = span(&net.u, net.p, net.nu, u, u_side)?;
+    let kv = span(&net.v, net.q, net.nv, v, v_side)?;
     let p =
-        nurbs_partials_over_box_about(&net, u, u, v, v, 1, 0, [about.x, about.y, about.z]).ok()?;
+        nurbs_partials_over_piece_about(&net, ku, kv, u, u, v, v, 1, [about.x, about.y, about.z])
+            .ok()?;
     let n = ivl_cross(p.at(1, 0), p.at(0, 1));
     if !(n.x.mig() > 0.0 || n.y.mig() > 0.0 || n.z.mig() > 0.0) {
         return None;
@@ -5407,6 +5375,14 @@ mod tests {
         ] {
             assert_eq!(forms(e, w).bound(1.0), f64::INFINITY, "e = {e}, w = {w}");
         }
+        // finite forms whose weights square past the range: `w² = inf` would read e and T as 0
+        for w in [det::powi(2.0, 600), det::powi(2.0, -600)] {
+            let wide = ErrorForms {
+                w: Some(bilinear([w; 4])),
+                ..forms(0.25, 1.0)
+            };
+            assert_eq!(wide.bound(1.0), f64::INFINITY, "w = {w}");
+        }
     }
 
     /// A certificate is a maximum of per-patch minima. Once a patch establishes
@@ -6415,6 +6391,136 @@ mod tests {
         let refused = revolution::revolution_offset_within(&k, &s, 0.5, 1e-30, budget);
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 1, .. })),
+            "{:?}",
+            refused.map(|m| m.map(|m| m.bound))
+        );
+    }
+
+    /// #28776 (review): at an interior knot the proved normal is the requested side's. The two
+    /// bilinear spans `S = (u - 1 + v, a v, 2 a max(u - 1, 0))`, `a = 2^-40`, meet at `u = 1`
+    /// with both numerators short: `(0, 0, a)` on the span ending there, `(-2a^2, 2a, a)` on the
+    /// one starting there. A hull over both spans proved the numerator nonzero by its `z` and
+    /// gave the middle `(-a^2, a, a)`, neither side's normal.
+    #[test]
+    fn a_proved_normal_at_a_knot_is_the_requested_sides() {
+        let a = det::powi(2.0, -40);
+        let point =
+            |u: f64, v: f64| CPoint::new(u - 1.0 + v, a * v, 2.0 * a * (u - 1.0).max(0.0), 1.0);
+        let net = [0.0, 1.0, 2.0]
+            .iter()
+            .map(|&u| [0.0, 1.0].iter().map(|&v| point(u, v)).collect())
+            .collect();
+        let s = Nurb::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let about = Vec3::new(0.5, 0.5 * a, 0.0);
+        let unit = |side| {
+            // the numerator is about `2^-40` long, below `unitize`'s threshold
+            proved_normal(&s, 1.0, 0.5, [side, Side::Left], about).map_or_else(
+                || panic!("{side:?}: not proved"),
+                |n| n * (1.0 / n.length()),
+            )
+        };
+        let ending = unit(Side::Right);
+        assert!(
+            (ending - Vec3::new(0.0, 0.0, 1.0)).length() <= 1e-9,
+            "{ending:?}"
+        );
+        let starting = unit(Side::Left);
+        let expected = Vec3::new(0.0, 2.0, 1.0) * (1.0 / 5.0_f64.sqrt());
+        assert!((starting - expected).length() <= 1e-9, "{starting:?}");
+    }
+
+    /// #28775 (review): a turn is taken for a surface of revolution only where its circles are
+    /// circles. A rational quarter ellipse `(2, 0), (2, 1), (0, 1)`, weights `1, sqrt 1/2, 1`,
+    /// extruded along its axis, has every column the shape of the widest turned: its offset's
+    /// radii at the ends, `2.1` and `1.1`, are not in the ratio `2 : 1` a turned net keeps, so
+    /// a turned net could never be certified, and its refusal would stop the general net. It is
+    /// not recognised, and the general net certifies it; the circle's quarter, the same net with
+    /// `(1, 0), (1, 1), (0, 1)`, is recognised and certified as a turn.
+    #[test]
+    fn an_extruded_ellipse_is_left_to_the_general_net() {
+        let k = Kernel::default();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let extruded = |ends: [(f64, f64); 3]| {
+            let net = ends
+                .iter()
+                .zip([1.0, c, 1.0])
+                .map(|(&(x, y), w)| {
+                    [0.0, 1.0]
+                        .iter()
+                        .map(|&z| CPoint::new(x * w, y * w, z * w, w))
+                        .collect()
+                })
+                .collect();
+            Nurb::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let budget = revolution::Budget {
+            rounds: MAX_ROUNDS,
+            spans: MAX_SPANS,
+        };
+        let ellipse = extruded([(2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]);
+        let taken = revolution::revolution_offset_within(&k, &ellipse, 0.1, 1e-6, budget);
+        assert!(
+            matches!(taken, Ok(None)),
+            "{:?}",
+            taken.map(|m| m.map(|m| m.bound))
+        );
+        let made = certified_offset(&k, &ellipse, 0.1, 1e-6).unwrap();
+        assert!(!made.circle_joints && made.bound <= 1e-6, "{}", made.bound);
+        let circle = extruded([(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+        let turned = revolution::revolution_offset_within(&k, &circle, 0.1, 1e-6, budget)
+            .unwrap()
+            .expect("the circle's quarter is a turn");
+        assert!(
+            turned.circle_joints && turned.bound <= 1e-6,
+            "{}",
+            turned.bound
+        );
+    }
+
+    /// #28775 (review): the span budget counts every span of the turned net, the base's own and
+    /// the ones its joints hold, before a patch of it is built. A half turn in two arcs that the
+    /// first proof certifies has two spans along its circles: a budget of one refuses it before
+    /// any proof (`iterations: 0`), where counting only the knots refinement adds let it pass.
+    #[test]
+    fn a_turned_net_past_the_span_budget_is_refused_before_it_is_proved() {
+        use core::f64::consts::PI;
+        let k = Kernel::default();
+        let profile = [
+            (-10.0, 2.0),
+            (-10.0, 4.0),
+            (-5.0, 6.0),
+            (5.0, 6.0),
+            (10.0, 4.0),
+            (10.0, 2.0),
+        ];
+        let s = turned(&profile, PI, 2);
+        let within = |spans| revolution::Budget {
+            rounds: MAX_ROUNDS,
+            spans,
+        };
+        let made = revolution::revolution_offset_within(&k, &s, 0.5, 1e-6, within(MAX_SPANS));
+        assert!(
+            matches!(made, Ok(Some(_))),
+            "{:?}",
+            made.map(|m| m.map(|m| m.bound))
+        );
+        let refused = revolution::revolution_offset_within(&k, &s, 0.5, 1e-6, within(1));
+        assert!(
+            matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
             "{:?}",
             refused.map(|m| m.map(|m| m.bound))
         );

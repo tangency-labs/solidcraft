@@ -1919,7 +1919,7 @@ impl OffsetSurface {
         // where the base's repaired tangents would take a pole's limit (a short boundary
         // that does not collapse, its normal flipped)
         let proved = if l < tol {
-            proved_base_normal(k, surface, uv, b)?
+            proved_base_normal(k, surface, uv, [base_u_side, base_v_side], b)?
         } else {
             None
         };
@@ -3761,14 +3761,39 @@ impl PoleLimit {
     }
 }
 
-/// (#28776) The base's normal numerator `S_u x S_v` at `uv` where its net proves it nonzero
-/// ([`proved_normal`], the partials enclosed about the point `about`): the base is then
+/// The net of `surface` where its evaluations read that net ([`as_b_spline`]), the one surface
+/// a proof on the net speaks for: a B-spline's, an analytic surface's and a ball patch's always;
+/// a procedural blend's only where the net answers ([`ProceduralBlend::net_answers`]: inside a
+/// [`NetScope`] that asks for at least the net's bound), its definition elsewhere, of which the
+/// net is only within that bound. `None` for the others, and where the net is not read.
+///
+/// [`as_b_spline`]: crate::blend::fillet_section::station::as_b_spline
+/// [`ProceduralBlend::net_answers`]: crate::surface::procedural_blend::ProceduralBlend::net_answers
+/// [`NetScope`]: crate::surface::procedural_blend::NetScope
+///
+/// # Errors
+///
+/// Those `ignored` passes on (unported work, a cancel) from the NURBS form.
+fn evaluated_net<'a>(
+    k: &Kernel,
+    surface: &'a Surface,
+) -> Result<Option<std::borrow::Cow<'a, BSplineSurface>>> {
+    use crate::blend::fillet_section::station::as_b_spline;
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        if !pb.net_answers(k) {
+            return Ok(None);
+        }
+    }
+    Ok(ignored(as_b_spline(k, surface))?.flatten())
+}
+
+/// (#28776) The base's normal numerator `S_u x S_v` at `uv`, on the spans `sides` picks (the
+/// ones the base's partials were read on), where its net proves it nonzero ([`proved_normal`], the partials enclosed about the point `about`): the base is then
 /// regular there and its normal that numerator's direction, however short. `None` where the
-/// base has no net ([`as_b_spline`]) or the proof fails (a pole, or a numerator below the
-/// rounding).
+/// base's evaluations do not read a net ([`evaluated_net`]) or the proof fails (a pole, or a
+/// numerator below the rounding).
 ///
 /// [`proved_normal`]: crate::offset::construction::sheets::proved_normal
-/// [`as_b_spline`]: crate::blend::fillet_section::station::as_b_spline
 ///
 /// # Errors
 ///
@@ -3777,17 +3802,17 @@ fn proved_base_normal(
     k: &Kernel,
     surface: &Surface,
     uv: Point2,
+    sides: [Side; 2],
     about: Vec3,
 ) -> Result<Option<Vec3>> {
-    use crate::blend::fillet_section::station::as_b_spline;
     use crate::offset::construction::sheets::proved_normal;
-    let Some(base) = ignored(as_b_spline(k, surface))?.flatten() else {
+    let Some(base) = evaluated_net(k, surface)? else {
         return Ok(None);
     };
     let Some(net) = base.gw_nurb() else {
         return Ok(None);
     };
-    Ok(proved_normal(net, uv.x, uv.y, about))
+    Ok(proved_normal(net, uv.x, uv.y, sides, about))
 }
 
 /// The exact order-1 L'Hôpital limit of the base's unit normal at `uv`, a point of a
@@ -3813,7 +3838,6 @@ fn smooth_pole_limit(
     [base_u_side, base_v_side]: [Side; 2],
     tol: f64,
 ) -> Result<Option<PoleLimit>> {
-    use crate::blend::fillet_section::station::as_b_spline;
     use crate::offset::construction::sheets::{smooth_pole_on_side, PoleSide};
     let u_degen = bu.length() < tol;
     let u_tol = 10.0 * EFF_ZERO * (1.0 + eval_domain.x_length());
@@ -3836,7 +3860,7 @@ fn smooth_pole_limit(
     let Some((side, s)) = boundary else {
         return Ok(None);
     };
-    let Some(base) = ignored(as_b_spline(k, surface))?.flatten() else {
+    let Some(base) = evaluated_net(k, surface)? else {
         return Ok(None);
     };
     let Some(net) = base.gw_nurb() else {

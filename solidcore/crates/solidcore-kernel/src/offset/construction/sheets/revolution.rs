@@ -165,6 +165,10 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
     let weights: Vec<f64> = (0..n)
         .map(|i| at(i, widest).map(|(_, w)| w / w0))
         .collect::<Option<_>>()?;
+    // the widest column's turn a circle, which the columns below are only held to repeat
+    if !unit_circle_chain(&dirs, &weights, axis, near / radius) {
+        return None;
+    }
     let e0 = *dirs.first()?;
     // every point the turn of its profile point, every weight the circle's times the profile's
     for j in 0..m {
@@ -198,6 +202,39 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
         swapped,
         poles,
     })
+}
+
+/// Whether the controls `dirs` (from the centre, in units of the radius) and `weights` of a
+/// chain of rational quadratic arcs are arcs of the unit circle square to `axis`, within `tol`
+/// (and [`RECOGNITION`] on the weights): each arc's ends on that circle, its middle control
+/// point where their tangents meet, and its middle weight the cosine of its half angle,
+/// `w1 |d1| = sqrt(w0 w2)` (The NURBS Book, §7.3). A conic arc that fails any of them is not
+/// that circle: an ellipse's quarter puts an end off it, a symmetric elliptic arc its middle
+/// weight.
+fn unit_circle_chain(dirs: &[Vec3], weights: &[f64], axis: Vec3, tol: f64) -> bool {
+    let in_plane = |d: Vec3| d.dot(axis).abs() <= tol;
+    let on_circle = |d: Vec3| in_plane(d) && (d.length() - 1.0).abs() <= tol;
+    // the leg from an end to the middle square to the end's radius
+    let tangent =
+        |end: Vec3, mid: Vec3| (mid - end).dot(end).abs() <= tol * (1.0 + (mid - end).length());
+    dirs.len() % 2 == 1
+        && dirs.len() == weights.len()
+        && dirs
+            .windows(3)
+            .step_by(2)
+            .zip(weights.windows(3).step_by(2))
+            .all(|arc| match arc {
+                ([d0, d1, d2], [w0, w1, w2]) => {
+                    let ends = (*w0 * *w2).sqrt();
+                    on_circle(*d0)
+                        && on_circle(*d2)
+                        && in_plane(*d1)
+                        && tangent(*d0, *d1)
+                        && tangent(*d2, *d1)
+                        && (*w1 * d1.length() - ends).abs() <= (tol + RECOGNITION) * ends
+                }
+                _ => false,
+            })
 }
 
 /// The certified offset of `s` by `d` built as a surface of revolution ([`recognise`]), within
@@ -418,6 +455,18 @@ pub(super) fn revolution_offset_within(
         // certify it as any net, against the base
         let (gub, _) = breakpoints(g.u_knots(), g.p())?;
         let (gvb, _) = breakpoints(g.v_knots(), g.q())?;
+        // the budget counts every span of the net, the base's and the ones its joints hold as
+        // well as the ones refinement adds, before a patch of it is built: sampling past it
+        // starts the proofs from the base's own knots, the proofs past it refuse
+        if gub.len().max(gvb.len()) > budget.spans.saturating_add(1) {
+            if sampling {
+                sampling = false;
+                extra_profile.clear();
+                extra_circle.clear();
+                continue;
+            }
+            break;
+        }
         let gpatches = offset_patches(&g)?;
         // the patches to prove, row by row, each row's cancel check where a loop proving them
         // makes it; a malformed net that stops the walk is met after the proofs of the patches
@@ -454,7 +503,7 @@ pub(super) fn revolution_offset_within(
         }
         if sampling {
             sampled_rounds += 1;
-            let judged = match judge_patches(&jobs, |j| {
+            let judged = match judge_patches(k, &jobs, |j| {
                 sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
                     .map(|(bound, _)| (bound, j.mid))
             }) {
@@ -497,7 +546,7 @@ pub(super) fn revolution_offset_within(
             continue;
         }
         proved_rounds += 1;
-        let proofs: Vec<PatchProof> = prove_patches(&jobs, d, tol, &b)?;
+        let proofs: Vec<PatchProof> = prove_patches(k, &jobs, d, tol, &b)?;
         walk?;
         // a cancel that came while the proofs ran (they take no kernel) is met before the net
         // is accepted

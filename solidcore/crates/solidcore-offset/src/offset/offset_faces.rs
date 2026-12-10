@@ -1195,15 +1195,22 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     {
         return Ok(false);
     }
-    // (the certificate is of polynomial nets of the degrees a certified sheet has: bicubic, or
-    // a turned net's up to `MAX_NET_DEGREE` along its profile)
+    // (the certificate is of the nets a certified sheet has: bicubic polynomial ones, or a
+    // turned net's, rational on its circles with positive weights, up to `MAX_NET_DEGREE`
+    // along its profile)
     let certified_degree = |deg: usize| {
         (crate::offset::construction::sheets::DEGREE
             ..=crate::offset::construction::sheets::MAX_NET_DEGREE)
             .contains(&deg)
     };
+    let weighted = !net.is_rational()
+        || net
+            .cpts()
+            .iter()
+            .flatten()
+            .all(|c| c.w > 0.0 && c.w.is_finite());
     let (p, q) = net.degrees();
-    if net.is_rational() || !certified_degree(p) || !certified_degree(q) {
+    if !weighted || !certified_degree(p) || !certified_degree(q) {
         return Ok(false);
     }
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(
@@ -4042,6 +4049,56 @@ mod tests {
             panic!("the target is an offset surface");
         };
         assert!(!lies_on_offset(&k, &h, offset, tol).unwrap());
+    }
+
+    /// #28775 (review): a turned net is rational (its circles' weights), and lies on its
+    /// target as a polynomial net does: the certificate takes its weights. The base is a
+    /// quarter of the circle of radius 10 about the z axis, extruded 20 along it; its offset by
+    /// 1 is built as a turn (`circle_joints`) and lies on the target. The same net moved 0.01
+    /// along z does not.
+    #[test]
+    fn a_turned_net_lies_on_its_offset() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::certified_offset;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let k = Kernel::default();
+        let (d, tol) = (1.0, 1e-6);
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let net = [(10.0, 0.0, 1.0), (10.0, 10.0, c), (0.0, 10.0, 1.0)]
+            .iter()
+            .map(|&(x, y, w)| {
+                [0.0, 20.0]
+                    .iter()
+                    .map(|&z| CPoint::new(x * w, y * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let base = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let base_surface = || Surface::from(BSplineSurface::from_nurb(base.clone(), false));
+        let target = OffsetSurface::new(&k, d, base_surface(), true, SS_UNKNOWN).unwrap();
+        let made = certified_offset(&k, &base, d, tol).unwrap();
+        assert!(made.circle_joints && made.surface.is_rational());
+        let sheet = |g: Nurb| certified_sheet_surface(g, base_surface(), d, made.bound).unwrap();
+        assert!(lies_on_offset(&k, &sheet(made.surface.clone()), &target, tol).unwrap());
+        let mut moved = made.surface.clone();
+        let (rows, columns, _, _) = moved.array_sizes();
+        for i in 0..rows {
+            for j in 0..columns {
+                let cp = moved.cpt_mut(i, j).unwrap();
+                cp.z += 0.01 * cp.w;
+            }
+        }
+        assert!(!lies_on_offset(&k, &sheet(moved), &target, tol).unwrap());
     }
 
     fn volume(k: &Kernel, b: &mut Brep) -> f64 {
