@@ -16,6 +16,7 @@
 //! choosing which faces and bores to compare, and bucketing. Nothing here meshes a body.
 //! The wall's face name traces the hole to its feature, whose thread it reports.
 
+use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -534,7 +535,7 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
             continue;
         }
         let apex_in = along(entry, into, c.apex);
-        let slope = c.half.tan();
+        let slope = c.half.det_tan();
         if apex_in <= 0.0 || !(slope > 1e-6) {
             continue;
         }

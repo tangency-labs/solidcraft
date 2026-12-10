@@ -5,6 +5,7 @@
 //! arcs and points (free-form curves as polylines); the flat pattern's drawing, with ELLIPSE and SPLINE, is
 //! [`crate::write_dxf_file`].
 
+use cad_geom::det::DetMath;
 use cad_values::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::dxf::import::{scale_point, scale_value};
@@ -1593,7 +1594,7 @@ struct Affine {
 impl Affine {
     /// A block placed at `ins`: its base point moves there, scaled then rotated.
     fn insert(ins: Vec2, base: Vec2, sx: f64, sy: f64, rot: f64) -> Affine {
-        let (s, c) = rot.sin_cos();
+        let (s, c) = rot.det_sin_cos();
         let m = [c * sx, -s * sy, s * sx, c * sy];
         let mb = Vec2::new(m[0] * base.x + m[1] * base.y, m[2] * base.x + m[3] * base.y);
         Affine { m, t: ins - mb }
@@ -1666,7 +1667,9 @@ impl Affine {
                 let w = u.perp() * (minor / u.len().max(1e-300));
                 match self.uniform() {
                     Some(s) => Geom2::Ellipse { c: self.p(*c), major: self.p(*major), minor: minor * s },
-                    None => self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).cos() + w * (t * std::f64::consts::TAU).sin(), true, work)?,
+                    None => {
+                        self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).det_cos() + w * (t * std::f64::consts::TAU).det_sin(), true, work)?
+                    }
                 }
             }
             Geom2::Spline { pts, control, degree } => {
@@ -1790,6 +1793,7 @@ pub fn write_dxf(geom: &[Geom2]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn shared_record_boundaries_keep_empty_records_and_section_table_terminators() {
         let text =
@@ -1858,7 +1862,7 @@ mod tests {
     fn an_elliptical_arc_reads_as_exact_conic_pieces() {
         use std::f64::consts::TAU;
         // Centre (5, 2), major radius 10 along 30°, minor radius 4 (ratio 0.4).
-        let (c, u) = (Vec2::new(5.0, 2.0), Vec2::new(30f64.to_radians().cos(), 30f64.to_radians().sin()));
+        let (c, u) = (Vec2::new(5.0, 2.0), Vec2::new(30f64.to_radians().det_cos(), 30f64.to_radians().det_sin()));
         let ellipse = |t0: f64, t1: f64| {
             format!(
                 "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n5\n20\n2\n11\n{}\n21\n{}\n40\n0.4\n41\n{t0}\n42\n{t1}\n0\nENDSEC\n0\nEOF\n",
@@ -1866,11 +1870,11 @@ mod tests {
                 10.0 * u.y
             )
         };
-        let at = |t: f64| c + u * (10.0 * t.cos()) + u.perp() * (4.0 * t.sin());
+        let at = |t: f64| c + u * (10.0 * t.det_cos()) + u.perp() * (4.0 * t.det_sin());
         // How far off the ellipse a point is, in its own equation.
         let off = |p: Vec2| {
             let q = p - c;
-            ((q.dot(u) / 10.0).powi(2) + (q.dot(u.perp()) / 4.0).powi(2) - 1.0).abs()
+            ((q.dot(u) / 10.0).det_powi(2) + (q.dot(u.perp()) / 4.0).det_powi(2) - 1.0).abs()
         };
         // A point of the rational quadratic a sketch conic is, at t in 0..1.
         let point = |a: Vec2, apex: Vec2, b: Vec2, rho: f64, t: f64| {
@@ -2656,6 +2660,33 @@ mod tests {
             matches!(&geometry[1], Geom2::Text { text, at, height, angle } if text == "first chunk   a\nb" && *at == Vec2::new(25.4, 50.8) && (*height - 76.2).abs() < 1e-12 && *angle == 0.0),
             "MTEXT's group 3 chunks come before its group 1 tail: {geometry:?}"
         );
+    }
+
+    /// Some writers store a whole circle as an ARC from 0 to 360 degrees. Its two ends meet, so
+    /// as an arc it has no length and the sketch insert dropped it: it imports as its circle.
+    #[test]
+    fn sketch_import_reads_a_whole_turn_arc_as_its_circle() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let circle = vec![Geom2::Circle(Vec2::new(4.0, 2.0), 1.5)];
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~360~"), circle);
+        // Any start, either way round, and more than one turn: the same circle.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~90~51~450~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~360~51~0~"), circle);
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~720~"), circle);
+        // With the Z axis reversed the centre mirrors, as a circle's does.
+        assert_eq!(read("0~ARC~10~-4~20~2~40~1.5~50~0~51~360~210~0~220~0~230~-1~"), circle);
+        // In a block, placed by its INSERT.
+        let block = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~ARC~10~0~20~0~40~1.5~50~0~51~360~0~ENDBLK~0~ENDSEC~";
+        let inserted = read_dxf(&format!("{block}0~SECTION~2~ENTITIES~0~INSERT~2~B~10~4~20~2~0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        assert_eq!(inserted, circle);
+        // A full turn converted from radians, written a hair short of 360, is one too.
+        assert_eq!(read("0~ARC~10~4~20~2~40~1.5~50~0~51~359.99999999999994~"), circle);
+        // An arc short of a whole turn stays an arc, and so does a very short one across a whole
+        // angle, with the Z axis reversed or not: the turn is judged on the file's own angles.
+        for arc in ["50~0~51~359~", "50~359.9999999999~51~0.0000000001~", "50~179.9999999999~51~180.0000000001~230~-1~"] {
+            let read = read(&format!("0~ARC~10~4~20~2~40~1.5~{arc}"));
+            assert!(matches!(read.as_slice(), [Geom2::Arc { .. }]), "{arc}: {read:?}");
+        }
     }
 
     #[test]

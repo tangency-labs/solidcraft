@@ -6,6 +6,7 @@
 //! picks behave as before. Either way the dialog shows the hole's sizes beside a
 //! section of it.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -583,7 +584,7 @@ fn editing_a_hole_replaces_its_face_instead_of_adding_one() {
 #[test]
 fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_there() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
         let mut h = Harness::new();
         h.app.set_origin_shown(false);
         h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();

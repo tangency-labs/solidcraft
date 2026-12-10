@@ -8,6 +8,7 @@
 //! A unit-less final result takes the expected unit (`2` for an inch parameter is 2 in).
 //! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -860,12 +861,37 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
+            // Written straight after a number, a name that starts like an exponent would join it:
+            // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
+            let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+                out.push(' ');
+            }
             out.push_str(new);
             last = *b;
         }
     }
     out.push_str(s.get(last..).unwrap_or_default());
     out
+}
+
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
 }
 
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
@@ -1236,7 +1262,7 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
-    Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
+    Ok(Value::with_dims(base.v.det_powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
 }
 
 /// The whole number of quarter turns an angle in radians is, if it is one up to rounding: `90 deg`
@@ -1276,14 +1302,14 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [0.0, 1.0, 0.0, -1.0][n.rem_euclid(4) as usize],
-                None => a.sin(),
+                None => a.det_sin(),
             })
         }
         "cos" => {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [1.0, 0.0, -1.0, 0.0][n.rem_euclid(4) as usize],
-                None => a.cos(),
+                None => a.det_cos(),
             })
         }
         "tan" => {
@@ -1291,7 +1317,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             // Only a half turn is exact: the tangent of an odd quarter turn is not a number.
             Value::num(match quarter_turns(a) {
                 Some(n) if n % 2 == 0 => 0.0,
-                _ => a.tan(),
+                _ => a.det_tan(),
             })
         }
         "asin" | "acos" => {
@@ -1299,16 +1325,16 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
-            Value::angle(if f == "asin" { x.asin() } else { x.acos() })
+            Value::angle(if f == "asin" { x.det_asin() } else { x.det_acos() })
         }
-        "atan" => Value::angle(num(one()?)?.atan()),
+        "atan" => Value::angle(num(one()?)?.det_atan()),
         "atan2" => {
             let (y, x) = two()?;
             let (y, x) = same(y, x)?;
             if !y.same_dims(&x) {
                 return Err(DocError::Expr("`atan2` needs two values with the same units".into()));
             }
-            Value::angle(y.v.atan2(x.v))
+            Value::angle(y.v.det_atan2(x.v))
         }
         "sqrt" => {
             let a = one()?;
@@ -1348,31 +1374,31 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             };
             unit_fn(r * if scale != 0.0 { scale } else { 1.0 }, a)
         }
-        "exp" => Value::num(num(one()?)?.exp()),
-        "sinh" => Value::num(num(one()?)?.sinh()),
-        "cosh" => Value::num(num(one()?)?.cosh()),
-        "tanh" => Value::num(num(one()?)?.tanh()),
-        "asinh" => Value::num(num(one()?)?.asinh()),
+        "exp" => Value::num(num(one()?)?.det_exp()),
+        "sinh" => Value::num(num(one()?)?.det_sinh()),
+        "cosh" => Value::num(num(one()?)?.det_cosh()),
+        "tanh" => Value::num(num(one()?)?.det_tanh()),
+        "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
             let x = num(one()?)?;
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
-            Value::num(x.acosh())
+            Value::num(x.det_acosh())
         }
         "atanh" => {
             let x = num(one()?)?;
             if !(x > -1.0 && x < 1.0) {
                 return Err(DocError::Expr("`atanh` needs a number between -1 and 1, both excluded".into()));
             }
-            Value::num(x.atanh())
+            Value::num(x.det_atanh())
         }
         "ln" | "log" | "log10" => {
             let x = num(one()?)?;
             if x <= 0.0 {
                 return Err(DocError::Expr(format!("`{f}` needs a positive number")));
             }
-            Value::num(if f == "ln" { x.ln() } else { x.log10() })
+            Value::num(if f == "ln" { x.det_ln() } else { x.det_log10() })
         }
         "hypot" => {
             let (a, b) = two()?;
@@ -1380,7 +1406,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !a.same_dims(&b) {
                 return Err(DocError::Expr("`hypot` needs two values with the same units".into()));
             }
-            unit_fn(a.v.hypot(b.v), a)
+            unit_fn(a.v.det_hypot(b.v), a)
         }
         "pow" => {
             let (a, b) = two()?;
@@ -1774,6 +1800,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {
@@ -2511,6 +2538,50 @@ mod tests {
         assert_eq!((length_unit_or_mm(" in "), length_unit_or_mm("deg"), length_unit_or_mm("")), ("in", "mm", "mm"));
     }
 
+    /// A rename to a name that starts like an exponent (`e3`) keeps a product written without a
+    /// sign (`2x`) a product: closed up, `2e3` would read as the number 2000.
+    #[test]
+    fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
+        assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
+        assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
+        assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");
+        assert_eq!(rename_word("2x", "x", "e3"), "2 e3");
+        // Nothing would join: a space is there, no number is before it, or the name can't be an exponent.
+        assert_eq!(rename_reference("2 x + (2)x + x", "x", "e3"), "2 e3 + (2)e3 + e3");
+        assert_eq!(rename_reference("2x + 2x*3", "x", "edge"), "2edge + 2edge*3");
+        assert_eq!(rename_reference("2x + 1", "x", "e"), "2e + 1");
+        let worth = |s: &str, name: &str| {
+            let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
+            eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
+        };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
+        let renames = [
+            ("2x", "e3"),
+            ("2x + 1", "E3"),
+            ("2x+1", "e"),
+            ("2x-1", "e"),
+            ("2.x", "e3"),
+            ("1,5x", "e2"),
+            ("2 1/8x", "e3"),
+            ("2 1/8x+1", "e"),
+            ("2x^2", "e2"),
+            ("２x", "e3"),
+        ];
+        for (typed, to) in renames {
+            let renamed = rename_reference(typed, "x", to);
+            assert_eq!(worth(&renamed, to), worth(typed, "x"), "{typed} renamed to {renamed}");
+            assert!(worth(typed, "x").is_ok(), "{typed}");
+        }
+    }
+
     /// `name = expression` splits at the first `=` when the left side is shaped like a name; the
     /// right side is any text, checked by whoever evaluates it.
     #[test]
@@ -2720,15 +2791,15 @@ mod tests {
         // Any other angle keeps the library result, including one a hair off a quarter turn and
         // an angle too large for a quarter turn to be told from its neighbours.
         for (e, x) in [
-            ("sin(30 deg)", 30f64.to_radians().sin()),
-            ("cos(60 deg)", 60f64.to_radians().cos()),
-            ("tan(45 deg)", 45f64.to_radians().tan()),
-            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().sin()),
-            ("cos(89.9999 deg)", 89.9999f64.to_radians().cos()),
-            ("sin(1e-20 deg)", 1e-20f64.to_radians().sin()),
-            ("tan(90 deg)", 90f64.to_radians().tan()),
-            ("tan(270 deg)", 270f64.to_radians().tan()),
-            ("sin(1e15 deg)", 1e15f64.to_radians().sin()),
+            ("sin(30 deg)", 30f64.to_radians().det_sin()),
+            ("cos(60 deg)", 60f64.to_radians().det_cos()),
+            ("tan(45 deg)", 45f64.to_radians().det_tan()),
+            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().det_sin()),
+            ("cos(89.9999 deg)", 89.9999f64.to_radians().det_cos()),
+            ("sin(1e-20 deg)", 1e-20f64.to_radians().det_sin()),
+            ("tan(90 deg)", 90f64.to_radians().det_tan()),
+            ("tan(270 deg)", 270f64.to_radians().det_tan()),
+            ("sin(1e15 deg)", 1e15f64.to_radians().det_sin()),
         ] {
             assert_eq!(val(e), x, "{e}");
         }

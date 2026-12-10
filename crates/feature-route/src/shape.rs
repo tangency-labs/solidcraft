@@ -11,6 +11,7 @@
 //! and parts of it that come nearer each other than the cable's diameter (self-contact).
 
 use cad_geom::arc_fit::biarc;
+use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
@@ -262,8 +263,8 @@ impl Shape {
             let h = span.length_mm / span.tangents.len().max(1) as f64;
             for (i, &t) in span.tangents.iter().enumerate() {
                 if let Some((before, h_before)) = previous {
-                    let turn = before.cross(t).len().atan2(before.dot(t));
-                    let half = (0.5 * turn).sin();
+                    let turn = before.cross(t).len().det_atan2(before.dot(t));
+                    let half = (0.5 * turn).det_sin();
                     if half > 0.0
                         && let Some(&at) = span.points.get(i)
                     {
@@ -734,7 +735,7 @@ impl Problem {
         let (mut lo, mut hi) = (0.0_f64, std::f64::consts::PI);
         for _ in 0..80 {
             let mid = 0.5 * (lo + hi);
-            let ratio = if mid == 0.0 { n as f64 } else { mid.sin() / (mid / n as f64).sin() };
+            let ratio = if mid == 0.0 { n as f64 } else { mid.det_sin() / (mid / n as f64).det_sin() };
             if ratio > want {
                 lo = mid;
             } else {
@@ -745,7 +746,7 @@ impl Problem {
         (0..n)
             .map(|i| {
                 let angle = theta - (2 * i + 1) as f64 * theta / n as f64;
-                c * angle.cos() + b * angle.sin()
+                c * angle.det_cos() + b * angle.det_sin()
             })
             .collect()
     }
@@ -873,7 +874,7 @@ impl Problem {
             let mut alpha: f64 = 1.0;
             for cols in &self.tangent_col {
                 for &ci in cols.iter().flatten() {
-                    let turn = dx[ci].hypot(dx[ci + 1]);
+                    let turn = dx[ci].det_hypot(dx[ci + 1]);
                     if turn > 0.5 {
                         alpha = alpha.min(0.5 / turn);
                     }
@@ -910,7 +911,7 @@ impl Problem {
                 damping = 0.0;
             }
             let largest_turn =
-                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].hypot(dx[ci + 1])));
+                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].det_hypot(dx[ci + 1])));
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             if step == 1.0 && largest_turn < 1e-10 && miss < 1e-9 * self.scale {
                 if escapes < 6
@@ -1140,7 +1141,7 @@ fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3) {
 /// Leave a saddle along `away` (scaled to turn a direction by at most 0.05 rad), whichever way
 /// bends less once back on the closures.
 fn continue_from(problem: &Problem, st: &mut State, away: &[f64]) {
-    let turn = problem.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(away[ci].hypot(away[ci + 1])));
+    let turn = problem.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(away[ci].det_hypot(away[ci + 1])));
     if !(turn > 0.0) {
         return;
     }
@@ -1278,6 +1279,7 @@ fn lu_solve(a: &mut [f64], n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
@@ -1335,7 +1337,7 @@ mod tests {
         // The end slope, read from the first segment's direction half a segment in: the
         // elastica's angle there is within its curvature (0 at a pinned end) of α.
         let first = span.tangents[0];
-        let angle = first.cross(v(1.0, 0.0, 0.0)).len().atan2(first.x).to_degrees();
+        let angle = first.cross(v(1.0, 0.0, 0.0)).len().det_atan2(first.x).to_degrees();
         assert!((angle - 60.0).abs() < 0.05, "end angle {angle}");
         // Symmetric about the middle, and flat at the pins (no bending moment there).
         let n = span.tangents.len();
@@ -1455,7 +1457,7 @@ mod tests {
     fn a_clip_that_folds_the_cable_back_bends_it_tighter_than_slack_can_open() {
         let hinge = |p: Vec3, a: f64| {
             let a = a.to_radians();
-            v(p.x, p.y * a.cos() - p.z * a.sin(), p.y * a.sin() + p.z * a.cos())
+            v(p.x, p.y * a.det_cos() - p.z * a.det_sin(), p.y * a.det_sin() + p.z * a.det_cos())
         };
         // The tightest bend over the opening and the most steps a pose took, for a cable the
         // longest chord plus `slack`; every pose must settle.
