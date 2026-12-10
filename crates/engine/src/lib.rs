@@ -1212,7 +1212,9 @@ type RedoWatch = std::collections::BTreeMap<Option<u64>, bool>;
 pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), String> + Send + Sync>;
 
 /// See [`Session::made_bodies`].
-type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>)>;
+/// Per feature: the state read, the names of the bodies it made there, and apart from them the
+/// names of the bodies of material its cut kept (#29393), which are stored in their own list.
+type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>, Vec<String>)>;
 
 /// What the joints' last solve after a change to the design said of the joints it could not apply
 /// and of those in conflict, each joint's why by its id (#27039). The Browser and the History mark
@@ -2550,6 +2552,13 @@ impl Session {
     /// design before the batch, which is what the batch promised (#3242). The design is what a
     /// checkpoint keeps, not the replaced session's file path (docs/mcp.md).
     pub fn replace_design(&mut self, fresh: Session) {
+        drop(self.replace_design_keeping_old(fresh));
+    }
+
+    /// [`Session::replace_design`], handing back the design that left (stopped, as there), so a
+    /// caller that must not wait for its memory to be freed can free it elsewhere.
+    #[must_use = "the design that left is freed when this is dropped"]
+    pub fn replace_design_keeping_old(&mut self, fresh: Session) -> Session {
         // Nothing still computing for the design that leaves has anywhere to go. A copy leaves
         // the design it came from going, and its token with it.
         if !self.is_copy {
@@ -2598,7 +2607,7 @@ impl Session {
         let previous_doc = self.doc.clone();
         let hidden = self.visibility != fresh.visibility;
         let redo_watch = self.redo_watch.take();
-        *self = fresh;
+        let old = std::mem::replace(self, fresh);
         self.crash_journal = crash_journal;
         self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
@@ -2631,6 +2640,7 @@ impl Session {
         self.ids = ids;
         self.redo_watch = redo_watch;
         self.note_redo_changes(&previous_doc, hidden);
+        old
     }
 
     /// Object ids from `seed` from here on, as a replay of a session whose ids stood there
@@ -2650,6 +2660,15 @@ impl Session {
     /// A kernel call that doesn't check runs to its end, on a kernel of its own, holding up nothing.
     pub fn stop_computing(&self) {
         self.stop.stop();
+    }
+
+    /// Everything this design does when it is let go that must not wait: its work stops, its
+    /// renders are cancelled and its model rebuild is dropped. What is left is only memory, which
+    /// may be freed later, on another thread.
+    pub fn release_for_close(&mut self) {
+        self.stop_computing();
+        drop(std::mem::take(&mut self.render_jobs));
+        drop(self.recheck.take());
     }
 
     /// Install (or with `None` remove) the check [`Session::execute`] runs before every command,
@@ -3664,7 +3683,8 @@ impl Session {
         if !capture_changed {
             return;
         }
-        let need_occ_sync = self.doc.occurrences.iter().any(|o| resolved_occs.get(&o.id).is_some_and(|t| o.transform != *t));
+        let need_occ_sync =
+            self.doc.occurrences.iter().any(|o| resolved_occs.get(&o.id).is_some_and(|t| solidcraft_doc::joints::placement_moved(&o.transform, t)));
         let prev_joints = self.last_capture_state.take().map(|(_, j)| j);
         let need_joint_sync = self.doc.assembly.joints.iter().any(|j| {
             if j.kind == solidcraft_doc::joints::JointKind::Rigid {
@@ -3689,7 +3709,7 @@ impl Session {
                     .collect();
                 for o in &mut doc.occurrences {
                     if let Some(&t) = resolved_occs.get(&o.id)
-                        && o.transform != t
+                        && solidcraft_doc::joints::placement_moved(&o.transform, &t)
                     {
                         if in_capture_moves.contains(&o.id) {
                             o.base_transform.get_or_insert(o.transform);
@@ -3823,7 +3843,7 @@ impl Session {
                 if let Some(solution) = self.solve_joints() {
                     solved = Some(solution);
                 }
-                if Arc::ptr_eq(&before, &self.doc) || before.occurrences == self.doc.occurrences {
+                if Arc::ptr_eq(&before, &self.doc) || !joint_solve_moved(&before.occurrences, &self.doc.occurrences) {
                     evaluated_after_solve = false;
                     break;
                 }
@@ -3894,6 +3914,21 @@ impl Session {
                 && solidcraft_doc::kernel::heals_tolerance_defects() == *heal
                 && self.model.fingerprinted_for(&self.doc)
         })
+    }
+
+    /// After a command stores results the model already evaluated (solved sketch points adopted
+    /// after a refresh, a copy's look), point the refresh record at the document that now holds
+    /// them, so the command's end does not evaluate the timeline again.
+    fn keep_refreshed_doc(&mut self, before: usize) {
+        if let Some((doc_ptr, state_weak, validation, heal)) = self.refreshed_doc.clone()
+            && doc_ptr == before
+            && state_weak.strong_count() > 0
+            && std::sync::Weak::as_ptr(&state_weak) == Arc::as_ptr(&self.model.state())
+            && self.model.validation() == validation
+            && solidcraft_doc::kernel::heals_tolerance_defects() == heal
+        {
+            self.refreshed_doc = Some((Arc::as_ptr(&self.doc) as usize, state_weak, validation, heal));
+        }
     }
 
     /// Solve the joints, unless nothing they read changed since this session last solved them:
@@ -4131,28 +4166,47 @@ impl Session {
         Self::doc_configuration_alternatives(&self.doc, first, second)
     }
 
-    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, Vec<String>)> {
+    /// Per feature whose requested names a configuration alternative holds: whether they are the
+    /// names of the material its cut keeps (#29393), and the names with the requests restored.
+    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, bool, Vec<String>)> {
         if doc.configs.rows.is_empty() {
             return Vec::new();
         }
         let mut restored = Vec::new();
+        let active = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
+        let holds = |other: &solidcraft_doc::Feature, base: &str| other.body_names.iter().chain(&other.kept_names).any(|name| name == base);
         for feature in &doc.features {
-            if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
+            if matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
             }
-            let mut names = feature.body_names.clone();
-            for (index, slot) in names.iter_mut().enumerate() {
-                let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
-                if doc.features.iter().any(|other| {
-                    other.id != feature.id
-                        && other.body_names.iter().any(|name| name == base)
-                        && Self::doc_configuration_alternatives(doc, feature.id, other.id)
-                }) {
-                    *slot = base.to_string();
+            for (kept, current, requested) in
+                [(false, &feature.body_names, &feature.requested_body_names), (true, &feature.kept_names, &feature.requested_kept_names)]
+            {
+                if requested.is_empty() {
+                    continue;
                 }
-            }
-            if names != feature.body_names {
-                restored.push((feature.id, names));
+                let mut names = current.clone();
+                for (index, slot) in names.iter_mut().enumerate() {
+                    let Some(base) = requested.get(index).filter(|name| !name.is_empty()) else { continue };
+                    // An active body outside the alternatives keeps the name: evaluation would not
+                    // give it to this feature, so restoring it would only rebuild for nothing.
+                    let held_by_active = doc.features.iter().take(active).any(|other| {
+                        other.id != feature.id
+                            && !other.suppressed
+                            && holds(other, base)
+                            && !Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                    });
+                    if !held_by_active
+                        && doc.features.iter().any(|other| {
+                            other.id != feature.id && holds(other, base) && Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                        })
+                    {
+                        *slot = base.to_string();
+                    }
+                }
+                if names != *current {
+                    restored.push((feature.id, kept, names));
+                }
             }
         }
         restored
@@ -4195,7 +4249,9 @@ impl Session {
             if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
                 continue;
             }
-            if !f.body_names.iter().any(|n| n == &b.name)
+            // The material a cut kept (#29393) is named in a list of its own.
+            let stored = if b.kept_removed { &f.kept_names } else { &f.body_names };
+            if !stored.iter().any(|n| n == &b.name)
                 || (solidcraft_doc::is_counted_body_name(&b.name) && !self.doc.reserved_body_names.contains(b.name.as_str()))
             {
                 return true;
@@ -4211,9 +4267,13 @@ impl Session {
         if restored.is_empty() {
             return;
         }
-        for (id, names) in restored {
+        for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                feature.body_names = names;
+                if kept {
+                    feature.kept_names = names;
+                } else {
+                    feature.body_names = names;
+                }
             }
         }
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
@@ -4234,6 +4294,7 @@ impl Session {
             self.doc_mut().reserved_body_names.clear();
         }
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
         // every command pins, and reading them again searched every result's bodies (features ×
@@ -4249,17 +4310,27 @@ impl Session {
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let layout = r.state.pattern_body_layout(f.id);
-            let made = match known.remove(&f.id).filter(|(state, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
+            let made = match known.remove(&f.id).filter(|(state, _, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
                 Some(entry) => made_bodies.entry(f.id).or_insert(entry),
                 None => made_bodies.entry(f.id).or_insert_with(|| {
-                    let names = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
-                    (Arc::downgrade(&r.state), names)
+                    let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) =
+                        r.state.bodies.iter().filter(|b| b.feature == f.id).partition(|b| b.kept_removed);
+                    let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
+                    (Arc::downgrade(&r.state), names(made), names(kept))
                 }),
             };
+            let kept: Vec<&str> = made.2.iter().map(String::as_str).collect();
             let made: Vec<&str> = made.1.iter().map(String::as_str).collect();
             reserve.extend(
-                made.iter().filter(|n| solidcraft_doc::is_counted_body_name(n) && !self.doc.reserved_body_names.contains(**n)).map(|n| n.to_string()),
+                made.iter()
+                    .chain(&kept)
+                    .filter(|n| solidcraft_doc::is_counted_body_name(n) && !self.doc.reserved_body_names.contains(**n))
+                    .map(|n| n.to_string()),
             );
+            // The material a cut kept keeps its names in a list of its own (#29393).
+            if let Some(names) = f.kept_names_pinned(&kept) {
+                kept_pins.push((f.id, names));
+            }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
             // slot by slot, a name of the old count would stay in a later source's place. One
@@ -4325,11 +4396,11 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty() && kept_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
-        let renamed: Vec<u64> = pins.iter().map(|(id, _)| *id).collect();
+        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names) in pins {
@@ -4337,6 +4408,11 @@ impl Session {
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
+            }
+        }
+        for (id, names) in kept_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.kept_names = names;
             }
         }
         doc.reserved_body_names.extend(reserve);
@@ -4797,18 +4873,23 @@ impl Session {
             }
         }
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
-        if self.model.edited_sketches(&self.doc).next().is_some() {
+        let refreshed_before = Arc::as_ptr(&self.doc) as usize;
+        let adopted = self.model.edited_sketches(&self.doc).next().is_some();
+        if adopted {
             if let Ok(mut index) = self.placement_index_cache.lock() {
                 *index = None;
             }
             self.forget_consumed_sketches();
             self.forget_dirty_answer();
-            self.model.adopt_solved_sketches(Arc::make_mut(&mut self.doc));
+            self.model.adopt_solved_sketches_shared(&mut self.doc);
         }
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);
         }
         self.inherit_new_copy_appearances(&previous_copies);
+        // The document now stores solved sketch points and copy looks the model already has:
+        // the refresh is still current, so the command's end need not evaluate them again.
+        self.keep_refreshed_doc(refreshed_before);
         Ok(solved)
     }
 
@@ -5913,6 +5994,13 @@ impl Session {
             crash::compute_done(self, active, result.is_ok());
         }
         result
+    }
+
+    /// [`Session::scratch`] for a motion trace that may be wanted no more before its end: once
+    /// `stop` is stopped it ends at its next sample. Between samples, so no kernel call is cut
+    /// short while it fills a cache the design shares.
+    pub fn scratch_until(&self, stop: solidcraft_kernel::Stop) -> Session {
+        Session { stop, ..self.scratch() }
     }
 
     /// [`Session::scratch`], showing the drawing open as this session does: a deferred drawing held
@@ -7465,6 +7553,26 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
     let mut design = (**original).clone();
     design.params = step.params.clone();
     Arc::new(design)
+}
+
+/// Whether a joint solve moved a part: the same occurrences, each placed further than the
+/// rounding a solve leaves (a loop solve keeps its loops closed to a few nanometres). Comparing
+/// exactly saw that rounding as a move and evaluated the model three times more for it (#29937).
+/// Every other field is compared exactly, and named, so a new one has to be decided on here.
+fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_doc::Occurrence]) -> bool {
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(a, b)| {
+            let solidcraft_doc::Occurrence { id, component, parent, name, transform: _, base_transform, grounded, bom_type, expressed_moves } = a;
+            *id != b.id
+                || *component != b.component
+                || *parent != b.parent
+                || *name != b.name
+                || *base_transform != b.base_transform
+                || *grounded != b.grounded
+                || *bom_type != b.bom_type
+                || *expressed_moves != b.expressed_moves
+                || solidcraft_doc::joints::placement_moved(&a.transform, &b.transform)
+        })
 }
 
 /// Whether two designs differ at most in their features. Every field is named, so a new one has

@@ -34,7 +34,8 @@ struct Place {
     slot: usize,
     parent: Option<usize>,
     transform: Mat,
-    /// The occurrence's own name, from the file (`None`: the component's name and a number).
+    /// The occurrence's own name, from the file (a STEP usage's name or id, a glTF node's name;
+    /// `None`: the component's name and a number).
     name: Option<String>,
 }
 
@@ -204,14 +205,14 @@ impl Plan {
         if let Some(&slot) = seen.get(&key) {
             // Another placement of a part already made: an occurrence of its component, and the
             // file's copy of its bodies is not built.
-            self.places.push(Place { slot, parent, transform: node.transform, name: None });
+            self.places.push(Place { slot, parent, transform: node.transform, name: node.occurrence.clone() });
             collect_bodies(node, &mut self.skip, 0);
             return;
         }
         let slot = self.slots.len();
         self.slots.push(Slot { name: node.name.trim().to_string(), metadata: node.metadata.clone() });
         seen.insert(key, slot);
-        self.places.push(Place { slot, parent, transform: node.transform, name: None });
+        self.places.push(Place { slot, parent, transform: node.transform, name: node.occurrence.clone() });
         for b in &node.bodies {
             self.bodies.push((*b, slot, inverse));
         }

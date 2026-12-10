@@ -121,6 +121,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
 fn step_node(name: &str) -> kernel::StepNode {
     kernel::StepNode {
         name: name.into(),
+        occurrence: None,
         transform: crate::IDENTITY,
         metadata: Default::default(),
         bodies: vec![0],
