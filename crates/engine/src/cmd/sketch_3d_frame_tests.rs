@@ -2007,6 +2007,64 @@ fn ink_erase_removes_the_named_stroke_and_undo_restores_it() {
 }
 
 #[test]
+fn brush_shape_adds_a_rectangle_as_four_strokes_in_one_undo_step() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let out = run(&mut s, "sketch.brush_shape", json!({"shape":"rectangle","from":[0,0,5],"to":[10,6,5],"diameter":2,"color":[12,34,56]}));
+    assert_eq!(out["curves"].as_array().unwrap().len(), 4);
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert!(sk.view.three_d, "the shape turns 3D Sketch on, as a stroke does");
+    let corners = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 0.0, 5.0), Vec3::new(10.0, 6.0, 5.0), Vec3::new(0.0, 6.0, 5.0)];
+    for (i, wire) in sk.wires.iter().enumerate() {
+        assert_eq!((wire.ink_diameter, wire.ink_color), (Some(2.0), Some([12, 34, 56])));
+        assert_eq!(wire.fit.len(), 2, "a straight stroke");
+        near(wire.fit[0], corners[i]);
+        near(wire.fit[1], corners[(i + 1) % 4]);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn brush_shape_lies_on_the_plane_it_is_given_in_a_moved_occurrence() {
+    let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    // A plane square to world X through (17, 32, 45): the arrow runs up 20 mm along world Z.
+    let out = run(&mut s, "sketch.brush_shape", json!({"shape":"arrow","from":[17,32,45],"to":[99,32,65],"x_axis":[0,0,1],"y_axis":[0,1,0]}));
+    assert_eq!(out["curves"].as_array().unwrap().len(), 3, "the shaft and two head strokes");
+    let world = s.world_state().unwrap();
+    let wires = &world.sketch(sketch).unwrap().sketch.wires;
+    // Shown in the world, where the occurrence puts the sketch: the tail, the tip, and the head
+    // 5 mm back from the tip (a quarter of 20 mm) and 2.5 mm to each side.
+    let shown = |w: &solidcraft_sketch::Wire, i: usize| *w.pts.get(if i == 0 { 0 } else { w.pts.len() - 1 }).unwrap();
+    near(shown(&wires[0], 0), Vec3::new(17.0, 32.0, 45.0));
+    near(shown(&wires[0], 1), Vec3::new(17.0, 32.0, 65.0));
+    let mut wings = [shown(&wires[1], 0), shown(&wires[2], 0)].map(|p| (p.y, p.z, p.x));
+    wings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(wings.iter().all(|&(_, z, x)| (z - 60.0).abs() < 1e-7 && (x - 17.0).abs() < 1e-7), "{wings:?}");
+    assert!((wings[0].0 - 29.5).abs() < 1e-7 && (wings[1].0 - 34.5).abs() < 1e-7, "{wings:?}");
+}
+
+#[test]
+fn brush_shape_with_no_size_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let before = s.doc.to_json();
+    for shape in ["line", "arrow", "rectangle", "ellipse"] {
+        let e = s.execute("sketch.brush_shape", &json!({"shape":shape,"from":[3,3,0],"to":[3,3,9]})).unwrap_err().to_string();
+        assert!(e.contains("no size"), "{shape}: {e}");
+    }
+    let e = s.execute("sketch.brush_shape", &json!({"shape":"rectangle","from":[0,0,0],"to":[10,0,0]})).unwrap_err().to_string();
+    assert!(e.contains("no size"), "{e}");
+    assert!(s.execute("sketch.brush_shape", &json!({"shape":"star","from":[0,0,0],"to":[10,5,0]})).is_err());
+    assert!(s.execute("sketch.brush_shape", &json!({"shape":"line","from":[0,0,0],"to":[1e300,0,0]})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
 fn move_drawn_point_past_the_end_changes_nothing() {
     let (mut s, _, _, _) = second_frame();
     let point = run(&mut s, "sketch.point3d", json!({"point":[17,32,45]}))["point"].as_str().unwrap().to_string();

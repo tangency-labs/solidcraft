@@ -10,12 +10,13 @@ use solidcraft_kernel::{affine, points};
 use solidcraft_sketch::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS, Sketch, WirePoint, WireSpace};
 
 use super::{edit, edit_drawn, inverse_owner_frame, owner_frame, place_points, point_values, points3, reply, sketch_store};
+use crate::brush_shapes::{ShapePlane, shape_strokes};
 use crate::cmd::{CommandSpec, component};
 use crate::params::bad;
 use crate::schema::inspect::SketchTarget;
 use crate::schema::sketch_3d::{
-    Brush3dParams, Curves3dResult, EditInkParams, EraseInkParams, InkEditResult, InkStroke, Move3dResult, MoveInkParams, PasteInkParams,
-    PasteInkResult, ScaleInkParams,
+    Brush3dParams, BrushShapeParams, Curves3dResult, EditInkParams, EraseInkParams, InkEditResult, InkStroke, Move3dResult, MoveInkParams,
+    PasteInkParams, PasteInkResult, ScaleInkParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -27,6 +28,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<Brush3dParams>::new())
         .output(output_schema_for::<Curves3dResult>)
         .params("points: [[x,y,z]…] world fit points in mm; diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
+    CommandSpec::new("sketch.brush_shape", "Brush Shape", crate::checked!("sketch.brush_shape", brush_shape))
+        .icon("rect")
+        .contract(&TypedContract::<BrushShapeParams>::new())
+        .output(output_schema_for::<Curves3dResult>)
+        .params("shape: line, arrow, rectangle or ellipse; from, to: world [x,y,z] in mm (a line's ends, an arrow's tail and tip, or a rectangle's opposite corners; an ellipse fills that rectangle; `to` is moved onto the plane through `from`); x_axis?, y_axis?: the plane's directions (default world X and Y; a rectangle's sides run along them); diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds the shape's brush strokes in one undo step and enables 3D Sketch."),
     CommandSpec::new("sketch.paste_ink", "Paste Strokes", crate::checked!("sketch.paste_ink", paste_ink))
         .icon("paste")
         .contract(&TypedContract::<PasteInkParams>::new())
@@ -55,8 +61,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("strokes: [{sketch: id or name, wire: stroke id}], factor: 0.01 to 100. Uniformly scales strokes and their thickness around the selection center in one undo step."),
 ];
 
-fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.brush_3d";
+/// The `diameter` and `color` a brush command was given, checked.
+fn ink_style(cmd: &str, p: &Value) -> Result<(f64, Option<[u8; 3]>)> {
     let color = p
         .get("color")
         .filter(|value| !value.is_null())
@@ -68,6 +74,12 @@ fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|v| v.as_f64().filter(|w| (1e-9..=1e9).contains(w)).ok_or_else(|| bad(cmd, "`diameter` must be from 1e-9 to 1e9 mm")))
         .transpose()?
         .unwrap_or(DEFAULT_INK_DIAMETER);
+    Ok((diameter, color))
+}
+
+fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.brush_3d";
+    let (diameter, color) = ink_style(cmd, p)?;
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let inputs = point_values(cmd, p, 2)?;
     let points = points3(s, cmd, &inputs, &inverse)?;
@@ -84,6 +96,23 @@ fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((id, constraints))
     })?;
     reply(cmd, Curves3dResult { curves: vec![id], sketch: info, constraints, created: None, param_warnings: Vec::new() })
+}
+
+fn brush_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.brush_shape";
+    let params = BrushShapeParams::deserialize(p).map_err(|err| bad(cmd, err.to_string()))?;
+    let (diameter, color) = ink_style(cmd, p)?;
+    let defaults = ShapePlane::default();
+    let plane = ShapePlane { x_axis: params.x_axis.unwrap_or(defaults.x_axis), y_axis: params.y_axis.unwrap_or(defaults.y_axis) };
+    let strokes = shape_strokes(params.shape, params.from, params.to, plane, diameter).ok_or_else(|| {
+        bad(cmd, "the shape has no size: give `to` away from `from` along the plane (a rectangle or an ellipse needs a width and a height)")
+    })?;
+    let inverse = inverse_owner_frame(s, p, cmd)?;
+    let strokes: Vec<Vec<Vec3>> =
+        strokes.into_iter().map(|stroke| stroke.into_iter().map(|point| Vec3::from(affine::apply_point(&inverse, point.into()))).collect()).collect();
+    let (curves, info) =
+        edit(s, p, cmd, false, |sk, _| strokes.iter().map(|stroke| add_ink(sk, stroke, diameter, color)).collect::<Result<Vec<_>>>())?;
+    reply(cmd, Curves3dResult { curves, sketch: info, constraints: Vec::new(), created: None, param_warnings: Vec::new() })
 }
 
 fn add_ink(sketch: &mut Sketch, points: &[Vec3], diameter: f64, color: Option<[u8; 3]>) -> Result<String> {

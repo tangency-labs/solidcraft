@@ -976,6 +976,9 @@ pub struct SolveApp {
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
     pub(crate) ink_diameter: f64,
+    /// The shape the 3D Brush draws: `None` for freehand strokes. Kept while the app runs, as the
+    /// brush's colour and width are.
+    pub(crate) ink_shape: Option<solidcraft_engine::brush_shapes::BrushShape>,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
@@ -1484,6 +1487,7 @@ impl SolveApp {
             tool: None,
             ink_color: None,
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
+            ink_shape: None,
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
@@ -4089,6 +4093,8 @@ impl SolveApp {
             self.tool = Some(t);
             if kept_face {
                 self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_face").to_owned());
+            } else if id == brush_3d::COMMAND && self.ink_shape.is_some() {
+                self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_shape").to_owned());
             } else {
                 self.set_tool_hint(tools::hint(id));
             }

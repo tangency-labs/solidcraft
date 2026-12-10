@@ -7,6 +7,7 @@ use std::{
 use cad_values::{Plane, Vec3};
 use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
 use serde_json::{Value, json};
+use solidcraft_engine::brush_shapes::{self, BrushShape, ShapePlane};
 use solidcraft_engine::schema::sketch_3d::CopiedInk;
 use solidcraft_engine::sketch::MAX_FIT_POINTS;
 use solidcraft_engine::{
@@ -28,6 +29,7 @@ pub(crate) const COMMAND: &str = "sketch.brush_3d";
 pub(crate) const ERASE: &str = "sketch.erase_ink";
 pub(crate) const EDIT: &str = "sketch.edit_ink";
 pub(crate) const SCALE: &str = "sketch.scale_ink";
+pub(crate) const SHAPE: &str = "sketch.brush_shape";
 
 /// The occurrence paths of picked strokes, keyed by design session, sketch and wire.
 pub(crate) type InkPickPaths = BTreeMap<(u64, u64, String), Vec<u64>>;
@@ -49,6 +51,7 @@ pub(crate) fn select_mode(app: &mut SolveApp, mode: Mode) -> bool {
     if tool.brush.mode != mode {
         tool.brush.mode = mode;
         tool.brush.stroke = None;
+        tool.brush.shape = None;
         tool.brush.erase = None;
         let command = if mode == Mode::Erase { ERASE } else { COMMAND };
         app.set_tool_hint(crate::tools::hint(command));
@@ -68,6 +71,8 @@ pub(crate) struct Brush {
     mode: Mode,
     erase: Option<Erase>,
     stroke: Option<Freehand>,
+    /// The shape being dragged out, when the brush draws shapes.
+    shape: Option<ShapeDrag>,
     depth: Option<Depth>,
     /// The face that was selected when the brush started. Every stroke lies on it.
     face: Option<BrushFace>,
@@ -200,6 +205,9 @@ enum PaletteChoice {
 pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
     let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Brush3d) else { return };
     let mode = tool.brush.mode;
+    if let Some(shape) = shape_picker(ui, app.ink_shape) {
+        choose_shape(app, shape);
+    }
     match color_picker(ui, app.ink_color, mode, true) {
         Some(PaletteChoice::Color(color)) => {
             app.ink_color = Some(color);
@@ -402,6 +410,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     if navigating || !ui.input(|i| i.focused) {
         if let Some(tool) = app.tool.as_mut() {
             tool.brush.stroke = None;
+            tool.brush.shape = None;
         }
         return;
     }
@@ -419,6 +428,11 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         }
         return;
     }
+    if let Some(shape) = app.ink_shape {
+        shape_input(app, ui, proj, inside, shape);
+        return;
+    }
+    let Some(tool) = app.tool.as_ref() else { return };
     let depth = tool.brush.depth.as_ref().map_or(proj.cam.target, Depth::point);
     if inside {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -514,6 +528,266 @@ fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand, ctx: &egui::Context) 
             Ok(_) => app.set_tool_hint(crate::tools::hint(COMMAND)),
             Err(error) => app.set_status(error, true),
         }
+    }
+}
+
+/// The shapes the brush panel offers, in order: each shape (`None`: freehand strokes), its icon,
+/// its name's message id and its scenario handle.
+const SHAPES: [(Option<BrushShape>, &str, &str, &str); 5] = [
+    (None, "spline", "sketch.brush_3d.freehand", "freehand"),
+    (Some(BrushShape::Line), "line", "sketch.brush_3d.line", "line"),
+    (Some(BrushShape::Arrow), "drawing_leader", "sketch.brush_3d.arrow", "arrow"),
+    (Some(BrushShape::Rectangle), "rect", "sketch.brush_3d.rectangle", "rectangle"),
+    (Some(BrushShape::Ellipse), "ellipse", "sketch.brush_3d.ellipse", "ellipse"),
+];
+
+/// The least drag, in screen points, that draws a shape: a click alone draws nothing.
+const LEAST_SHAPE_DRAG: f32 = 3.0;
+
+/// The brush panel's row of shapes. The shape clicked, if any.
+fn shape_picker(ui: &mut Ui, shown: Option<BrushShape>) -> Option<Option<BrushShape>> {
+    let mut choice = None;
+    ui.label(tr!("sketch.brush_3d.shape"));
+    let t = solidcraft_theme::Tokens::get();
+    let spacing = t.space_3;
+    // The same button size as the colour row's below it.
+    let side = ((ui.available_width() - spacing * 8.0) / 9.0).clamp(16.0, t.control_height);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        for (shape, icon, id, handle) in SHAPES {
+            let (_, rect) = ui.allocate_space(egui::Vec2::splat(side));
+            let label = solidcraft_ui_text::tr_by_id(id);
+            let response = crate::ui_kit::icon_button_at(ui, rect, icon, label);
+            let selected = shown == shape;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            crate::scenario::publish_handle(&format!("brush_3d:shape:{handle}"), rect.center());
+            if selected {
+                ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+            }
+            if response.clicked() {
+                // A pointer click leaves the brush's shortcuts available.
+                if response.clicked_by(PointerButton::Primary) {
+                    response.surrender_focus();
+                }
+                choice = Some(shape);
+            }
+        }
+    });
+    choice
+}
+
+/// Makes the brush draw `shape` (`None`: freehand strokes) from the next press on.
+pub(crate) fn choose_shape(app: &mut SolveApp, shape: Option<BrushShape>) {
+    app.ink_shape = shape;
+    select_mode(app, Mode::Draw);
+    if let Some(tool) = app.tool.as_mut() {
+        tool.brush.stroke = None;
+        tool.brush.shape = None;
+    }
+    app.set_tool_hint(if shape.is_some() { tr!("sketch.hint.brush_3d_shape").to_owned() } else { crate::tools::hint(COMMAND) });
+}
+
+/// A shape the brush is dragging out ([`brush_shapes`]).
+#[derive(Clone, Debug)]
+struct ShapeDrag {
+    shape: BrushShape,
+    view: Proj,
+    /// Where the press was in the view.
+    press: Pos2,
+    /// The pointer's latest place in the view.
+    tip: Pos2,
+    /// Where the shape starts: the press on the shape's plane.
+    from: Vec3,
+    /// The plane the shape lies on, through `from`.
+    plane: ShapePlane,
+    /// How far the shape is lifted off the surface it is drawn on, toward the viewer: half the
+    /// brush along the face normal, so the pointer picks both corners on the face itself.
+    lift: [f64; 3],
+    /// Where the shape ends now: the pointer on the plane, constrained while Shift is held.
+    to: Vec3,
+    diameter: f64,
+    color: Option<[u8; 3]>,
+}
+
+impl ShapeDrag {
+    /// Moves the shape's end to the pointer on its plane, constrained with `shift`.
+    fn aim(&mut self, shift: bool) {
+        let (origin, direction) = self.view.ray(self.tip);
+        // The pointer on the surface under the shape, then lifted as the first corner was.
+        let surface = Vec3::from(affine::parallelogram_point(self.from.into(), self.lift, [0.0; 3], -1.0, 0.0));
+        let plane = Plane { origin: surface, x: self.plane.x_axis.into(), y: self.plane.y_axis.into() };
+        let Some(point) = points::line_plane_point(&plane, origin, direction) else { return };
+        let point = Vec3::from(affine::parallelogram_point(point.into(), self.lift, [0.0; 3], 1.0, 0.0));
+        let constrained = shift.then(|| brush_shapes::constrained(self.shape, self.from.into(), point.into(), self.plane)).flatten();
+        self.to = constrained.map_or(point, Vec3::from);
+    }
+
+    /// The shape's strokes as the command will add them; `None` while it has no size.
+    fn strokes(&self) -> Option<Vec<Vec<Vec3>>> {
+        if (self.tip - self.press).length() < LEAST_SHAPE_DRAG {
+            return None;
+        }
+        brush_shapes::shape_strokes(self.shape, self.from.into(), self.to.into(), self.plane, self.diameter)
+    }
+
+    fn params(&self) -> Value {
+        json!({
+            "shape": self.shape, "from": <[f64; 3]>::from(self.from), "to": <[f64; 3]>::from(self.to),
+            "x_axis": self.plane.x_axis, "y_axis": self.plane.y_axis, "diameter": self.diameter, "color": self.color,
+        })
+    }
+
+    fn paint(&self, painter: &egui::Painter) {
+        let Some(strokes) = self.strokes() else { return };
+        let color = ink_color(self.color);
+        let width = ink_width_at(&self.view, render_width(&self.view, self.diameter, 0.0), self.from).min(1024.0);
+        for stroke in strokes {
+            let screen: Vec<Pos2> = stroke.into_iter().filter_map(|point| self.view.to_screen(point)).collect();
+            for &end in screen.first().into_iter().chain(screen.last()) {
+                painter.circle_filled(end, width * 0.5, color);
+            }
+            if screen.len() >= 2 {
+                painter.add(Shape::line(screen, Stroke::new(width, color)));
+            }
+        }
+    }
+}
+
+/// The brush's input while it draws shapes: a press starts the shape where a freehand stroke
+/// would start, a drag sizes it, and the release adds it.
+fn shape_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, inside: bool, shape: BrushShape) {
+    if inside {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    let shift = ui.input(|i| i.modifiers.shift);
+    if let Some(tool) = app.tool.as_mut()
+        && tool.brush.shape.as_ref().is_some_and(|drag| drag.view.cam != proj.cam || drag.view.rect != proj.rect)
+    {
+        tool.brush.shape = None;
+    }
+    let events = ui.input(|i| i.events.clone());
+    for event in events {
+        match event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if brush_can_start(app, proj, inside, pos) => {
+                let drag = start_shape(app, ui.ctx(), proj, pos, shape);
+                if let Some(tool) = app.tool.as_mut() {
+                    tool.brush.shape = drag;
+                }
+            }
+            Event::PointerMoved(pos) => {
+                if let Some(drag) = app.tool.as_mut().and_then(|tool| tool.brush.shape.as_mut())
+                    && drag.view.rect.contains(pos)
+                {
+                    drag.tip = pos;
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                if let Some(mut drag) = app.tool.as_mut().and_then(|tool| tool.brush.shape.take()) {
+                    if drag.view.rect.contains(pos) {
+                        drag.tip = pos;
+                    }
+                    drag.aim(shift);
+                    commit_shape(app, &drag);
+                }
+            }
+            Event::PointerGone => {
+                if let Some(tool) = app.tool.as_mut() {
+                    tool.brush.shape = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(drag) = app.tool.as_mut().and_then(|tool| tool.brush.shape.as_mut()) {
+        drag.aim(shift);
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The shape a press at `pos` starts, on the plane a freehand stroke would lie on: a flat face
+/// (the face picked before the brush started, or with Draw on faces on the face under the press)
+/// lifted by half the brush toward the viewer; for a curved face the sheet facing the view
+/// through the press, lifted the same way; else the sheet facing the view at the brush's depth.
+fn start_shape(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, shape: BrushShape) -> Option<ShapeDrag> {
+    let (diameter, color) = (app.ink_diameter, app.ink_color);
+    let ray = proj.ray(pos);
+    let (x, y, _) = proj.cam.basis();
+    let facing = ShapePlane { x_axis: x.into(), y_axis: y.into() };
+    let drag = |from: Vec3, plane: ShapePlane, lift: [f64; 3]| ShapeDrag {
+        shape,
+        view: *proj,
+        press: pos,
+        tip: pos,
+        from,
+        plane,
+        lift,
+        to: from,
+        diameter,
+        color,
+    };
+    let tool = app.tool.as_ref()?;
+    let face = tool.brush.face.clone().map(|face| (face, None)).or_else(|| {
+        if !app.preferences.brush_draw_on_faces {
+            return None;
+        }
+        match depth_at(app, proj, pos, ctx, None) {
+            Some(Hit::Face { body, index, point }) => Some((BrushFace { body, face: index }, Some(point))),
+            _ => None,
+        }
+    });
+    let lift = diameter * 0.5;
+    if let Some((face, hit)) = face {
+        if let Some((from, plane, up)) = flat_face_plane(app, &face, ray, lift) {
+            return Some(drag(from, plane, up));
+        }
+        let toward_eye = points::unit_direction([-ray.1.x, -ray.1.y, -ray.1.z]);
+        if let Some((point, toward_eye)) = hit.zip(toward_eye) {
+            let up = affine::parallelogram_point([0.0; 3], toward_eye, [0.0; 3], lift, 0.0);
+            return Some(drag(Vec3::from(affine::parallelogram_point(point.into(), up, [0.0; 3], 1.0, 0.0)), facing, up));
+        }
+    }
+    let origin = match &tool.brush.depth {
+        Some(depth) => depth.resolve(app),
+        None => Some(proj.cam.target),
+    };
+    let Some(origin) = origin else {
+        app.set_status(tr!("sketch.brush_3d.depth_lost"), true);
+        return None;
+    };
+    let from = points::line_plane_point(&Plane { origin, x, y }, ray.0, ray.1)?;
+    Some(drag(from, facing, [0.0; 3]))
+}
+
+/// Where `ray` meets the flat `face`, lifted by `lift` toward the viewer, the face's plane and the
+/// lift as a vector along the face normal. `None` for a curved face, a mesh body, a face that is
+/// gone or a ray along the face.
+fn flat_face_plane(app: &SolveApp, face: &BrushFace, (origin, direction): (Vec3, Vec3), lift: f64) -> Option<(Vec3, ShapePlane, [f64; 3])> {
+    let world = crate::open_meshing::shown_world(app);
+    let body = &world.body(&face.body)?.body;
+    if body.is_mesh() {
+        return None;
+    }
+    let plane = body.planar_face(face.face)?;
+    let [x, y] = affine::orthonormal_axes(plane.x.into(), plane.y.into()).ok()?;
+    let normal = planar::plane_normal(&Plane { origin: plane.origin, x: x.into(), y: y.into() });
+    let point = points::line_plane_point(&plane, origin, direction)?;
+    let toward_eye = affine::same_sense(normal.into(), [-direction.x, -direction.y, -direction.z])?;
+    let up = affine::parallelogram_point([0.0; 3], toward_eye, [0.0; 3], lift, 0.0);
+    let from = Vec3::from(affine::parallelogram_point(point.into(), up, [0.0; 3], 1.0, 0.0));
+    Some((from, ShapePlane { x_axis: x, y_axis: y }, up))
+}
+
+fn commit_shape(app: &mut SolveApp, drag: &ShapeDrag) {
+    if drag.strokes().is_none() {
+        return;
+    }
+    if let Some(tool) = app.tool.as_mut() {
+        tool.brush.depth = Some(Depth::Point(drag.from));
+    }
+    match app.run(SHAPE, drag.params()) {
+        Ok(_) => app.set_tool_hint(tr!("sketch.hint.brush_3d_shape").to_owned()),
+        Err(error) => app.set_status(error, true),
     }
 }
 
@@ -740,6 +1014,9 @@ impl Freehand {
 
 impl Brush {
     pub(crate) fn paint(&self, painter: &egui::Painter) {
+        if let Some(shape) = &self.shape {
+            shape.paint(painter);
+        }
         let Some(stroke) = &self.stroke else { return };
         let color = ink_color(stroke.color);
         let width = ink_width_at(&stroke.view, render_width(&stroke.view, stroke.diameter, 0.0), stroke.plane.origin).min(1024.0);
@@ -758,7 +1035,7 @@ impl Brush {
 
 /// Only a hit updates the depth. Moving into empty space clears the highlight.
 pub(crate) fn depth_hover(app: &mut SolveApp, proj: &Proj, pos: Option<Pos2>, ctx: &egui::Context) -> Option<Hit> {
-    let sample = pos.filter(|_| app.tool.as_ref().is_none_or(|tool| tool.brush.stroke.is_none()));
+    let sample = pos.filter(|_| app.tool.as_ref().is_none_or(|tool| tool.brush.stroke.is_none() && tool.brush.shape.is_none()));
     let erase = erasing(app).then(|| crate::workspace::focused_sketch(app)).flatten();
     let pos = sample?;
     let hit = depth_at(app, proj, pos, ctx, erase)?;
@@ -1557,6 +1834,107 @@ mod tests {
         assert!(fit.iter().all(|p| (p.z - 20.5).abs() < 1e-6), "{fit:?}");
         let last = fit[fit.len() - 1];
         assert!(last.x.hypot(last.y) > 10.5, "the stroke runs on past the rim on the top's plane: {fit:?}");
+    }
+
+    /// Drags the brush from `from` to `to` (world points), Shift held when `shift`, and returns
+    /// the fit points of every stroke in the brush's sketch.
+    fn shape_drag(h: &mut Harness, proj: &Proj, from: Vec3, to: Vec3, shift: bool) -> Vec<Vec<Vec3>> {
+        let (start, end) = (proj.to_screen(from).unwrap(), proj.to_screen(to).unwrap());
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        let events = vec![
+            Event::ModifiersChanged(modifiers),
+            button(start, true),
+            Event::PointerMoved(start + (end - start) * 0.5),
+            Event::PointerMoved(end),
+            button(end, false),
+        ];
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
+            input(&mut h.app, ui, proj, true, false);
+        })
+        .drop_without_applying_deltas();
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.session.doc.sketch(sketch).unwrap().wires.iter().map(|wire| wire.fit.clone()).collect()
+    }
+
+    #[test]
+    fn a_rectangle_dragged_on_a_flat_face_lies_just_above_it() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.ink_shape = Some(BrushShape::Rectangle);
+        h.app.start(COMMAND);
+        let undo = h.app.session.undo.len();
+        let strokes = shape_drag(&mut h, &proj, Vec3::new(4.0, 4.0, 10.0), Vec3::new(16.0, 14.0, 10.0), false);
+        assert_eq!(strokes.len(), 4, "four straight strokes: {strokes:?}");
+        // Half the 1 mm brush above the top face, the corners where the drag started and ended.
+        assert!(strokes.iter().flatten().all(|p| (p.z - 10.5).abs() < 1e-6), "{strokes:?}");
+        for corner in [[4.0, 4.0], [16.0, 4.0], [16.0, 14.0], [4.0, 14.0]] {
+            assert!(strokes.iter().any(|s| (s[0].x - corner[0]).abs() < 1e-3 && (s[0].y - corner[1]).abs() < 1e-3), "{corner:?} in {strokes:?}");
+        }
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole shape");
+    }
+
+    #[test]
+    fn shift_draws_a_circle_on_a_flat_face() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.ink_shape = Some(BrushShape::Ellipse);
+        h.app.start(COMMAND);
+        // A 12 x 6 drag with Shift: a circle 12 mm across, its centre at (10, 10).
+        let strokes = shape_drag(&mut h, &proj, Vec3::new(4.0, 4.0, 10.0), Vec3::new(16.0, 10.0, 10.0), true);
+        let [points] = strokes.as_slice() else { panic!("one closed stroke: {strokes:?}") };
+        assert!(points.iter().all(|p| (p.z - 10.5).abs() < 1e-6 && ((p.x - 10.0).hypot(p.y - 10.0) - 6.0).abs() < 1e-3), "{points:?}");
+    }
+
+    #[test]
+    fn an_arrow_away_from_the_model_lies_on_the_sheet_facing_the_view() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let proj = projection(&mut h, [0.0, 0.0, 0.0]);
+        h.app.ink_shape = Some(BrushShape::Arrow);
+        h.app.start(COMMAND);
+        let strokes = shape_drag(&mut h, &proj, Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), false);
+        assert_eq!(strokes.len(), 3, "the shaft and two head strokes: {strokes:?}");
+        let tip = strokes[0][1];
+        assert!((tip.x - 10.0).abs() < 1e-3 && tip.y.abs() < 1e-3 && tip.z.abs() < 1e-6, "{tip:?}");
+        assert!(
+            strokes[1..].iter().all(|wing| {
+                let at_tip = [wing[1].x - tip.x, wing[1].y - tip.y, wing[1].z - tip.z].iter().all(|d| d.abs() < 1e-9);
+                at_tip && wing[0].x < tip.x
+            }),
+            "the head points along the drag: {strokes:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_with_no_drag_draws_no_shape() {
+        let mut h = Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let proj = projection(&mut h, [0.0, 0.0, 0.0]);
+        h.app.ink_shape = Some(BrushShape::Rectangle);
+        h.app.start(COMMAND);
+        let at = proj.to_screen(Vec3::new(2.0, 2.0, 0.0)).unwrap();
+        brush_frame(&mut h, &proj, vec![button(at, true), Event::PointerMoved(at + egui::vec2(1.0, 1.0)), button(at + egui::vec2(1.0, 1.0), false)]);
+        assert!(h.app.session.doc.sketch(sketch).unwrap().wires.is_empty());
+        assert!(h.app.tool.as_ref().is_some_and(|tool| tool.brush.shape.is_none()));
+    }
+
+    #[test]
+    fn the_panel_picks_a_shape_and_keeps_it_for_the_next_brush() {
+        let mut h = Harness::new();
+        box_view(&mut h);
+        h.app.start(COMMAND);
+        h.settle();
+        let at = crate::scenario::handle_at("brush_3d:shape:rectangle").expect("the panel shows the shapes");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.ink_shape, Some(BrushShape::Rectangle));
+        done(&mut h.app);
+        h.app.start(COMMAND);
+        assert_eq!(h.app.ink_shape, Some(BrushShape::Rectangle), "kept while the app runs");
+        h.settle();
+        let at = crate::scenario::handle_at("brush_3d:shape:freehand").expect("the panel shows Freehand");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.ink_shape, None);
     }
 
     #[test]
