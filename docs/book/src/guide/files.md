@@ -467,6 +467,16 @@ from before this option doesn't take read-only files from a new launch; that lau
 a window of its own. STEP, mesh and other imported files always open as new, unsaved designs, so
 the option changes nothing for them. Without a file it does nothing.
 
+`solidcraft --kernel-debug part.sc` starts a separate app that colours every face by the surface
+the kernel stores it on: a plane keeps the body grey, and a cylinder, cone, sphere, torus,
+B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Your
+appearances, materials and component colours are not shown while it is on, and nothing is saved
+with the design. A legend at the bottom left names the colours. Resting the pointer on a face shows
+what the kernel holds for it: its kind and surface data, its loops, edges and vertices, the curves
+its edges lie on, its area, tolerance and parameter domain, and the feature that made it with how
+long that feature took to build (the kernel keeps no time per face). The same data comes from the
+`inspect.face_kernel_info` command, and `inspect.kernel_debug` turns the colours on or off.
+
 ## Large files
 
 SolidCraft opens STEP, IGES and the other CAD files it imports up to **512 MB**, and design files

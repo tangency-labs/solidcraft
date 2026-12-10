@@ -1155,15 +1155,26 @@ mod tests {
             "2GB",
             "other-original.sc",
             "--max-file-size=3GB",
+            "--kernel-debug",
         ];
         let args = crate::graphics_restart_args(original.into_iter().map(str::to_string));
-        assert_eq!(args, ["--control", "7878", "--theme-file", "a theme.json", "--max-file-size", "2GB", "--max-file-size=3GB"]);
+        assert_eq!(args, ["--control", "7878", "--theme-file", "a theme.json", "--max-file-size", "2GB", "--max-file-size=3GB", "--kernel-debug"]);
         let program = std::env::current_exe().unwrap();
         let designs = ["current saved.sc".to_string()];
         let command = crate::graphics_restart_command(&program, &args, &designs);
         assert_eq!(
             command.get_args().map(|value| value.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-            ["--control", "7878", "--theme-file", "a theme.json", "--max-file-size", "2GB", "--max-file-size=3GB", "current saved.sc"]
+            [
+                "--control",
+                "7878",
+                "--theme-file",
+                "a theme.json",
+                "--max-file-size",
+                "2GB",
+                "--max-file-size=3GB",
+                "--kernel-debug",
+                "current saved.sc"
+            ]
         );
         for missing_value in ["--control", "--theme-file", "--max-file-size"] {
             assert!(crate::graphics_restart_args([missing_value.to_string()]).is_empty());

@@ -17,6 +17,7 @@ pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
 };
+pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
@@ -987,6 +988,19 @@ pub fn brep_record(_body: &Body) -> Result<solidcraft_kernel_api::record::brep::
 /// As [`brep_record`].
 pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::record::brep::Brep>> {
     refused("the body's record")
+}
+
+/// The kind of every face of `b` (the Kernel Debug view): counted, since the stub reads no
+/// face's surface; each face is [`FaceKind::Other`].
+#[must_use]
+pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
+    unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
+}
+
+/// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
+#[must_use]
+pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
+    unanswered("face_debug", None)
 }
 
 /// The label of face `face` of `b`: counted, since the stub reads no face's surface.

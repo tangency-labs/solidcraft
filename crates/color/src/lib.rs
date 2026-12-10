@@ -7,9 +7,11 @@
 
 mod analysis;
 pub mod hex;
+mod kernel_kinds;
 pub mod srgb;
 
 pub use analysis::AnalysisColors;
+pub use kernel_kinds::KernelKindColors;
 
 /// Shared compile-time input: `crates/color/inputs/palette.toml`.
 pub const ICON_PALETTE: &str = include_str!("../inputs/palette.toml");

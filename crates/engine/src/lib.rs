@@ -1589,6 +1589,9 @@ pub struct Session {
     pub section_slices: std::collections::BTreeMap<u64, f64>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
+    /// Every face is coloured by the surface label the kernel stores it on (`inspect.kernel_debug`,
+    /// the `--kernel-debug` launch option); view state only, never saved.
+    pub kernel_debug: bool,
     /// Surface analysis shading the model (zebra, draft, curvature map).
     pub analysis: Option<SurfaceAnalysis>,
     /// The seams `inspect.continuity` last measured, for the viewport to shade. View state: not
@@ -2004,6 +2007,20 @@ pub enum CombPick {
     Edge { at: Vec3 },
     /// The face at `at`, combed along `count` iso curves each way.
     Face { at: Vec3, count: usize },
+}
+
+/// Whether sessions made from now on start with the Kernel Debug colours on: the app's
+/// `--kernel-debug` launch option sets it once, before its first session.
+static KERNEL_DEBUG_AT_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the Kernel Debug colours on for every session made from now on (`--kernel-debug`).
+pub fn set_kernel_debug_at_launch(on: bool) {
+    KERNEL_DEBUG_AT_LAUNCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a new session starts with the Kernel Debug colours on.
+pub fn kernel_debug_at_launch() -> bool {
+    KERNEL_DEBUG_AT_LAUNCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a view shows of its design besides the camera: the section cut and the analyses. View
@@ -2485,6 +2502,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            kernel_debug: kernel_debug_at_launch(),
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -5811,6 +5829,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            kernel_debug: self.kernel_debug,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -6038,6 +6057,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            kernel_debug: kernel_debug_at_launch(),
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),

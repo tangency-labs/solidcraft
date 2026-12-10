@@ -2449,8 +2449,9 @@ struct ResolvedAppearance {
 /// appearance state they were resolved from.
 #[derive(Default)]
 struct AppearanceCache {
-    /// The document the face index below was built from, and whether components coloured bodies.
-    doc: Option<(usize, bool)>,
+    /// The document the face index below was built from, and how bodies were coloured over their
+    /// looks.
+    doc: Option<(usize, Colouring)>,
     /// A hash of each body's face appearances, so a body's look is keyed without scanning them.
     faces: std::collections::HashMap<String, u64>,
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
@@ -2499,11 +2500,25 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 
 /// What a body's resolved look depends on: its geometry (imported paint), the body/component
 /// looks, its material and that material's look, its face appearances, and component colouring.
+/// What colours the view gives bodies over their own looks: the temporary component colours
+/// (`inspect.colored_components`) or the Kernel Debug view's (`inspect.kernel_debug`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Colouring {
+    components: bool,
+    kernel: bool,
+}
+
+impl Colouring {
+    fn of(s: &solidcraft_engine::Session) -> Colouring {
+        Colouring { components: s.colored_components.is_some(), kernel: s.kernel_debug }
+    }
+}
+
 fn body_appearance_key(
     doc: &solidcraft_engine::doc::Document,
     b: &solidcraft_engine::doc::ModelBody,
     faces: &std::collections::HashMap<String, u64>,
-    colored: bool,
+    colored: Colouring,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2519,7 +2534,7 @@ fn look_key(
     doc: &solidcraft_engine::doc::Document,
     b: &solidcraft_engine::doc::ModelBody,
     faces: &std::collections::HashMap<String, u64>,
-    colored: bool,
+    colored: Colouring,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2531,7 +2546,7 @@ fn look_key(
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
     faces.get(name).copied().unwrap_or(0).hash(&mut h);
     colored.hash(&mut h);
-    if colored {
+    if colored.components {
         doc.component_identification_color(b.component).hash(&mut h);
     }
     h.finish()
@@ -2553,6 +2568,18 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
 
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
+    if s.kernel_debug {
+        // Kernel Debug: every face in its kind's colour, drawn solid; a plane keeps the theme's
+        // body grey, whatever look, material or component colour the design gives it.
+        return ResolvedAppearance {
+            component: None,
+            body: None,
+            opacity: 1.0,
+            display: app.display_opacity(&b.name),
+            face_looks: kernel_debug_looks(&b.body),
+            pbr: None,
+        };
+    }
     ResolvedAppearance {
         component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
         body: body_color(doc, b),
@@ -2561,6 +2588,22 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
         face_looks: if s.colored_components.is_none() { doc.face_colors(b).into_iter().collect() } else { Default::default() },
         pbr: doc.model_body_look(b).and_then(|l| l.pbr),
     }
+}
+
+/// The Kernel Debug view's look of each face of `body` drawn in a colour of its own: its kind's
+/// ([`solidcraft_kernel::face_kinds`]). A face of a kind drawn in the body's colour (a plane) has
+/// none.
+fn kernel_debug_looks(body: &solidcraft_kernel::Body) -> std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look> {
+    let colors = Tokens::get().kernel_kinds;
+    solidcraft_kernel::face_kinds(body)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, kind)| {
+            let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
+            let color = colors.of(at)?;
+            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None }))
+        })
+        .collect()
 }
 
 /// How a body whose faces all share one class may be drawn from its plan: opaque on any GPU
@@ -4140,7 +4183,7 @@ fn body_scene(
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
-    let colored = s.colored_components.is_some();
+    let colored = Colouring::of(s);
     if appearance.doc != Some((doc, colored)) {
         appearance.doc = Some((doc, colored));
         appearance.faces = face_appearance_hashes(scene_doc);
@@ -9367,7 +9410,7 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name) || !app.session.doc.face_colors(b).is_empty() {
+        if app.preview.effective_replaced().contains(&b.name) || app.session.kernel_debug || !app.session.doc.face_colors(b).is_empty() {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -9555,6 +9598,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && app.session.analysis.is_none()
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
+        && !app.session.kernel_debug
         && app.session.doc.face_colors(b).is_empty()
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
@@ -11297,6 +11341,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::select_other::hover_override(app);
     list_hover(app);
+    // Kernel Debug: what the kernel holds for the face under a resting pointer.
+    if inside && !navigating && !held {
+        crate::kernel_debug_view::face_tooltip(app, &resp);
+    }
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
     let ink_drag = crate::brush_3d::move_input(
@@ -14319,6 +14367,8 @@ impl QuietMotion {
             || crate::occurrence_drag::active(app)
             || crate::occurrence_rotate::active(app)
             || crate::frame::dock_dragging(ui.ctx())
+            // Kernel Debug's tooltip follows the pointer across a face: every move draws a frame.
+            || app.session.kernel_debug
             || !ui.is_enabled()
             || ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.pointer.any_pressed());
         if busy {
@@ -14895,6 +14945,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
         hatch: t.section_hatch.map(rgb),
         isocurve: rgb(t.accent),
         analysis: t.analysis,
+        kernel_kinds: t.kernel_kinds,
     }
 }
 

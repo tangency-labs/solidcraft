@@ -18,7 +18,7 @@ pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// Expanded Wide hosts compose controls and content in one total row below
 /// this logical height. Independent of pixel density and user UI scaling.
@@ -1465,6 +1465,9 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
+    /// The Kernel Debug view (`--kernel-debug`): each kind of face by the surface label the kernel
+    /// stores it on.
+    pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between
     /// them show the bar).
@@ -1736,6 +1739,7 @@ impl Tokens {
             comb_teeth: view.comb_teeth,
             continuity: view.continuity,
             analysis: view.analysis,
+            kernel_kinds: view.kernel_kinds,
             ..self
         }
     }
@@ -2355,6 +2359,7 @@ mod tests {
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
+                assert_eq!(t.kernel_kinds, v.kernel_kinds);
                 // The window's: panels, text, accents, dialogs, and the chips over the view with
                 // their borders and icons.
                 assert_eq!(

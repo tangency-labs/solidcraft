@@ -766,6 +766,7 @@ fn graphics_restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> 
                 }
             }
             value if value.starts_with("--max-file-size=") => retained.push(argument),
+            "--kernel-debug" => retained.push(argument),
             _ => {}
         }
     }
@@ -1976,6 +1977,12 @@ fn main() -> eframe::Result {
                 per_run = true;
             }
             "--safe-mode" => safe_mode = true,
+            // `--kernel-debug`: every face coloured by the surface the kernel holds it on, with a
+            // legend and a tooltip of the kernel's data for the face under the pointer.
+            "--kernel-debug" => {
+                solidcraft_engine::set_kernel_debug_at_launch(true);
+                per_run = true;
+            }
             "--view" => {
                 solidcraft_ui_egui::new_window::set_start_view(&args.next().unwrap_or_default());
                 per_run = true;
@@ -1999,7 +2006,7 @@ fn main() -> eframe::Result {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]"
+                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--kernel-debug] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]"
                 );
                 return Ok(());
             }
@@ -2022,9 +2029,11 @@ fn main() -> eframe::Result {
     // normally.
     // Workshop links go the same way; a window from before them refuses, and this launch opens them.
     // A restart after a crash recovers the crashed run's designs (above), so it never asks for a raise.
+    // A Kernel Debug launch is a window of its own: a running window would open its files without it.
     if !new_instance
         && !safe_mode
         && !sample
+        && !solidcraft_engine::kernel_debug_at_launch()
         && control_port.is_none()
         && restart.is_none()
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)

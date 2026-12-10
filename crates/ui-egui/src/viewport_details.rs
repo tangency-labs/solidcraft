@@ -447,6 +447,10 @@ pub(crate) fn legacy_description(app: &SolveApp) -> Details {
 /// Returns the rects the legends take, so the scale bar keeps clear of them (#375).
 pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::Rect) -> Vec<egui::Rect> {
     let mut descriptions = Vec::new();
+    // The Kernel Debug view's colours, whatever else the view shows (`--kernel-debug`).
+    if let Some(legend) = crate::kernel_debug_view::legend(app) {
+        descriptions.push(("kernel_debug:legend", legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }
