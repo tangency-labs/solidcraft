@@ -3549,7 +3549,7 @@ fn a_renamed_plates_dimensions_survive_redo_and_drawing_undo() {
 #[test]
 fn a_rename_to_a_name_with_a_line_break_is_refused() {
     let (mut s, _, five) = plate_with_five();
-    let refused = crate::drawing_scene_tests::with_the_model(&mut s, |s| {
+    let refused = crate::drawing_scene::tests::with_the_model(&mut s, |s| {
         s.execute("body.rename", &json!({"body": "Plate", "name": "Base\nPlate"})).expect_err("a line break in a body name")
     });
     assert!(refused.to_string().contains("control characters"), "{refused}");
