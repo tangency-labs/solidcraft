@@ -1215,6 +1215,7 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    backdrop: f32,
 }
 
 impl<'a> Window<'a> {
@@ -1241,7 +1242,21 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            backdrop: 0.35,
         }
+    }
+
+    /// How dark the page behind a modal card is drawn, from 0 to 1.
+    pub fn backdrop(mut self, strength: f32) -> Self {
+        if strength.is_finite() {
+            self.backdrop = strength.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Like [`Self::show`], over a darkened page that takes the input meanwhile.
+    pub fn show_modal(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+        self.surface(ctx, true, |ui| self.content(ui, valid, body, |_| {}))
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1532,7 +1547,7 @@ impl<'a> Window<'a> {
         if modal {
             let shown = super::Container::new(ctx, super::Surface::Window)
                 .modal(self.id)
-                .backdrop_color(Tokens::get().tab_on_fill_dark.gamma_multiply(0.35))
+                .backdrop_color(Tokens::get().tab_on_fill_dark.gamma_multiply(self.backdrop))
                 .frame(frame)
                 .show(ctx, |ui| {
                     ui.set_width(inner_width);

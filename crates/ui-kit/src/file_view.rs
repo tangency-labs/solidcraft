@@ -4,7 +4,7 @@ use super::{
     text::{paint_text, paint_text_aligned},
 };
 use crate::BackingTooltipExt as _;
-use egui::{FontId, InnerResponse, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2, pos2, vec2};
+use egui::{Color32, FontId, InnerResponse, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
 pub struct RecoveryMessage<'a> {
@@ -170,6 +170,46 @@ impl FileView {
         )
     }
 
+    /// The start page's header: room for the host's mark beside the product's name, over a soft
+    /// glow. Gives the header's area; [`Self::hero_art`] draws the mark and the name there, last,
+    /// so that a page faded over the glow leaves them lit.
+    pub fn hero(ui: &mut Ui, name: &str) -> Rect {
+        let t = Tokens::get();
+        let width = dimension(ui.available_width());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, t.file_tile_height * 1.5), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+        let glow = t.form_ink.gamma_multiply(GLOW_ALPHA);
+        // The glow fades out before the top of the visible page instead of being cut off there.
+        let reach = rect.expand2(vec2(0.0, t.space_24 * 1.5));
+        let up = (reach.center().y - ui.clip_rect().top()).clamp(0.0, reach.height() / 2.0);
+        paint_glow(ui.painter(), reach.center(), vec2(reach.width() * 0.36, reach.height() / 2.0), up, glow);
+        rect
+    }
+
+    /// The mark and the name of [`Self::hero`], centred in its `rect`. `mark` draws the host's
+    /// mark `height` high, centred, on a surface of the given colour.
+    pub fn hero_art(ui: &mut Ui, rect: Rect, name: &str, mark: &dyn Fn(&egui::Painter, egui::Pos2, f32, Color32)) {
+        let t = Tokens::get();
+        let width = rect.width();
+        let glow = t.form_ink.gamma_multiply(GLOW_ALPHA);
+        let size = t.font_start_title * 2.25;
+        let mut galley = ui.painter().layout_no_wrap(name.to_owned(), crate::type_face::semibold(size), t.form_ink);
+        let mut height = t.file_tile_height + t.space_8;
+        let gap = t.space_24 * 2.0;
+        // A narrow page shrinks the mark and the name together.
+        let scale = (width / (height + gap + galley.size().x).max(1.0)).min(1.0);
+        if scale < 1.0 {
+            height *= scale;
+            galley = ui.painter().layout_no_wrap(name.to_owned(), crate::type_face::semibold(size * scale), t.form_ink);
+        }
+        // The mark is a little narrower than it is high.
+        let mark_width = height * 0.86;
+        let left = rect.center().x - (mark_width + gap * scale + galley.size().x) / 2.0;
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        mark(&painter, pos2(left + mark_width / 2.0, rect.center().y), height, t.file_background.blend(glow));
+        painter.galley(pos2(left + mark_width + gap * scale, rect.center().y - galley.size().y / 2.0), galley, t.form_ink);
+    }
+
     pub fn title(ui: &mut Ui, title: &str) {
         let t = Tokens::get();
         let galley = ui.painter().layout_no_wrap(title.to_owned(), crate::type_face::semibold(t.font_start_title), t.form_ink);
@@ -314,11 +354,16 @@ impl FileView {
         let mut caption_job = egui::text::LayoutJob::simple(subtitle.to_owned(), FontId::proportional(t.font_label), t.file_dim, text_rect.width());
         caption_job.wrap.max_rows = 2;
         let caption = ui.fonts_mut(|fonts| fonts.layout_job(caption_job));
-        let group_height = title.size().y + t.space_2 + caption.size().y;
+        // A tile with no caption centres its title alone.
+        let caption_height = if subtitle.is_empty() { 0.0 } else { t.space_2 + caption.size().y };
+        let group_height = title.size().y + caption_height;
         let top = text_top(text_rect, group_height);
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect));
         painter.galley(pos2(text_rect.left(), top), title.clone(), ink);
         painter.galley(pos2(text_rect.left(), top + title.size().y + t.space_2), caption, t.file_dim);
+        if subtitle.is_empty() {
+            return response;
+        }
         response.backing_on_hover_text(format!("{label}\n{subtitle}"))
     }
 
@@ -476,6 +521,38 @@ impl FileView {
         );
         (recover, discard)
     }
+}
+
+/// How strong the header's glow is at its centre.
+const GLOW_ALPHA: f32 = 0.06;
+
+/// A soft elliptical glow around `centre`: `colour` there, fading to nothing at `radius`, but at
+/// `up` above the centre where the room above ends.
+fn paint_glow(painter: &egui::Painter, centre: egui::Pos2, radius: Vec2, up: f32, colour: Color32) {
+    const SPOKES: u32 = 48;
+    const RINGS: u32 = 8;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(centre, colour);
+    for ring in 1..=RINGS {
+        let out = ring as f32 / RINGS as f32;
+        // Eased, so the glow has no visible rim.
+        let ink = colour.gamma_multiply((1.0 - out * out).powi(2));
+        for spoke in 0..SPOKES {
+            let angle = spoke as f32 / SPOKES as f32 * std::f32::consts::TAU;
+            // Upward is negative y, and may reach no further than the room there is.
+            let reach_y = if angle.sin() < 0.0 { up } else { radius.y };
+            mesh.colored_vertex(centre + vec2(angle.cos() * radius.x, angle.sin() * reach_y) * out, ink);
+        }
+    }
+    let at = |ring: u32, spoke: u32| 1 + (ring - 1) * SPOKES + spoke % SPOKES;
+    for spoke in 0..SPOKES {
+        mesh.add_triangle(0, at(1, spoke), at(1, spoke + 1));
+        for ring in 1..RINGS {
+            mesh.add_triangle(at(ring, spoke), at(ring + 1, spoke), at(ring + 1, spoke + 1));
+            mesh.add_triangle(at(ring, spoke), at(ring + 1, spoke + 1), at(ring, spoke + 1));
+        }
+    }
+    painter.add(mesh);
 }
 
 /// Where a tile's title and caption start: centred in `area`, or at its top when they are taller

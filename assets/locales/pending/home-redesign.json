@@ -1,0 +1,142 @@
+{
+  "en": {
+    "home.menu_unified": "Unified Design",
+    "home.new_design": "New design",
+    "home.open_sample": "Open sample…",
+    "home.open_sample_hint": "Discover what SolidCraft can do"
+  },
+  "ar": {
+    "home.menu_unified": "تصميم موحد",
+    "home.new_design": "تصميم جديد",
+    "home.open_sample": "فتح مثال…",
+    "home.open_sample_hint": "اكتشف ما يمكن أن يفعله SolidCraft"
+  },
+  "bg": {
+    "home.new_design": "Нов дизайн"
+  },
+  "bs": {
+    "home.new_design": "Novi dizajn"
+  },
+  "ca": {
+    "home.new_design": "Disseny nou"
+  },
+  "cs": {
+    "home.new_design": "Nový návrh"
+  },
+  "da": {
+    "home.new_design": "Nyt design"
+  },
+  "de": {
+    "home.menu_unified": "Einheitliches Design",
+    "home.new_design": "Neuer Entwurf",
+    "home.open_sample": "Beispiel öffnen…",
+    "home.open_sample_hint": "Entdecken, was SolidCraft kann"
+  },
+  "es": {
+    "home.new_design": "Nuevo diseño"
+  },
+  "fi": {
+    "home.new_design": "Uusi malli"
+  },
+  "fr": {
+    "home.menu_unified": "Conception unifiée",
+    "home.new_design": "Nouvelle conception",
+    "home.open_sample": "Ouvrir un exemple…",
+    "home.open_sample_hint": "Découvrir ce que sait faire SolidCraft",
+    "ui.new_assembly": "Nouvel assemblage",
+    "ui.new_part": "Nouvelle pièce"
+  },
+  "gl": {
+    "home.new_design": "Novo deseño"
+  },
+  "he": {
+    "home.menu_unified": "תכן מאוחד",
+    "home.new_design": "תכן חדש",
+    "home.open_sample": "פתיחת דוגמה…",
+    "home.open_sample_hint": "לגלות מה SolidCraft יכול לעשות"
+  },
+  "hr": {
+    "home.new_design": "Novi dizajn"
+  },
+  "hu": {
+    "home.new_design": "Új terv"
+  },
+  "id": {
+    "home.new_design": "Desain baru"
+  },
+  "it": {
+    "home.new_design": "Nuovo progetto"
+  },
+  "ja": {
+    "home.menu_unified": "統合デザイン",
+    "home.new_design": "新しいデザイン",
+    "home.open_sample": "サンプルを開く…",
+    "home.open_sample_hint": "SolidCraft でできることを見る"
+  },
+  "ka": {
+    "home.new_design": "ახალი პროექტი"
+  },
+  "ko": {
+    "home.menu_unified": "통합 디자인",
+    "home.new_design": "새 설계",
+    "home.open_sample": "샘플 열기…",
+    "home.open_sample_hint": "SolidCraft의 기능 살펴보기"
+  },
+  "lo": {
+    "home.new_design": "ແບບຈຳລອງໃໝ່"
+  },
+  "lv": {
+    "home.new_design": "Jauns modelis"
+  },
+  "ms": {
+    "home.new_design": "Reka bentuk baharu"
+  },
+  "nb": {
+    "home.new_design": "Nytt design"
+  },
+  "nl": {
+    "home.new_design": "Nieuw ontwerp"
+  },
+  "pl": {
+    "home.new_design": "Nowy projekt"
+  },
+  "pt-BR": {
+    "home.new_design": "Novo projeto"
+  },
+  "pt-PT": {
+    "home.new_design": "Novo design"
+  },
+  "ro": {
+    "home.new_design": "Proiect nou"
+  },
+  "ru": {
+    "home.new_design": "Новый проект"
+  },
+  "sr": {
+    "home.new_design": "Нови дизајн"
+  },
+  "sv": {
+    "home.new_design": "Ny konstruktion"
+  },
+  "tr": {
+    "home.new_design": "Yeni tasarım"
+  },
+  "uk": {
+    "home.new_design": "Новий проєкт"
+  },
+  "vi": {
+    "home.menu_unified": "Thiết kế hợp nhất",
+    "home.new_design": "Thiết kế mới",
+    "home.open_sample": "Mở mẫu…",
+    "home.open_sample_hint": "Khám phá những gì SolidCraft làm được"
+  },
+  "zh": {
+    "home.menu_unified": "统一设计",
+    "home.new_design": "新建设计",
+    "home.open_sample": "打开示例…",
+    "home.open_sample_hint": "了解 SolidCraft 的功能"
+  },
+  "zh-TW": {
+    "home.new_design": "新建設計"
+  }
+}

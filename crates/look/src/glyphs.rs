@@ -116,24 +116,30 @@ pub fn breadcrumb(p: &egui::Painter, c: egui::Pos2, col: Color32) {
 
 /// The SolidCraft mark in its colours, 20 points high, centred on `c` (the application bar).
 pub fn brand_mark(p: &egui::Painter, c: Pos2) {
-    brand_mark_styled(p, c, 20.0, solidcraft_theme::Tokens::get().logo, true);
+    let t = solidcraft_theme::Tokens::get();
+    brand_mark_styled(p, c, 20.0, t.logo, Some(t.app_bar));
+}
+
+/// The mark in its colours at any `height`, on a surface of colour `behind`, which shows
+/// through the gaps between its faces (the start page's header).
+pub fn brand_mark_on(p: &egui::Painter, c: Pos2, height: f32, behind: Color32) {
+    brand_mark_styled(p, c, height, solidcraft_theme::Tokens::get().logo, Some(behind));
 }
 
 /// The same original mark as a single quiet silhouette, without face seams or outlines.
 pub fn brand_mark_silhouette(p: &egui::Painter, c: Pos2, height: f32, ink: Color32) {
-    brand_mark_styled(p, c, height, [ink; 3], false);
+    brand_mark_styled(p, c, height, [ink; 3], None);
 }
 
-fn brand_mark_styled(p: &egui::Painter, c: Pos2, height: f32, colours: [Color32; 3], edges: bool) {
+fn brand_mark_styled(p: &egui::Painter, c: Pos2, height: f32, colours: [Color32; 3], edges: Option<Color32>) {
     let s = height / 412.217;
     let m = |pts: &[(f32, f32)]| -> Vec<egui::Pos2> { pts.iter().map(|&(x, y)| pos2(c.x + (x - 178.5) * s, c.y + (y - 206.1) * s)).collect() };
     // egui only fills convex shapes, so each face is a few overlapping convex pieces.
     let face = |col: Color32, pts: &[(f32, f32)]| {
         p.add(egui::Shape::convex_polygon(m(pts), col, Stroke::NONE));
     };
-    // The faces are separated by gaps that show the application bar, not by white lines.
+    // The faces are separated by gaps that show the surface behind, not by white lines.
     let [light, mid, dark] = colours;
-    let edge_col = solidcraft_theme::Tokens::get().app_bar;
     face(light, &[(3.5, 105.9), (177.0, 5.8), (263.4, 55.6), (263.8, 156.0), (177.0, 406.4)]);
     face(light, &[(177.0, 206.1), (263.8, 156.0), (350.5, 206.2), (350.5, 306.3), (177.0, 406.4)]);
     face(mid, &[(3.5, 105.9), (177.0, 206.1), (177.0, 406.4)]);
@@ -143,10 +149,8 @@ fn brand_mark_styled(p: &egui::Painter, c: Pos2, height: f32, colours: [Color32;
     face(dark, &[(263.8, 256.2), (350.5, 206.2), (350.5, 306.3), (177.0, 406.4)]);
     face(dark, &[(177.0, 206.1), (177.0, 406.4), (350.5, 306.3)]);
     face(dark, &[(263.8, 55.9), (263.8, 156.0), (177.1, 105.9)]);
-    if !edges {
-        return;
-    }
-    // The seams between the faces and around the mark, in the bar's colour, so they read as gaps.
+    let Some(edge_col) = edges else { return };
+    // The seams between the faces and around the mark, in the surface's colour, so they read as gaps.
     let edge = Stroke::new(10.0 * s, edge_col);
     let line = |pts: &[(f32, f32)]| {
         p.add(egui::Shape::line(m(pts), edge));
