@@ -5645,6 +5645,39 @@ mod motion_trace_preview {
         assert!(stop.is_stopped());
     }
 
+    /// With no joint left to drive, the one under way stops and no curve is shown.
+    #[test]
+    fn the_last_joint_deleted_stops_the_trace() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.to("90 deg");
+        let stop = o.stop();
+        let joints = std::mem::take(&mut std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints);
+        o.frame();
+        assert!(stop.is_stopped() && o.f.shown.is_none());
+        std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints = joints;
+        o.frame();
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+    }
+
+    /// Why a value has no trace is not shown for the value typed next, while that is traced.
+    #[test]
+    fn an_error_goes_once_the_value_is_corrected() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.f.samples = "many".into();
+        o.frame();
+        assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+        o.f.samples = "20".into();
+        o.frame();
+        assert!(o.f.shown.is_none() && o.host.0.get(), "{:?}", o.f.shown);
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+    }
+
     #[test]
     fn a_trace_that_panics_is_an_error() {
         let mut o = Opened::new();
