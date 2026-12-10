@@ -1198,6 +1198,12 @@ impl AgentChat {
         self.notice(shown, false);
     }
 
+    /// Whether a card in the conversation waits for the person's answer (an approval or a
+    /// permission not answered yet): the card the panel keeps in view above the message box.
+    pub fn awaits_answer(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. }))
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
