@@ -5663,7 +5663,7 @@ fn chamfer_flip_edges_flips_picked_edges_individually() {
             "tangent_chain": false
         }),
     );
-    let d2 = 2.0 * std::f64::consts::FRAC_PI_6.tan();
+    let d2 = 2.0 * cad_geom::det::tan(std::f64::consts::FRAC_PI_6);
     let (ymin, ymax) = top_y_bounds(&s, "B");
     assert!((ymin - 2.0).abs() < 1e-4 && (ymax - (20.0 - d2)).abs() < 1e-4, "angle flip_edges: ({ymin}, {ymax})");
 
