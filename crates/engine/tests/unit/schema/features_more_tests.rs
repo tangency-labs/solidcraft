@@ -100,6 +100,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "participants",
             "sketch",
+            "symmetric",
             "thickness",
             "touching",
             "whole_curves",
