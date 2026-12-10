@@ -448,10 +448,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     }
     let runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() > 1).collect();
     if runs.is_empty() {
-        return Ok(match tied(anchors, lengths, seed, options, None, None)? {
-            TiedOutcome::Solved(shape, _) => shape,
-            _ => unreachable!("a solve without a wall cannot be refused"),
-        });
+        return solved_free(tied(anchors, lengths, seed, options, None, None));
     }
     if lengths.iter().any(|l| !l.is_finite()) || anchors.iter().any(|a| !a.point.is_finite()) {
         return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
@@ -484,10 +481,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     // least: golden-section search on the pair's split, each trial a solve with the lengths
     // held, seeded with the best shape so far. The energy is smooth in the split, so the search
     // finds the least, a span pulled straight included.
-    let mut best = match tied(anchors, &share, seed, options, None, None)? {
-        TiedOutcome::Solved(shape, _) => shape,
-        _ => unreachable!("a solve without a wall cannot be refused"),
-    };
+    let mut best = solved_free(tied(anchors, &share, seed, options, None, None))?;
     let mut iterations = best.iterations;
     const GOLD: f64 = 0.618_033_988_749_894_8;
     for _sweep in 0..8 {
@@ -504,10 +498,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
                     let mut ls = share.clone();
                     ls[s] = x;
                     ls[t] = total - x;
-                    let sh = match tied(anchors, &ls, Some(from), options, None, None).ok()? {
-                        TiedOutcome::Solved(shape, _) => shape,
-                        _ => unreachable!("a solve without a wall cannot be refused"),
-                    };
+                    let sh = solved_free(tied(anchors, &ls, Some(from), options, None, None)).ok()?;
                     *count += sh.iterations;
                     Some(sh)
                 };
@@ -567,6 +558,17 @@ enum TiedOutcome {
     Unsettled { iterations: usize, residual_mm: f64 },
 }
 
+/// A solve without a wall cannot be refused; this is the proof the compiler cannot make, so
+/// the code says it: a refusal here is the solve's own inconsistency, an error, never a
+/// crash.
+fn solved_free(outcome: Result<TiedOutcome, ShapeError>) -> Result<Shape, ShapeError> {
+    match outcome? {
+        TiedOutcome::Solved(shape, _) => Ok(shape),
+        TiedOutcome::Refused(why) => Err(ShapeError::Invalid(why)),
+        TiedOutcome::Unsettled { iterations, residual_mm } => Err(ShapeError::Unsettled { iterations, residual_mm }),
+    }
+}
+
 /// The solve itself: the free shape, or leaning on a wall. With a wall, the free solve runs
 /// first; where it dips under, the dipping node is held to the wall's surface and the solve
 /// runs again — the hold kept only while it pushes, moved where the leaned shape crosses
@@ -583,12 +585,15 @@ fn tied(
         None => None,
         Some(w) => Some(Wall { normal: unit_direction(w.normal).ok_or(ShapeError::Invalid("a wall's normal has no length"))?, point: w.point }),
     };
-    let mut held: Option<WallOn> = None;
+    // The hold, when there is one: the wall it leans on and the node it holds, together — a
+    // hold without a wall cannot exist.
+    let mut held: Option<(Wall, WallOn)> = None;
     // A free shape given in (already solved, sliding anchors' lengths shared out): where it
     // dips under the wall, hold the dipping node; where it does not, it stands as it is.
     if let (Some(wall), Some(given)) = (&wall, &free) {
-        held =
-            deepest_crossing(given, wall).filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths)).map(|(span, node, _)| WallOn { span, node });
+        held = deepest_crossing(given, wall)
+            .filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths))
+            .map(|(span, node, _)| (*wall, WallOn { span, node }));
         if held.is_none() {
             return Ok(TiedOutcome::Solved(given.clone(), None));
         }
@@ -596,11 +601,7 @@ fn tied(
     let mut free = free;
     for _round in 0..9 {
         let seed = free.as_ref().or(seed);
-        let on_wall = match (wall, held) {
-            (Some(wall), Some(on)) => Some((wall, on)),
-            _ => None,
-        };
-        let problem = match Problem::new(anchors, lengths, seed, options, on_wall) {
+        let problem = match Problem::new(anchors, lengths, seed, options, held) {
             Ok(problem) => problem,
             // A wall the free solve could take is the design's own doing, not the pose's.
             Err(ShapeError::Invalid(why)) if free.is_some() => return Ok(TiedOutcome::Refused(why)),
@@ -621,7 +622,7 @@ fn tied(
                 Some(wall) => {
                     held = deepest_crossing(&solved, wall)
                         .filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths))
-                        .map(|(span, node, _)| WallOn { span, node });
+                        .map(|(span, node, _)| (*wall, WallOn { span, node }));
                     if held.is_none() {
                         return Ok(TiedOutcome::Solved(solved, None));
                     }
@@ -631,21 +632,28 @@ fn tied(
         } else {
             // A lean: the wall pushes the cable to its own side — a hold that would drag the
             // cable onto the wall is no lean — and no other crossing: one touch holds the
-            // whole cable off the wall.
-            let Some(wall) = &wall else { unreachable!("a lean without a wall") };
+            // whole cable off the wall. The hold carries its wall: a lean without one cannot
+            // exist.
+            let Some((wall, on)) = held else {
+                return Ok(TiedOutcome::Refused("a lean without a wall"));
+            };
             if state.reaction > 1e-9 * cable_scale(lengths) {
                 return Ok(TiedOutcome::Refused("the wall's hold on the cable would pull it onto the wall"));
             }
-            let crossed = deepest_crossing(&solved, wall);
+            let crossed = deepest_crossing(&solved, &wall);
             let Some((span, node, _)) = crossed.filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) else {
-                let contact = held.map(|on| WallContact { span: on.span, node: on.node, at: solved.spans[on.span].points[on.node] });
-                return Ok(TiedOutcome::Solved(solved, contact));
+                // The touch, read with a check: the span and node came from this same shape,
+                // but nothing here should be able to crash.
+                return match solved.spans.get(on.span).and_then(|sp| sp.points.get(on.node)).copied() {
+                    Some(at) => Ok(TiedOutcome::Solved(solved, Some(WallContact { span: on.span, node: on.node, at }))),
+                    None => Ok(TiedOutcome::Refused("the touch is not on the cable")),
+                };
             };
-            let again = held.is_some_and(|on| (on.span, on.node) == (span, node));
+            let again = held.is_some_and(|(_, on)| (on.span, on.node) == (span, node));
             if again {
                 return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"));
             }
-            held = Some(WallOn { span, node });
+            held = Some((wall, WallOn { span, node }));
         }
     }
     Ok(TiedOutcome::Refused("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"))

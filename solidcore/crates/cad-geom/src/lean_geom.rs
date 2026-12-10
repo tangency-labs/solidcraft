@@ -15,17 +15,17 @@ pub struct LeanWall {
     pub normal: Vec3,
 }
 
+/// A constraint vector from a values one, for the one plane distance.
+fn v_of(p: Vec3) -> crate::constraint::V<f64> {
+    crate::constraint::V::of([p.x, p.y, p.z])
+}
+
 impl LeanWall {
     /// The wall's clearance at `p`, in mm: zero on the plane, above it where the cable may
-    /// be, below it where the cable would cross the wall.
+    /// be, below it where the cable would cross the wall — the plane's own signed distance,
+    /// the one implementation of it.
     pub fn clearance(&self, p: Vec3) -> f64 {
-        (p - self.point).dot(self.normal)
-    }
-
-    /// The wall's unit normal at `p`, naming the cable's own side. `None` where the wall has
-    /// no normal to name a side.
-    pub fn outward(&self, _p: Vec3) -> Option<Vec3> {
-        Some(self.normal)
+        crate::constraint::plane_distance(v_of(p), v_of(self.point), v_of(self.normal))
     }
 }
 
@@ -68,7 +68,6 @@ mod tests {
         assert_eq!(wall.clearance(v(0.0, 2.0, 0.0)), 2.0);
         assert_eq!(wall.clearance(v(0.0, -1.0, 5.0)), -1.0);
         assert_eq!(wall.clearance(v(7.0, 0.0, 0.0)), 0.0);
-        assert_eq!(wall.outward(v(1.0, 2.0, 3.0)), Some(v(0.0, 1.0, 0.0)));
     }
 
     #[test]
