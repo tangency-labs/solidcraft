@@ -997,6 +997,41 @@ fn exploded_views_show_without_changing_the_design() {
     assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
 }
 
+/// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
+/// of the placements still in the design from one look through it: a look through the design for
+/// each move took 10 s of every refresh.
+#[test]
+fn a_shown_exploded_view_of_every_placement_is_checked_against_the_design_once() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let b = occ(&s, "B");
+    let d = s.doc_mut();
+    let seed = d.occurrences.iter().find(|o| o.id == b).unwrap().clone();
+    let mut id = d.next_id;
+    while d.occurrences.len() < 100_000 {
+        let mut o = seed.clone();
+        (o.id, o.name) = (id, format!("B:{id}"));
+        d.occurrences.push(o);
+        id += 1;
+    }
+    d.next_id = id;
+    let view = s.doc_mut().allocate_id().unwrap();
+    let moves = s.doc.occurrences.iter().map(|o| (o.id, Vec3::new(0.0, 0.0, 10.0))).collect();
+    s.doc_mut().assembly.exploded.push(solidcraft_doc::motion::ExplodedView { id: view, name: "Apart".into(), moves });
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert_eq!((s.pending_moves.len(), s.exploded.len()), (100_000, 100_000));
+    // A placement leaves the design: the next refresh drops its move and keeps the others.
+    let gone = s.doc_mut().occurrences.pop().unwrap().id;
+    let started = std::time::Instant::now();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    let took = started.elapsed();
+    assert!(!s.pending_moves.contains_key(&gone) && !s.exploded.contains_key(&gone));
+    assert_eq!((s.pending_moves.len(), s.exploded.len()), (99_999, 99_999));
+    assert!(took < std::time::Duration::from_secs(3), "the refresh took {took:?}");
+}
+
 /// An exploded view's move is a world translation: a part inside a component turned 90° about z
 /// moves the way the view gives, not along the turned component's own x (#13939).
 #[test]
