@@ -123,6 +123,8 @@ macro_rules! navigation_preferences {
             /// key as `free_orbit_key`, that one wins and this does nothing. A key the mouse mapping
             /// already needs for that orbit does nothing.
             roll_key: String = "none".into(), PAGE_NAVIGATION;
+            /// Scroll the mouse wheel over a numeric or dimension field to adjust its value.
+            scroll_wheel_dimension_adjust: bool = true, PAGE_NAVIGATION => check("Adjust values with scroll wheel", "Scroll the mouse wheel over a numeric or dimension field to adjust its value.\n\nStep Increments:\n• Default: Increments/decrements by 1 (or 1.0 in the field's unit/precision).\n• Shift: Large step increment (multiplier 10).\n• Alt / Ctrl / Cmd: Fine step increment (multiplier 0.1).");
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.

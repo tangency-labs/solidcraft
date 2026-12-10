@@ -264,8 +264,30 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
     let reserve = (t.control_height * 0.75).round();
     let (enter, _, response) = editor_reserving(ui, value, "", true, reserve);
     ui.ctx().data_mut(|d| d.insert_temp(focus_id, response.id));
+
+    let scroll_step = if ui.is_enabled() && (response.hovered() || response.has_focus()) {
+        let scroll_y = get_scroll_delta(ui);
+        if scroll_y != 0.0 {
+            let shift = ui.input(|i| i.modifiers.shift);
+            let step_mult = if shift { 10 } else { 1 };
+            let delta = if scroll_y > 0.0 { step_mult } else { -step_mult };
+            if let Some(next) = step_count(value, delta, limits) {
+                consume_scroll(ui);
+                Some(next)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let row = label(ui).to_owned();
-    if let Some(next) = keyboard_step.or_else(|| step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_count(value, delta, limits))) {
+    if let Some(next) =
+        scroll_step.or(keyboard_step).or_else(|| step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_count(value, delta, limits)))
+    {
         *value = next;
     }
     enter
@@ -281,10 +303,30 @@ pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, ne
     let reserve = (t.control_height * 0.75).round();
     let (enter, _, response) = editor_reserving(ui, value, hint, true, reserve);
     let row = label(ui).to_owned();
-    let stepped = {
+
+    let scroll_step = if ui.is_enabled() && (response.hovered() || response.has_focus()) {
+        let scroll_y = get_scroll_delta(ui);
+        if scroll_y != 0.0 {
+            let shift = ui.input(|i| i.modifiers.shift);
+            let step_mult = if shift { 10 } else { 1 };
+            let delta = if scroll_y > 0.0 { step_mult } else { -step_mult };
+            if let Some(stepped) = next(value, delta) {
+                consume_scroll(ui);
+                Some(stepped)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let stepped = scroll_step.or_else(|| {
         let text = value.as_str();
         step_arrows(ui, response.rect, reserve, &row, step, |delta| next(text, delta))
-    };
+    });
     if let Some(stepped) = stepped {
         *value = stepped;
     }
@@ -375,6 +417,7 @@ pub struct Literal {
     /// The text after the number, as written (" mm").
     pub unit: String,
     pub comma: bool,
+    pub raw_number_str: String,
 }
 
 /// The largest value a label drag reads or writes.
@@ -389,14 +432,257 @@ pub fn literal(expressions: &dyn Expressions, text: &str) -> Option<Literal> {
     }
     let sign = usize::from(text.starts_with(['-', '+']));
     let end = text.char_indices().skip(sign).find(|(_, c)| !(c.is_ascii_digit() || *c == '.' || *c == ',')).map_or(text.len(), |(at, _)| at);
-    let (number, unit) = (text.get(..end)?, text.get(end..)?);
+    let (number_str, unit) = (text.get(..end)?, text.get(end..)?);
     // An exponent ("1e3") or anything else that is not a unit is left alone.
     if !expressions.is_unit(unit) {
         return None;
     }
-    let comma = number.contains(',');
-    let number: f64 = number.replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite() && n.abs() < LITERAL_CAP)?;
-    Some(Literal { number, unit: unit.to_owned(), comma })
+    let comma = number_str.contains(',');
+    let number: f64 = number_str.replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite() && n.abs() < LITERAL_CAP)?;
+    Some(Literal { number, unit: unit.to_owned(), comma, raw_number_str: number_str.to_owned() })
+}
+
+/// Parse `text` as a [`Literal`], using `expressions` if installed in `ctx` or falling back to plain literal parsing.
+pub fn parse_literal(ctx: &egui::Context, text: &str) -> Option<Literal> {
+    if let Some(expr) = expressions(ctx) {
+        literal(expr.as_ref(), text)
+    } else {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let sign = usize::from(text.starts_with(['-', '+']));
+        let end = text.char_indices().skip(sign).find(|(_, c)| !(c.is_ascii_digit() || *c == '.' || *c == ',')).map_or(text.len(), |(at, _)| at);
+        if end == sign {
+            return None;
+        }
+        let (number_str, unit) = (text.get(..end)?, text.get(end..)?);
+        let comma = number_str.contains(',');
+        let number: f64 = number_str.replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite() && n.abs() < LITERAL_CAP)?;
+        Some(Literal { number, unit: unit.to_owned(), comma, raw_number_str: number_str.to_owned() })
+    }
+}
+
+fn get_scroll_delta(ui: &Ui) -> f32 {
+    ui.input(|i| i.smooth_scroll_delta.y)
+}
+
+fn consume_scroll(ui: &Ui) {
+    ui.input_mut(|i| {
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+    });
+}
+
+fn scroll_adjust_enabled_id() -> egui::Id {
+    egui::Id::unique("sc_kit_scroll_adjust_enabled")
+}
+
+pub fn set_scroll_adjust_enabled(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(scroll_adjust_enabled_id(), enabled));
+}
+
+pub fn is_scroll_adjust_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(scroll_adjust_enabled_id())).unwrap_or(true)
+}
+
+fn clamp_positive_id() -> egui::Id {
+    egui::Id::unique("sc_kit_clamp_positive")
+}
+
+pub fn set_clamp_positive(ctx: &egui::Context, clamp: bool) {
+    ctx.data_mut(|d| d.insert_temp(clamp_positive_id(), clamp));
+}
+
+fn is_clamp_positive(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(clamp_positive_id())).unwrap_or(false)
+}
+
+fn count_decimals(s: &str) -> usize {
+    if let Some(pos) = s.find(['.', ',']) { s[pos + 1..].chars().count() } else { 0 }
+}
+
+fn handle_string_field_scroll(ui: &Ui, response: &Response, value: &mut String) -> bool {
+    if !is_scroll_adjust_enabled(ui.ctx()) || !ui.is_enabled() || (!response.hovered() && !response.has_focus()) {
+        return false;
+    }
+    let scroll_y = get_scroll_delta(ui);
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let Some(lit) = parse_literal(ui.ctx(), value) else {
+        return false;
+    };
+    let shift = ui.input(|i| i.modifiers.shift);
+    let fine = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    let step_mult = if shift {
+        10.0
+    } else if fine {
+        0.1
+    } else {
+        1.0
+    };
+    let delta = if scroll_y > 0.0 { step_mult } else { -step_mult };
+    let mut new_num = lit.number + delta;
+
+    let clamp_pos = is_clamp_positive(ui.ctx()) || (lit.number >= 0.0 && new_num < 0.0);
+    if clamp_pos && lit.number >= 0.0 {
+        new_num = new_num.max(0.0);
+    }
+    if !new_num.is_finite() || new_num.abs() >= LITERAL_CAP {
+        return false;
+    }
+
+    let orig_decimals = count_decimals(&lit.raw_number_str);
+    let step_decimals = if fine { 1 } else { 0 };
+    let decimals = orig_decimals.max(step_decimals);
+
+    let mut num_str = format!("{new_num:.decimals$}");
+    if num_str.starts_with('-') && num_str.trim_start_matches(['-', '0', '.']).is_empty() {
+        num_str.remove(0);
+    }
+    if lit.comma {
+        num_str = num_str.replace('.', ",");
+    }
+    let new_text = format!("{num_str}{}", lit.unit);
+    let changed = new_text != *value;
+    if changed {
+        *value = new_text;
+    }
+    consume_scroll(ui);
+    changed
+}
+
+fn handle_numeric_field_scroll<T: egui::emath::Numeric>(
+    ui: &Ui,
+    response: &Response,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    speed: f64,
+) -> bool {
+    if !is_scroll_adjust_enabled(ui.ctx()) || !ui.is_enabled() || (!response.hovered() && !response.has_focus()) {
+        return false;
+    }
+    let scroll_y = get_scroll_delta(ui);
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let shift = ui.input(|i| i.modifiers.shift);
+    let fine = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    let step_mult = if shift {
+        10.0
+    } else if fine {
+        0.1
+    } else {
+        1.0
+    };
+    let base_step = if speed > 0.0 { speed } else { 1.0 };
+    let delta = (if scroll_y > 0.0 { 1.0 } else { -1.0 }) * base_step * step_mult;
+    let current = value.to_f64();
+    let next = (current + delta).clamp(range.start().to_f64(), range.end().to_f64());
+    let changed = next != current;
+    if changed {
+        *value = T::from_f64(next);
+    }
+    consume_scroll(ui);
+    changed
+}
+
+fn handle_length_scroll(ui: &Ui, response: &Response, value: &mut f64, units: &str, range: Option<std::ops::RangeInclusive<f64>>) -> bool {
+    if !is_scroll_adjust_enabled(ui.ctx()) || !ui.is_enabled() || (!response.hovered() && !response.has_focus()) {
+        return false;
+    }
+    let scroll_y = get_scroll_delta(ui);
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let scale = expressions(ui.ctx()).map_or(1.0, |e| e.unit_scale(units).0);
+    let shift = ui.input(|i| i.modifiers.shift);
+    let fine = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    let step_mult = if shift {
+        10.0
+    } else if fine {
+        0.1
+    } else {
+        1.0
+    };
+    let delta_mm = (if scroll_y > 0.0 { 1.0 } else { -1.0 }) * (step_mult / scale);
+    let current_mm = *value;
+    let mut next_mm = current_mm + delta_mm;
+    if let Some(r) = range {
+        next_mm = next_mm.clamp(*r.start(), *r.end());
+    }
+    let changed = next_mm != current_mm;
+    if changed {
+        *value = next_mm;
+    }
+    consume_scroll(ui);
+    changed
+}
+
+fn handle_angle_scroll(ui: &Ui, response: &Response, value: &mut f64) -> bool {
+    if !is_scroll_adjust_enabled(ui.ctx()) || !ui.is_enabled() || (!response.hovered() && !response.has_focus()) {
+        return false;
+    }
+    let scroll_y = get_scroll_delta(ui);
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let shift = ui.input(|i| i.modifiers.shift);
+    let fine = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    let step_mult = if shift {
+        10.0
+    } else if fine {
+        0.1
+    } else {
+        1.0
+    };
+    let delta = (if scroll_y > 0.0 { 1.0 } else { -1.0 }) * step_mult;
+    let next = *value + delta;
+    let changed = next != *value;
+    if changed {
+        *value = next;
+    }
+    consume_scroll(ui);
+    changed
+}
+
+fn handle_slider_scroll<T: egui::emath::Numeric>(
+    ui: &Ui,
+    response: &Response,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    options: &Slider,
+) -> bool {
+    if !is_scroll_adjust_enabled(ui.ctx()) || !ui.is_enabled() || (!response.hovered() && !response.has_focus()) {
+        return false;
+    }
+    let scroll_y = get_scroll_delta(ui);
+    if scroll_y == 0.0 {
+        return false;
+    }
+    let shift = ui.input(|i| i.modifiers.shift);
+    let fine = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    let base_step = options.step.unwrap_or(1.0);
+    let step_mult = if options.integer {
+        if shift { 10.0 } else { 1.0 }
+    } else {
+        if shift {
+            10.0
+        } else if fine {
+            0.1
+        } else {
+            1.0
+        }
+    };
+    let delta = (if scroll_y > 0.0 { 1.0 } else { -1.0 }) * base_step * step_mult;
+    let current = value.to_f64();
+    let next = (current + delta).clamp(range.start().to_f64(), range.end().to_f64());
+    let changed = next != current;
+    if changed {
+        *value = T::from_f64(next);
+    }
+    consume_scroll(ui);
+    changed
 }
 
 /// How much one point of drag changes a value of this size, before Shift or Ctrl: about a
@@ -452,6 +738,9 @@ const SCRUB_WRAP_WAIT: u8 = 10;
 /// follow, and the dialog's OK still makes the one command (and the one undo step). A field
 /// holding an expression or a parameter is left alone. Returns whether the text changed.
 pub(super) fn scrub(ui: &Ui, label: &Response, value: &mut String, clamp_positive: bool) -> bool {
+    if clamp_positive {
+        set_clamp_positive(ui.ctx(), true);
+    }
     let id = label.id.with("sc_scrub");
     let Some(expr) = expressions(ui.ctx()) else {
         set_scrubbing(ui.ctx(), id, false);
@@ -1460,6 +1749,9 @@ fn editor_with(
                 data.get_temp_mut_or_default::<Vec<(egui::Id, usize)>>(id).push((response.id, value.chars().count()));
             }
         });
+    }
+    if reserve == 0.0 && ui.is_enabled() && (response.hovered() || response.has_focus()) && handle_string_field_scroll(ui, &response, value) {
+        response.mark_changed();
     }
     solidcraft_theme::TabAccent::number_focus(ui, &response);
     t.input_bevel(ui, &response);
@@ -2557,7 +2849,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             t.space_4
         };
         ui.spacing_mut().slider_width = dimension(ui.available_width() - reserved);
-        let mut widget = egui::Slider::new(value, range)
+        let mut widget = egui::Slider::new(value, range.clone())
             .show_value(options.show_value)
             .handle_shape(egui::style::HandleShape::Circle)
             .trailing_fill(false)
@@ -2622,7 +2914,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
         }
         let layer = ui.layer_id();
         let paint_start = ui.ctx().graphics(|graphics| graphics.get(layer).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()));
-        let response = ui.add(widget);
+        let mut response = ui.add(widget);
         if !response.has_focus() {
             ui.data_mut(|data| data.remove::<bool>(edited));
         }
@@ -2699,6 +2991,9 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
             ui.painter().circle(center, t.space_8, fill, egui::Stroke::new(t.space_2, if off { t.form_dim } else { primary }));
         }
         publish(ui, &response, egui::Role::Slider);
+        if handle_slider_scroll(ui, &response, value, range, &options) {
+            response.mark_changed();
+        }
         response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), solidcraft_ui_text::tr_label(label(ui))));
         solidcraft_ui_registry::publish_rect(&format!("dialog:slider_track:{}", label(ui)), slider);
         solidcraft_ui_registry::publish_target(&format!("dialog:slider:{}", label(ui)), response.rect);
@@ -2751,7 +3046,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
         parsed.set(value.is_some());
         value
     };
-    let field = egui::DragValue::new(value).range(range).speed(0.01);
+    let field = egui::DragValue::new(value).range(range.clone()).speed(0.01);
     let field = if plain { field.fixed_decimals(2) } else { field };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
         if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
@@ -2760,6 +3055,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
             super::add_plain_number(ui, field, parse)
         }
     });
+    handle_numeric_field_scroll(ui, &response, value, range, 0.01);
     // Entering the first target's existing number still sets every mixed target.
     // Merely focusing and leaving the translated placeholder is inert.
     if mixed.is_some() {
@@ -2776,7 +3072,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
+    let response = add_length(ui, units, decimals, &typed, value, None, 0.5);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     Tokens::get().input_bevel(ui, &response);
@@ -2787,7 +3083,7 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    let response = add_length(ui, units, decimals, &typed, value, Some(range), speed);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
@@ -2806,6 +3102,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
         shown = last;
     }
     let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg"), parse_number);
+    handle_angle_scroll(ui, &response, &mut shown);
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
@@ -2889,8 +3186,8 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
-    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
-    let response = if compact {
+    let widget = egui::DragValue::new(value).range(range.clone()).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let mut response = if compact {
         let id = ui.next_auto_id();
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
@@ -2908,6 +3205,9 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     };
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
+    }
+    if handle_numeric_field_scroll(ui, &response, value, range, speed) {
+        response.mark_changed();
     }
     Tokens::get().input_bevel(ui, &response);
     response.widget_info(|| {
@@ -3066,18 +3366,33 @@ pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) 
 /// field edits plain millimetres.
 /// A length `drag` in millimetres, shown in `units` with `decimals` places. `typed` takes the
 /// text when it was edited; shown text left as it was keeps the exact value (`add_number`).
-fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8, typed: &std::cell::Cell<Option<String>>) -> Response {
-    let Some(host) = expressions(ui.ctx()) else {
+fn add_length(
+    ui: &mut Ui,
+    units: &str,
+    decimals: u8,
+    typed: &std::cell::Cell<Option<String>>,
+    value: &mut f64,
+    range: Option<std::ops::RangeInclusive<f64>>,
+    speed: f64,
+) -> Response {
+    let drag = egui::DragValue::new(value);
+    let drag = if let Some(r) = range.clone() { drag.range(r).speed(speed) } else { drag.speed(speed) };
+    let mut response = if let Some(host) = expressions(ui.ctx()) {
+        let (scale, unit) = host.unit_scale(units);
+        let parser = Arc::clone(&host);
+        let parse = move |text: &str| {
+            typed.set(Some(text.to_owned()));
+            parser.parse_length_mm(text, scale)
+        };
+        super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
+    } else {
         let places = usize::from(decimals.min(8));
-        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number);
+        super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number)
     };
-    let (scale, unit) = host.unit_scale(units);
-    let parser = Arc::clone(&host);
-    let parse = move |text: &str| {
-        typed.set(Some(text.to_owned()));
-        parser.parse_length_mm(text, scale)
-    };
-    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
+    if handle_length_scroll(ui, &response, value, units, range) {
+        response.mark_changed();
+    }
+    response
 }
 
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does

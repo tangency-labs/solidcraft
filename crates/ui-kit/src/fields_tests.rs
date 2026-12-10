@@ -2395,3 +2395,93 @@ fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
     assert_eq!(focused(value_id), Some(value_id));
     assert_eq!(focused(text_id), None);
 }
+
+#[test]
+fn mouse_wheel_scroll_adjusts_string_expression_fields_and_consumes_scroll() {
+    let ctx = crate::test_support::context();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            let mut val = "20 mm".to_owned();
+            let response = ui.add(egui::TextEdit::singleline(&mut val));
+            ctx.memory_mut(|m| m.request_focus(response.id));
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::vec2(0.0, 12.0));
+            let changed = fields::handle_string_field_scroll(ui, &response, &mut val);
+            assert!(changed);
+            assert_eq!(val, "21 mm");
+            assert_eq!(ui.input(|i| i.smooth_scroll_delta), egui::Vec2::ZERO);
+        });
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+fn mouse_wheel_scroll_increments_with_shift_and_alt_modifiers() {
+    let ctx = crate::test_support::context();
+    // Shift modifier -> step 10
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            let mut val = "20 mm".to_owned();
+            let response = ui.add(egui::TextEdit::singleline(&mut val));
+            ctx.memory_mut(|m| m.request_focus(response.id));
+            ui.input_mut(|i| {
+                i.smooth_scroll_delta = egui::vec2(0.0, 12.0);
+                i.modifiers.shift = true;
+            });
+            let changed = fields::handle_string_field_scroll(ui, &response, &mut val);
+            assert!(changed);
+            assert_eq!(val, "30 mm");
+        });
+    });
+    out.textures_delta.clear();
+
+    // Alt / Ctrl fine step -> 0.1
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            let mut val = "20 mm".to_owned();
+            let response = ui.add(egui::TextEdit::singleline(&mut val));
+            ctx.memory_mut(|m| m.request_focus(response.id));
+            ui.input_mut(|i| {
+                i.modifiers = egui::Modifiers::default();
+                i.smooth_scroll_delta = egui::vec2(0.0, 12.0);
+                i.modifiers.alt = true;
+            });
+            let changed = fields::handle_string_field_scroll(ui, &response, &mut val);
+            assert!(changed);
+            assert_eq!(val, "20.1 mm");
+        });
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+fn mouse_wheel_scroll_respects_bounds_and_positive_clamping() {
+    let ctx = crate::test_support::context();
+    // Scroll DOWN on positive field starting at 0.5 mm stops at 0.0 mm
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            let mut val = "0.5 mm".to_owned();
+            let response = ui.add(egui::TextEdit::singleline(&mut val));
+            ctx.memory_mut(|m| m.request_focus(response.id));
+            set_clamp_positive(ui.ctx(), true);
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::vec2(0.0, -12.0));
+            let changed = fields::handle_string_field_scroll(ui, &response, &mut val);
+            assert!(changed);
+            assert_eq!(val, "0.0 mm");
+        });
+    });
+    out.textures_delta.clear();
+
+    // Numeric field bounded 0.0..=10.0
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            let mut val: f64 = 9.5;
+            let response = ui.add(egui::DragValue::new(&mut val));
+            ctx.memory_mut(|m| m.request_focus(response.id));
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::vec2(0.0, 12.0));
+            let changed = fields::handle_numeric_field_scroll(ui, &response, &mut val, 0.0..=10.0, 1.0);
+            assert!(changed);
+            assert_eq!(val, 10.0);
+        });
+    });
+    out.textures_delta.clear();
+}
