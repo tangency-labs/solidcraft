@@ -187,7 +187,15 @@ fn show_import_chooser(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) =
         crate::ui_kit::Window::new(egui::Id::unique("plugin_import_chooser"), "import", tr!("ui.plugin_import_chooser")).show(ctx, true, |ui| {
             for (index, candidate) in chooser.candidates.iter().enumerate() {
-                ui.radio_value(&mut chooser.selected, index, format!("{} ({})", candidate.name, candidate.label));
+                ui.radio_value(
+                    &mut chooser.selected,
+                    index,
+                    if candidate.label.trim().is_empty() || candidate.label == candidate.name {
+                        candidate.name.clone()
+                    } else {
+                        format!("{} ({})", candidate.name, candidate.label)
+                    },
+                );
             }
             crate::ui_kit::checkbox(ui, &tr!("ui.plugin_import_always", extension = &chooser.extension), &mut chooser.always);
         });
