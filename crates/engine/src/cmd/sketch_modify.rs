@@ -3795,7 +3795,7 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
 }
 
 /// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
-fn plain_millimetres(v: f64) -> String {
+pub(super) fn plain_millimetres(v: f64) -> String {
     let whole = v.round();
     if whole.is_finite() && whole.abs() < 1e15 && (v - whole).abs() <= 1e-6 {
         return format!("{}", whole as i64);
