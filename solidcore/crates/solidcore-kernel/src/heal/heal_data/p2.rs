@@ -4194,8 +4194,29 @@ pub(in crate::heal) fn certified_edge_face_gap(
     e: EdgeId,
     floor: f64,
 ) -> Result<Option<f64>> {
+    certified_edge_face_gap_capped(k, b, e, floor, None)
+}
+
+/// [`certified_edge_face_gap`] for a caller that takes the bound only through a maximum with
+/// `cap` (a tolerance the edge needs for other reasons): `None` is the bound exactly. With a
+/// `cap`, the answer is `None` where the bound is, the bound where it is above `cap`, and
+/// otherwise a number at most `cap` that is not the smallest bound the faces give
+/// ([`curve_face_gap_bound_capped`]): the maximum with `cap` is the same either way. A face
+/// whose net is not its surface (a procedural blend, whose bound is a sum with its net's
+/// bound) is always bounded as it is.
+///
+/// # Errors
+///
+/// As [`certified_edge_face_gap`].
+pub(in crate::heal) fn certified_edge_face_gap_capped(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    floor: f64,
+    cap: Option<f64>,
+) -> Result<Option<f64>> {
     use crate::curve::curve::CurveKind;
-    use crate::query::curve_surface_gap::curve_face_gap_bound;
+    use crate::query::curve_surface_gap::curve_face_gap_bound_capped;
     use crate::surface::surface::{Surface, SurfaceKind};
 
     let Some(trimmed) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
@@ -4209,13 +4230,16 @@ pub(in crate::heal) fn certified_edge_face_gap(
     let range = trimmed.natural_interval();
     let mut most: Option<f64> = None;
     for f in edge::faces(b, e, None)? {
-        let Some(g) = curve_face_gap_bound(k, b, f, spline, [range.min(), range.max()], floor)?
-        else {
-            return Ok(None);
-        };
         let net_off = match b.face(f)?.surface.as_ref().map(Surface::kind) {
             Some(SurfaceKind::ProceduralBlend(pb)) => pb.bound(),
             _ => 0.0,
+        };
+        // (a bound that is a sum with the net's is taken as it is)
+        let cap = if net_off == 0.0 { cap } else { None };
+        let Some(g) =
+            curve_face_gap_bound_capped(k, b, f, spline, [range.min(), range.max()], floor, cap)?
+        else {
+            return Ok(None);
         };
         let Some(g) = plus_net_bound(g, net_off) else {
             return Ok(None);

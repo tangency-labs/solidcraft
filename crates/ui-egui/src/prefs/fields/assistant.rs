@@ -33,6 +33,10 @@ macro_rules! assistant_preferences {
             agent_control: bool = false, PAGE_ASSISTANT;
             /// The control channel's port. The default one takes the next free port when it is taken.
             agent_control_port: u16 = 27878, PAGE_ASSISTANT;
+            /// Switch to a design tab opened by the Assistant (`true` by default). Off: Assistant-opened
+            /// tabs open in the background without stealing the active non-blank tab, and the turn targets
+            /// the opened tab there.
+            agent_follow_opened_tabs: bool = true, PAGE_ASSISTANT;
             /// Discovered agents removed by the user; refreshing discovery does not bring them back.
             agent_hidden_discovered: std::collections::BTreeSet<String> = Default::default(), PAGE_ASSISTANT;
             /// An agent's slow commands over the control channel (MCP) compute off the window thread,

@@ -10,7 +10,7 @@ use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace}
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRuleParams, ConfigTable,
+    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRuleParams, ConfigTable,
     ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate, ConfigUpdateParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
         .at("SOLID", "CONFIGURE")
@@ -48,9 +48,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
-        .output(output_schema_for::<ConfigTableReply>)
+        .output(output_schema_for::<crate::schema::config::ConfigRowOutput>)
         .params(
-        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool"
+        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool; reply?: full (default, the whole table) or short (the row only)"
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
@@ -219,9 +219,24 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
         let id = folder_id(s, value, cmd)?;
         return Ok(Column::SuppressFolder(id));
     }
+    if let Some(id) = p.get("feature").and_then(Value::as_u64) {
+        return s.doc.feature(id).map(|_| Column::Suppress(id)).ok_or_else(|| bad(cmd, format!("no feature {id}")));
+    }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
-    let id = s.doc.find_feature(f).map(|x| x.id).ok_or_else(|| bad(cmd, format!("no feature `{f}`")))?;
-    Ok(Column::Suppress(id))
+    feature_id(s, f, cmd).map(Column::Suppress)
+}
+
+/// The one feature the text `name` names (its name, else its id); several features with that
+/// name are refused, as for folders, instead of taking the first.
+fn feature_id(s: &Session, name: &str, cmd: &str) -> Result<u64> {
+    match s.doc.find_one_feature_in(name, None, |_| true) {
+        Ok(Some(f)) => Ok(f.id),
+        Ok(None) => Err(bad(cmd, format!("no feature `{name}`"))),
+        Err(ids) => {
+            let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("several features are named `{name}` (ids: {ids}); give the feature id")))
+        }
+    }
 }
 
 /// Add a column, filling existing rows with the design's current value.
@@ -238,6 +253,7 @@ fn add_column(s: &mut Session, c: Column, cmd: &str) -> Result<()> {
     let t = &mut s.doc_mut().configs;
     t.columns.push(c);
     for r in &mut t.rows {
+        let r = std::sync::Arc::make_mut(r);
         r.cells.push(cur.clone());
     }
     Ok(())
@@ -249,7 +265,20 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         let c = column_of(s, &json!({ "param": n }), cmd)?;
         add_column(s, c, cmd)?;
     }
-    for n in string_list(cmd, p, "features")? {
+    // Each by name or id: a name two features share is refused, so an id picks out either.
+    let features = match p.get("features") {
+        Some(Value::Number(id)) => vec![Value::Number(id.clone())],
+        Some(Value::Array(list)) if list.len() <= crate::params::MAX_STRING_LIST => {
+            for (i, v) in list.iter().enumerate() {
+                if !v.is_string() && v.as_u64().is_none() {
+                    return Err(bad(cmd, format!("`features` must list names or ids; the entry {} is {}", i + 1, crate::params::json_brief(v))));
+                }
+            }
+            list.clone()
+        }
+        _ => string_list(cmd, p, "features")?.into_iter().map(Value::String).collect(),
+    };
+    for n in features {
         let c = column_of(s, &json!({ "feature": n }), cmd)?;
         add_column(s, c, cmd)?;
     }
@@ -350,6 +379,7 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.columns.iter().position(|x| *x == c).ok_or_else(|| bad(cmd, "not a column of the table"))?;
         t.columns.remove(i);
         for r in &mut t.rows {
+            let r = std::sync::Arc::make_mut(r);
             if i < r.cells.len() {
                 r.cells.remove(i);
             }
@@ -384,11 +414,11 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
-        t.row_identities.remove(&removed.id);
+        std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
-        return show(s, p);
+        return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
         // Only moves the row: the others keep their order, and the active row stays active.
@@ -401,8 +431,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|v| *v < rows.len())
             .ok_or_else(|| bad(cmd, "valid index required"))?;
         let row = rows.remove(i);
+        let (id, name) = (row.id, row.name.clone());
         rows.insert(position, row);
-        return show(s, p);
+        return row_reply(s, p, id, name, Some(position), false);
+    }
+    if idx.is_none() && s.doc.configs.rows.len() >= solidcraft_doc::config::MAX_ROWS {
+        return Err(bad(cmd, format!("configuration table limit is {} rows", solidcraft_doc::config::MAX_ROWS)));
     }
     let from = match p.get("from") {
         None | Some(Value::Null) => None,
@@ -437,7 +471,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 .or_else(|| {
                     s.doc.configs.columns.iter().position(|c| match c {
                         Column::Param(n) => n == k,
-                        Column::Suppress(id) => s.doc.feature(*id).is_some_and(|f| f.name == *k),
+                        Column::Suppress(id) => {
+                            *k == format!("suppress:{id}")
+                                || s.doc
+                                    .feature(*id)
+                                    .is_some_and(|f| f.name == *k && s.doc.features.iter().filter(|other| other.name == f.name).count() == 1)
+                        }
                         Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
                         Column::SuppressFolder(id) => s
                             .doc
@@ -498,6 +537,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             let t = &mut s.doc_mut().configs;
             let mut renamed_config = None;
             if let Some(r) = t.rows.get_mut(i) {
+                let r = std::sync::Arc::make_mut(r);
                 r.cells = cells;
                 if let Some(n) = rename {
                     let old_name = r.name.clone();
@@ -526,7 +566,28 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let mut trial = s.scratch();
         activate(&mut trial, &json!({"row":validated_name})).map_err(|e| bad(cmd, e.to_string()))?;
     }
-    show(s, p)
+    let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
+    let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
+    row_reply(s, p, id, validated_name, Some(index), false)
+}
+
+/// `config.row`'s reply: the whole table unless the call asks for `reply: short`.
+fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<usize>, deleted: bool) -> Result<Value> {
+    if p.get("reply").and_then(Value::as_str) != Some("short") {
+        return show(s, p);
+    }
+    to_reply(
+        "config.row",
+        ConfigRowReply {
+            id,
+            name,
+            index,
+            deleted,
+            row_count: s.doc.configs.rows.len(),
+            active: s.doc.configs.active.clone(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn validate_rows(s: &Session, cmd: &str) -> Result<()> {
@@ -549,13 +610,15 @@ fn resolve_feature_names(s: &Session, value: &mut Value, cmd: &str) -> Result<()
             for (key, v) in map.iter_mut() {
                 match (key.as_str(), &*v) {
                     ("feature", Value::String(name)) => {
-                        let id = s
-                            .doc
-                            .features
-                            .iter()
-                            .find(|f| f.name == *name)
-                            .map(|f| f.id)
-                            .ok_or_else(|| bad(cmd, format!("there is no feature named `{name}`")))?;
+                        let ids: Vec<u64> = s.doc.features.iter().filter(|f| f.name == *name).map(|f| f.id).collect();
+                        let id = match ids.as_slice() {
+                            [] => return Err(bad(cmd, format!("there is no feature named `{name}`"))),
+                            [id] => *id,
+                            many => {
+                                let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                                return Err(bad(cmd, format!("several features are named `{name}` (ids: {ids}); give the feature id")));
+                            }
+                        };
                         *v = Value::from(id);
                     }
                     _ => resolve_feature_names(s, v, cmd)?,
@@ -787,6 +850,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     if !t.rules.is_empty() {
         let mut trial = (*s.doc).clone();
         if let Some(r) = trial.configs.rows.get_mut(index) {
+            let r = std::sync::Arc::make_mut(r);
             r.cells = cells.clone();
         }
         let trace = trial.apply_configuration_with_trace(row.id).map_err(|e| bad(cmd, e.to_string()))?;
@@ -812,6 +876,7 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let name = row.name.clone();
     let configs = &mut s.doc_mut().configs;
     if let Some(r) = configs.rows.get_mut(index) {
+        let r = std::sync::Arc::make_mut(r);
         r.cells = cells;
     }
     configs.active = Some(name.clone());
@@ -828,8 +893,11 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
 fn not_captured(s: &Session) -> Vec<String> {
     // Before any row was put on the design in this session: the design as it was opened or last saved.
     // A row put on the design and undone since (another active row) falls back the same way.
+    // The row by its id, which a rename keeps.
     let baseline = match &s.config_baseline {
-        Some((id, baseline)) if *id == s.document_id && baseline.configs.active == s.doc.configs.active => baseline,
+        Some((id, baseline)) if *id == s.document_id && baseline.configs.active_row().map(|r| r.id) == s.doc.configs.active_row().map(|r| r.id) => {
+            baseline
+        }
         _ => &s.saved,
     };
     let columns = &s.doc.configs.columns;
@@ -868,7 +936,7 @@ fn not_captured(s: &Session) -> Vec<String> {
             None => baseline.feature(feature.id).is_some_and(|before| before.suppressed != feature.suppressed),
         };
         if uncaptured {
-            out.push(format!("suppress:{}", feature.name));
+            out.push(s.doc.config_key(&Column::Suppress(feature.id)));
         }
     }
     for joint in &s.doc.assembly.joints {
@@ -919,16 +987,8 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "config_certificate_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod certificate_tests;
-#[cfg(test)]
-#[path = "config_style_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod style_tests;
-
-#[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -988,6 +1048,64 @@ mod tests {
     }
 
     #[test]
+    fn row_reply_size_is_bounded() {
+        let mut s = Session::default();
+        let names: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        for name in &names {
+            run(&mut s, "parameters.add", json!({"name":name,"expression":"10 mm"}));
+        }
+        run(&mut s, "config.configure", json!({"params":names}));
+        let mut tenth = 0;
+        for i in 1..=300 {
+            let reply = run(&mut s, "config.row", json!({"name":format!("row{i:03}"),"reply":"short"}));
+            let size = serde_json::to_vec(&reply).unwrap().len();
+            if i == 10 {
+                tenth = size;
+            }
+            if i == 300 {
+                assert!(size <= tenth + 4, "{size} versus {tenth}");
+            }
+        }
+        let moved = run(&mut s, "config.row", json!({"name":"row300","index":1,"reply":"short"}));
+        assert_eq!(moved["index"], 1);
+        assert_eq!(moved["row_count"], 301);
+        let renamed = run(&mut s, "config.row", json!({"name":"row300","rename":"Renamed","reply":"short"}));
+        assert_eq!(renamed["id"], moved["id"]);
+        assert_eq!(renamed["name"], "Renamed");
+        let deleted = run(&mut s, "config.row", json!({"name":"Renamed","delete":true,"reply":"short"}));
+        assert_eq!(deleted["id"], moved["id"]);
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["index"], Value::Null);
+        assert_eq!(deleted["row_count"], 300);
+        // Without `reply`, an edit still replies with the whole table.
+        let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
+        assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
+    }
+
+    /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
+    /// rename, as the text parameter's own expression does, and keeps the parameter from being
+    /// deleted while it reads it.
+    #[test]
+    fn a_text_cell_built_from_a_parameter_follows_its_rename() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "'STRIP-' + number(k, 0)", "unit": "text"}));
+        run(&mut s, "parameters.add", json!({"name": "tag", "expression": "'T'", "unit": "text"}));
+        run(&mut s, "config.configure", json!({"params": ["code", "tag"]}));
+        run(&mut s, "config.row", json!({"name": "Long", "values": {"code": "'LONG-' + number(k, 0)", "tag": "k plain"}}));
+        run(&mut s, "parameters.rename", json!({"name": "k", "new_name": "n"}));
+        let long = s.doc.configs.row(solidcraft_doc::config::RowKey::Name("Long")).map(|r| r.cells.clone());
+        assert_eq!(long, Some(vec!["'LONG-' + number(n, 0)".to_string(), "k plain".to_string()]), "a text as typed is not renamed");
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        assert_eq!(s.doc.text_value("code", &s.doc.param_values().0).ok().as_deref(), Some("LONG-4"));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        // Only the row reads n now: deleting it is refused, naming the row.
+        run(&mut s, "parameters.change", json!({"name": "code", "expression": "'X'"}));
+        let e = s.execute("parameters.delete", &json!({"name": "n"})).unwrap_err().to_string();
+        assert!(e.contains("Long"), "{e}");
+    }
+
+    #[test]
     fn configuration_alternative_body_names_two() {
         check_alternative_body_names(2);
     }
@@ -1037,6 +1155,28 @@ mod tests {
         check_coexisting_body_names(false);
     }
 
+    /// Renaming the active row keeps what Update from Design compares with: it still lists only
+    /// the changes made since the row was put on the design, not every change since the design
+    /// was opened.
+    #[test]
+    fn renaming_the_active_row_keeps_what_update_from_design_compares_with() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["w"]}));
+        run(&mut s, "parameters.add", json!({"name": "extra", "expression": "5 mm"}));
+        run(&mut s, "config.row", json!({"name": "Wide", "values": {"w": "20 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Wide"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        run(&mut s, "config.row", json!({"name": "Wide", "rename": "Broad"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        // A change made after the rename is still listed.
+        run(&mut s, "parameters.change", json!({"name": "extra", "expression": "6 mm"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!(["param:extra"]), "{res}");
+    }
+
     #[test]
     fn configuration_coexisting_body_names_stay_pinned() {
         check_coexisting_body_names(true);
@@ -1077,6 +1217,48 @@ mod tests {
         assert!(s.model.state().body("Nut (2)").is_some());
         assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut (2)"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn two_features_with_one_name_get_a_column_each_keyed_by_id() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Plate", "body_name": "Plate", "length": 40, "width": 10, "height": 2, "operation": "new"}));
+        for (body, x) in [("A", 2), ("B", 20)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "Peg", "body_name": body, "corner": [x, 2, 2], "length": 2, "width": 2, "height": 4, "operation": "new"}),
+            );
+        }
+        let ids: Vec<u64> = s.doc.features.iter().filter(|f| f.name == "Peg").map(|f| f.id).collect();
+        let [first, second] = ids[..] else { panic!("two pegs: {ids:?}") };
+        let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+        // The shared name picks out neither peg: refused, naming both ids, not the first taken.
+        let shared = format!("several features are named `Peg` (ids: {first}, {second})");
+        assert!(refused(&mut s, "config.configure", json!({"features": ["Peg"]})).contains(&shared));
+        assert!(s.doc.configs.columns.is_empty());
+        run(&mut s, "config.configure", json!({"features": [second]}));
+        run(&mut s, "config.column", json!({"feature": first}));
+        let (first_key, second_key) = (format!("suppress:{first}"), format!("suppress:{second}"));
+        let table = run(&mut s, "config.table", json!({}));
+        assert_eq!(table["columns"], json!([second_key, first_key]));
+        assert_eq!(table["rows"][0]["values"], json!({&second_key: "false", &first_key: "false"}));
+        // Each peg's cell is set by its own key; the bare shared name is no column.
+        run(&mut s, "config.row", json!({"name": "No B", "values": {&second_key: true}}));
+        let row = &run(&mut s, "config.table", json!({}))["rows"][1]["values"];
+        assert_eq!(row, &json!({&second_key: "true", &first_key: "false"}));
+        assert!(refused(&mut s, "config.row", json!({"name": "X", "values": {"Peg": true}})).contains("`Peg` is not a column"));
+        let rule = json!({"id": "r1", "name": "r", "condition": {"type": "always"}, "effect": {"type": "drive_suppression", "feature": "Peg", "value": true}});
+        assert!(refused(&mut s, "config.rule", json!({ "rule": rule })).contains(&shared));
+        run(&mut s, "config.activate", json!({"row": "No B"}));
+        assert_eq!(s.doc.features.iter().filter(|f| f.name == "Peg").map(|f| f.suppressed).collect::<Vec<_>>(), [false, true]);
+        // A change no column holds is named by the same key.
+        run(&mut s, "config.column", json!({"feature": first, "delete": true}));
+        run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": true}));
+        assert_eq!(run(&mut s, "config.update_from_design", json!({"row": "No B"}))["not_captured"], json!([first_key]));
+        // Renamed apart, each peg is keyed by its own name again.
+        run(&mut s, "timeline.rename", json!({"feature": second, "name": "Pin"}));
+        assert_eq!(run(&mut s, "config.table", json!({}))["columns"], json!(["suppress:Pin"]));
     }
 
     #[test]
@@ -1713,6 +1895,35 @@ mod tests {
         assert_eq!(s.doc.configs.rows[0].cells[0], "10");
     }
 
+    /// A row's value typed with a decimal comma, as a mixed number or after a formula's `=` is a
+    /// bare number as much as `12.5` is: it keeps its millimetres on a switch.
+    #[test]
+    fn configuration_numbers_typed_with_a_comma_or_as_a_fraction_keep_physical_units_on_switch() {
+        for typed in ["12,5", "=12.5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let kept = format!("{typed} mm");
+            assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept.as_str()));
+            run(&mut s, "config.activate", json!({"row":"Long"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
+        // A design in inches captures a box's length typed that way in millimetres, as it is stored.
+        for typed in ["12,5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":typed,"width":10,"height":10}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            assert_eq!(s.doc.configs.rows[0].cells[0], format!("{typed} mm"));
+            run(&mut s, "config.activate", json!({"row":"Default"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
+    }
+
     #[test]
     fn configuration_mixed_rule_expressions_keep_authoring_units_without_rewriting_source() {
         let mut s = Session::default();
@@ -1742,6 +1953,29 @@ mod tests {
         assert_eq!(rule["length_unit"], "mm");
         let preview = run(&mut s, "config.preview", json!({"row":"Default"}));
         assert_eq!(preview["trace"][1]["matched"], true);
+    }
+
+    /// A rule keeps the unit it was written in. Edited after the design went to inches, its bare
+    /// number for a feature length is still read in mm, so the next unit change writes `mm` after
+    /// it, not the inches the design had.
+    #[test]
+    fn a_rule_with_its_own_unit_keeps_its_feature_length_through_two_unit_changes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":20,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        let rule = |value: &str| json!({"rule":{"id":"drive","name":"Stock","condition":{"type":"always"},"effect":{"type":"drive_parameter","parameter":length,"expression":value}}});
+        run(&mut s, "config.rule", rule("12"));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "config.rule", rule("13"));
+        assert_eq!(s.doc.configs.rules[0].length_unit.as_deref(), Some("mm"));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "13 mm long in the inch design");
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        let rule = serde_json::to_value(&s.doc.configs.rules[0]).unwrap();
+        assert_eq!(rule["effect"]["expression"], "13 mm");
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "still 13 mm long in the cm design");
     }
 
     #[test]
@@ -1879,7 +2113,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "config.configure", json!({"features":["TestSketch"]}));
         // A row saved by an older reader may already contain invalid suppression text.
-        s.doc_mut().configs.rows[0].cells[0] = "banana".into();
+        std::sync::Arc::make_mut(&mut s.doc_mut().configs.rows[0]).cells[0] = "banana".into();
         let before = s.doc.clone();
         let undo_len = s.undo.len();
         for params in [json!({"name":"Copy", "from":"Default"}), json!({"name":"Default", "rename":"Renamed"})] {
@@ -2100,7 +2334,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Other"}));
         assert!(s.execute("config.row", &json!({"name": "Other", "rename": "Default"})).is_err());
         // A malformed persisted row must fail atomically rather than silently apply its prefix.
-        s.doc_mut().configs.rows.first_mut().unwrap().cells.pop();
+        std::sync::Arc::make_mut(s.doc_mut().configs.rows.first_mut().unwrap()).cells.pop();
         let before = s.doc.clone();
         assert!(s.execute("config.activate", &json!({"row": "Default"})).is_err());
         assert_eq!(s.doc, before);
@@ -2282,7 +2516,7 @@ mod tests {
 
     fn arm_angle_deg(s: &Session, arm_occ: u64) -> f64 {
         let m = solidcraft_doc::joints::occurrence_world(&s.doc, arm_occ);
-        m[0][1].atan2(m[0][0]).to_degrees().rem_euclid(360.0)
+        m[0][1].det_atan2(m[0][0]).to_degrees().rem_euclid(360.0)
     }
 
     #[test]
@@ -2561,6 +2795,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         };
@@ -2647,5 +2882,24 @@ mod tests {
         run(&mut s, "config.column", json!({"feature": "Extra"}));
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!([]));
+    }
+    /// A text with spaces at its ends, or quotes of its own, is put in a row so that applying the
+    /// row gives back that text: the table matches the design it was taken from, and switching
+    /// away and back returns the same text.
+    #[test]
+    fn a_text_taken_into_a_row_comes_back_unchanged() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        for (name, typed) in [("padded", "'  padded  '"), ("quoted", "'''quoted'''"), ("looks_built", "'''A'' + k'")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": typed, "unit": "text"}));
+        }
+        let before = s.doc.text_params.clone();
+        let table = run(&mut s, "config.configure", json!({"params": ["padded", "quoted", "looks_built"]}));
+        assert_eq!(table["matches"], true, "{table}");
+        run(&mut s, "config.row", json!({"name": "Other", "values": {"padded": "x", "quoted": "y", "looks_built": "z"}}));
+        run(&mut s, "config.activate", json!({"row": "Other"}));
+        let back = run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(s.doc.text_params, before);
+        assert_eq!(back["matches"], true, "{back}");
     }
 }

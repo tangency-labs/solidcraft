@@ -1333,6 +1333,7 @@
   "config.column_filter_empty": "Geen overeenkomende kolommen",
   "config.rule_parameter_columns": "Alleen parameters met een kolom in de tabel worden weergegeven. Voeg een kolom toe met Kolom toevoegen (+) om de parameter hier te gebruiken.",
   "config.rule_suppression_columns": "Alleen kenmerken met een kolom Onderdrukken in de tabel worden weergegeven. Voeg een kolom toe met Kolom toevoegen (+) om de onderdrukking hier aan te sturen.",
+  "config.update": "Bijwerken",
   "contact.components_count": "{count} componenten",
   "contact.enabled_label": "ingeschakeld",
   "coupling.gear_1": "Tandwiel 1",

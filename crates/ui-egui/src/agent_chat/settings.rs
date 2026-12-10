@@ -479,13 +479,10 @@ pub(super) fn follow_url_edit(s: &mut AddState) {
 /// for its models).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
-    let (tx, rx) = std::sync::mpsc::channel();
-    match e.kind {
+    let test: Box<dyn FnOnce() -> Result<String, TestError> + Send> = match e.kind {
         Kind::Acp => {
             let argv = e.argv.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(super::acp_client::test_agent(&argv, &working_dir()));
-            });
+            Box::new(move || super::acp_client::test_agent(&argv, &working_dir()))
         }
         Kind::Api => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
@@ -493,24 +490,29 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
             let allow_insecure_http = e.allow_insecure_http;
             let responses = e.openai_responses;
             let effort = e.reasoning_effort.clone();
-            std::thread::spawn(move || {
+            Box::new(move || {
                 let result = if responses {
                     super::api_client::test_responses_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http, &effort)
                 } else {
                     super::api_client::test_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http)
                 };
-                let _ = tx.send(result.map_err(TestError::Other));
-            });
+                result.map_err(TestError::Other)
+            })
         }
         Kind::Anthropic => {
             let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
             let (url, model) = (e.base_url.clone(), e.model.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other));
-            });
+            Box::new(move || super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other))
         }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // No thread to test on: the test ends with that failure now, rather than run forever.
+    match crate::worker::spawn("agent connection test", move || {
+        let _ = tx.send(test());
+    }) {
+        Ok(_) => Test::Running(rx),
+        Err(err) => Test::Done(Err(TestError::Other(err.to_string()))),
     }
-    Test::Running(rx)
 }
 
 /// An endpoint's request timeout field: seconds, 30 s to an hour.
@@ -784,6 +786,12 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if !was && app.preferences.agent_shared_session {
                     crate::documents::disconnect_background_chats(app, false);
                 }
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_follow_opened_tabs"), &mut app.preferences.agent_follow_opened_tabs)
+                    .backing_on_hover_text(tr!("ui.agent_follow_opened_tabs_note"));
+                solidcraft_ui_registry::publish_target("prefs:agent_follow_opened_tabs", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_follow_opened_tabs", response.rect.center());
             });
             ui_kit::row(ui, tr!("ui.agent_chat_thinking"), |ui| {
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
@@ -3237,5 +3245,34 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"prefs:ai_service_tier:openai-custom:ultrafast"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.preferences.agent_service_tiers.get("openai-custom").copied(), Some(agents::ServiceTier::Ultrafast));
+    }
+
+    /// #26214: a connection test the operating system has no thread for ends with that reason at
+    /// once. Started with `std::thread::spawn`, it ended the app; and a test that waits on a thread
+    /// that never ran would read "testing" forever.
+    #[test]
+    fn a_connection_test_without_a_thread_ends_with_why() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let entry = agents::Entry {
+            id: "custom-agent".into(),
+            name: "Custom".into(),
+            kind: Kind::Acp,
+            argv: vec!["custom-agent-that-never-starts".into()],
+            version: None,
+            login: "",
+            found: false,
+            base_url: String::new(),
+            model: String::new(),
+            key: false,
+            allow_insecure_http: false,
+            request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+            problem: None,
+            install: "",
+        };
+        let test = crate::worker::refused(|| super::start_test(&app, &entry, None));
+        let Test::Done(Err(error)) = test else { panic!("still running, or passed, with no thread to test on") };
+        assert!(error.message().contains("failed to spawn thread"), "{}", error.message());
     }
 }

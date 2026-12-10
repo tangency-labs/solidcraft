@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "plugin_data.not_loaded": "لم يتم تحميل {count} من ملفات الإضافات (الأول: {file}: {reason}). استخدم «حفظ باسم» للاحتفاظ بتغييراتك؛ لن يتم استبدال الملف الأصلي."
+  },
+  "de": {
+    "plugin_data.not_loaded": "{count} Plug-in-Dateien wurden nicht geladen (erste: {file}: {reason}). Behalten Sie Ihre Änderungen mit „Speichern unter“; die Originaldatei wird nicht überschrieben."
+  },
+  "en": {
+    "plugin_data.not_loaded": "{count} plugin files were not loaded (first: {file}: {reason}). Use Save As to keep your changes; the original file won't be overwritten."
+  },
+  "he": {
+    "plugin_data.not_loaded": "{count} קובצי תוסף לא נטענו (הראשון: {file}: {reason}). יש להשתמש ב״שמירה בשם״ כדי לשמור את השינויים; הקובץ המקורי לא יידרס."
+  },
+  "ja": {
+    "plugin_data.not_loaded": "{count} 件のプラグインファイルを読み込めませんでした（先頭: {file}: {reason}）。変更を残すには「名前を付けて保存」を使ってください。元のファイルは上書きされません。"
+  },
+  "ko": {
+    "plugin_data.not_loaded": "플러그인 파일 {count}개를 불러오지 못했습니다(첫 번째: {file}: {reason}). 변경 사항을 보관하려면 다른 이름으로 저장을 사용하세요. 원본 파일은 덮어쓰지 않습니다."
+  },
+  "vi": {
+    "plugin_data.not_loaded": "Không thể tải {count} tệp phần bổ trợ (tệp đầu tiên: {file}: {reason}). Hãy dùng Lưu thành để giữ các thay đổi; tệp gốc sẽ không bị ghi đè."
+  },
+  "zh": {
+    "plugin_data.not_loaded": "未能加载 {count} 个插件文件（首个：{file}：{reason}）。请使用“另存为”保留更改；原始文件不会被覆盖。"
+  }
+}

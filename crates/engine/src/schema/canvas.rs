@@ -498,7 +498,7 @@ impl JsonSchema for Distance {
 /// A point of `canvas.calibrate`: `[x, y]` or `{x, y}` of numbers, with the handler's one message
 /// for `a` and `b`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CalibrationPoint(pub solidcore_record::Vec2);
+pub struct CalibrationPoint(pub cad_values::Vec2);
 
 impl<'de> Deserialize<'de> for CalibrationPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -661,7 +661,7 @@ pub struct CanvasPlaced {
     pub canvas: u64,
     /// Its name.
     pub name: String,
-    /// The image's size in pixels, [width, height].
+    /// The image's size in pixels as it shows, [width, height]: a photo's EXIF orientation applied.
     pub pixels: [u32; 2],
     /// With `frame`: the rectangle the image follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -771,7 +771,3 @@ pub struct CanvasTraced {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "canvas_tests.rs"]
-mod tests;

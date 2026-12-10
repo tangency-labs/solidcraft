@@ -74,6 +74,9 @@ pub enum Turn {
     /// per corner before anything is built: never refused where a mitre is made. Chamfers are
     /// mitred.
     Auto,
+    /// Every turn [`Turn::Mitre`], and [`Turn::Auto`]'s turns only where that blend does not
+    /// build (solidcore-ops' `Turn::MitreFirst`).
+    MitreFirst,
 }
 
 impl Turn {
@@ -83,6 +86,7 @@ impl Turn {
             Turn::Mitre => "mitre",
             Turn::Swept => "swept",
             Turn::Auto => "auto",
+            Turn::MitreFirst => "mitre_first",
         }
     }
 }
@@ -216,11 +220,20 @@ impl Brep {
     }
 
     /// `self` with each face `tool` meets cut along the intersection, the pieces kept as faces of
-    /// one body: `None` when the tool meets no face. Tagged operands give the pieces' history
+    /// one body: `None` when the tool cuts no face. Tagged operands give the pieces' history
     /// (each piece is a split of the face it was cut from).
     pub fn imprint(&self, tool: &Brep) -> Result<Option<Brep>> {
         let r = core::boolean::imprint(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
         trace::maybe("imprint", &[self, tool], &r, || json!({}));
+        r
+    }
+
+    /// [`Brep::imprint`], `None` only when the imprint placed nothing on `self`: an edge placed
+    /// inside a face without cutting it (an intersection curve that ends inside the face) counts,
+    /// where [`Brep::imprint`] gives `None` for it as it cuts no face.
+    pub fn imprint_edges(&self, tool: &Brep) -> Result<Option<Brep>> {
+        let r = core::boolean::imprint_edges(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
+        trace::maybe("imprint_edges", &[self, tool], &r, || json!({}));
         r
     }
 
@@ -587,6 +600,65 @@ impl Brep {
         r
     }
 
+    /// [`Brep::chamfer_sides`] with each edge's own direction, `firsts[i]` for the edge nearest
+    /// `edges[i]`: its first distance is along the one of its two faces whose outward normal
+    /// leans most along that direction.
+    pub fn chamfer_sides_firsts(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        distance: f64,
+        second: ChamferSecond,
+        firsts: &[[f64; 3]],
+    ) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts(self.core(), edges, tolerance, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
+    /// [`Brep::chamfer_sides_firsts`] taking edge indices directly in SMLib's edge order.
+    pub fn chamfer_sides_firsts_edges(&self, edges: &[usize], distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts_edges(self.core(), edges, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": traced_edge_indices(edges), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
+    /// A thread's end chamfered: the cut by the cone through the circle `distance` in from the
+    /// crest's (out from it in a `bore`) on the end's flat face and the circle `depth` down the
+    /// crest's wall, the crest the circle of `radius` about `axis` (the end face's outward
+    /// normal) through `centre`, whose wall runs on `wall` from the end. The construction and refusals of a chamfer of a threaded rim
+    /// picked by its edges, so the thread's chamfered end and a chamfer of its rim after it are
+    /// one result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chamfer_end(&self, centre: [f64; 3], axis: [f64; 3], radius: f64, distance: f64, depth: f64, bore: bool, wall: f64) -> Result<Brep> {
+        let r = core::blend::chamfer_end(self.core(), centre, axis, radius, distance, depth, bore, wall).map(Brep::made_core);
+        trace::made(
+            "chamfer_end",
+            &[self],
+            &r,
+            || json!({"centre": centre, "axis": axis, "radius": radius, "distance": distance, "depth": depth, "bore": bore, "wall": wall}),
+        );
+        r
+    }
+
     /// Round the nearest edges with a tangent conic between two face setbacks.
     pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
         if edges.is_empty() || edges.len() > MAX_POINTS {
@@ -604,7 +676,8 @@ impl Brep {
 
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
-    /// a closed hollow body. An inward wall that leaves no room inside is [`Error::NoRoom`]; one
+    /// a closed hollow body. An inward wall that leaves no room inside is
+    /// [`Error::WallLeavesNoRoom`]; one
     /// whose walls would just meet (a hole exactly twice the wall from a side) is
     /// [`Error::WallsTouch`]. A shell that fails on a body with a face whose outline touches
     /// itself (a pad's corner on its face's edge) is [`Error::OutlineTouches`].

@@ -12,7 +12,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Region2, Vec3};
+use cad_values::{Region2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
@@ -418,6 +418,11 @@ pub(crate) struct ProfileRoles<'a> {
 pub(crate) struct ThinWallRoles {
     pub curves: Vec<String>,
     pub distances: [f64; 2],
+    /// The free-form pieces of the wall's outline with the curve (index in `curves`) each is an
+    /// offset of and its side, true for the left (`solidcraft_sketch::offset_owners`): named
+    /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
+    /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
+    pub owners: Vec<(cad_values::Seg2, usize, bool)>,
 }
 
 impl<'a> ProfileRoles<'a> {
@@ -429,7 +434,7 @@ impl<'a> ProfileRoles<'a> {
         if history.operands != 0 {
             return None;
         }
-        let segments: Vec<&solidcore_record::Seg2> =
+        let segments: Vec<&cad_values::Seg2> =
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
         let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
@@ -441,7 +446,16 @@ impl<'a> ProfileRoles<'a> {
             }
             match self.thin {
                 // A thin wall's side beside its curve (the other side may lie on it).
-                Some(thin) if drawn.is_empty() => curves.find_offset(segment, &thin.curves, thin.distances),
+                Some(thin) if drawn.is_empty() => {
+                    let mut found = curves.find_offset(segment, &thin.curves, thin.distances);
+                    if found.is_empty()
+                        && let Some((_, k, left)) = thin.owners.iter().find(|(s, _, _)| s == *segment)
+                        && let Some(id) = thin.curves.get(*k)
+                    {
+                        found.push(format!("wall:{id}:{}", if *left { "left" } else { "right" }));
+                    }
+                    found
+                }
                 _ => drawn,
             }
         };
@@ -499,7 +513,7 @@ impl<'a> ProfileRoles<'a> {
 /// numbered through the chains in order. It has no caps.
 pub(crate) struct ChainRoles<'a> {
     pub sketch: &'a SolvedSketch,
-    pub chains: &'a [Vec<solidcore_record::Seg2>],
+    pub chains: &'a [Vec<cad_values::Seg2>],
 }
 
 impl ChainRoles<'_> {
@@ -510,7 +524,7 @@ impl ChainRoles<'_> {
     }
 
     fn of(&self, history: &History) -> Vec<Vec<String>> {
-        let segments: Vec<&solidcore_record::Seg2> = self.chains.iter().flatten().collect();
+        let segments: Vec<&cad_values::Seg2> = self.chains.iter().flatten().collect();
         let curves = crate::config::ExactSketchCurves::new(self.sketch);
         history
             .faces
@@ -541,7 +555,7 @@ impl ChainRoles<'_> {
 /// answering to the others; its caps `start` and `end`.
 pub(crate) struct SectionRoles<'a> {
     /// Each section's sketch and loops (outer, then holes), in the order given.
-    pub sections: Vec<(&'a SolvedSketch, Vec<&'a solidcore_record::Loop2>)>,
+    pub sections: Vec<(&'a SolvedSketch, Vec<&'a cad_values::Loop2>)>,
 }
 
 impl SectionRoles<'_> {
@@ -1308,9 +1322,10 @@ impl crate::ModelBody {
         let mut remade = Self::traced_new(self.name.clone(), made, self.feature);
         remade.component = self.component;
         remade.transferred = self.transferred;
+        remade.kept_removed = self.kept_removed;
         remade.source_name = self.source_name.clone();
-        remade.source_transform = self.source_transform;
-        remade.support_frame = self.support_frame;
+        remade.source_transform = self.source_transform.clone();
+        remade.support_frame = self.support_frame.clone();
         // A surface stays a surface through a change to its shape (#21969).
         remade.sheet = self.sheet;
         remade
@@ -1499,11 +1514,13 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
         return;
     }
     // The body a name past the first was split off moves with the name (see `order_lumps`).
-    let split_from: Vec<Option<String>> = members.iter().map(|i| bodies.get(*i).and_then(|b| b.split_from.clone())).collect();
-    for ((name, from), piece) in names.into_iter().zip(split_from).zip(order) {
+    let split_from: Vec<(Option<String>, bool)> =
+        members.iter().map(|i| bodies.get(*i).map(|b| (b.split_from.clone(), b.kept_removed)).unwrap_or_default()).collect();
+    for ((name, (from, kept_removed)), piece) in names.into_iter().zip(split_from).zip(order) {
         if let Some(b) = members.get(piece).and_then(|i| bodies.get_mut(*i)) {
             b.name = name;
             b.split_from = from;
+            b.kept_removed = kept_removed;
         }
     }
 }
@@ -1562,8 +1579,10 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         // past the first was split off, which gives that piece its material and look, and whether
         // the name's owner is the body's component rather than its feature's (a root cut's piece
         // of a placed part's body, #21156).
-        let names: Vec<(String, u64, Option<String>, bool)> =
-            members.iter().filter_map(|i| bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.transferred))).collect();
+        let names: Vec<(String, u64, Option<String>, bool, bool)> = members
+            .iter()
+            .filter_map(|i| bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.transferred, b.kept_removed)))
+            .collect();
         // The pieces take the family's places in that order too, so the state lists them as
         // their names run. The session pins a feature's body names in state order, and the next
         // evaluation hands them out in this order: listed in the kernel's order, the pieces
@@ -1572,11 +1591,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         if moved.len() != members.len() || names.len() != members.len() {
             continue;
         }
-        for ((mut b, (name, feature, split_from, transferred)), place) in moved.into_iter().zip(names).zip(&members) {
+        for ((mut b, (name, feature, split_from, transferred, kept_removed)), place) in moved.into_iter().zip(names).zip(&members) {
             b.name = name;
             b.feature = feature;
             b.split_from = split_from;
             b.transferred = transferred;
+            b.kept_removed = kept_removed;
             if let Some(slot) = bodies.get_mut(*place) {
                 *slot = b;
             }

@@ -1,5 +1,8 @@
 //! Pen selection and Pencil mode finger input.
 //!
+//! A bare pen stroke also opens a sketch on its picked planar face or visible plane, without
+//! the preference. Movement follows egui's click decision; short taps keep selection.
+//!
 //! Regardless of Pencil mode:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
@@ -520,6 +523,180 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
             app.set_status(why, true);
             false
         }
+    }
+}
+
+/// A bare pen press on a picked face or visible plane, before it becomes a drawing stroke.
+#[derive(Clone, Debug)]
+pub(crate) struct SketchStroke {
+    id: i64,
+    pub(crate) view: u64,
+    held_release: Option<Pos2>,
+    lifted: bool,
+    pub(crate) projection: Proj,
+    from: Pos2,
+    plane: Sel,
+    pub(crate) facing: Option<solidcraft_viewport::Camera>,
+}
+
+/// Track the plane at pen-down, never a plane crossed later. Return its press once it draws.
+pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, enabled: bool) -> Option<Pos2> {
+    use crate::input_sources::{Phase, Source};
+    let owner_gone = app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| {
+        if app.docs.views.get(stroke.view).is_some() {
+            app.docs.views.active().id != stroke.view
+                && !(app.docs.views.is_tiled() && app.docs.views.tiles().is_some_and(|tiles| tiles.contains(stroke.view)))
+        } else {
+            !crate::view_windows::layout_views(app).iter().any(|(_, view)| view.id == stroke.view)
+        }
+    });
+    if owner_gone {
+        cancel_sketch_stroke(app);
+        return None;
+    }
+    let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| stroke.view != view) {
+        return None;
+    }
+    let interrupted =
+        app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some()) && app.tool.as_ref().is_none_or(|tool| tool.cmd != "sketch.line");
+    if !enabled || app.pointers.frame().lost || interrupted {
+        cancel_sketch_stroke(app);
+        return None;
+    }
+    let mut events: Vec<_> =
+        app.pointers.frame().events.iter().map(|e| (e.source, e.id, e.phase, e.button, e.buttons, e.on_canvas, e.sample.pos)).collect();
+    let deferred = !app.held_click.is_empty();
+    if !deferred
+        && app.pen_release.is_some()
+        && let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut()
+        && let Some(pos) = stroke.held_release.take()
+    {
+        events.insert(0, (Source::Pen, stroke.id, Phase::Up, Some(0), 0, true, pos));
+    }
+    let mut started = None;
+    for (source, id, phase, button, buttons, on_canvas, pos) in events {
+        if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| stroke.lifted || stroke.held_release.is_some()) {
+            continue;
+        }
+        if phase == Phase::Down && source == Source::Pen && button == Some(0) && buttons == 1 && on_canvas {
+            app.viewport.pen_sketch_stroke = None;
+            if app.tool.is_none() && app.dialog.is_none() && app.session.active_sketch.is_none() && in_view(app, ctx, pos) {
+                let plane = crate::viewport::pick(app, proj, pos).into_iter().next().and_then(|hit| match hit {
+                    Hit::Face { body, index, point } if crate::dialogs::planar_face(&app.session, &body, index).is_some() => {
+                        Some(Sel::Face { body, index, point })
+                    }
+                    Hit::Plane { name, feature, .. } => Some(Sel::Plane { name, feature }),
+                    _ => None,
+                });
+                app.viewport.pen_sketch_stroke = plane.map(|plane| SketchStroke {
+                    id,
+                    view,
+                    held_release: None,
+                    lifted: false,
+                    projection: *proj,
+                    from: pos,
+                    plane,
+                    facing: None,
+                });
+                if app.viewport.pen_sketch_stroke.is_some() {
+                    app.cancel_view_animation();
+                }
+            }
+        }
+        let Some(stroke) = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.id == id) else { continue };
+        if stroke.facing.is_none() && (app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some()) {
+            app.viewport.pen_sketch_stroke = None;
+            continue;
+        }
+        if source != Source::Pen
+            || !on_canvas
+            || buttons & !1 != 0
+            || (phase == Phase::Move && buttons != 1)
+            || matches!(phase, Phase::Cancel | Phase::Leave)
+            || (phase == Phase::Up && (!app.viewport.rect.is_some_and(|rect| rect.contains(pos)) || crate::shell::covered(app, pos)))
+        {
+            cancel_sketch_stroke(app);
+            started = None;
+            continue;
+        }
+        if deferred {
+            if phase == Phase::Up
+                && let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut()
+            {
+                stroke.held_release = Some(pos);
+            }
+            continue;
+        }
+        if stroke.facing.is_none()
+            && matches!(phase, Phase::Move | Phase::Up)
+            && !ctx.input(|i| i.pointer.could_any_button_be_click())
+            && pos != stroke.from
+            && in_view(app, ctx, pos)
+        {
+            let from = stroke.from;
+            let plane = stroke.plane.clone();
+            let before = app.cam;
+            if let Err(why) = crate::dialogs::start_sketch_in_view(app, &plane, Some(view)) {
+                app.set_status(why, true);
+                app.viewport.pen_sketch_stroke = None;
+                return None;
+            }
+            let facing = app.settled_cam();
+            app.cancel_view_animation();
+            app.cam = before;
+            if let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut() {
+                stroke.facing = Some(facing);
+                stroke.lifted = phase == Phase::Up;
+            }
+            app.start("sketch.line");
+            app.viewport.boxsel = None;
+            started = Some(from);
+            continue;
+        }
+        if phase == Phase::Up {
+            if stroke.facing.is_none() {
+                app.viewport.pen_sketch_stroke = None;
+            } else if let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut() {
+                stroke.lifted = true;
+            }
+        }
+    }
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some())
+        && !ctx.input(|i| i.pointer.primary_down())
+        && app.pen_release.is_none()
+    {
+        cancel_sketch_stroke(app);
+        return None;
+    }
+    started
+}
+
+pub(crate) fn cancel_sketch_stroke(app: &mut SolveApp) {
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some()) {
+        app.viewport.draw_drag = None;
+        if let Some(tool) = app.tool.as_mut().filter(|tool| tool.cmd == "sketch.line") {
+            tool.pts.clear();
+            crate::sketch_dims::reset(tool);
+        }
+    }
+    app.viewport.pen_sketch_stroke = None;
+}
+
+/// The view faces the sketch after lift, so moving the view cannot move the stroke's endpoints.
+pub(crate) fn finish_sketch_stroke(app: &mut SolveApp) {
+    // The queued pointer events, including a press with no release yet, own the next frame.
+    if !app.held_click.is_empty() {
+        return;
+    }
+    let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| stroke.view != view) {
+        return;
+    }
+    if let Some(stroke) = app.viewport.pen_sketch_stroke.take()
+        && let Some(facing) = stroke.facing
+    {
+        app.animate_to(facing);
     }
 }
 

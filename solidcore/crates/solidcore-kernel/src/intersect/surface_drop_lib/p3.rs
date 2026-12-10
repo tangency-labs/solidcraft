@@ -51,6 +51,13 @@
 //!   the start point is dropped, where upstream traces and fits a cubic to it; the
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
+//! - **A start where an open surface's ends meet.** Not upstream (#26782): a start point
+//!   on an end of a direction the surface is not closed in, where the opposite end is the
+//!   same 3D point but the point halfway between them is not (a round whose radius law has
+//!   a corner on its rim's seam; not a pole, where a whole edge is one point), starts on the
+//!   end the curve runs into the domain from ([`meeting_end_entered`]), as a start on a
+//!   closed seam does. Upstream keeps the end the point solve gave, and a trace from the
+//!   end the curve leaves from opens with a span across the whole domain.
 //! - **Temporary state.** The out-of-bounds convergence upstream enables on the surface
 //!   for the call (`SmTemporaryChangeValue`) runs on an evaluation copy with the flag
 //!   set. The surface cache flags (`m_bPointTestEnabled` off, `m_bProcessBoundaryCurves`
@@ -1336,6 +1343,83 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
     Ok(sols.len() - 1)
 }
 
+/// Not upstream (#26782): where `start`'s drop point is on an end of a direction
+/// `surface` is not closed in (`closed` as the drop found it for u and v) and the opposite
+/// end of `nat`, the natural domain, is the same 3D point within `tol_3d` and in the drop
+/// domain `uv_domain`, the point halfway between them is not (the ends meet at the start,
+/// not along an edge collapsed to a pole), and the curve tangent leaves the domain across `start`'s end
+/// ([`DropPt::is_moving_along_boundary`]), the direction (0 for u, 1 for v) and the
+/// opposite end's parameter: the start the trace runs into the domain from. Otherwise
+/// `None`.
+///
+/// # Errors
+///
+/// Those of the surface evaluations: [`SolidError::Unported`] and cancellation; a point
+/// that cannot be evaluated answers `None`.
+#[allow(clippy::too_many_arguments)] // the drop's start, its domains, closures and tolerances
+fn meeting_end_entered(
+    k: &Kernel,
+    surface: &Surface,
+    start: &DropPt,
+    nat: &Extent2d,
+    uv_domain: &Extent2d,
+    closed: (bool, bool),
+    (uv_tol_x, uv_tol_y): (f64, f64),
+    tol_3d: f64,
+) -> Result<Option<(usize, f64)>> {
+    let uv = start.uv_pd[0];
+    let (u_type, v_type) = nat.classify_point(uv, uv_tol_x, Some(uv_tol_y));
+    for (axis, kind, is_closed, test) in [
+        (0, u_type, closed.0, SurfParamType::U),
+        (1, v_type, closed.1, SurfParamType::V),
+    ] {
+        let (lo, hi) = if axis == 0 {
+            (nat.min().x, nat.max().x)
+        } else {
+            (nat.min().y, nat.max().y)
+        };
+        let other = match kind {
+            _ if is_closed => continue,
+            ExtentPointType::Start => hi,
+            ExtentPointType::End => lo,
+            _ => continue,
+        };
+        let opposite = if axis == 0 {
+            Point2::new(other, uv.y)
+        } else {
+            Point2::new(uv.x, other)
+        };
+        if !uv_domain.contains_point(opposite, if axis == 0 { uv_tol_x } else { uv_tol_y }) {
+            continue;
+        }
+        let (Some(here), Some(there)) = (
+            ignored(surface.evaluate_point(k, uv))?,
+            ignored(surface.evaluate_point(k, opposite))?,
+        ) else {
+            continue;
+        };
+        if here.distance(there) > tol_3d {
+            continue;
+        }
+        // the ends meet at the start, not along a collapsed edge (a pole), where every
+        // point of the edge is the start and the end the solve gave is as good as the other
+        let halfway = if axis == 0 {
+            Point2::new(0.5 * (lo + hi), uv.y)
+        } else {
+            Point2::new(uv.x, 0.5 * (lo + hi))
+        };
+        match ignored(surface.evaluate_point(k, halfway))? {
+            Some(mid) if here.distance(mid) > tol_3d => {}
+            _ => continue,
+        }
+        let leaves = start.is_moving_along_boundary(k, surface, nat, uv_tol_x, uv_tol_y, 5.0, test);
+        if ignored(leaves)? == Some(PointContainment::Outside) {
+            return Ok(Some((axis, other)));
+        }
+    }
+    Ok(None)
+}
+
 /// The locals the `SM_SET*_DROP_CURVE_FAIL` macros record.
 struct FailState<'a, O> {
     uv_domain: Extent2d,
@@ -2440,6 +2524,37 @@ impl Surface {
             }
 
             // remove duplicate solutions
+            remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
+            start.uv_pd[0] = start_uv(&solutions, 0)?;
+        }
+
+        // Not upstream (#26782): a start on an end of a direction the surface is not closed
+        // in, where the opposite end meets it in 3D (a round whose radius law has its corner
+        // on the seam of the rim it follows: its ends meet along the rim, not across the
+        // round), is on both ends, and the solve hands back either. The trace runs into the
+        // domain from one of them only: where the curve leaves the domain across this end,
+        // it starts on the opposite one, as a start on a closed seam does above. The other
+        // way the trace's first span ran from one end to the other, a polygon the boundary
+        // fix-up refuses, and the drop at a larger tolerance kept a trim that jumps across
+        // the domain.
+        if on_seam == SurfParamType::Neither {
+            for ii in 0..solutions.len() {
+                start.uv_pd[0] = start_uv(&solutions, ii)?;
+                if let Some((axis, other)) = meeting_end_entered(
+                    k,
+                    this,
+                    &start,
+                    &srf_nat_domain,
+                    &s_uv_domain,
+                    (closed_u, closed_v),
+                    (uv_tol_x, uv_tol_y),
+                    max2(approx_tol_3d / 100.0, EFF_ZERO),
+                )? {
+                    set_start_param(&mut solutions, ii, axis, other)?;
+                }
+            }
+            // a start moved onto another start (both ends of a surface closed over part of
+            // the drop domain were solutions) would trace the same UV curve twice
             remove_duplicate_drop_point_solutions(&mut solutions, uv_tol_x, uv_tol_y);
             start.uv_pd[0] = start_uv(&solutions, 0)?;
         }

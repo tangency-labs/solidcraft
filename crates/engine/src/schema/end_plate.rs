@@ -30,16 +30,17 @@ pub struct ChamfersParams {
     /// The four corners, 45°.
     #[serde(default)]
     pub corner: Option<LengthExpr>,
-    /// The outline's edges on the outer face.
+    /// The Bottom Chamfer: the outline's edges on the face away from the member, towards the beam
+    /// it bolts to (named `top` in older files).
     #[serde(default)]
     pub top: Option<LengthExpr>,
-    /// The outline's edges on the face against the member.
+    /// The Top Chamfer: the outline's edges on the member side, the face welded to the member.
     #[serde(default)]
     pub bottom: Option<LengthExpr>,
-    /// The holes' edges on the outer face.
+    /// The Hole Bottom Chamfer: the holes' edges on the face away from the member.
     #[serde(default)]
     pub hole_top: Option<LengthExpr>,
-    /// The holes' edges on the face against the member.
+    /// The Hole Top Chamfer: the holes' edges on the member side.
     #[serde(default)]
     pub hole_bottom: Option<LengthExpr>,
 }
@@ -151,11 +152,13 @@ pub struct InspectParams {
     pub feature: FeatureRef,
 }
 
-/// One end of the type: its number and the end plate's body (none while the end is skipped).
+/// One end of the type: its number, the end plate's body (none while the end is skipped) and
+/// the face plate's (none without one).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InspectEnd {
     pub number: u32,
     pub body: Option<String>,
+    pub face_body: Option<String>,
 }
 
 /// One line of the type's checks; `level`: ok, info, warn or err.

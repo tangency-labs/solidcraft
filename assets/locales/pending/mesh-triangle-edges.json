@@ -1,0 +1,52 @@
+{
+  "en": {
+    "cmd.body_triangle_edges": "Triangle Edges",
+    "ui.hide_triangle_edges": "Hide Triangle Edges",
+    "ui.show_triangle_edges": "Show Triangle Edges"
+  },
+  "ar": {
+    "cmd.body_triangle_edges": "حواف المثلثات",
+    "ui.hide_triangle_edges": "إخفاء حواف المثلثات",
+    "ui.show_triangle_edges": "إظهار حواف المثلثات"
+  },
+  "de": {
+    "cmd.body_triangle_edges": "Dreieckskanten",
+    "ui.hide_triangle_edges": "Dreieckskanten ausblenden",
+    "ui.show_triangle_edges": "Dreieckskanten einblenden"
+  },
+  "es": {
+    "cmd.body_triangle_edges": "Aristas de triángulos",
+    "ui.hide_triangle_edges": "Ocultar aristas de triángulos",
+    "ui.show_triangle_edges": "Mostrar aristas de triángulos"
+  },
+  "fr": {
+    "cmd.body_triangle_edges": "Arêtes des triangles",
+    "ui.hide_triangle_edges": "Masquer les arêtes des triangles",
+    "ui.show_triangle_edges": "Afficher les arêtes des triangles"
+  },
+  "he": {
+    "cmd.body_triangle_edges": "קצוות משולשים",
+    "ui.hide_triangle_edges": "הסתרת קצוות משולשים",
+    "ui.show_triangle_edges": "הצגת קצוות משולשים"
+  },
+  "ja": {
+    "cmd.body_triangle_edges": "三角形のエッジ",
+    "ui.hide_triangle_edges": "三角形のエッジを非表示",
+    "ui.show_triangle_edges": "三角形のエッジを表示"
+  },
+  "ko": {
+    "cmd.body_triangle_edges": "삼각형 모서리",
+    "ui.hide_triangle_edges": "삼각형 모서리 숨기기",
+    "ui.show_triangle_edges": "삼각형 모서리 표시"
+  },
+  "vi": {
+    "cmd.body_triangle_edges": "Cạnh tam giác",
+    "ui.hide_triangle_edges": "Ẩn cạnh tam giác",
+    "ui.show_triangle_edges": "Hiện cạnh tam giác"
+  },
+  "zh": {
+    "cmd.body_triangle_edges": "三角形边",
+    "ui.hide_triangle_edges": "隐藏三角形边",
+    "ui.show_triangle_edges": "显示三角形边"
+  }
+}

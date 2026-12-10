@@ -4,9 +4,9 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -185,8 +185,9 @@ fn compute_trace(
     resolution: u32,
 ) -> TraceResult {
     let started = web_time::Instant::now();
-    let prepared =
-        prepared.filter(|image| image.resolution() == resolution).or_else(|| PreparedTrace::with_resolution(c.bytes(), resolution).map(Arc::new));
+    let prepared = prepared
+        .filter(|image| image.resolution() == resolution)
+        .or_else(|| PreparedTrace::with_resolution(c.bytes(), c.orientation, resolution).map(Arc::new));
     let mut result = TraceResult {
         elapsed_ms: 0.0,
         duplicate_of: Vec::new(),
@@ -669,7 +670,15 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
 fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+    Some(crate::gpu::GpuImage {
+        id: u64::MAX,
+        version: overlay.version,
+        size: overlay.size,
+        rgba: overlay.rgba.clone(),
+        corners,
+        opacity: 1.0,
+        region: None,
+    })
 }
 
 fn tracing(panel: &crate::browser::CanvasPanel) -> bool {
@@ -1128,31 +1137,38 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
             }
         }
         2 => {
-            let (u, v) = (start - centre, local - centre);
-            if let Ok(turn) = solidcraft_kernel::planar::joint_turn([u.x, u.y], [v.x, v.y]) {
-                let signed = if u.x * v.y < u.y * v.x { -turn } else { turn };
+            if let Some(turn) = solidcraft_kernel::affine::counterclockwise_sweep(centre, start, local) {
+                let signed = if turn > std::f64::consts::PI { turn - std::f64::consts::TAU } else { turn };
                 params["angle"] = json!((drag.angle + signed).to_degrees());
             }
         }
         3 => {
-            let (sin, cos) = drag.angle.sin_cos();
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
             let sign = if c.flip { -1.0 } else { 1.0 };
-            let along = ((local.x - centre.x) * cos + (local.y - centre.y) * sin) * sign;
+            let along = solidcraft_kernel::affine::distance_along(
+                [drag.center[0], drag.center[1], 0.0],
+                [cos * sign, sin * sign, 0.0],
+                [local.x, local.y, 0.0],
+            );
             params["opacity"] = json!((along / drag.width + 0.5).clamp(0.0, 1.0));
         }
         4 | 5 => return true,
         6 => {
-            let (sin, cos) = drag.angle.sin_cos();
-            let before = ((start.x - centre.x) * cos + (start.y - centre.y) * sin).abs();
-            let after = ((local.x - centre.x) * cos + (local.y - centre.y) * sin).abs();
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
+            let origin = [drag.center[0], drag.center[1], 0.0];
+            let axis = [cos, sin, 0.0];
+            let before = solidcraft_kernel::affine::distance_along(origin, axis, [drag.pointer[0], drag.pointer[1], 0.0]).abs();
+            let after = solidcraft_kernel::affine::distance_along(origin, axis, [local.x, local.y, 0.0]).abs();
             if before > 1e-9 && after.is_finite() {
                 params["width"] = json!((drag.width * after / before).clamp(1e-6, 1e7));
             }
         }
         7 => {
-            let (sin, cos) = drag.angle.sin_cos();
-            let before = (-(start.x - centre.x) * sin + (start.y - centre.y) * cos).abs();
-            let after = (-(local.x - centre.x) * sin + (local.y - centre.y) * cos).abs();
+            let (sin, cos) = cad_geom::det::sin_cos(drag.angle);
+            let origin = [drag.center[0], drag.center[1], 0.0];
+            let axis = [-sin, cos, 0.0];
+            let before = solidcraft_kernel::affine::distance_along(origin, axis, [drag.pointer[0], drag.pointer[1], 0.0]).abs();
+            let after = solidcraft_kernel::affine::distance_along(origin, axis, [local.x, local.y, 0.0]).abs();
             if before > 1e-9 && after.is_finite() {
                 params["height"] = json!((drag.height * after / before).clamp(1e-6, 1e7));
             }
@@ -1440,7 +1456,7 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
     let world = plane.intersect_ray(origin, direction)?;
     let local = plane.to_local(world);
     let on_canvas = if trace {
-        TracePlacement::new(c, trace_frame(app, c), c.pixels.map(|v| v as usize)).pixel(local).is_some()
+        TracePlacement::new(c, trace_frame(app, c), c.shown_pixels().map(|v| v as usize)).pixel(local).is_some()
     } else {
         on_image(corners, local)
     };
@@ -1778,6 +1794,7 @@ fn on_image([bl, br, _, tl]: [Vec2; 4], p: Vec2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
@@ -1807,11 +1824,13 @@ mod tests {
         for running in [false, true, false, true, false] {
             let (_sender, receiver) = std::sync::mpsc::channel();
             panel.trace_state.preview.lock().unwrap().running = running.then_some((1, 1, receiver));
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                positions.push(ui.next_widget_position());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    positions.push(ui.next_widget_position());
+                })
+                .drop_without_applying_deltas();
         }
         assert!(positions.windows(2).all(|pair| pair[0] == pair[1]), "preview status moved the controls: {positions:?}");
     }
@@ -1826,12 +1845,14 @@ mod tests {
             panel.trace_state.tolerances = vec![20.0; count];
             super::activate(&mut panel, count - 1);
             let mut size = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                let list = super::trace_rows(ui, &mut panel, 700.0);
-                // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
-                size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    let list = super::trace_rows(ui, &mut panel, 700.0);
+                    // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
+                    size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
+                })
+                .drop_without_applying_deltas();
             let (width, height, viewport_height, content) = size.unwrap();
             assert!(width <= 320.5, "{count} regions widened the panel to {width}");
             let first = crate::scenario::rect_of("trace:remove:0").unwrap();
@@ -1893,11 +1914,13 @@ mod tests {
         for elapsed in [None, Some(3.0), Some(250.0), Some(9999.0)] {
             panel.trace_state.preview.lock().unwrap().compute_ms = elapsed;
             let mut measured = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                measured = Some(ui.min_rect());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    measured = Some(ui.min_rect());
+                })
+                .drop_without_applying_deltas();
             let rect = measured.unwrap();
             assert!(rect.width() <= 320.5);
             if let Some(previous) = baseline {
@@ -1911,7 +1934,7 @@ mod tests {
     fn resolution_changes_invalidate_preview_keys_and_prepared_images() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let regions = vec![([-20.0, 0.0], 20.0)];
         assert_ne!(super::preview_key(&c, None, &regions, 512), super::preview_key(&c, None, &regions, 1024));
         let result = super::compute_trace(c, None, regions, Some(image.clone()), vec![], vec![], 1024);
@@ -2002,7 +2025,7 @@ mod tests {
     fn preview_reuses_other_masks_and_active_region_wins_overlaps_in_both_render_paths() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let q = placement.point(super::Vec2::new(60.0, 20.0));
@@ -2045,9 +2068,10 @@ mod tests {
         assert_eq!(images[1].rgba, overlay.rgba);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        let output = h.ctx.run_ui(Default::default(), |ui| {
+        let mut output = h.ctx.run_ui(Default::default(), |ui| {
             crate::ref_images::show(&h.app, ui, ui.painter(), &proj);
         });
+        output.textures_delta.clear();
         assert!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count() >= 2);
         // A changed selection cannot be painted with the old masks, even before the next poll.
         h.app.tree.canvas_panel.as_mut().unwrap().points.remove(0);
@@ -2060,7 +2084,7 @@ mod tests {
         h.app.run("component.create", json!({"name": "Picture"})).unwrap();
         let c = colored_canvas(&mut h);
         let panel_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let regions = vec![([p.x, p.y], 20.0)];
@@ -2101,7 +2125,7 @@ mod tests {
     fn completed_old_tolerance_is_not_mistaken_for_the_current_request() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -2422,7 +2446,7 @@ mod tests {
         assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_choose");
         assert_eq!(status(&h), crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_by_id("browser.straighten_choose")));
         let picked = h.app.tree.canvas_panel.clone().unwrap();
-        let rise = (picked.b[1] - picked.a[1]).atan2(picked.b[0] - picked.a[0]).to_degrees();
+        let rise = (picked.b[1] - picked.a[1]).det_atan2(picked.b[0] - picked.a[0]).to_degrees();
         assert!((rise - 18.43).abs() < 1.0, "{picked:?}");
         // Vertical: the image turns by 90 - rise about Point A, in one undo step.
         let undo = h.app.session.undo.len();
@@ -2605,7 +2629,7 @@ mod tests {
     fn repeated_picks_in_one_region_keep_its_first_tolerance_and_other_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let pixels = [(15.0, 15.0), (60.0, 20.0), (20.0, 20.0), (25.0, 15.0), (30.0, 25.0), (15.0, 25.0)];
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -2655,7 +2679,7 @@ mod tests {
     }
 
     fn trace_point(c: &solidcraft_engine::doc::canvas::Canvas, x: f64, y: f64) -> [f64; 2] {
-        let image = super::PreparedTrace::new(c.bytes()).unwrap();
+        let image = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let point = super::TracePlacement::new(c, None, image.dimensions()).point(super::Vec2::new(x, y));
         [point.x, point.y]
     }
@@ -2867,7 +2891,7 @@ mod tests {
     fn repeated_picks_in_a_shaded_jpeg_region_are_not_separate_colours() {
         let mut h = crate::scenario::Harness::new();
         let c = shaded_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [15.0, 20.0, 25.0, 30.0, 60.0]
             .into_iter()
@@ -2898,11 +2922,11 @@ mod tests {
         h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, c.id));
         h.frames(4);
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let screen = |x| {
             let point = placement.point(super::Vec2::new(x, 20.0));
-            proj.to_screen(solidcore_record::Vec3::new(point.x, point.y, 0.0)).unwrap()
+            proj.to_screen(cad_values::Vec3::new(point.x, point.y, 0.0)).unwrap()
         };
         let first = screen(11.0);
         let second = screen(14.0);
@@ -2917,7 +2941,7 @@ mod tests {
     fn broad_tolerance_does_not_prevent_adding_another_source_colour() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2943,7 +2967,7 @@ mod tests {
     fn changing_confirmed_tolerances_does_not_merge_existing_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2964,7 +2988,7 @@ mod tests {
         h.app.preferences.language = "en".into();
         h.app.home.open = false;
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
         panel.trace_state.resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
