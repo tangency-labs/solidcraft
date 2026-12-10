@@ -752,6 +752,7 @@ fn plate_doc() -> (Document, u64) {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
@@ -875,6 +876,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
@@ -2586,6 +2588,7 @@ fn box_fillet_cut_timeline() {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
@@ -2627,6 +2630,7 @@ fn errors_are_reported_not_fatal() {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         },
         None,
     )
@@ -3039,6 +3043,165 @@ fn primitives_and_combine() {
     let st = m.state();
     assert_eq!(st.bodies.len(), 1);
     assert!(rel(measure(&st.bodies[0].body).unwrap().volume, 1000.0 - std::f64::consts::PI * 40.0) < 1e-3);
+}
+
+/// A Join that leaves its body in separate pieces says so, and so does a Mirror or a Pattern of
+/// it, whatever kind of feature it is: only a Mirror of an Extrude, a Rib or a raised Cell Grid
+/// said it, so copies of a Box, a Revolve or a Loft that joined nothing left the body in pieces
+/// without a word. A 10 mm cube carries a 2 mm cube joined to its +X face (x 10 to 12). A copy
+/// mirrored about x = 20 or moved 20 mm along X lies at x 28 to 30 or 30 to 32, apart; one
+/// mirrored about x = 5 or moved 12 mm back lies at x -2 to 0, on the cube's -X face, and joins it.
+#[test]
+fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
+    let boxed = |corner: Vec3, size: f64, operation: Operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.to_string().into(),
+        width: size.to_string().into(),
+        height: size.to_string().into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mirror = |tab: u64, at: f64| FeatureKind::Mirror {
+        features: vec![FeatureId(tab)],
+        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: format!("{at} mm").into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let pattern = |tab: u64, along: Vec3, spacing: f64| FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: vec![FeatureId(tab)],
+        pattern: PatternKind::Rectangular {
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            dir1: crate::points::Dir(along),
+            count1: "2".into(),
+            spacing1: format!("{spacing} mm").into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            alignment: Default::default(),
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+    };
+    let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces";
+    let hint = " (New Body makes it a body of its own)";
+    // Each case adds its features after the cube and gives the last one's id: the tab joined to
+    // the cube by a Box Join, then copies of it.
+    let tab = |doc: &mut Document| doc.add_feature(boxed(Vec3::new(10.0, 0.0, 0.0), 2.0, Operation::Join), None).unwrap();
+    let cases: [(&str, &dyn Fn(&mut Document) -> u64, usize, &str); 7] = [
+        ("a Box Join beside the cube", &|doc| doc.add_feature(boxed(Vec3::new(28.0, 0.0, 0.0), 2.0, Operation::Join), None).unwrap(), 2, hint),
+        (
+            "a Mirror apart",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(mirror(tab, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        (
+            "a Pattern apart",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(pattern(tab, Vec3::X, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        (
+            "a Mirror onto the cube",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(mirror(tab, 5.0), None).unwrap()
+            },
+            1,
+            "",
+        ),
+        (
+            "a Pattern onto the cube",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(pattern(tab, Vec3::new(-1.0, 0.0, 0.0), 12.0), None).unwrap()
+            },
+            1,
+            "",
+        ),
+        // The inner Mirror's copy lies on the cube's -X face (x -2 to 0) and joins it; the outer
+        // one copies that copy about x = 20, to x 40 to 42.
+        (
+            "a Mirror of a Mirror apart",
+            &|doc| {
+                let tab = tab(doc);
+                let inner = doc.add_feature(mirror(tab, 5.0), None).unwrap();
+                doc.add_feature(mirror(inner, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        // The tab made as a body of its own and joined to the cube by a Combine, which a Mirror
+        // copies about x = 20. A Combine has no New Body to point to.
+        (
+            "a Mirror of a Combine Join apart",
+            &|doc| {
+                doc.add_feature(boxed(Vec3::new(10.0, 0.0, 0.0), 2.0, Operation::NewBody), None).unwrap();
+                let combine = doc
+                    .add_feature(
+                        FeatureKind::Combine {
+                            target: "Body1".into(),
+                            tools: vec!["Body2".into()],
+                            operation: Operation::Join,
+                            keep_tools: false,
+                            offset: None,
+                            offset_edges: OffsetEdges::Sharp,
+                            offset_faces: Vec::new(),
+                            offset_radius: None,
+                            placement: Vec::new(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                doc.add_feature(mirror(combine, 20.0), None).unwrap()
+            },
+            2,
+            "",
+        ),
+    ];
+    for (case, copies, pieces, hint) in cases {
+        let mut doc = Document::new("p");
+        doc.add_feature(boxed(Vec3::ZERO, 10.0, Operation::NewBody), None).unwrap();
+        let last = copies(&mut doc);
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let lumps: Vec<usize> = m.state().bodies.iter().map(|b| b.body.lumps().map_or(0, |l| l.len())).collect();
+        assert_eq!(lumps, [pieces], "{case}");
+        let r = m.result(last).unwrap();
+        assert!(r.error.is_none(), "{case}: {:?}", r.error);
+        if pieces == 1 {
+            assert!(r.warning.is_none(), "{case}: {:?}", r.warning);
+        } else {
+            assert_eq!(r.warning, Some(format!("{apart}{hint}")), "{case}");
+        }
+    }
 }
 
 #[test]
@@ -3921,6 +4084,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
@@ -4468,6 +4632,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             one_sided_direction: None,
             to_ref: None,
             from_ref: None,
+            to2_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
             to_next: false,
@@ -4572,6 +4737,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     join_profile_arcs,
                     join_profile_curves,
                     to: None,
+                    to_ref: None,
                 },
                 None,
             )
@@ -6724,6 +6890,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     one_sided_direction: None,
                     to_ref: None,
                     from_ref: None,
+                    to2_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
                     to_next: false,
@@ -7087,6 +7254,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
                         to_next: false,
@@ -8735,6 +8903,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             normal: true,
             extend: false,
             whole_curves: true,
+            symmetric: false,
         },
         Some("Rib"),
     )
@@ -8789,6 +8958,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: false,
+                symmetric: false,
             },
             Some("RibLegacy"),
         )
@@ -8820,6 +8990,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("Web"),
         )
@@ -8848,6 +9019,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("ShallowRib"),
         )

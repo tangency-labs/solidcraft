@@ -751,6 +751,14 @@ impl Document {
         // The names each text parameter built from parameters reads (#26038).
         let text_refs: BTreeMap<String, Vec<String>> =
             self.text_params.iter().filter(|p| p.built).map(|p| (p.name.clone(), crate::text_params::references(&p.text))).collect();
+        // Who reads each built text parameter, in one pass over those references: asking per text
+        // parameter which texts read it walked every reference once per text parameter (#29895).
+        let mut built_readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (n, reads) in &text_refs {
+            for x in reads {
+                built_readers.entry(x.as_str()).or_default().push(n.as_str());
+            }
+        }
         let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
         {
             let all = self.all_param_exprs();
@@ -870,19 +878,25 @@ impl Document {
                 });
             }
         }
+        // One index of the text parameters for the whole listing: reading each built text's words
+        // looks up every name it reads, and a scan of the text list per name made many text
+        // parameters quadratic to list (#29895).
+        let text_lookup = crate::text_params::TextLookup::new(&self.text_params);
         for p in &self.text_params {
             // A text built from parameters shows what it comes to now, or why it can't. A plain text
             // shows its own text: looking it up by name would show another row's when two share a name.
             let (text, error) = if !p.built {
                 (p.text.clone(), None)
             } else {
-                match self.text_value(&p.name, &vals) {
+                match self.text_value_indexed(&text_lookup, &p.name, &vals) {
                     Ok(text) => (text, None),
                     Err(e) => (p.text.clone(), Some(e.to_string())),
                 }
             };
             let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
-            readers.extend(text_refs.iter().filter(|(_, r)| r.contains(&p.name)).map(|(n, _)| n.clone()));
+            if let Some(readers_of_it) = built_readers.get(p.name.as_str()) {
+                readers.extend(readers_of_it.iter().map(|&n| n.to_string()));
+            }
             rows.push(ParamRow {
                 name: p.name.clone(),
                 expression: p.text.clone(),
@@ -1415,8 +1429,15 @@ impl Document {
                 if target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
+                // A text column's cell names parameters only when it is built from them.
+                let text = self.text_param(target).is_some();
+                let references = |value: &String| match text {
+                    true if crate::text_params::is_built(value) => crate::text_params::references(value),
+                    true => Vec::new(),
+                    false => expr::references(value),
+                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| expr::references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -1771,22 +1792,29 @@ impl Document {
         for rule in &mut self.configs.rules {
             rule.rename_parameter(old, new, rename);
         }
-        // A text parameter's cells are texts, not expressions.
+        // A text parameter's cells are texts, not expressions: only one built from parameters
+        // names them, in its own words (`'STRIP-' + number(k, 0)`).
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
         // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            if text {
-                break;
-            }
             let changed: Vec<(usize, String)> = self
                 .configs
                 .columns
                 .iter()
                 .zip(&r.cells)
                 .enumerate()
-                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
-                .filter_map(|(i, (_, cell))| {
-                    let renamed = rename(cell, old, new);
+                .filter_map(|(i, (column, cell))| {
+                    let crate::config::Column::Param(c) = column else { return None };
+                    let renamed = if texts.contains(c) {
+                        if !crate::text_params::is_built(cell) {
+                            return None;
+                        }
+                        crate::text_params::rename_reference(cell, old, new)
+                    } else if text {
+                        return None;
+                    } else {
+                        rename(cell, old, new)
+                    };
                     (renamed != *cell).then_some((i, renamed))
                 })
                 .collect();
@@ -2355,11 +2383,17 @@ pub(crate) mod param_rows_tests {
         static PARAM_SEARCHES: Cell<usize> = const { Cell::new(0) };
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
     pub(crate) fn count_param_search() {
         PARAM_SEARCHES.set(PARAM_SEARCHES.get() + 1);
+    }
+
+    /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
+    pub(crate) fn count_text_search() {
+        TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -2764,6 +2798,33 @@ pub(crate) mod param_rows_tests {
         let all: Vec<String> = (0..sketches).map(|i| format!("Feature:S{i}")).collect();
         assert_eq!(texts[0].used_by, all);
         assert!(texts[1..].iter().all(|r| r.used_by.is_empty()));
+    }
+
+    /// Listing a design of many text parameters built from parameters took quadratic time: every
+    /// built text's words looked each name they read up in the text list by a scan, and every row
+    /// walked every built text's references to find its readers (#29895). The rows read through
+    /// one index of the text parameters, so listing them searches the text list not at all.
+    #[test]
+    fn the_listing_searches_the_text_list_no_thing_like_its_number_of_text_parameters() {
+        let texts = 2000;
+        let mut doc = Document::new("many texts");
+        doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
+        TEXT_SEARCHES.set(0);
+        let rows = doc.param_rows();
+        // Reading the words of the 2000 built texts used to search the list once per name per
+        // text, 2000 × 2000 at least; the index makes it none.
+        assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // Every text reads the same words and comes to the same text.
+        let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
+        assert_eq!(built.len(), texts);
+        assert!(built.iter().all(|r| r.text.as_deref() == Some("S5")));
+        // Each text reads `h`, so `h` lists every one of them, in name order.
+        let h = rows.iter().find(|r| r.name == "h").unwrap();
+        assert_eq!(h.used_by.len(), texts);
+        assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
+        assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
     }
 
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`

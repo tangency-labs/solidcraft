@@ -166,11 +166,13 @@ use crate::topology::proto_topology::{
 };
 use crate::EntityRef;
 
+use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::{drop_duplicate_edge_runs, merge_runs_read_on_neighbour_edges};
+use super::edge_along_face::merge_runs_beside_edges;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1947,6 +1949,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         super::curved_strip::probe(k, &*brep, &intersections)?;
         drop_strip_crossings(k, &*brep, &mut intersections, approx_tol)?;
 
+        // Not upstream (#29376): an edge that lies along a face of the other operand within
+        // the error of its own construction takes the curves that face cuts beside it
+        // (module docs of `edge_along_face`).
+        merge_runs_beside_edges(k, brep, &mut intersections)?;
+
         // Not upstream (tangency-labs/solidcraft#29265): a run along an edge that the
         // classification splits where it enters a neighbour edge's zone is one run along
         // that edge (module docs of `duplicate_edge_run`).
@@ -1956,6 +1963,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the same pair is from end to end is a second copy of that edge, no event
         // (module docs of `duplicate_edge_run`).
         drop_duplicate_edge_runs(k, &*brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcore#3655): a curve's run along an edge whose
+        // other face is the same analytic surface as the pair's other face, and copied onto
+        // it by their coincident pair, is a second copy of that edge (module docs of
+        // `coincident_copy_run`).
+        drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
