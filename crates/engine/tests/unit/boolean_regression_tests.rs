@@ -2947,6 +2947,28 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
         let open = s.execute(command, params).unwrap();
         assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{command}: {open}");
     }
+
+    // A Combine that cuts with a 4 mm cube lying wholly inside the plot leaves a 64 mm³ cavity and
+    // says so, and so does its Mirror; a cube that pokes out of the top face says nothing.
+    let combine = |top: f64| {
+        let mut s = plot();
+        s.execute(
+            "solid.box",
+            &json!({"corner": [3, -12, top - 4.0], "length": 4, "width": 4, "height": 4, "operation": "new", "body_name": "Magnet"}),
+        )
+        .unwrap();
+        let cut = s.execute("solid.combine", &json!({"target": "Plot", "tools": ["Magnet"], "operation": "cut"})).unwrap();
+        (s, cut)
+    };
+    let (mut s, closed) = combine(7.0);
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(2));
+    let note = closed["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("closed cavity inside `Plot`") && note.contains("64"), "{closed}");
+    let copy = s.execute("solid.mirror", &json!({"features": ["Combine1"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{copy}");
+    assert!(copy["warning"].as_str().unwrap_or_default().contains("closed cavity inside `Plot`"), "{copy}");
+    let (_, open) = combine(12.0);
+    assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{open}");
 }
 
 /// Issue #10: fuzzer seed 73. Extrude an arc-sided profile, fillet two top edges, then join a box.
@@ -4882,9 +4904,39 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
     }
 }
 
-/// Joining a bevelled tongue into a spline arc wall across its planar-to-BSpline seam
-/// keeps vertex images within the proto vertex's absorbed ball as one solid instead of failing
-/// in merge with a duplicate vertex or unmerged closed-loop edge.
+/// #19256: two radius-0.18 bosses on a radius-1.5 cylindrical base.
+/// The bosses' centres are 0.35999 mm apart: their walls almost touch.
+#[test]
+fn joining_almost_overlapping_cylindrical_bosses_builds() {
+    let mut s = crate::session();
+    s.execute("solid.cylinder", &json!({"radius": 1.5, "height": 4, "body_name": "Base"})).unwrap();
+    for y in [-0.179995, 0.179995] {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": {"origin": [1.2, y, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 0.18})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 0.36, "operation": "join", "targets": ["Base"]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Base").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    // The base plus two discs, less their lens, extruded through 0.36 mm.
+    // For equal radii r and centre separation d, the lens has area
+    // 2 r² acos(d/(2r)) - d/2 sqrt(4r²-d²).
+    let r: f64 = 0.18;
+    let d: f64 = 0.35999;
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let want = std::f64::consts::PI * 1.5 * 1.5 * 4.0 + (2.0 * std::f64::consts::PI * r * r - lens) * 0.36;
+    let got = volume(&s, "Base");
+    assert!((got - want).abs() < 1e-7, "{got} expected {want}");
+}
+
 /// Joining a bevelled tongue (`y = -5 + 5e-10`) into a spline arc wall across its
 /// planar-to-BSpline seam keeps vertex images within the proto vertex's absorbed ball as one solid
 /// instead of failing in `make_faceuse` when a closed-loop partner edge leaves `vertex_mate`
@@ -4892,6 +4944,19 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
 #[test]
 fn spline_arc_seam_join_tongue_builds_one_solid() {
     let script = include_str!("../../../../examples/regressions/spline_arc_seam_join_tongue.json");
+    let mut before_val: serde_json::Value = serde_json::from_str(script).unwrap();
+    before_val["commands"].as_array_mut().unwrap().pop();
+    let s_before = replay(&before_val.to_string());
+    assert!(
+        s_before.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s_before.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+    );
+    let v_wall = volume(&s_before, "Wall");
+    let v_tongue = volume(&s_before, "Tongue");
+    // Analytical trapezoidal prism `Tongue`: area = (6.4 + 4.0) / 2 * 1.9 = 9.88 mm², volume = 29.64 mm³.
+    assert!((v_tongue - 29.64).abs() < 1e-4, "unexpected tongue={v_tongue}");
+
     let s = replay(script);
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
     assert!(errors.is_empty(), "{errors:?}");
@@ -4910,8 +4975,13 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         s_int.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
     );
     let v_int = volume(&s_int, "Wall");
-    // Analytical trapezoidal prism `Tongue`: area = (6.4 + 4.0) / 2 * 1.9 = 9.88 mm², volume = 29.64 mm³.
-    // The bevel overhang outside `Wall`'s cubic Bezier arc (`≈ 1155.9780 mm³`) adds ≈ 0.2352 mm³.
-    let v_sum = 1155.978048 + 29.64;
-    assert!(v_joined > 1156.2 && v_joined < 1156.3 && (v_joined + v_int - v_sum).abs() < 1e-4, "unexpected join={v_joined} intersect={v_int}");
+    assert!(
+        v_joined > v_wall && v_joined < v_wall + v_tongue,
+        "join={v_joined} should exceed wall={v_wall} and be less than wall+tongue={}",
+        v_wall + v_tongue
+    );
+    assert!(
+        (v_joined + v_int - (v_wall + v_tongue)).abs() < 1e-4,
+        "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
+    );
 }

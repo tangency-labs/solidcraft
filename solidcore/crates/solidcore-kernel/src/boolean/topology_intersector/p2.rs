@@ -2570,11 +2570,13 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
-        // A common edge is squeezed away, with any relation it has, for a proto vertex that
-        // straddles a seam or has a bounded absorbed ball, and only when the whole of the edge
-        // (and any paired closed-loop edge on `shared`) lies within that distance of the shared
-        // vertex. A longer edge between the two, or any common edge elsewhere, keeps them two
-        // vertices.
+        // A common edge is squeezed away, with any relation it has, only for a proto vertex
+        // that straddles a seam or has a bounded absorbed ball, and only when the whole of
+        // the edge (and any paired closed-loop edge on `shared`) lies within that distance of
+        // the shared vertex (a bounding box of its curve over its interval): it is then a
+        // piece of the one point, as a proto edge between two combined proto vertices is a
+        // self-loop dropped within its ends' reach. A longer edge between the two, or any
+        // common edge elsewhere, keeps them two vertices.
         let common = brep.vertex_common_edges(survivor, deleted)?;
         if !common.is_empty() && !on_seam && absorbed_bound <= 0.0 {
             return Ok(false);
