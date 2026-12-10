@@ -10917,8 +10917,12 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
 
 /// The occurrences that `doc`'s active rigid joints and rigid groups join, directly or through
 /// other parts, to the root or a grounded occurrence: nothing moves them, they are where those
-/// joints put them. A joint that moves keeps a captured move of its part.
+/// joints put them. A joint that moves keeps a captured move of its part. Read from the assembly
+/// the solver places ([`Document::active_assembly`]): an inactive pattern copy, or a joint waiting
+/// for its marker, ties nothing.
 fn tied_to_fixed(doc: &Document) -> std::collections::HashSet<u64> {
+    let active = doc.active_assembly();
+    let doc = &*active;
     let fixed: std::collections::HashSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     let rigid_groups = doc.rigid_group_joints();
     let mut joined: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();

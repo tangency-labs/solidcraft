@@ -7643,7 +7643,8 @@ fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
         let mut read = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         let at = box_b_min(&mut read);
         assert!(near(at, shown), "grounded A: {grounded}: read again at {at:?}, the session shows {shown:?}");
-        let path = std::env::temp_dir().join(format!("solidcraft-29883-{grounded}-{}.sc", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pair.sc");
         run(&mut s, "file.save", json!({"path": path, "cache": false}));
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path, "reuse_import": false}));
@@ -7652,7 +7653,6 @@ fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
         let mut host = Session::default();
         run(&mut host, "component.insert_design", json!({"path": path, "name": "Pair"}));
         let at = box_b_min(&mut host);
-        std::fs::remove_file(&path).unwrap();
         assert!(near(at, shown), "grounded A: {grounded}: inserted at {at:?}, the session shows {shown:?}");
     }
 }
