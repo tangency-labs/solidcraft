@@ -4765,6 +4765,21 @@ fn finish_pattern(
         if body_name_template.is_some() && is_comp_pattern {
             return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
         }
+        // A pattern of a component pattern places occurrences, as a pattern of components does:
+        // neither leaves one out.
+        let skips_members = match &pattern {
+            solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+            | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+            | solidcraft_doc::PatternKind::Path { skip_members, .. } => !skip_members.is_empty(),
+        };
+        if is_comp_pattern && (!pattern.skips().is_empty() || skips_members) {
+            let command = match &pattern {
+                solidcraft_doc::PatternKind::Rectangular { .. } => RECTANGULAR_PATTERN,
+                solidcraft_doc::PatternKind::Circular { .. } => CIRCULAR_PATTERN,
+                solidcraft_doc::PatternKind::Path { .. } => PATH_PATTERN,
+            };
+            return Err(bad(command, "skipping instances is available for features and bodies"));
+        }
         let copied = bodies.clone();
         let sources = features.clone();
         let mut kind = FeatureKind::Pattern {
