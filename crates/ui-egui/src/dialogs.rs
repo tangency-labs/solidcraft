@@ -94,6 +94,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.sphere", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.combine", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -1806,6 +1807,24 @@ impl Dialog {
                 },
                 crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
+            "solid.wedge" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.wedge",
+                    fields: vec![
+                        ("length", length_default(s, "20")),
+                        ("width", length_default(s, "20")),
+                        ("height", length_default(s, "20")),
+                        ("top_x_min", length_default(s, "0")),
+                        ("top_x_max", length_default(s, "20")),
+                        ("top_z_min", length_default(s, "0")),
+                        ("top_z_max", length_default(s, "0")),
+                    ],
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.wedge"),
+            ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
                     cmd: "solid.coil",
@@ -2059,6 +2078,7 @@ impl Dialog {
             }
         }
         Self::take_component_bodies(app, &mut d);
+        crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
         // Sphere and Torus also go to a sketch point (#9403).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
@@ -2066,7 +2086,7 @@ impl Dialog {
             *at = s.selection.iter().find_map(|sel| match sel {
                 Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
                 Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } if sketch_points => {
+                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
                     crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
                 }
                 _ => None,
@@ -4474,6 +4494,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.sphere" => "SPHERE",
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
+            "solid.wedge" => "ui.wedge_title",
             _ => "TORUS",
         },
         Kind::Combine { .. } => "COMBINE",
@@ -5245,21 +5266,16 @@ fn pick_text(
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
-    } else if custom_axis {
-        if let Some(axis) = stored_revolve_axis(&d.kind) {
-            match axis.get("at") {
-                // A kept edge or face of the model (one no longer found).
-                Some(at) => format!("Custom axis\nThe edge or face at {at}\nClick to select a replacement axis"),
-                None => format!(
-                    "Custom axis\nOrigin: {}\nDirection: {}\nClick to select a replacement axis",
-                    axis.get("origin").map(ToString::to_string).unwrap_or_default(),
-                    axis.get("dir").map(ToString::to_string).unwrap_or_default()
-                ),
-            }
+        if alignment.is_some() && !selected_text.is_empty() {
+            format!("{selected_text}\n{}", input_hint())
+        } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
+            // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
+            custom_axis_help(s, reference)
         } else {
-            hint(inp).to_string()
+            reference.to_string()
         }
+    } else if custom_axis {
+        stored_revolve_axis(&d.kind).map_or_else(|| hint(inp).to_string(), |axis| custom_axis_help(s, axis))
     } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
         format!("{selected_text}\n{}", input_hint())
     } else {
@@ -5268,6 +5284,35 @@ fn pick_text(
     // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
     let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
+}
+
+/// The tooltip of an Axis row that holds a saved axis no pick stands for: a line by its origin and
+/// direction, or a kept edge or face of the model (one no longer found) by where it was.
+fn custom_axis_help(s: &Session, axis: &Value) -> String {
+    let coordinates = |v: Option<&Value>, length: bool| -> String {
+        let shown = |c: &Value| match (c.as_f64(), c.as_str()) {
+            (Some(n), _) if length => crate::length_input::shown(&s.doc, n),
+            (Some(n), _) => {
+                let text = format!("{n:.6}");
+                let text = text.trim_end_matches('0').trim_end_matches('.');
+                if text == "-0" { "0".to_owned() } else { text.to_owned() }
+            }
+            // A coordinate saved as an expression, shown as its value when it has one.
+            (None, Some(expr)) => s.doc.eval(expr, ValueKind::Length).map_or_else(|_| expr.to_owned(), |mm| crate::length_input::shown(&s.doc, mm)),
+            (None, None) => c.to_string(),
+        };
+        let text = v
+            .and_then(Value::as_array)
+            .map_or_else(|| v.map(ToString::to_string).unwrap_or_default(), |c| c.iter().map(shown).collect::<Vec<_>>().join(", "));
+        format!("({text})")
+    };
+    if let Some(at) = axis.get("at") {
+        tr!("dialog.custom_axis_help_at", point = &coordinates(Some(at), true))
+    } else if axis.get("origin").is_some() || axis.get("dir").is_some() {
+        tr!("dialog.custom_axis_help_line", origin = &coordinates(axis.get("origin"), true), direction = &coordinates(axis.get("dir"), false))
+    } else {
+        tr!("dialog.custom_axis_help").into()
+    }
 }
 
 /// An input named by where it was when its row was drawn and by its label: a control may add or
@@ -10891,7 +10936,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if let Some((point, normal)) = *at {
                 match *cmd {
-                    "solid.box" => {
+                    "solid.box" | "solid.wedge" => {
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
                     }
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
@@ -11815,6 +11860,14 @@ pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     best.map(|x| x.1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bodies [`face_sel_on`] measured triangles of, on this thread (a test counts them).
+    pub(crate) static FACE_BODIES_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Measure every body, as before the boxes (a bench times both).
+    pub(crate) static FACE_SCAN_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The body face containing a point (nearest triangle).
 pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
@@ -11830,8 +11883,23 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
     let mut best: Option<(f64, &solidcraft_engine::doc::ModelBody, usize, Vec3)> = None;
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
-        let p = stored_on(&frames, &b.name, p0);
+    let bodies: Vec<_> = st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)).map(|b| (b, stored_on(&frames, &b.name, p0))).collect();
+    // No face further than the tolerance below is taken (at most a body's chord tolerance and
+    // rounding): twice the widest one. A body whose box lies further holds no such face, so its
+    // triangles are not measured. A point that is not finite in some body's frame scans them all.
+    let reach = if bodies.iter().all(|(_, p)| p.is_finite()) {
+        2.0 * bodies.iter().map(|(b, p)| b.display_tol().max(1e-3) + 1e-6 * p.len()).fold(0.0, f64::max)
+    } else {
+        f64::INFINITY
+    };
+    #[cfg(test)]
+    let reach = if FACE_SCAN_ALL.with(std::cell::Cell::get) { f64::INFINITY } else { reach };
+    for &(b, p) in &bodies {
+        if b.mesh_bounds().distance_to(p) > reach {
+            continue;
+        }
+        #[cfg(test)]
+        FACE_BODIES_SCANNED.with(|n| n.set(n.get() + 1));
         let m = b.mesh();
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
@@ -12762,13 +12830,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 && let Some(first) = setbacks.first()
             {
                 let corners = fillet_corners(s, sels(&d, 0));
+                // The saved corners are in the body's own frame; the dialog's picks, and the command
+                // it hands them to, are where the body is shown (a moved part's corners too).
+                let frames = stored_frames(s);
+                let shown_on = d.picked_edges.iter().find_map(|e| match e {
+                    Sel::Edge { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+                let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
                 let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(c.vertex.0) < VERTEX_TOLERANCE));
+                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(c.vertex.0), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }
@@ -13154,6 +13230,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             // A box placed by its centre is edited by that centre, so it stays centred (#14487).
             d.extra.insert(if *centred { "center" } else { "corner" }.into(), pt_expr(corner));
+            d
+        }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
+            let mut d = start("solid.wedge")?;
+            d.kind = Kind::Primitive {
+                cmd: "solid.wedge",
+                fields: vec![
+                    ("length", stored_length(s, length)),
+                    ("width", stored_length(s, width)),
+                    ("height", stored_length(s, height)),
+                    ("top_x_min", stored_length(s, top_x_min)),
+                    ("top_x_max", stored_length(s, top_x_max)),
+                    ("top_z_min", stored_length(s, top_z_min)),
+                    ("top_z_max", stored_length(s, top_z_max)),
+                ],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("corner".into(), pt_expr(corner));
             d
         }
         FeatureKind::Cylinder { base, axis, radius, height, operation, references } => {
@@ -14177,9 +14273,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
         }
     }
-    // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK.
+    // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK. A cut
+    // names the material it keeps there (#29393), never a piece it split a body into.
+    let names = if solidcraft_engine::doc::keeps_removed_material(&f.kind) { &f.kept_names } else { &f.body_names };
     if body_name_slot(&d.kind).is_some()
-        && let Some(name) = f.body_names.first().filter(|name| !name.trim().is_empty())
+        && let Some(name) = names.first().filter(|name| !name.trim().is_empty())
     {
         d.extra.insert("body_name".into(), json!(name));
     }
