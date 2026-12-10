@@ -4007,7 +4007,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4041,7 +4041,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
@@ -4089,7 +4089,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4131,7 +4131,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
@@ -4186,7 +4186,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4220,7 +4220,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,

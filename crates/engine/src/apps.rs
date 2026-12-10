@@ -486,6 +486,7 @@ mod tests {
         assert!(resolve("viewer").is_none(), "nothing added yet");
         assert!(resolve(&program.to_string_lossy()).is_none(), "a program path is not a target");
         set_targets(std::slice::from_ref(&added));
+        // The program is a shell script: only a Unix system can start it.
         #[cfg(unix)]
         let found = resolve("viewer").map(|r| r.target.id);
         #[cfg(unix)]

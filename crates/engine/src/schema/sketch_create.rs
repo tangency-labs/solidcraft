@@ -1767,6 +1767,7 @@ fn text_height<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Erro
             return refuse("`height` must be a length in mm, or an expression");
         }
         match v.as_f64() {
+            Some(h) if h >= 1e5 => refuse("`height` must be less than 100000 mm"),
             Some(h) if !(h > 1e-6 && h < 1e5) => refuse("`height` must be positive"),
             _ => Ok(v),
         }

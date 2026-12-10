@@ -1284,6 +1284,11 @@ solid.extrude .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.extrude .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.extrude .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.extrude .to2 Point3
+solid.extrude .to2.plane<Plane>.origin PointExpr3
+solid.extrude .to2.plane<Plane>.origin<PointExpr3>.x LengthExpr
+solid.extrude .to2.plane<Plane>.origin<PointExpr3>.y LengthExpr
+solid.extrude .to2.plane<Plane>.origin<PointExpr3>.z LengthExpr
+solid.extrude .to2.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.extrude .to_offset LengthExpr
 solid.extrude .to_offset2 LengthExpr
 solid.fillet .distance LengthExpr

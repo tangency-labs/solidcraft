@@ -1068,13 +1068,15 @@ fn resolve_uncached(
         }
         LinkSource::Body { body } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let mesh = b.mesh();
             match kind {
-                LinkKind::Intersect => section(plane, &mesh, None, shaded_flat(b)),
-                _ => match exact_silhouette(b, plane) {
-                    Some(g) if !g.is_empty() => g,
-                    _ => silhouette(plane, &mesh, Some(&b.body)),
-                },
+                LinkKind::Intersect => body_section(b, plane, || b.mesh())?,
+                _ => {
+                    let mesh = b.mesh();
+                    match exact_silhouette(b, plane) {
+                        Some(g) if !g.is_empty() => g,
+                        _ => silhouette(plane, &mesh, Some(&b.body)),
+                    }
+                }
             }
         }
         LinkSource::Vertex { body, at } => {
@@ -5161,26 +5163,94 @@ fn face_facing(body: &solidcraft_kernel::Body, face: u32, n: Vec3, sum: f64) -> 
     }
 }
 
+/// Convert exact axial section pieces from the kernel into sketch-plane [`LinkGeom`] curves.
+fn axial_pieces_to_link_geom(pieces: Vec<solidcraft_kernel::AxialPiece>, plane: &Plane) -> Vec<LinkGeom> {
+    use solidcraft_kernel::AxialPiece;
+    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
+            AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
+            AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
+        })
+        .collect()
+}
+
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
 /// one of revolution (a cylinder, cone, sphere or torus) and the plane holds its axis: lines
 /// and circles from the kernel, trimmed at the face's edges ([`solidcraft_kernel::axial_face_section`],
 /// #17496, #17498, #17499, #17500). `None` for any other face or plane, which [`section`] cuts.
 fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
-    use solidcraft_kernel::AxialPiece;
     let Some(pieces) = solidcraft_kernel::axial_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))? else {
         return Ok(None);
     };
-    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
-    Ok(Some(
-        pieces
-            .into_iter()
-            .map(|piece| match piece {
-                AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
-                AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
-                AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
-            })
-            .collect(),
-    ))
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
+/// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
+/// ([`solidcraft_kernel::revolved_face_section`]). `None` for any other face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+    let Some(pieces) = solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
+/// ([`revolved_section`]: cylinders, cones, spheres and tori whose axis lies in `plane`, and flat
+/// faces square to `plane`) is sectioned from its exact B-rep geometry; any remaining faces fall
+/// back to [`section_excluding`] on the display mesh.
+fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
+    if body.body.is_mesh() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    let face_count = body.body.face_count();
+    let mut exact = Vec::new();
+    let mut exact_faces = std::collections::BTreeSet::new();
+    for index in 0..face_count {
+        let Ok(face) = u32::try_from(index) else { break };
+        if let Some(pieces) = revolved_section(body, plane, face)? {
+            exact.extend(pieces);
+            exact_faces.insert(face);
+        }
+    }
+    if exact_faces.is_empty() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    let size = body.body.size().max(1e-9);
+    let exact: Vec<_> = exact.into_iter().map(outline_piece).collect();
+    let mut out: Vec<LinkGeom> =
+        solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
+    if exact_faces.len() < face_count {
+        let mesh = mesh();
+        if mesh.tri_face.iter().any(|f| !exact_faces.contains(f)) {
+            out.extend(section_excluding(plane, &mesh, &exact_faces, shaded_flat(body)));
+        }
+    }
+    Ok(out)
+}
+
+/// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.
+#[derive(Clone, Copy)]
+enum SectionFaces<'a> {
+    All,
+    Only(u32),
+    Exclude(&'a std::collections::BTreeSet<u32>),
+}
+
+impl SectionFaces<'_> {
+    fn includes(self, face: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(wanted) => face == wanted,
+            Self::Exclude(excluded) => !excluded.contains(&face),
+        }
+    }
 }
 
 /// Section of a mesh (or one of its faces) with the sketch plane.
@@ -5202,8 +5272,21 @@ const STL_CHORD: f64 = 2e-4;
 /// `shaded_flat`: `m` is the display mesh of a mesh body without shading normals of its own
 /// ([`shaded_flat`]), whose section takes the surface's normals from its facets.
 pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    let faces = match face {
+        Some(f) => SectionFaces::Only(f),
+        None => SectionFaces::All,
+    };
+    section_with_faces(plane, m, faces, shaded_flat)
+}
+
+/// Section of a mesh excluding faces already sectioned from exact geometry.
+fn section_excluding(plane: &Plane, m: &Mesh, excluded: &std::collections::BTreeSet<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    section_with_faces(plane, m, SectionFaces::Exclude(excluded), shaded_flat)
+}
+
+fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> Vec<LinkGeom> {
     let size = m.bounds().diagonal().max(1e-9);
-    let (segs, exact, sag) = section_segments(plane, m, face, shaded_flat);
+    let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
     let refine = |v: Vec<LinkGeom>| -> Vec<LinkGeom> { refine_rounds(v, &exact, size) };
     let lossy = refine(fit_segments_within(&segs, size, false, size * 2e-3, shaded_flat));
@@ -5417,7 +5500,7 @@ fn plain_distance(g: &LinkGeom, p: Vec2) -> Option<f64> {
 /// its B-rep face), the crossings that lie exactly on the surface (on a ruling), and the
 /// facets' sag there: the furthest the surface strays from a crossed edge, at its middle.
 /// `shaded_flat`: the mesh is a mesh body's shaded flat ([`shaded_flat`]).
-fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
+fn section_segments(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
     let size = m.bounds().diagonal().max(1e-9);
     let q = size * 1e-7;
     let key = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
@@ -5589,7 +5672,7 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
     };
     let mut segs: Vec<(Vec2, Vec2, u32)> = Vec::new();
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if face.is_some_and(|x| x != *f) {
+        if !faces.includes(*f) {
             continue;
         }
         let Some(tri) = m.tri(t) else { continue };

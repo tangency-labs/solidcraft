@@ -2250,6 +2250,34 @@ fn sheet_hatch_dots_are_eighty_real_disks_and_never_zero_length_strokes() {
 }
 
 #[test]
+fn a_rectangle_with_a_round_hole_takes_a_hatch() {
+    let (mut s, _, _, made) = sheet_editor();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[15,10],"p1":[75,50]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[45,30],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inspected = run(&mut s, "drawing.fill.profiles", json!({"sketch":made["sketch"]}));
+    let boundary = inspected["fill_profiles"]["boundaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|boundary| boundary["holes"].as_array().unwrap().len() == 1)
+        .unwrap()
+        .clone();
+    let imported = run(&mut s, "drawing.pattern.import", json!({"kind":"builtin","pattern":"lines_45"}));
+    let pattern = imported["patterns"][0]["id"].clone();
+    let result = run(
+        &mut s,
+        "drawing.sketch.fill",
+        json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"hatch","pattern":pattern,"pen_width_mm":0.25}}),
+    );
+    let fill = ids::decode(result["fills"][0]["fill"].as_str().unwrap()).unwrap();
+    let owner = open_one(&s);
+    let built = crate::drawing_scene::build(&s, &owner, owner.sheets[0].id).unwrap();
+    let group = built.scene.groups.iter().find(|group| group.object == fill).unwrap();
+    assert!(group.items.len() > 40, "the plate is hatched: {} lines", group.items.len());
+}
+
+#[test]
 fn sheet_pattern_snapshots_preserve_duplicates_phase_units_and_references() {
     let (mut s, _, _, made, boundary) = sheet_fill_fixture(false);
     let source = "*PHASE,Original\n0,1,2,-1,2,1,-1,0,-2\n\n*PHASE,Separate definition\n90,0,0,0,3\n\n";
