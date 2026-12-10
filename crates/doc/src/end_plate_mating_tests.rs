@@ -378,7 +378,7 @@ fn chamfers_cut_on_the_entry_face_and_the_far_side() {
         };
         cut(&st) - cut(&after)
     };
-    let cone = |w: f64| std::f64::consts::PI * ((w.powi(3) - (w - 1.0).powi(3)) / 3.0 - 121.0);
+    let cone = |w: f64| std::f64::consts::PI * ((w * w * w - (w - 1.0) * (w - 1.0) * (w - 1.0)) / 3.0 - 121.0);
     let (face, back) = (slab_lost(500.0), slab_lost(511.0));
     let hole = std::f64::consts::PI * 121.0;
     assert!(near(face, 4.0 * (hole + cone(13.0))), "entry face: {face} vs {}", 4.0 * (hole + cone(13.0)));
@@ -713,7 +713,7 @@ fn a_mitred_pair_of_one_type_bolts_plate_to_plate() {
 fn square_meets_angled(ep1: Vec<Hole>, ep2: Vec<Hole>) -> (Document, u64, u64) {
     let mut doc = Document::new("mating");
     add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "A", json!({}));
-    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (s, c) = cad_geom::det::sin_cos(30f64.to_radians());
     let b = add_member(&mut doc, [[520.0, 0.0], [520.0 + 400.0 * c, 400.0 * s]], tube(), "B", json!({}));
     let name = doc.feature(b).unwrap().name.clone();
     let trim = json!({"type": "frame_trim", "members": [{"feature": name, "line": "l1"}],
