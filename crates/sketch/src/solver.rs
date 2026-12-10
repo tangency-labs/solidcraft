@@ -757,6 +757,13 @@ impl State<'_> {
         let (cb, rb) = self.round(b);
         circles.gap(ca.dist(cb), ra, rb)
     }
+    /// What a distance between two circles or arcs reads, as they lie: the gap, kept a distance
+    /// when a far edge has since moved inside the other circle ([`TwoCircles::measured`]).
+    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+        let (ca, ra) = self.round(a);
+        let (cb, rb) = self.round(b);
+        circles.measured(ca.dist(cb), ra, rb)
+    }
     fn slot_length(&self, a: usize, b: usize) -> f64 {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
@@ -1202,7 +1209,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
         }
         LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
         PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
-        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_gap(a, b, circles),
+        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_measured(a, b, circles),
         Length { l, .. } => {
             let (a, b) = s.line(l);
             a.dist(b)

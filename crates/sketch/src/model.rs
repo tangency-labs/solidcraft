@@ -489,6 +489,17 @@ impl TwoCircles {
             TwoCircles::FarB => distance - ra + rb,
         }
     }
+    /// What a dimension with these edges reads as the circles lie: the distance between its two
+    /// edge points. As [`Self::gap`], except that a far edge and a near one stay a distance apart
+    /// when the circles have since moved one inside the other, where the signed gap turns
+    /// negative (radii 1 and 10, centres 2 apart: the far edge of the small one is 7 from the
+    /// near edge of the large one, not -7).
+    pub fn measured(self, distance: f64, ra: f64, rb: f64) -> f64 {
+        match self {
+            TwoCircles::FarA | TwoCircles::FarB => self.gap(distance, ra, rb).abs(),
+            _ => self.gap(distance, ra, rb),
+        }
+    }
     /// How far apart the centres are when the gap is `value` (the inverse of [`Self::gap`]).
     pub fn centres_apart(self, value: f64, ra: f64, rb: f64) -> f64 {
         match self {

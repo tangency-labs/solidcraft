@@ -322,6 +322,26 @@ fn far_edges_of_two_circles_measure_past_their_centres() {
 }
 
 /// #26202: the side of a circle a click is on, from another circle or from a line.
+/// A driven far-edge dimension still reads the distance between its edge points after the
+/// circles move one inside the other (radii 1 and 10): 3 with centres 12 apart, 7 with
+/// centres 2 apart, in both orders.
+#[test]
+fn a_far_edge_dimension_reads_a_distance_after_the_circles_nest() {
+    for small_first in [true, false] {
+        let (mut sk, a, b, cb) = two_circles(1.0, 12.0, 10.0);
+        let k = sk.constraints.len();
+        let kind = if small_first {
+            ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::FarA }
+        } else {
+            ConstraintKind::CircleCircleDistance { a: b, b: a, value: 3.0, circles: TwoCircles::FarB }
+        };
+        sk.add_constraint(kind, None).unwrap();
+        assert!((measured(&sk, k) - 3.0).abs() < 1e-9, "{small_first}");
+        sk.points[cb].pos = v(2.0, 0.0);
+        assert!((measured(&sk, k) - 7.0).abs() < 1e-9, "{small_first}: {}", measured(&sk, k));
+    }
+}
+
 #[test]
 fn a_click_on_the_half_facing_away_is_the_far_side() {
     let (sk, a, b, _) = two_circles(5.0, 20.0, 3.0);
