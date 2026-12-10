@@ -7,13 +7,17 @@
 
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
-pub use solidcraft_kernel_api::body_values::{BodyDistance, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::body_values::{
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+};
+pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
@@ -47,7 +51,8 @@ pub struct Body {
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology = Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+static NO_TOPOLOGY: Topology =
+    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -70,6 +75,12 @@ impl EdgeCurve {
     #[must_use]
     pub fn tangent(&self, t: f64) -> Option<Vec3> {
         self.0.tangent(t).map(Vec3::from)
+    }
+
+    /// What kind of curve it is, as its kernel gives it ([`EdgeCurveKind`]).
+    #[must_use]
+    pub fn kind(&self) -> EdgeCurveKind {
+        EdgeCurveKind::from_held(self.0.kind())
     }
 }
 
@@ -150,7 +161,10 @@ impl Body {
     /// kernel gives none (the adapter's own fallback).
     #[must_use]
     pub fn size(&self) -> f64 {
-        let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
+        let d = self
+            .held
+            .bounds()
+            .map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).det_powi(2) + (hi[1] - lo[1]).det_powi(2) + (hi[2] - lo[2]).det_powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
@@ -163,6 +177,112 @@ impl Body {
             Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
             None => refused("the exact box of the body"),
         }
+    }
+
+    /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
+    #[must_use]
+    pub fn outline_bounds(&self) -> cad_geom::Aabb3 {
+        self.exact_bounds().unwrap_or_else(|_| unanswered("Body::outline_bounds", cad_geom::Aabb3::EMPTY))
+    }
+
+    /// How many bounded material regions (lumps) the body has, from the topology its kernel gives.
+    #[must_use]
+    pub fn material_region_count(&self) -> usize {
+        self.topology().material_region_count()
+    }
+
+    /// Its vertices, from the topology its kernel gives.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.topology().vertex_count()
+    }
+
+    /// Lines faces were split along on purpose (Split Face). No operation runs in the stub build,
+    /// so no body has any.
+    #[must_use]
+    pub fn split_lines(&self) -> Option<&Arc<Vec<Vec<Vec3>>>> {
+        None
+    }
+
+    /// Drops the kernel forms kept for the body. The stub keeps none.
+    pub fn release_kernel_form(&self) {}
+
+    /// Edges with polylines.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edges(&self, _tol: f64) -> Result<Vec<EdgeInfo>> {
+        refused("the edges of the body")
+    }
+
+    /// Faces with area and centroid.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel measures its faces.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        refused("the faces of the body")
+    }
+
+    /// The face nearest `p` and how far it is; none (counted) in the stub build.
+    #[must_use]
+    pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
+        unanswered("Body::nearest_face", None)
+    }
+
+    /// The face's plane, when it is planar; none (counted) in the stub build.
+    #[must_use]
+    pub fn face_plane(&self, _index: usize) -> Option<Plane> {
+        unanswered("Body::face_plane", None)
+    }
+
+    /// The body's volume at a tolerance; none (counted) in the stub build.
+    #[must_use]
+    pub fn volume_at(&self, _tol: f64) -> Option<f64> {
+        unanswered("Body::volume_at", None)
+    }
+
+    /// The memory the body keeps. The stub keeps no geometry of its own: none (counted).
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        unanswered("Body::retained_bytes", 0)
+    }
+
+    /// Each edge's faces and polyline; none (counted) in the stub build.
+    #[must_use]
+    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
+        unanswered("Body::edge_faces_and_points", Vec::new())
+    }
+
+    /// The edge nearest `p` and how far it is.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
+        refused("the edge nearest a point")
+    }
+
+    /// The face `p` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
+        refused("the face at a point")
+    }
+
+    /// Each edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        refused("the edges of the body as polylines")
+    }
+
+    /// Where the line through `through` along `direction` meets face `face_index`.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meets a line with a face.
+    pub fn face_line_hit(&self, _face_index: usize, _through: Vec3, _direction: Vec3) -> Result<Option<Vec3>> {
+        refused("where a line meets a face")
     }
 
     /// How many shells of faces the body has, from the topology its kernel gives (none, counted,
@@ -202,6 +322,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_area(&self, _face_index: usize) -> Result<Option<f64>> {
         refused("the area of a face")
+    }
+
+    /// The area of face `face_index` and its centroid.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_centroid(&self, _face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        refused("the centroid of a face")
     }
 
     /// A mesh of the body within `tolerance`.
@@ -392,6 +520,21 @@ impl Body {
         self.same(other)
     }
 
+    /// Whether `other` has the same content: in the stub build, the same held body (its kernel
+    /// compares no geometry here).
+    #[must_use]
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same(other)
+    }
+
+    /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no curve.
+    pub fn rim_on_plane(&self, _point: Vec3, _outward: Vec3, _tol: f64) -> Result<bool> {
+        refused("whether a rim lies on a plane")
+    }
+
     /// Identity of the solid: clones of a body share it, as they share the body its kernel holds.
     #[must_use]
     pub fn solid_id(&self) -> usize {
@@ -434,32 +577,11 @@ impl Body {
         unanswered("Body::history", None)
     }
 
-    /// Its faces with their areas, centroids and planes' normals.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no face.
-    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
-        refused("the faces of the body")
-    }
-
-    /// Its edges as polylines, with their midpoints and lengths.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it flattens no edge.
-    pub fn edges(&self, _tol: f64) -> Result<Vec<EdgeInfo>> {
-        refused("the edges of the body")
-    }
-
-    /// Its vertices, from the topology its kernel gives (none, counted, where it gives none).
+    /// Where each face came from, for its name. No operation runs in the stub build, so no body
+    /// has them.
     #[must_use]
-    pub fn vertex_count(&self) -> usize {
-        self.topology().vertex_count()
-    }
-
-    /// How many bounded material regions (lumps) it has, from the topology its kernel gives.
-    #[must_use]
-    pub fn material_region_count(&self) -> usize {
-        self.topology().material_region_count()
+    pub fn face_sources(&self) -> Option<&[Option<solidcraft_kernel_api::face_sources::FaceSource>]> {
+        None
     }
 
     /// Whether it is a closed mesh body: a body another kernel holds is never a mesh.
@@ -467,16 +589,6 @@ impl Body {
     pub fn is_closed_mesh(&self) -> bool {
         false
     }
-
-    /// Rough heap footprint for the evaluation cache: the stub keeps no record or kernel form of
-    /// its own, so none.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        0
-    }
-
-    /// Drop the kernel forms kept for it: the stub keeps none, so there is nothing to drop.
-    pub fn release_kernel_form(&self) {}
 
     /// The faces the kernel built fast and has not proved: the stub built none.
     #[must_use]
@@ -536,6 +648,22 @@ impl Body {
         }
     }
 
+    /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
+    /// [`EdgeCurveKind::Other`] past the edges, or (counted) where its kernel gives no curve.
+    #[must_use]
+    pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
+        self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
+    }
+
+    /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
+    /// refuses.
+    ///
+    /// # Errors
+    /// Always, in the stub's words.
+    pub fn face_pcurves(&self, _face: usize) -> Result<Vec<Vec<UsePcurve>>> {
+        refused("a face's pcurves")
+    }
+
     /// Edge `edge`'s tolerance: none in the stub build.
     #[must_use]
     pub fn edge_tolerance(&self, _edge: usize) -> Option<f64> {
@@ -564,16 +692,16 @@ impl Body {
         }
     }
 
-    /// The face nearest `p` and how far: none in the stub build.
-    #[must_use]
-    pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
-        unanswered("Body::nearest_face", None)
-    }
-
     /// The face within `tol` of `p`, with its distance: none in the stub build.
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
         unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// Each face's box: none in the stub build.
+    #[must_use]
+    pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
+        unanswered("Body::face_boxes", None)
     }
 
     /// The face within `tol` of `p`: none in the stub build.
@@ -588,38 +716,10 @@ impl Body {
         unanswered("Body::raycast_face", None)
     }
 
-    /// The volume within `tol`: none in the stub build.
-    #[must_use]
-    pub fn volume_at(&self, _tol: f64) -> Option<f64> {
-        unanswered("Body::volume_at", None)
-    }
-
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
         unanswered("Body::face_edge_polylines", Vec::new())
-    }
-
-    /// Each edge's faces and points: none in the stub build.
-    #[must_use]
-    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
-        unanswered("Body::edge_faces_and_points", Vec::new())
-    }
-
-    /// The edge nearest `p` within `tol`, and how far along it.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no edge.
-    pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
-        refused("the edge nearest a point")
-    }
-
-    /// The face at point `p`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it measures no face.
-    pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
-        refused("the face at a point")
     }
 
     /// The face within `reach` of `p`.
@@ -628,22 +728,6 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
-    }
-
-    /// Its edges as polylines within `tol`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it reads no edge.
-    pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
-        refused("the body's edge polylines")
-    }
-
-    /// Where the line through `through` along `direction` hits face `face_index`.
-    ///
-    /// # Errors
-    /// Always, in the stub build: it reads no face.
-    pub fn face_line_hit(&self, _face_index: usize, _through: Vec3, _direction: Vec3) -> Result<Option<Vec3>> {
-        refused("where a line hits a face")
     }
 
     /// The direction from edge `edge` into face `face`.
@@ -929,6 +1013,19 @@ pub fn brep_record(_body: &Body) -> Result<solidcraft_kernel_api::record::brep::
 /// As [`brep_record`].
 pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::record::brep::Brep>> {
     refused("the body's record")
+}
+
+/// The kind of every face of `b` (the Surface Types view): counted, since the stub reads no
+/// face's surface; each face is [`FaceKind::Other`].
+#[must_use]
+pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
+    unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
+}
+
+/// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
+#[must_use]
+pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
+    unanswered("face_debug", None)
 }
 
 /// The label of face `face` of `b`: counted, since the stub reads no face's surface.

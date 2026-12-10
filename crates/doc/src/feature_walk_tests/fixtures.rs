@@ -210,11 +210,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("delete_face", json!({"type": "delete_face", "faces": [o]})),
         ("bounding_solid", json!({"type": "bounding_solid", "bodies": ["B"], "margin": "bounding.margin"})),
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
+        ("cable_body", json!({"type": "cable_body", "route": 7})),
         (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
                 "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}, "angle": "frame_member.angle",
-                "pairs": [{"id": "pair1", "a": {"type": "construct_point", "name": "CP"}, "b": {"type": "vertex", "at": o}}], "next_pair": 2}),
+                "pairs": [{"id": "pair1", "a": {"type": "construct_point", "feature": 3}, "b": {"type": "vertex", "at": o}}], "next_pair": 2}),
         ),
         (
             "frame_member_sketch",
@@ -224,8 +225,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("frame_cope", json!({"type": "frame_cope", "member": "B", "tools": ["B"], "end": "start"})),
         (
             "frame_trim",
-            json!({"type": "frame_trim", "members": [{"feature": "F", "line": "l1"}],
-                "to": [{"type": "member", "member": {"feature": "F", "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
+            json!({"type": "frame_trim", "members": [{"feature": 3, "line": "l1"}],
+                "to": [{"type": "member", "member": {"feature": 3, "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
                 "end": "start", "gap": "frame_trim.gap"}),
         ),
         (
@@ -365,7 +366,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
-                "control": "B", "control_face": o, "scale": "smorph.scale", "tolerance": "smorph.tolerance"}),
+                "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
+                "scale": "smorph.scale", "tolerance": "smorph.tolerance"}),
         ),
         ("unstitch", json!({"type": "unstitch", "body": "B"})),
         ("reverse_normal", json!({"type": "reverse_normal", "body": "B"})),

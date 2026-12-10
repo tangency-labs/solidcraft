@@ -17,6 +17,7 @@
 //! point. Every patch's normal points to the tool's positive side: a plane's normal, a face's
 //! outward side, the left of a sketch curve (inside a closed one, counter-clockwise).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -469,12 +470,12 @@ fn beziers(s: &Seg2) -> Result<Vec<(Vec<Vec2>, Vec<f64>)>> {
             }
             let n = (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
             let h = sweep / (2 * n) as f64;
-            let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * radius;
+            let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * radius;
             (0..n)
                 .map(|i| {
                     let t0 = start + 2.0 * h * i as f64;
-                    let apex = center + Vec2::new((t0 + h).cos(), (t0 + h).sin()) * (radius / h.cos());
-                    (vec![at(t0), apex, at(t0 + 2.0 * h)], vec![1.0, h.cos(), 1.0])
+                    let apex = center + Vec2::new((t0 + h).det_cos(), (t0 + h).det_sin()) * (radius / h.det_cos());
+                    (vec![at(t0), apex, at(t0 + 2.0 * h)], vec![1.0, h.det_cos(), 1.0])
                 })
                 .collect()
         }
@@ -586,29 +587,7 @@ fn chain_closed(segs: &[Seg2]) -> bool {
     }
 }
 
-/// What one field of a split tool is, which says what its two sides are called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    /// A plane: the side its normal points to, or the other.
-    Plane,
-    /// Another body's face: outside that body (the face's outward side), or inside.
-    Face,
-    /// A sketch curve that closes on itself: inside it, or outside.
-    Loop,
-    /// An open sketch curve: on its left (looking down the sketch normal), or its right.
-    Curve,
-}
-
-/// The pieces of a Split Face told apart by the tool: what each field of the tool is, and for
-/// each face asked about, which side of each field it lies on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PieceSides {
-    pub fields: Vec<FieldKind>,
-    /// By face asked about, then by field: `Some(true)` on the field's first side (a plane's
-    /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
-    /// on the other, `None` where it can't be told.
-    pub sides: Vec<Vec<Option<bool>>>,
-}
+pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
 /// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
@@ -861,12 +840,7 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .map(|f| f.origins.iter().find_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
-        // The new edges, remembered so that export keeps the pieces apart.
-        let mut lines: Vec<Vec<Vec3>> = body.split_lines().map(|l| l.to_vec()).unwrap_or_default();
-        lines.extend(new_lines(&out, &h)?);
-        let mut out = out.with_split_lines(Some(std::sync::Arc::new(lines))).with_checked_history(Some(h), &record::counts(&[body]));
-        // An authored boundary: later rebuilds keep it.
-        out.regularization_protected = true;
+        let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
         Ok((out, map, made))
     })
 }
@@ -883,19 +857,33 @@ fn stops_short(tool: &SplitTool) -> KernelError {
     })
 }
 
+/// `split` (a split of `body`'s faces, `h` its history over `[body]`) with the lines its faces
+/// were split along kept: `body`'s and the split's new edges, remembered so that export and later
+/// rebuilds keep the pieces apart (an authored boundary, never merged back). The same for the
+/// split solidcore makes and for one another kernel made of a body it holds, read through the
+/// body's edge curves, so the held one reads no record.
+///
+/// # Errors
+/// An edge of the split has no curve.
+pub(crate) fn with_split_boundary(split: Body, body: &Body, h: &History) -> Result<Body> {
+    let mut lines: Vec<Vec<Vec3>> = body.split_lines().map(|l| l.to_vec()).unwrap_or_default();
+    lines.extend(new_lines(&split, h)?);
+    let mut split = split.with_split_lines(Some(std::sync::Arc::new(lines)));
+    split.regularization_protected = true;
+    Ok(split)
+}
+
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    // The split's own record (solidcore's form of the body it made).
-    let record = split.kernel_record();
     let mut out = Vec::new();
-    for (e, prov) in record.edges.iter().zip(&h.edges) {
+    for (e, prov) in h.edges.iter().enumerate() {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
             continue;
         }
-        let c = ExactCurve::read(e.parameters()).map_err(|err| failed("split face", err))?;
-        let n = if matches!(e.curve, brep::Curve::Line { .. }) { 1 } else { 64 };
-        let [t0, t1] = e.interval;
+        let c = split.edge_curve(e).ok_or_else(|| failed("split face", format!("edge {e} has no curve")))?;
+        let n = if matches!(c.kind(), crate::EdgeCurveKind::Line) { 1 } else { 64 };
+        let [t0, t1] = c.interval();
         let pts: Option<Vec<Vec3>> = (0..=n).map(|k| c.point(t0 + (t1 - t0) * k as f64 / n as f64)).collect();
         if let Some(pts) = pts.filter(|p| p.iter().all(|q| q.is_finite())) {
             out.push(pts);
@@ -1266,6 +1254,7 @@ fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Re
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, split_faces};
+    use cad_geom::det::DetMath;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -1611,7 +1600,7 @@ mod tests {
         let v = volumes(&parts);
         let pi = std::f64::consts::PI;
         // The rod inside the sphere: twice the integral of sqrt(225 - r^2) over the r 5 disc.
-        let core = 4.0 * pi / 3.0 * (15.0_f64.powi(3) - 200.0_f64.powf(1.5));
+        let core = 4.0 * pi / 3.0 * (15.0_f64.det_powi(3) - 200.0_f64.det_powf(1.5));
         let whole = pi * 25.0 * 60.0;
         let end = (whole - core) / 2.0;
         assert!(v.len() == 3, "{v:?}");
@@ -1642,8 +1631,8 @@ mod tests {
         let tube = crate::boolean(&outer, &bore, crate::BoolOp::Cut).unwrap().unwrap();
         let whole = pi * (289.0 - 256.0) * 20.0;
         // The integral of sqrt(r^2 - u^2) and of u sqrt(r^2 - u^2).
-        let f = |r: f64, u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).asin();
-        let g = |r: f64, u: f64| -(r * r - u * u).powf(1.5) / 3.0;
+        let f = |r: f64, u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).det_asin();
+        let g = |r: f64, u: f64| -(r * r - u * u).det_powf(1.5) / 3.0;
         let below = |r: f64| 2.0 * pi * (5.0 * 16.5 - (g(r, 2.0) - g(r, 1.0)) - 15.0 * (f(r, 2.0) - f(r, 1.0)));
         // The round's face of each body: the face at the point (17.5, 0, z) of its torus.
         let round_of = |b: &Body, r: f64| {
@@ -1770,7 +1759,7 @@ mod tests {
         let sheet = crate::extrude_sheet(&Plane::XY, &[quarter], -5.0, 10.0).unwrap();
         let h = 10.0 / 2f64.sqrt();
         let near = Vec3::new(30.0 + h, 20.0 + h, 2.0);
-        let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).asin();
+        let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).det_asin();
         let segment = primitive(8.0) - primitive(2.0);
         for (from, to, travel, want) in [(-10.0, 60.0, Vec3::X, 4.0 * (240.0 + segment)), (60.0, -10.0, -Vec3::X, 4.0 * (180.0 - segment))] {
             let bar = crate::box_solid(Vec3::new(f64::min(from, to), 22.0, 0.0), Vec3::new(f64::max(from, to), 28.0, 4.0)).unwrap();

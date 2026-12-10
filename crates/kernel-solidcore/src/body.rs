@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
@@ -5,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{Contact, EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
+use crate::{Contact, EdgeCurveKind, EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
 /// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
 /// are none (solidcore-ops' own).
@@ -352,6 +353,10 @@ pub struct Body {
     /// again with it. Anything else that makes a body leaves it out, and so does every new
     /// history: the rounds are over the body its history is over.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
+    /// heals tried on it that kept nothing, made once and shared by clones, which share the
+    /// record. A body made of another record starts with nothing known.
+    pub(crate) known: std::sync::Arc<std::sync::Mutex<crate::validation::Known>>,
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
@@ -1104,6 +1109,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         }
     }
 
@@ -1111,6 +1117,13 @@ impl Body {
     /// left to the end of its feature ([`crate::validation::check_kept`]).
     pub(crate) fn left_unchecked(self, what: &str, operands: &[&Body]) -> Body {
         let unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
+    /// Leave the subtract's check for the feature, preserving its target identity.
+    pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);
+        unchecked.cut_target = Some(target_id);
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
@@ -1374,6 +1387,42 @@ impl Body {
         let e = record.edges.get(edge)?;
         let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).ok()?;
         Some(EdgeCurve(EdgeCurveForm::Record { curve, interval: e.interval, record: record.clone(), edge }))
+    }
+
+    /// What kind of curve edge `edge` (canonical index) runs on ([`EdgeCurveKind`]), with no
+    /// curve built or copied: the record's label for a body solidcore holds. A body another
+    /// kernel holds asks its kernel ([`solidcraft_kernel_api::HeldCurve::kind`]) and reads its
+    /// record (counted here) only when its kernel gives no topology or no curve.
+    /// [`EdgeCurveKind::Other`] past the body's edges.
+    #[track_caller]
+    pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
+        match self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)) {
+            Err(()) => EdgeCurveKind::Other,
+            Ok(Some(curve)) => EdgeCurve(EdgeCurveForm::Held(curve)).kind(),
+            Ok(None) => self.record().edges.get(edge).map_or(EdgeCurveKind::Other, edge_kind_of_record),
+        }
+    }
+
+    /// Face `face`'s loops (canonical index) with the pcurve of each edge use, in stored order
+    /// ([`solidcraft_kernel_api::body_values::UsePcurve`]); a loop of one vertex has no uses.
+    /// Read from the record (counted here for a body another kernel holds: no kernel gives
+    /// pcurves).
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] past the body's faces.
+    #[track_caller]
+    pub fn face_pcurves(&self, face: usize) -> Result<Vec<Vec<solidcraft_kernel_api::body_values::UsePcurve>>> {
+        let f = self.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("face {face} is past the body's faces")))?;
+        Ok(f.loops
+            .iter()
+            .map(|l| match l {
+                Loop::Edges { edges } => edges
+                    .iter()
+                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve { edge: e.edge, forward: e.forward, pcurve: e.pcurve.clone() })
+                    .collect(),
+                Loop::Vertex { .. } => Vec::new(),
+            })
+            .collect())
     }
 
     /// Edge `edge`'s curve exactly (canonical index), in the exchange form
@@ -1686,6 +1735,26 @@ impl Body {
         self.record.arc().clone()
     }
 
+    /// Whether `other` has the same content: the same topology and the same geometry, item for
+    /// item in canonical order, whatever its colour, paint or history. [`Body::same_shape`] is
+    /// the quick yes; otherwise the two records are compared (read, and counted, for a body
+    /// another kernel holds).
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same_shape(other) || *self.record() == *other.record()
+    }
+
+    /// Whether an open edge of the body (a sheet's rim) is a circle lying whole within `tol` of
+    /// the plane through `point` with normal `outward`: solidcore's exact bound
+    /// (`mid_joint::rim_on_plane`), no points sampled.
+    ///
+    /// # Errors
+    /// The kernel's refusal of a plane that is not finite, a normal of zero length, or a
+    /// tolerance that is not finite or is negative.
+    pub fn rim_on_plane(&self, point: Vec3, outward: Vec3, tol: f64) -> Result<bool> {
+        let on = solidcore_ops::face_pair::OutwardPlane { point: point.into(), outward: outward.into() };
+        solidcore_ops::mid_joint::rim_on_plane(self.record(), &on, tol).map_err(|e| ops_failure("a rim on a plane", e))
+    }
+
     /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).
     ///
     /// # Errors
@@ -1853,6 +1922,15 @@ impl Body {
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    /// Whether this body is `source` where the rigid motion `m` puts it, read from the two records
+    /// alone: so it holds for a body moved in several steps or read from a file, and for none whose
+    /// shape was changed. `false` for a mesh body, and a matrix that is not a rigid motion.
+    pub fn is_moved_from(&self, source: &Body, m: &[[f64; 4]; 4]) -> bool {
+        !self.is_mesh()
+            && !source.is_mesh()
+            && crate::placement::Rigid::of_matrix(m).is_some_and(|motion| crate::placement::is_moved(&self.record, &source.record, &motion))
     }
 
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
@@ -2087,6 +2165,16 @@ impl Body {
         self.ops_body().is_some()
     }
 
+    /// Whether [`Body::ops_body`] has its answer for good: the form made, or refused for the
+    /// record (a mesh, or a record solidcore-ops refuses), not a conversion stopped part way or
+    /// asked from inside a kernel call, which a later query tries again.
+    pub(crate) fn ops_settled(&self) -> bool {
+        if let Some(own) = self.own() {
+            return own.ops_settled();
+        }
+        self.is_mesh() || self.ops.refusal().is_some() || self.ops.get().is_some()
+    }
+
     /// The record as solidcore-ops' body and the order of its entities, made on first use and
     /// kept for every later face ([`Body::release_kernel_form`] lets it go, and the next use
     /// makes it again). A refusal of the record is kept too, as `smlib`'s is: the same
@@ -2255,6 +2343,16 @@ impl Body {
                 (d <= tol).then_some((d, f))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Each face's box, in face order ([`solidcore_ops::Body::face_boxes`]): a point further
+    /// than `r` from a face's box is further than `r` from the face by [`crate::point_closest`].
+    /// `None` for a mesh body, or one the kernel can't take or box.
+    pub fn face_boxes(&self) -> Option<Vec<Aabb3>> {
+        let form = self.ops_body()?;
+        let (ops, order) = &*form;
+        let boxes = ops.face_boxes(order).ok()?;
+        Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -2585,7 +2683,7 @@ impl Body {
 
     /// The same body with a display colour.
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
-        self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        self.color = solidcraft_kernel_api::look::clean_color(c);
         self
     }
 
@@ -2698,6 +2796,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         })
     }
 
@@ -2744,6 +2843,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         })
     }
 
@@ -2843,6 +2943,35 @@ impl Body {
             }
         }
         record_outline(&self.record)
+    }
+
+    /// Two boxes, one of which holds every point [`Body::edges`] and [`Body::edge_polylines`]
+    /// give, up to the rounding of evaluating them, read from the record's curves without
+    /// sampling them or moving the record (#28212; `record_edge_bounds` says why a record's box
+    /// holds them). The same box twice, but for a body placed lazily and not moved yet: its edges
+    /// are then its part's moved by the placement (a circle's frame made orthonormal again, which
+    /// the part's box allows for), in the part's box moved by it, or the part's own, in the
+    /// part's box, should the move fail; the record is not moved for either. `None` where no box
+    /// is proved: a mesh body, a body another kernel holds, and the curves `record_edge_bounds`
+    /// refuses. A body with no edge has empty boxes.
+    pub fn edge_point_bounds(&self) -> Option<[Aabb3; 2]> {
+        if self.mesh.is_some() {
+            return None;
+        }
+        match &self.record {
+            RecordCell::Held(_) => None,
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
+                let part = record_edge_bounds(lazy.source())?;
+                if part.is_empty() {
+                    return Some([part, part]);
+                }
+                let (lo, hi) =
+                    solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
+                        .ok()?;
+                Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
+            }
+            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+        }
     }
 
     /// The box of a body another kernel holds: the one kept for it, else the one its kernel gives
@@ -3928,6 +4057,22 @@ impl Body {
         Ok(best)
     }
 
+    /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]
+    /// measures it: `false` only when `p` is out of `reach` of both of its
+    /// [`Body::edge_point_bounds`] (one of which holds every point its edges are sampled at, so
+    /// every segment between two of them), past the rounding margin of
+    /// [`solidcore_ops::affine::point_may_reach_box`]. `true` where no box is proved (a body
+    /// another kernel holds, an intersection curve solved off its leader, a spline weight that is
+    /// not above zero), and for anything not finite.
+    #[must_use]
+    pub fn edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        let Some(boxes) = self.edge_point_bounds() else {
+            return true;
+        };
+        let corner = |v: Vec3| [v.x, v.y, v.z];
+        boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside
@@ -4000,6 +4145,28 @@ impl Body {
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("point on face: {e}"))),
         }
+    }
+
+    /// The area of face `face_index` and the centroid of that area, from its exact surface and
+    /// trim: solidcore's one integration of the area and its first moments
+    /// ([`solidcore_ops::Body::face_centroid`]) at [`FACE_AREA_ACCURACY`]; no mesh. `None` for a
+    /// mesh body, an index out of range or a face of no area. Where an Offset Plane from a face
+    /// has its origin.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
+    pub fn face_centroid(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
+            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+        })
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -4764,6 +4931,74 @@ impl Body {
         if let Some(m) = &self.mesh {
             return if m.closed { Vec::new() } else { vec!["the mesh is not closed".into()] };
         }
+        let mut out = self.closure_faults();
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// [`Body::validity`], its volume's sign told by which way the shell faces where that can be
+    /// told without integrating the volume (half a second and more for a G2-cornered fillet,
+    /// which needs only the sign).
+    ///
+    /// The same verdict: a body whose shells close, all in one face shell whose every edge its
+    /// faces use once each way round as they face out ([`Body::shell_faces_out_consistently`]),
+    /// bounds the volume its faces enclose, which counts positive exactly when they face out of
+    /// it; that one ray from outside the body's box meeting a face (not an edge or a vertex,
+    /// not grazing it) meets it against the way it faces tells ([`Body::faces_out_by_ray`]). Any
+    /// other answer, or a fault already found, is [`Body::validity`]'s volume, integrated.
+    pub(crate) fn validity_facing_out(&self) -> Vec<String> {
+        if let Some(own) = self.own() {
+            return own.validity_facing_out();
+        }
+        if self.mesh.is_some() || self.held_body().is_some() {
+            return self.validity();
+        }
+        let mut out = self.closure_faults();
+        if out.is_empty() && self.shell_faces_out_consistently() && self.faces_out_by_ray() {
+            return out;
+        }
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// Whether the record has one face shell and each of its edges is used by its faces exactly
+    /// twice, once each way round as the faces face in the shell (a loop runs about its face's
+    /// natural normal, so a face used against its natural normal runs its loops the other way).
+    /// A closed shell oriented so faces out everywhere or nowhere.
+    fn shell_faces_out_consistently(&self) -> bool {
+        let rec = &self.record;
+        let shells: Vec<&Vec<brep::OrientedFace>> =
+            rec.shells.iter().filter_map(|s| if let Shell::Faces { faces, .. } = s { Some(faces) } else { None }).collect();
+        let [faces] = shells.as_slice() else { return false };
+        let mut ways = vec![[0u32; 2]; rec.edges.len()];
+        for of in faces.iter() {
+            let Some(face) = rec.faces.get(of.face as usize) else { return false };
+            for l in &face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for oe in edges {
+                    let Some(w) = ways.get_mut(oe.edge as usize) else { return false };
+                    if let Some(slot) = w.get_mut(usize::from(oe.forward == of.forward)) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        ways.iter().all(|w| *w == [1, 1] || *w == [0, 0]) && ways.contains(&[1, 1])
+    }
+
+    /// Whether the faces of a closed, consistently oriented shell
+    /// ([`Body::shell_faces_out_consistently`]) face out of what they enclose, told by a ray
+    /// from outside the body's loose box ([`solidcore_ops::Body::faces_out_by_ray`]): the
+    /// exact box would first build the body's SMLib form, most of this check's time. `false`
+    /// where no ray tells, or the kernel refuses.
+    fn faces_out_by_ray(&self) -> bool {
+        let Some(form) = self.ops_body() else { return false };
+        let (ops, order) = &*form;
+        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+    }
+
+    /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
+    fn closure_faults(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (i, shell) in self.record.shells.iter().enumerate() {
             if let Shell::Faces { .. } = shell
@@ -4776,12 +5011,16 @@ impl Body {
         if missing > 0 {
             out.push(format!("{missing} face(s) don't mesh"));
         }
-        match self.validated_volume() {
-            Ok(volume) if volume.is_finite() && volume > 0.0 => {}
-            Ok(volume) => out.push(format!("volume {volume}")),
-            Err(e) => out.push(format!("no measure: {e}")),
-        }
         out
+    }
+
+    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured.
+    fn volume_fault(&self) -> Option<String> {
+        match self.validated_volume() {
+            Ok(volume) if volume.is_finite() && volume > 0.0 => None,
+            Ok(volume) => Some(format!("volume {volume}")),
+            Err(e) => Some(format!("no measure: {e}")),
+        }
     }
 
     /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
@@ -4994,9 +5233,9 @@ impl EdgeCurve {
     /// the kind the holding kernel gives (a panic is logged and gives [`EdgeCurveKind::Other`]).
     pub fn kind(&self) -> EdgeCurveKind {
         match &self.0 {
-            EdgeCurveForm::Record { record, edge, .. } => record.edges.get(*edge).map_or(EdgeCurveKind::Other, EdgeCurveKind::of_record),
+            EdgeCurveForm::Record { record, edge, .. } => record.edges.get(*edge).map_or(EdgeCurveKind::Other, edge_kind_of_record),
             EdgeCurveForm::Held(c) => match guard("edge curve kind", || Ok(c.kind())) {
-                Ok(k) => EdgeCurveKind::of_held(k),
+                Ok(k) => EdgeCurveKind::from_held(k),
                 Err(e) => {
                     log::warn!("a held edge curve gives no kind ({e})");
                     EdgeCurveKind::Other
@@ -5044,100 +5283,30 @@ fn edge_of_exact(exact: solidcraft_kernel_api::EdgeExact) -> brep::Edge {
     brep::Edge { curve, nurbs: form, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
 }
 
-/// What kind of curve an edge runs on ([`EdgeCurve::kind`]): the kind its kernel holds it as,
-/// not its shape (a straight B-spline is a spline), with the defining numbers of a circle.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EdgeCurveKind {
-    /// A straight line.
-    Line,
-    /// Straight pieces end to end.
-    Polyline,
-    /// A circle, or an arc of one: its centre, the axis the edge turns counter-clockwise about
-    /// from its start to its end, its radius, and the angle the edge spans (radians, a full turn
-    /// for a closed edge).
-    Circle { center: Vec3, axis: solidcraft_geom::UnitVec3, radius: f64, span: f64 },
-    /// An ellipse, or an arc of one.
-    Ellipse,
-    /// A B-spline or NURBS curve.
-    Spline,
-    /// Any other curve (a traced intersection of two surfaces), a circle whose numbers do not
-    /// read (an axis with no length, a radius not more than 0, a span not in (0, 2π]), or one
-    /// whose kind is not given.
-    Other,
-}
-
-impl EdgeCurveKind {
-    /// The kind of record edge `e`, by its curve's label.
-    fn of_record(e: &brep::Edge) -> EdgeCurveKind {
-        match &e.curve {
-            Curve::Line { .. } => EdgeCurveKind::Line,
-            Curve::Polyline { .. } => EdgeCurveKind::Polyline,
-            Curve::Circle { .. } => {
-                // The edge runs counter-clockwise about the circle's normal (its frame's z) from
-                // its start to its end, over the angles of its interval on the circle itself (a
-                // NURBS form is parameterised otherwise). The kernel reads the circle.
-                let Ok(circle) = solidcore_ops::datum::curve_circle(&e.curve) else { return EdgeCurveKind::Other };
-                let Some(axis) = solidcraft_geom::UnitVec3::from_unit(Vec3::from(circle.axis)) else { return EdgeCurveKind::Other };
-                let span = if e.vertices[0] == e.vertices[1] {
-                    std::f64::consts::TAU
-                } else {
-                    match solidcore_ops::label::edge_curve_interval(e) {
-                        Some([a0, a1]) => (a1 - a0).min(std::f64::consts::TAU),
-                        None => return EdgeCurveKind::Other,
-                    }
-                };
-                EdgeCurveKind::Circle { center: Vec3::from(circle.centre), axis, radius: circle.radius, span }.checked()
-            }
-            Curve::Ellipse { .. } => EdgeCurveKind::Ellipse,
-            Curve::Spline { .. } | Curve::RationalSpline { .. } => EdgeCurveKind::Spline,
-            Curve::SurfaceIntersection { .. } => EdgeCurveKind::Other,
+/// The kind of record edge `e`, by its curve's label ([`EdgeCurveKind`]).
+fn edge_kind_of_record(e: &brep::Edge) -> EdgeCurveKind {
+    match &e.curve {
+        Curve::Line { .. } => EdgeCurveKind::Line,
+        Curve::Polyline { .. } => EdgeCurveKind::Polyline,
+        Curve::Circle { .. } => {
+            // The edge runs counter-clockwise about the circle's normal (its frame's z) from
+            // its start to its end, over the angles of its interval on the circle itself (a
+            // NURBS form is parameterised otherwise). The kernel reads the circle.
+            let Ok(circle) = solidcore_ops::datum::curve_circle(&e.curve) else { return EdgeCurveKind::Other };
+            let Some(axis) = solidcraft_geom::UnitVec3::from_unit(Vec3::from(circle.axis)) else { return EdgeCurveKind::Other };
+            let span = if e.vertices[0] == e.vertices[1] {
+                std::f64::consts::TAU
+            } else {
+                match solidcore_ops::label::edge_curve_interval(e) {
+                    Some([a0, a1]) => (a1 - a0).min(std::f64::consts::TAU),
+                    None => return EdgeCurveKind::Other,
+                }
+            };
+            EdgeCurveKind::Circle { center: Vec3::from(circle.centre), axis, radius: circle.radius, span }.checked()
         }
-    }
-
-    /// The kind a held body's kernel gives.
-    fn of_held(k: solidcraft_kernel_api::HeldCurveKind) -> EdgeCurveKind {
-        use solidcraft_kernel_api::HeldCurveKind as H;
-        match k {
-            H::Line => EdgeCurveKind::Line,
-            H::Polyline => EdgeCurveKind::Polyline,
-            H::Circle { center, axis, radius, span } => match solidcraft_geom::UnitVec3::from_unit(Vec3::from(axis)) {
-                Some(axis) => EdgeCurveKind::Circle { center: Vec3::from(center), axis, radius, span }.checked(),
-                None => EdgeCurveKind::Other,
-            },
-            H::Ellipse => EdgeCurveKind::Ellipse,
-            H::Spline => EdgeCurveKind::Spline,
-            H::Other => EdgeCurveKind::Other,
-        }
-    }
-
-    /// The kind as a held body's kernel gives it, for the loopback kernel.
-    #[cfg(any(test, feature = "backend-loopback"))]
-    pub(crate) fn to_held(self) -> solidcraft_kernel_api::HeldCurveKind {
-        use solidcraft_kernel_api::HeldCurveKind as H;
-        match self {
-            EdgeCurveKind::Line => H::Line,
-            EdgeCurveKind::Polyline => H::Polyline,
-            EdgeCurveKind::Circle { center, axis, radius, span } => {
-                let axis = axis.vec();
-                H::Circle { center: [center.x, center.y, center.z], axis: [axis.x, axis.y, axis.z], radius, span }
-            }
-            EdgeCurveKind::Ellipse => H::Ellipse,
-            EdgeCurveKind::Spline => H::Spline,
-            EdgeCurveKind::Other => H::Other,
-        }
-    }
-
-    /// A circle whose numbers read (every one finite, a radius more than 0, a span in (0, 2π]);
-    /// [`EdgeCurveKind::Other`] for one that does not.
-    fn checked(self) -> EdgeCurveKind {
-        match self {
-            EdgeCurveKind::Circle { center, radius, span, .. }
-                if !(center.is_finite() && radius.is_finite() && radius > 0.0 && span > 0.0 && span <= std::f64::consts::TAU) =>
-            {
-                EdgeCurveKind::Other
-            }
-            k => k,
-        }
+        Curve::Ellipse { .. } => EdgeCurveKind::Ellipse,
+        Curve::Spline { .. } | Curve::RationalSpline { .. } => EdgeCurveKind::Spline,
+        Curve::SurfaceIntersection { .. } => EdgeCurveKind::Other,
     }
 }
 
@@ -5191,37 +5360,52 @@ fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
     Ok([at(t0)?, at(t1)?])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: curve points [`edge_points`] evaluated on this thread.
+    pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
 /// rest at the evaluator's points (capped).
-fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
+pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
-    let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
+    let at = |t: f64| {
+        #[cfg(test)]
+        EDGE_POINTS_EVALUATED.with(|n| n.set(n.get() + 1));
+        curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")))
+    };
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
     // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
-    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
-    let mut ts = vec![t0, t1];
-    let mut k = 0;
-    while k + 1 < ts.len() && ts.len() < MAX_POINTS {
-        let (a, b) = (ts[k], ts[k + 1]);
+    let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
+    // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
+    // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
+    // last of `done` to the last of `ahead`. A split pushes its midpoint onto `ahead` rather than
+    // inserting it in the middle of one list, and each point is evaluated once, when it is made,
+    // and kept with its parameter (the curve gives the same numbers each time it is asked).
+    let mut done = vec![(t0, at(t0)?)];
+    let mut ahead = vec![(t1, at(t1)?)];
+    while done.len() + ahead.len() < MAX_POINTS {
+        let (Some(&(a, pa)), Some(&(b, pb))) = (done.last(), ahead.last()) else { break };
         let m = 0.5 * (a + b);
-        let (pa, pb, pm) = (at(a)?, at(b)?, at(m)?);
+        let pm = at(m)?;
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
         if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
-            ts.insert(k + 1, m);
-        } else {
-            k += 1;
+            ahead.push((m, pm));
+        } else if let Some(next) = ahead.pop() {
+            done.push(next);
         }
     }
-    ts.into_iter().map(at).collect()
+    Ok(done.into_iter().chain(ahead.into_iter().rev()).map(|(_, p)| p).collect())
 }
 
 /// Grow `b` by a curve's hull over `interval`: the control points of its piece there for splines
@@ -5306,6 +5490,94 @@ fn record_outline(record: &Brep) -> Aabb3 {
         curve_hull(e.parameters(), e.interval, &mut b);
     }
     b
+}
+
+/// The box of every point [`edge_points`] samples a record's edges at ([`Body::edge_point_bounds`]):
+/// each edge's curve (`parameters()`, as it samples it) at parameters within its interval,
+/// evaluated by `CurveEval::point`. `None` when an edge's curve gives no such box, or a number in
+/// it is not finite.
+///
+/// Why it holds them, in exact arithmetic (the rounding of the evaluation is the caller's margin):
+/// - a line, `start + (end - start) t`: each coordinate runs between its values at the
+///   interval's ends;
+/// - a circle or an ellipse, `origin + r0 cos t x + r1 sin t y`: coordinate `i` is within
+///   `|x_i| |r0| + |y_i| |r1|` of the origin's, and within `max(|r0|, |r1|)` once its axes are
+///   orthonormal (a rigid move makes them so: [`crate::placement::moved`]); the box takes the
+///   larger of the two;
+/// - a polyline: on a segment between two of its points, or its first or last point;
+/// - a spline: with the interval within its domain `[knots[p], knots[n]]` (degree `p` at least
+///   1, `n` points, knots finite and not decreasing) the basis functions there are at least zero
+///   and sum to one, and with every weight above zero each point is a convex combination of the
+///   control points (their homogeneous coordinates divided by their weights). An interval past
+///   the domain (where it continues as its end span's polynomial) or a weight that is not above
+///   zero gives no box;
+/// - an intersection curve is solved off its leader, by any amount: no box.
+fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
+    let mut b = Aabb3::EMPTY;
+    for e in &record.edges {
+        edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
+    }
+    Some(b)
+}
+
+/// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
+fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
+    if !(t0.is_finite() && t1.is_finite()) {
+        return None;
+    }
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    match c {
+        Curve::Line { start, end } => {
+            let (s, d) = (v3(*start), v3(*end) - v3(*start));
+            hold_point(b, s + d * lo)?;
+            hold_point(b, s + d * hi)
+        }
+        Curve::Circle { frame, radius } => hold_conic(b, frame, [*radius, *radius]),
+        Curve::Ellipse { frame, radii } => hold_conic(b, frame, *radii),
+        Curve::Polyline { points } => points.iter().try_for_each(|p| hold_point(b, v3(*p))),
+        Curve::Spline { knots, points } => {
+            within_knots(knots, points.len(), lo, hi)?;
+            points.iter().try_for_each(|p| hold_point(b, v3(*p)))
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            within_knots(knots, homogeneous.len(), lo, hi)?;
+            homogeneous.iter().try_for_each(|h| {
+                let w = h[3];
+                if !(w > 0.0) {
+                    return None;
+                }
+                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
+            })
+        }
+        Curve::SurfaceIntersection { .. } => None,
+    }
+}
+
+/// Grows `b` by `p`; `None` for a point that is not finite.
+fn hold_point(b: &mut Aabb3, p: Vec3) -> Option<()> {
+    if !p.is_finite() {
+        return None;
+    }
+    b.add(p);
+    Some(())
+}
+
+/// Grows `b` by the box of a conic on `frame` with radii `r0` and `r1` ([`record_edge_bounds`]).
+fn hold_conic(b: &mut Aabb3, frame: &brep::Frame, [r0, r1]: [f64; 2]) -> Option<()> {
+    let ([x0, x1, x2], [y0, y1, y2]) = (frame.x_axis, frame.y_axis);
+    let round = r0.abs().max(r1.abs());
+    let half = |x: f64, y: f64| (x.abs() * r0.abs() + y.abs() * r1.abs()).max(round);
+    let reach = Vec3::new(half(x0, y0), half(x1, y1), half(x2, y2));
+    hold_point(b, v3(frame.origin) - reach)?;
+    hold_point(b, v3(frame.origin) + reach)
+}
+
+/// `Some` when `[lo, hi]` lies within the domain `[knots[p], knots[n]]` of a spline with `n`
+/// points, its degree `p` at least 1 and its knots finite and not decreasing.
+fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
+    let p = knots.len().checked_sub(n + 1).filter(|&p| p >= 1)?;
+    let rising = knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
+    (rising && *knots.get(p)? <= lo && hi <= *knots.get(n)?).then_some(())
 }
 
 /// solidcore-ops' error of a query: an argument it refuses is the caller's input, anything else

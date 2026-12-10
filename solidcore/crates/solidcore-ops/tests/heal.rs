@@ -3467,10 +3467,13 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
 }
 
 #[test]
-fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
-    // Smooth R = 0.05 quarter-circle cubic parameterized over a tiny interval [0.0, 8e-5].
-    // The tiny parameter span inflates `bounded_scale` above R, triggering both Test #14
-    // (3D) and Test #13 (2D planar UV) even though the curve is physically smooth.
+fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
+    // On [0, 1], each first derivative control has nonnegative components
+    // summing to at least 3*r*k_bez. Both second derivative controls have norm
+    // below 3*r. Thus the radius is at least |P'|^2 / |P''| >= 1.5*r*k_bez^2,
+    // above 0.022 throughout the arc. The box diagonal sqrt(2)*r gives a
+    // radius threshold below 8e-6. Compressing the parameter changes neither
+    // this radius bound nor the plane's exact copy of the curve in UV.
     let t_max = 8.0e-5;
     let r = 0.05;
     let k_bez = 0.552_284_749_8;
@@ -3597,20 +3600,17 @@ fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
     };
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
-    let before_chk = body.check(CheckLevel::All).unwrap();
-    assert!(
-        before_chk.text.contains("Test #14") && before_chk.text.contains("Test #13"),
-        "expected Test #14 and Test #13 before heal, got:\n{}",
-        before_chk.text
+    let check = body.check(CheckLevel::All).unwrap();
+    assert_eq!(
+        check.failures, 0,
+        "compressed curve and trim:\n{}",
+        check.text
     );
-
-    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
-    assert!(report.kept && report.trimmed_edges >= 1, "{report:?}");
-    let healed = healed_opt.unwrap();
-    let after_chk = healed.body.check(CheckLevel::All).unwrap();
-    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
-    let (after_rec, _) = healed.body.to_record().unwrap();
-    no_tolerance_grew(&rec, &after_rec, 0.0);
+    let (before, _) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let (after, _) = body.to_record().unwrap();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -4372,4 +4372,541 @@ fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
         over_budget > 1e-7,
         "expected over-budget bound > 1e-7, got {over_budget:e}"
     );
+}
+
+#[test]
+fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_box, make_cylinder, BooleanOp};
+
+    let raise_tols = |rec: &mut Record, tol: f64| {
+        rec.tolerance = rec.tolerance.max(tol);
+        for e in &mut rec.edges {
+            e.tolerance = e.tolerance.max(tol);
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = v.tolerance.max(tol);
+        }
+    };
+
+    // 1. Half cylinder (y >= 0) re-backed with a closed 360-deg periodic cylinder whose
+    // seam sits 0.0005 rad (~0.005 mm on R=10) from the y=0 straight edge (SmFace::Test #36).
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+    let (cyl_rec, _) = cyl.to_record().unwrap();
+    let cyl_side = cyl_rec
+        .faces
+        .iter()
+        .find(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap()
+        .clone();
+    let cutter = make_box([-15.0, -15.0, -1.0], [30.0, 15.0, 22.0]).unwrap();
+    let half_cyl = boolean(cyl, cutter, BooleanOp::Subtract).unwrap().unwrap();
+    let (mut partial_rec, _) = half_cyl.to_record().unwrap();
+    raise_tols(&mut partial_rec, 0.02);
+
+    let shift_rad = -0.0005_f64;
+    let (s, c) = det::sin_cos(shift_rad);
+    for f in &mut partial_rec.faces {
+        if !matches!(f.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let mut surf = cyl_side.surface.clone();
+        if let Surface::Cylinder { frame, .. } = &mut surf {
+            let rot = |p: [f64; 3]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            frame.x_axis = rot(frame.x_axis);
+            frame.y_axis = rot(frame.y_axis);
+        }
+        let mut nurbs = cyl_side.nurbs.clone();
+        let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        }) = &mut nurbs
+        {
+            for row in homogeneous.iter_mut() {
+                for h in row.iter_mut() {
+                    let nx = h[0] * c - h[1] * s;
+                    let ny = h[0] * s + h[1] * c;
+                    h[0] = nx;
+                    h[1] = ny;
+                }
+            }
+            let du = u_knots.len().saturating_sub(homogeneous.len() + 1);
+            let dv = v_knots
+                .len()
+                .saturating_sub(homogeneous.first().map_or(0, Vec::len) + 1);
+            let n_v = homogeneous.first().map_or(0, Vec::len);
+            (
+                u_knots[du],
+                u_knots[homogeneous.len()] - u_knots[du],
+                v_knots[dv],
+                v_knots[n_v] - v_knots[dv],
+            )
+        } else {
+            (0.0, std::f64::consts::TAU, 0.0, 20.0)
+        };
+        let uv_of = |p: [f64; 3]| -> [f64; 2] {
+            let a = (det::atan2(p[1], p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+            let u = u_min + a * (u_period / std::f64::consts::TAU);
+            let v = v_min + (p[2] / 20.0) * v_period;
+            [u, v]
+        };
+        f.surface = surf;
+        f.nurbs = nurbs;
+        f.domain = [
+            [
+                u_min + 0.0005 * (u_period / std::f64::consts::TAU),
+                u_min + (std::f64::consts::PI + 0.0005) * (u_period / std::f64::consts::TAU),
+            ],
+            [v_min, v_min + v_period],
+        ];
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                let ed = &partial_rec.edges[oe.edge as usize];
+                let p0 = partial_rec.vertices[ed.vertices[0] as usize].point;
+                let p1 = partial_rec.vertices[ed.vertices[1] as usize].point;
+                let [t0, t1] = ed.interval;
+                let uv0 = uv_of(p0);
+                let uv1 = uv_of(p1);
+                oe.pcurve = Curve2::Spline {
+                    knots: vec![t0, t0, t1, t1],
+                    points: vec![uv0, uv1],
+                };
+            }
+        }
+    }
+    let (partial_body, partial_order) = Body::from_record(&partial_rec, true).unwrap();
+    let before_check = partial_body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before_check.is_valid(),
+        "expected near-miss check failure on partial cylinder"
+    );
+    let before_vol = partial_body.volume(1e-6).unwrap();
+    let before_area = partial_body.area(1e-6).unwrap();
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order).unwrap();
+    assert!(report.kept, "expected seam heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_check = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after_check.is_valid(),
+        "expected 0 failures after partial cylinder heal: {}",
+        after_check.text
+    );
+    assert!(healed.record.edges.iter().all(|e| e.uses.len() == 2));
+    assert!((healed.body.volume(1e-6).unwrap() - before_vol).abs() < 1e-4);
+    assert!((healed.body.area(1e-6).unwrap() - before_area).abs() < 1e-4);
+    assert_eq!(healed.face_source.len(), healed.record.faces.len());
+    assert_eq!(
+        healed.face_source,
+        (0..partial_rec.faces.len()).collect::<Vec<_>>()
+    );
+    no_tolerance_grew(&partial_rec, &healed.record, 1e-6);
+
+    // 2. Permuted input order and split full-cylinder seam: descendants must point to the
+    // split cylinder face's permuted input index and untouched cap faces to their own inputs.
+    let mut split_rec = cyl_rec;
+    let seam_idx = split_rec
+        .edges
+        .iter()
+        .position(|e| e.uses.len() == 2 && e.uses[0].face == e.uses[1].face)
+        .unwrap() as u32;
+    let cyl_fi = split_rec.edges[seam_idx as usize].uses[0].face as usize;
+    let Loop::Edges { edges } = &split_rec.faces[cyl_fi].loops[0] else {
+        panic!("expected edge loop on cylinder");
+    };
+    let mut non_seam = edges
+        .iter()
+        .filter(|oe| oe.edge != seam_idx)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(non_seam.len(), 2);
+    let oe1 = non_seam.pop().unwrap();
+    let oe0 = non_seam.pop().unwrap();
+    for (loop_idx, oe) in [&oe0, &oe1].into_iter().enumerate() {
+        for u in &mut split_rec.edges[oe.edge as usize].uses {
+            if u.face == cyl_fi as u32 {
+                u.r#loop = loop_idx as u32;
+                u.position = 0;
+            }
+        }
+    }
+    split_rec.faces[cyl_fi].loops = vec![
+        Loop::Edges { edges: vec![oe0] },
+        Loop::Edges { edges: vec![oe1] },
+    ];
+    split_rec.edges.remove(seam_idx as usize);
+    for f in &mut split_rec.faces {
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                if oe.edge > seam_idx {
+                    oe.edge -= 1;
+                }
+            }
+        }
+    }
+    let (split_body, split_order) = Body::from_record(&split_rec, true).unwrap();
+    let orig_cyl_idx = split_rec
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap();
+    let mut perm_order = split_order.clone();
+    perm_order.faces.rotate_left(1);
+    let expected_cyl_idx = (orig_cyl_idx + split_order.faces.len() - 1) % split_order.faces.len();
+    let (split_healed_opt, split_report) =
+        solidcore_ops::heal::heal_periodic_seams(&split_body, &perm_order).unwrap();
+    assert!(
+        split_report.kept,
+        "expected full-cylinder split heal kept: {split_report:?}"
+    );
+    let split_healed = split_healed_opt.unwrap();
+    assert_eq!(
+        split_healed.face_source.len(),
+        split_healed.record.faces.len()
+    );
+    let cyl_out_count = split_healed
+        .face_source
+        .iter()
+        .filter(|&&idx| idx == expected_cyl_idx)
+        .count();
+    assert!(
+        cyl_out_count >= 1,
+        "expected split cylinder source index {expected_cyl_idx}"
+    );
+    for (out_idx, &src_idx) in split_healed.face_source.iter().enumerate() {
+        if src_idx != expected_cyl_idx {
+            let orig_idx = (src_idx + 1) % split_order.faces.len();
+            assert_eq!(
+                std::mem::discriminant(&split_healed.record.faces[out_idx].surface),
+                std::mem::discriminant(&split_rec.faces[orig_idx].surface)
+            );
+        }
+    }
+
+    // 3. Clean body untouched, cancellation, and invalid face order.
+    let (clean_res, clean_rep) =
+        solidcore_ops::heal::heal_periodic_seams(&healed.body, &healed.body.to_record().unwrap().1)
+            .unwrap();
+    assert!(clean_res.is_none() && !clean_rep.kept);
+
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+
+    let mut bad_order = partial_order.clone();
+    bad_order.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &bad_order),
+        Err(solidcore_ops::Error::Argument)
+    ));
+}
+
+#[test]
+fn short_rational_arc_edge_far_from_origin_squeezes_cleanly() {
+    let shift = [110.0, 117.0, 107.0];
+    let step = 3e-4;
+    let h = 10.0 + step;
+    let base_corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0, h],
+        [10.0, 5.0, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let corners: Vec<[f64; 3]> = base_corners
+        .iter()
+        .map(|p| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]])
+        .collect();
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    // Replace one short vertical riser edge (between corner 6 and 9) with a weighted rational arc
+    // bowed by 1e-4 mm (well under TOLS.edge = 1e-3) far from the origin.
+    let v6 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[6])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[9])
+        .unwrap() as u32;
+    let short_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v6 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v6)
+        })
+        .unwrap();
+    let p_a = rec.vertices[rec.edges[short_ei].vertices[0] as usize].point;
+    let p_b = rec.vertices[rec.edges[short_ei].vertices[1] as usize].point;
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let mid = [
+        0.5 * (p_a[0] + p_b[0]) + 1e-4,
+        0.5 * (p_a[1] + p_b[1]) + 1e-4,
+        0.5 * (p_a[2] + p_b[2]),
+    ];
+    rec.edges[short_ei].curve = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [p_a[0], p_a[1], p_a[2], 1.0],
+            [mid[0] * w, mid[1] * w, mid[2] * w, w],
+            [p_b[0], p_b[1], p_b[2], 1.0],
+        ],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert!(!body.check(CheckLevel::All).unwrap().is_valid());
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("far rational short edge must squeeze");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_uv_domain_grows_when_rebuilt_trim_moves_past_tight_domain() {
+    let step = 3e-4;
+    let h = 10.0 + step;
+    // Upper edge of the riser protrudes in +y by `step`, so squeezing it moves the surviving
+    // vertex past the front-top face's original UV boundary by 1.5e-4 mm.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0 + step, h],
+        [10.0, 5.0 + step, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    rec.faces[1].domain = [[0.0, 10.0], [0.0, 5.0]];
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("short step moving outside tight plane domain must heal");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_sliver_with_opposite_surface_sense_and_bow_collapses() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    // Bow the shared top edge of the riser slightly (5e-6 mm) as a degree-2 spline so the
+    // collapsed two-edge loop carries a nonzero inverted UV area within edge tolerance.
+    let v8 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [10.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let top_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v8 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v8)
+        })
+        .unwrap();
+    let pa = rec.vertices[rec.edges[top_ei].vertices[0] as usize].point;
+    let pb = rec.vertices[rec.edges[top_ei].vertices[1] as usize].point;
+    let mid = [
+        0.5 * (pa[0] + pb[0]),
+        0.5 * (pa[1] + pb[1]) + 5e-6,
+        0.5 * (pa[2] + pb[2]),
+    ];
+    rec.edges[top_ei].curve = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![pa, mid, pb],
+    };
+    for u in &rec.edges[top_ei].uses {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv_pts: Vec<[f64; 2]> = [pa, mid, pb]
+            .iter()
+            .map(|&p| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: uv_pts,
+        };
+    }
+
+    // Flip face 3's surface sense so adjacent faces of the sliver have opposite upward faceuses.
+    if let Surface::Plane { u_axis, .. } = &mut rec.faces[3].surface {
+        *u_axis = [-u_axis[0], -u_axis[1], -u_axis[2]];
+        rec.faces[3].domain[0] = [-rec.faces[3].domain[0][1], -rec.faces[3].domain[0][0]];
+    }
+    let Loop::Edges { edges } = &mut rec.faces[3].loops[0] else {
+        unreachable!()
+    };
+    for oe in edges.iter_mut() {
+        let Curve2::Spline { points, .. } = &mut oe.pcurve else {
+            unreachable!()
+        };
+        for p in points.iter_mut() {
+            p[0] = -p[0];
+        }
+    }
+    edges.reverse();
+    for oe in edges.iter_mut() {
+        oe.forward = !oe.forward;
+    }
+    for (pos, oe) in edges.iter().enumerate() {
+        for u in &mut rec.edges[oe.edge as usize].uses {
+            if u.face == 3 {
+                u.position = pos as u32;
+                u.upper = !oe.forward;
+            }
+        }
+    }
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces[3].forward = false;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("bowed opposite-sense planar sliver must collapse");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn partially_coincident_hairpin_notch_folds_cleanly() {
+    // Closed prism with a 2 mm-deep notched corner where a 2 mm edge folds nearly straight back
+    // (1.5e-4 mm offset, under TOLS.edge = 1e-3) along a 10 mm side edge, triggering
+    // SmFace::Test #34 and SmLoop::Test #2 with zero short edges.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [10.0 - 1.5e-4, 8.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [0.0, 0.0, 5.0],
+        [10.0, 0.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [10.0 - 1.5e-4, 8.0, 5.0],
+        [0.0, 8.0, 5.0],
+    ];
+    let cycles: [&[usize]; 7] = [
+        &[0, 4, 3, 2, 1],
+        &[5, 6, 7, 8, 9],
+        &[0, 1, 6, 5],
+        &[1, 2, 7, 6],
+        &[2, 3, 8, 7],
+        &[3, 4, 9, 8],
+        &[4, 0, 5, 9],
+    ];
+    let rec = polyhedron(&corners, &cycles, TOLS);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected partially coincident edge check failure"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| {
+        panic!("partially coincident hairpin notch must fold cleanly: {report:?}")
+    });
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    let max_v_tol = rec.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    let max_e_tol = rec.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!(healed
+        .record
+        .vertices
+        .iter()
+        .all(|v| v.tolerance <= max_v_tol));
+    assert!(healed.record.edges.iter().all(|e| e.tolerance <= max_e_tol));
+    assert!(healed.record.tolerance <= rec.tolerance);
+}
+
+#[test]
+fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
+    let corners = box_corners(10.0, 10.0, 10.0);
+    let mut rec = polyhedron(&corners, BOX_CYCLES, TOLS);
+    let u0 = rec.edges[0].uses[0];
+    if let Loop::Edges { edges } = &mut rec.faces[u0.face as usize].loops[u0.r#loop as usize] {
+        let Curve2::Spline { points, .. } = &edges[u0.position as usize].pcurve else {
+            unreachable!()
+        };
+        let p = points[0];
+        edges[u0.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![p, p],
+        };
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected failure before heal, got {}",
+        before.text
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| panic!("zero-length UV trim must rebuild: {report:?}"));
+    assert!(
+        report.after.as_ref().unwrap().is_valid(),
+        "before={}\nreport={report:?}",
+        before.text
+    );
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, 1e-12);
 }

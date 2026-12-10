@@ -54,6 +54,13 @@ impl ExactCurve {
             .map(solidcore_convert::record_pair)
     }
 
+    /// The first derivative at parameter `t` on the curve itself, in its record parameter (a
+    /// traced intersection's along its leader's normal planes); `None` for a parameter that is
+    /// not finite or a derivative the curve does not give.
+    pub fn derivative(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.parameter_derivs(t).map(|(_, d)| [d.x, d.y, d.z])
+    }
+
     /// The point at parameter `t` on the curve itself (not an interval's fraction); `None` for
     /// a parameter that is not finite or a point the curve does not give.
     pub fn point(&self, t: f64) -> Option<Vec3> {

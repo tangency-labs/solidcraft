@@ -6,6 +6,8 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
+use cad_geom::sketch::{corner_at_width, width_across};
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
@@ -76,6 +78,9 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
         // The whole first edge, then the width across from it (#4798).
         ("sketch.rectangle.edge_center", 1) => vec![b("Length", Length)],
         ("sketch.rectangle.edge_center", 2) => vec![b("Width", Length)],
+        // The first edge by its length and angle, then the width across from it (#29733).
+        ("sketch.rectangle.three_point", 1) => vec![b("Length", Length), b("Angle", Angle)],
+        ("sketch.rectangle.three_point", 2) => vec![b("Width", Length)],
         ("sketch.conic", 2) => vec![b("Rho", Unitless)],
         ("sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point", 2)
         | ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", 3) => vec![b("Width", Length)],
@@ -203,6 +208,8 @@ pub(crate) fn square_rectangle(t: &Tool) -> bool {
     (t.square || crate::tool_modifiers::square_rectangle())
         && matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point")
         && !(has_locked(t, "Width") && has_locked(t, "Height"))
+        // A 3-Point Rectangle has no Height box: a typed Width already fixes the shape (#29733).
+        && !(t.cmd == "sketch.rectangle.three_point" && has_locked(t, "Width"))
 }
 
 /// The next point the tool would place for the cursor at `h`, honouring locked values.
@@ -214,7 +221,10 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
     let lk = |l: &str| locked(app, t, l);
     match (t.cmd, t.pts.len()) {
         ("sketch.construction_line.angle", 1) => a + Vec2::from_angle(lk("Angle").unwrap_or_else(|| (h - a).angle())) * (h - a).len().max(1.0),
-        ("sketch.line", _) | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1) => line_end(app, a, h, lk("Length"), lk("Angle")),
+        // The first edge of a 3-Point Rectangle is drawn like a line (#29733).
+        ("sketch.line", _) | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1) | ("sketch.rectangle.three_point", 1) => {
+            line_end(app, a, h, lk("Length"), lk("Angle"))
+        }
         // A midpoint line runs from the end's mirror image through the midpoint to the end, so
         // the midpoint is the middle of the line: a typed length is half of it on each side.
         ("sketch.line.midpoint", 1) => {
@@ -234,11 +244,21 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
             )
             .map_or(h, |[x, y]| Vec2::new(x, y))
         }
-        ("sketch.rectangle.three_point", 2) if square_rectangle(t) => {
-            let first = t.pts.first().map_or(a, |p| p.0);
-            solidcraft_engine::kernel::affine::rectangle_three_point([first.x, first.y], [a.x, a.y], [h.x, h.y], true)
-                .map_or(h, |corners| Vec2::new(corners[2][0], corners[2][1]))
-        }
+        // The third click sets the rectangle's width across the first edge (#29733): a typed
+        // Width keeps the cursor's place along the edge and fixes its distance across, on the
+        // cursor's side. Without one, the square modifier keeps the first edge's length.
+        ("sketch.rectangle.three_point", 2) => match lk("Width") {
+            Some(w) => {
+                let first = t.pts.first().map_or(a, |p| p.0);
+                corner_at_width(first, a, h, w)
+            }
+            None if square_rectangle(t) => {
+                let first = t.pts.first().map_or(a, |p| p.0);
+                solidcraft_engine::kernel::affine::rectangle_three_point([first.x, first.y], [a.x, a.y], [h.x, h.y], true)
+                    .map_or(h, |corners| Vec2::new(corners[2][0], corners[2][1]))
+            }
+            None => h,
+        },
         // The edge's end: its box is the whole edge, centred on the first point.
         ("sketch.rectangle.edge_center", 1) => {
             let v = h - a;
@@ -323,6 +343,11 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
         && i.kind == crate::inference::Kind::Center
         && i.at.dist(p.0) < 1e-9
     {
+        return p.clone();
+    }
+    // A line end on a point-cloud sample's projection goes there: the axis snap would move it
+    // off the sample the view marks (#14352).
+    if line && p.1.is_none() && crate::sketch_tools::is_cloud_snap_point(p.0) {
         return p.clone();
     }
     if line && p.1.is_none() {
@@ -417,7 +442,7 @@ const SNAP_REACH: f64 = 7.0;
 fn reach_mm(app: &SolveApp) -> f64 {
     let Some(rect) = app.viewport.rect else { return f64::INFINITY };
     let fov = app.view_fov();
-    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).tan() } else { app.cam.distance * 0.4 };
+    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).det_tan() } else { app.cam.distance * 0.4 };
     let per_point = 2.0 * half / f64::from(rect.height().max(1.0));
     if per_point.is_finite() && per_point > 0.0 { SNAP_REACH * per_point } else { f64::INFINITY }
 }
@@ -496,6 +521,8 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             1,
         ) => line_boxes(a, crate::sketch_construction::segment_end(app, t, e).unwrap_or(e), px, off).into_iter().take(1).collect(),
         ("sketch.line", _) | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1) => line_boxes(a, e, px, off),
+        // A 3-Point Rectangle's first edge shows its length and angle as a line does (#29733).
+        ("sketch.rectangle.three_point", 1) => line_boxes(a, e, px, off),
         // The midpoint line runs from the end's mirror image through the midpoint to the end,
         // so its length is the whole line: twice the distance from the midpoint to the cursor.
         ("sketch.line.midpoint", 1) => line_boxes(a * 2.0 - e, e, px, off),
@@ -531,6 +558,13 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             let w = n.dot(e - first);
             vec![(w.abs(), e + n * (sign(w) * 2.5 * off))]
         }
+        // A 3-Point Rectangle's width box waits beside the cursor, across the first edge
+        // (#29733), as the Edge-Center Rectangle shows it.
+        ("sketch.rectangle.three_point", 2) => {
+            let n = dir_or_x(a - first).perp();
+            let w = width_across(first, a, e);
+            vec![(w.abs(), e + n * (sign(w) * 2.5 * off))]
+        }
         ("sketch.circle.center", 1) => vec![(2.0 * (e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
         ("sketch.circle.two_point", 1) => vec![((e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
         ("sketch.ellipse", 1) => vec![((e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
@@ -540,7 +574,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             let u = dir_or_x(a - first);
             let d = e - first;
             let y = u.cross(d).abs();
-            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).powi(2);
+            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).det_powi(2);
             let r = if k > 1e-12 { y / k.sqrt() } else { y };
             vec![(r, e + u.perp() * (sign(u.perp().dot(d)) * 2.5 * off))]
         }
@@ -718,6 +752,7 @@ pub fn sync(t: &mut Tool) {
                 "sketch.arc.center_point"
                     | "sketch.ellipse"
                     | "sketch.rectangle.edge_center"
+                    | "sketch.rectangle.three_point"
                     | "sketch.slot.center_to_center"
                     | "sketch.slot.overall"
                     | "sketch.slot.center_point"
@@ -841,7 +876,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
             return Err("Sweep must be greater than zero and less than 360 degrees".into());
         }
         if let (Some(r), Some(sw)) = (radius, sweep)
-            && (2.0 * r * (sw * 0.5).sin() - chord).abs() > 1e-6 * (1.0 + chord)
+            && (2.0 * r * (sw * 0.5).det_sin() - chord).abs() > 1e-6 * (1.0 + chord)
         {
             return Err("Radius and Sweep do not fit the distance between the arc's ends: type one of them".into());
         }

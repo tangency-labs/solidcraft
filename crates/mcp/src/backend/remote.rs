@@ -2,19 +2,21 @@
 //! gives way to it. Native only, as the shared control client is: the browser build drives the
 //! app through the page instead.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solidcraft_control::client::{CallError, Connection, Request, WaitProgress, outcome};
+use solidcraft_control::client::{CallError, Connection, MAX_REPLY, Request, WaitProgress, outcome};
 use solidcraft_engine::control_pending;
 use solidcraft_engine::panels::ActionSink;
 use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, BatchCallError, DesignState, Headless, step_command};
+use super::{Backend, BatchCallError, ChangeEvent, DesignState, Headless, SubscribeOutcome, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
@@ -22,6 +24,9 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long connecting a `control.subscribe` stream may take (matches `solidcraft_control::client`).
+const SUBSCRIBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Default `assistant.wait` duration when `timeout_ms` is omitted.
 const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
@@ -100,6 +105,11 @@ impl Remote {
     /// The port this bridge calls.
     pub(crate) fn port(&self) -> u16 {
         self.conn.port()
+    }
+
+    /// The control address (`host:port`) this bridge calls.
+    pub(crate) fn addr(&self) -> &str {
+        self.conn.addr()
     }
 
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
@@ -409,6 +419,9 @@ impl Backend for Remote {
         let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
         DesignState::from_revision_reply(&reply)
     }
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        subscribe_control_stream(&self.conn, on_event)
+    }
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         // This runs on the serve loop before a tool call, so it never waits: not behind a request
         // still running (ask again on a later call), and one try with no retry, because a retry
@@ -434,6 +447,122 @@ impl Backend for Remote {
             )
         }
     }
+}
+
+/// Keeps a `control.subscribe` socket and reader thread alive until dropped, then shuts the
+/// socket down so the blocking reader exits promptly.
+struct SubscriptionGuard {
+    stop: Arc<AtomicBool>,
+    socket: TcpStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn connect_control_stream(addr: &str) -> std::io::Result<TcpStream> {
+    let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}"));
+    for sa in addr.to_socket_addrs().map_err(not_connected)? {
+        match TcpStream::connect_timeout(&sa, SUBSCRIBE_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(not_connected(last))
+}
+
+fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
+    let event = msg.get("event").and_then(Value::as_str)?;
+    match event {
+        "design.changed" => DesignState::from_revision_reply(msg.get("params")?).map(ChangeEvent::Changed),
+        "events.dropped" => Some(ChangeEvent::Resync),
+        _ => None,
+    }
+}
+
+/// Open a dedicated `control.subscribe` push connection alongside `conn` so idle MCP servers wait
+/// on kernel socket I/O instead of waking the app every 500 ms with `document.revision` polls.
+fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+    let Ok(mut stream) = connect_control_stream(conn.addr()) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    let _ = stream.set_read_timeout(Some(REVISION_TIMEOUT));
+    let mut msg = json!({"id": 1, "method": "control.subscribe", "params": Remote::scoped(json!({}))});
+    if let Some(t) = solidcraft_engine::control_auth::APP.client_token(conn.port(), conn.explicit_token()) {
+        msg["token"] = json!(t.token);
+    }
+    if writeln!(stream, "{msg}").and_then(|()| stream.flush()).is_err() {
+        return SubscribeOutcome::Unavailable;
+    }
+    let Ok(read_stream) = stream.try_clone() else {
+        return SubscribeOutcome::Unavailable;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    let Ok(n) = reader.by_ref().take(MAX_REPLY).read_line(&mut line) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    if n == 0 || !line.ends_with('\n') {
+        return SubscribeOutcome::Unavailable;
+    }
+    let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
+        return SubscribeOutcome::Unavailable;
+    }
+    let initial = match conn.outcome(&reply) {
+        Ok(result) => match DesignState::from_revision_reply(&result) {
+            Some(state) => state,
+            None => return SubscribeOutcome::Unsupported,
+        },
+        Err(CallError::Refused(e)) if e.starts_with("unknown method") || e.contains("is not available in the agent chat") => {
+            return SubscribeOutcome::Unsupported;
+        }
+        Err(_) => return SubscribeOutcome::Unavailable,
+    };
+    // Idle push streams block until the next design edit or EOF; remove the handshake read timeout.
+    let _ = stream.set_read_timeout(None);
+    let _ = reader.get_ref().set_read_timeout(None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let Ok(thread) = std::thread::Builder::new().name("mcp-control-subscribe".into()).spawn(move || {
+        let mut event_line = String::new();
+        while !thread_stop.load(Ordering::SeqCst) {
+            event_line.clear();
+            match reader.by_ref().take(MAX_REPLY).read_line(&mut event_line) {
+                Ok(n) if n > 0 && event_line.ends_with('\n') => {
+                    let trimmed = event_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(msg) = serde_json::from_str::<Value>(trimmed)
+                        && let Some(ev) = parse_subscription_event(&msg)
+                    {
+                        on_event(ev);
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !thread_stop.load(Ordering::SeqCst) {
+            on_event(ChangeEvent::Closed);
+        }
+    }) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    SubscribeOutcome::Subscribed { initial: Some(initial), guard: Box::new(SubscriptionGuard { stop, socket: stream, thread: Some(thread) }) }
 }
 
 /// `solidcraft-cli mcp` with no `--connect`: a headless session while no app runs, which gives
@@ -624,6 +753,12 @@ impl Backend for Auto {
     fn in_process(&self) -> bool {
         self.remote.is_none()
     }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        match (&self.remote, &mut self.headless) {
+            (None, Some(h)) => h.step_state(),
+            _ => None,
+        }
+    }
     fn param_check(&self) -> ParamCheck {
         match (&self.remote, &self.headless) {
             (Some(r), _) => r.param_check(),
@@ -662,6 +797,12 @@ impl Backend for Auto {
             (Some(r), _) => r.design_state(),
             (None, Some(h)) => h.design_state(),
             (None, None) => None,
+        }
+    }
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        match &mut self.remote {
+            Some(r) => r.subscribe_changes(on_event),
+            None => SubscribeOutcome::Unsupported,
         }
     }
     fn notice(&self) -> Option<String> {
