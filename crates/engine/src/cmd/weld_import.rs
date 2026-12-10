@@ -73,7 +73,7 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
     for placed in &placement.placed {
         let number = next_number(&welds).ok_or_else(|| bad(CMD, "too many weld numbers"))?;
         let symbol = placed.settings.symbol().ok();
-        welds.push(WeldRecord { id: 0, number, label: None, settings: placed.settings.clone(), symbol, symbol_place: None });
+        welds.push(WeldRecord { id: 0, number, label: None, settings: placed.settings.clone(), symbol, symbol_place: None, symbol_hidden: false });
         numbers.push(number);
     }
     let mut imported = Vec::with_capacity(placement.placed.len());
