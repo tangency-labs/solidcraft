@@ -3486,6 +3486,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Split into Part Files whose second part file can't be written: the design is as it was, and
+    /// so is its folder. The first part file written goes too, so trying again is not refused as
+    /// "already there". A name of 128 four-byte characters is a file name past what Windows (255
+    /// UTF-16 units) and Linux (255 bytes) take; macOS may take it.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn split_all_that_fails_part_way_leaves_no_part_files() {
+        let dir = folder("split-fails");
+        let mut s = slider_design();
+        let b = s.doc.find_component("B").unwrap();
+        let long = "\u{1D538}".repeat(128);
+        run(&mut s, "component.rename", json!({"component": b, "name": long}));
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        for _ in 0..2 {
+            let e = s.execute("component.split_all", &json!({})).unwrap_err().to_string();
+            assert_eq!(names(), ["rig.sc"], "{e}");
+            assert!(!e.contains("already there"), "{e}");
+            assert!(e.contains("A.scprt"), "the reply names the file taken back: {e}");
+            assert!(s.doc.links.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Save as Part File: the part file goes beside the design, named after the component, and is
     /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
     #[test]

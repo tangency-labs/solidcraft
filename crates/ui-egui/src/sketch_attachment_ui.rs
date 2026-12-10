@@ -58,12 +58,8 @@ pub struct Draft {
     pub author_path: Option<Vec<u64>>,
     pub flip: Flip,
     /// `sketch.redefine`'s `offset` as typed: a length or expression along the new plane's
-    /// normal; empty puts the sketch on the plane itself (#28821). It opens at zero in the
-    /// design's unit, as the other dialogs' offset fields do (#30098).
+    /// normal; empty puts the sketch on the plane itself (#28821).
     pub offset: String,
-    /// The zero the Offset field opened with. Left as it is, it sends no offset, as an empty
-    /// field does, even when the design's unit changes while the panel is open.
-    zero: String,
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
@@ -78,7 +74,6 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
-        let zero = crate::length_input::default(&app.session.doc, "0");
         Self {
             sketch,
             candidate: None,
@@ -86,8 +81,7 @@ impl Draft {
             error: None,
             author_path,
             flip: Flip::Auto,
-            offset: zero.clone(),
-            zero,
+            offset: String::new(),
             taken: picked_plane(app),
         }
     }
@@ -110,9 +104,7 @@ impl Draft {
             params["flip"] = flip;
         }
         let offset = self.offset.trim();
-        // The untouched zero is no offset, as an empty field is: the sketch goes on the plane
-        // itself, with no offset input to name.
-        if !offset.is_empty() && offset != self.zero {
+        if !offset.is_empty() {
             // A bare number is in the design's unit; the command reads bare lengths as mm.
             params["offset"] = json!(crate::length_input::expression(doc, offset, Kind::Length));
         }
@@ -141,6 +133,11 @@ impl Draft {
         self.choose(fixed_plane(world), "Fixed plane: independent of the source body".into());
         Ok(())
     }
+}
+
+/// The Offset field's hint while it is empty: zero in the design's unit, "0 mm" or "0 in".
+pub(crate) fn offset_hint(doc: &Document) -> String {
+    crate::length_input::default(doc, "0")
 }
 
 pub fn clear(app: &mut SolveApp) {
@@ -434,7 +431,10 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
         }
     }
     let before = draft.offset.clone();
-    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, "")]);
+    // Empty is no offset; the hint says so in the design's unit, as other offset fields read
+    // (#30098), without changing what the field holds.
+    let no_offset = offset_hint(&app.session.doc);
+    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, &no_offset)]);
     if draft.offset != before {
         draft.error = None;
     }

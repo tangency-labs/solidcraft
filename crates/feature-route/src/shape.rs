@@ -203,6 +203,16 @@ impl Shape {
                 // the nodes before.
                 since += turn_at(k - 1).min(std::f64::consts::PI) * f64::from(u8::from(k > 1));
                 if j == n || since >= turn {
+                    // A stretch that ends at an anchor holds at least two segments, as the first
+                    // one from an anchor does. Over one segment its chord is the anchor's
+                    // segment, which the solve holds along the anchor's direction, while the
+                    // point before leaves half way round its bend: the biarc between them bends
+                    // past the chord and back (an S), tighter than the cable anywhere. That
+                    // point is dropped, and the stretch before runs on to the anchor.
+                    if j == n && j > 1 && kept.last() == Some(&(k - 1)) {
+                        kept.pop();
+                        since += turned.pop().unwrap_or(0.0);
+                    }
                     kept.push(k);
                     turned.push(since);
                     since = 0.0;
@@ -1642,6 +1652,37 @@ mod tests {
         assert!((tightest - solved_tightest).abs() < 0.1 * solved_tightest, "{tightest} against {solved_tightest}");
         let (end, _) = end_of(arcs.last().unwrap());
         assert!((end - v(30.0, 0.0, 0.0)).len() < 1e-9);
+    }
+
+    #[test]
+    fn arcs_into_an_anchor_bend_the_way_the_cable_does() {
+        // A cable along a circle of radius 3 that turns 0.12 rad at each of 8 segments: its
+        // bends are all of radius 3, and the points kept every 0.2 rad (after segments 3, 5 and
+        // 7) leave one segment to the anchor. Along that segment, which the solve holds along the
+        // anchor's direction, the arcs bent past it to 2.0 mm and back (#30248).
+        let (radius, turn) = (3.0, 0.12);
+        let points: Vec<Vec3> = (0..=8).map(|i| v(radius * (turn * f64::from(i)).det_cos(), radius * (turn * f64::from(i)).det_sin(), 0.0)).collect();
+        let length = 8.0 * (points[1] - points[0]).len();
+        let span = SpanShape::from_points(length, points).unwrap();
+        let cable = Shape { spans: vec![span], energy: 0.0, iterations: 0, taut: false };
+        assert!((cable.tightest().unwrap().radius_mm - radius).abs() < 1e-9);
+        let arcs = cable.arcs(0.2).unwrap();
+        // Each arc's radius and its turn about +z: every one turns the way the cable does.
+        let turns: Vec<(f64, f64)> = arcs
+            .iter()
+            .map(|piece| match *piece {
+                PathSpan::Arc { a, center, axis, angle } => ((a - center).len(), axis.z * angle),
+                _ => panic!("{arcs:?}"),
+            })
+            .collect();
+        assert!(turns.iter().all(|&(_, t)| t > 0.0), "{turns:?}");
+        // The cable is the same read from either end, and so are its arcs: the anchor's stretch
+        // is fitted as the first one is, which holds two segments.
+        for (first, last) in turns.iter().zip(turns.iter().rev()) {
+            assert!((first.0 - last.0).abs() < 1e-9 && (first.1 - last.1).abs() < 1e-9, "{turns:?}");
+        }
+        let (end, _) = end_of(arcs.last().unwrap());
+        assert!((end - v(radius * (8.0 * turn).det_cos(), radius * (8.0 * turn).det_sin(), 0.0)).len() < 1e-9);
     }
 
     #[test]

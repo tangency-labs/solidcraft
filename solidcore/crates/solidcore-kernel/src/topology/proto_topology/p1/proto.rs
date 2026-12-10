@@ -2329,6 +2329,27 @@ impl ProtoVertex {
         }
     }
 
+    /// Not upstream: the largest distance from `centre` to any point in
+    /// [`ProtoVertex::absorbed_points`], or `0.0` when none are recorded, the set is
+    /// incomplete ([`ProtoVertex::absorbed_unbounded`]), or any distance is non-finite.
+    #[must_use]
+    pub fn absorbed_reach(&self, centre: Point3) -> f64 {
+        if self.absorbed_points.is_empty() || self.absorbed_unbounded {
+            return 0.0;
+        }
+        let mut reach = 0.0_f64;
+        for &at in &self.absorbed_points {
+            let d = centre.distance(at);
+            if !d.is_finite() {
+                return 0.0;
+            }
+            if d > reach {
+                reach = d;
+            }
+        }
+        reach
+    }
+
     /// Marks a degenerate proto edge of this proto vertex as dropped (the fork's
     /// `SetAbsorbedProtoEdge`, WR-306).
     pub fn set_absorbed_proto_edge(&mut self) {
@@ -5409,5 +5430,35 @@ mod tests {
             minor: 1.0,
         };
         assert_eq!(implicits_tangent_within(&flat, &torus, near, 2.2e-4), None);
+    }
+
+    #[test]
+    fn absorbed_reach_handles_empty_unbounded_nonfinite_and_finite_points() {
+        let k = Kernel::default();
+        let mut m = manager(&k);
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+
+        assert_eq!(m.proto_vertex(pv).unwrap().absorbed_reach(o), 0.0);
+
+        m.proto_vertex_mut(pv)
+            .unwrap()
+            .absorb(&[Point3::new(7e-5, 0.0, 0.0)], true);
+        assert!((m.proto_vertex(pv).unwrap().absorbed_reach(o) - 7e-5).abs() < 1e-18);
+
+        let pv_unbounded = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv_unbounded);
+        m.proto_vertex_mut(pv_unbounded)
+            .unwrap()
+            .absorb(&[Point3::new(7e-5, 0.0, 0.0)], false);
+        assert_eq!(m.proto_vertex(pv_unbounded).unwrap().absorbed_reach(o), 0.0);
+
+        let pv_nan = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv_nan);
+        m.proto_vertex_mut(pv_nan)
+            .unwrap()
+            .absorb(&[Point3::new(f64::NAN, 0.0, 0.0)], true);
+        assert_eq!(m.proto_vertex(pv_nan).unwrap().absorbed_reach(o), 0.0);
     }
 }

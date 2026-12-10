@@ -291,6 +291,27 @@ fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() 
     assert_eq!(doc.occurrences.len(), 2 * 3);
 }
 
+/// The first placing of a pattern of nine components, each 10,000 times, looks through the design
+/// once, not once for each of its 89,991 new copies (60 s on the code before, on an M-series Mac).
+/// The copies get the ids, names and places that placing them one by one gave.
+#[test]
+fn the_first_placing_of_a_large_pattern_of_components_looks_through_the_design_once() {
+    let (mut doc, st) = (component_pattern(9, 10_000), ModelState::default());
+    let first_id = doc.next_id;
+    VISITED.with(|v| v.set(0));
+    crate::reconcile_component_patterns(&mut doc, &st).unwrap_or_else(|e| panic!("{e}"));
+    let visited = VISITED.with(std::cell::Cell::get);
+    assert_eq!(doc.occurrences.len(), 90_000);
+    for (k, o) in doc.occurrences.iter().skip(9).enumerate() {
+        let (component, n) = (k / 9_999, k % 9_999 + 2);
+        assert_eq!(o.id, first_id + k as u64);
+        assert_eq!(o.name, format!("C{component}:{n}"));
+        assert!((o.transform[3][0] - 10.0 * (n - 1) as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    // Each new copy was a look through every occurrence placed before it: about four billion.
+    assert!(visited < 1_000_000, "{visited} occurrences looked at");
+}
+
 /// An occurrence of a suppressed pattern of components places nothing: A placed in B by one keeps
 /// B out of A only while the pattern is active.
 #[test]
