@@ -1627,14 +1627,17 @@ fn split_vertex_joined_pieces(
             shell: None,
             region: None,
         };
+        // (not upstream, #29713) which side the split starts from is the side the new
+        // region gets: it has to be the one that encloses it. Decided before the mark lock
+        // is taken, so a failure here leaves no mark claimed.
+        let start = if tr::has_lamina_edge(brep, split_link(seed.face)?)? {
+            None
+        } else {
+            Some(enclosing_side(k, brep, fu, mate)?)
+        };
         let mut lock = MarkLock::new(std::slice::from_mut(&mut k.context), 0, ALL_MARKS)?;
         let mut nested = Vec::new();
-        let result = if tr::has_lamina_edge(brep, split_link(seed.face)?)? {
-            Ok(())
-        } else {
-            // (not upstream, #29713) which side the split starts from is the side the
-            // new region gets: it has to be the one that encloses it
-            let start = enclosing_side(k, brep, fu, mate)?;
+        let result = if let Some(start) = start {
             split_closed(
                 k,
                 brep,
@@ -1646,6 +1649,8 @@ fn split_vertex_joined_pieces(
                 &mut attempt,
                 &mut nested,
             )
+        } else {
+            Ok(())
         };
         lock.release(std::slice::from_mut(&mut k.context))?;
         // as the glue's own split, a native failure leaves the region unsplit
