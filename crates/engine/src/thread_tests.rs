@@ -5802,6 +5802,26 @@ fn a_shaft_threads_chamfer_is_measured_from_the_crest_its_clearance_moved() {
     assert!(chamfered < plain - 1e-3, "the chamfers took nothing: {chamfered} against {plain}");
 }
 
+/// A clearance is checked as the thread evaluates it (#4087): a bare number in an expression in an
+/// inch design is inches.
+#[test]
+fn a_clearance_in_an_inch_design_reads_a_bare_number_in_inches() {
+    // A clearance is checked as the thread evaluates it: a bare number beside a parameter in an
+    // inch design is inches. With gap = 0.1 mm, `0.005 - gap` is 0.127 - 0.1 = 0.027 mm and is
+    // kept; read in millimetres it was 0.005 - 0.1 = -0.095 mm and refused as negative. The
+    // explicit `0.005 in - gap` means the same.
+    for clearance in ["0.005 - gap", "0.005 in - gap"] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "3.1 mm", "height": "12 mm", "body_name": "Part"}));
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": clearance});
+        if let Err(e) = s.execute("solid.thread", &ask) {
+            panic!("{clearance}: a clearance of 0.027 mm in an inch design was refused: {e}");
+        }
+    }
+}
+
 /// A clearance that is neither a length nor an expression (`true`, a list) is refused with the
 /// reason, the document unchanged, as a strict schema check refuses it; leaving it out or giving
 /// null is no clearance. Before, such a value was read as no clearance and the thread was cut at

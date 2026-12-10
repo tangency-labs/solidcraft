@@ -8378,7 +8378,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
     if let Some(c) = &clearance {
         check_expr(s, c, Kind::Length, cmd, "clearance")?;
-        let value = s.doc.eval(c, Kind::Length).map_err(|err| bad(cmd, format!("clearance: {err}")))?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
         if !(value >= 0.0 && value.is_finite()) {
             return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
         }

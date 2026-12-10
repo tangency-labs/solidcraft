@@ -2,5 +2,5 @@
 //! that far away from the material, radially, so a printed bolt and nut fit (a hole's thread grows
 //! by it, a shaft's shrinks by it; pitch and flanks unchanged). An older design has no clearance
 //! and needs no step: its threads keep their own size and save the same bytes. The last release
-//! warns about the newer format number and asks for an update instead of building such a thread
-//! at the thread's own size, because its typed reading leaves the field out.
+//! opens such a design with the newer-file warning and builds the thread at its own size, because
+//! its typed reading leaves the field out; saving there keeps the field, as `newer_file` does.
