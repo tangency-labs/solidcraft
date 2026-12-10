@@ -354,7 +354,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
         if line.ends_with("failed tests:") || line.ends_with("failed test:") {
             continue;
         }
-        let end = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().unwrap_or(line.len());
+        let end = [line.find(" ("), line.find(" [owner"), line.find(" [edge")].into_iter().flatten().min().unwrap_or(line.len());
         let name = line.get(..end)?.trim_end();
         name.contains("::Test #").then_some(())?;
         names.push(name);
@@ -1057,6 +1057,13 @@ mod tests {
         );
     }
 
+    /// A check line that carries only an edge tag (no values, no owner) still gives the plain test name.
+    #[test]
+    fn a_line_tagged_with_an_edge_gives_the_plain_test_name() {
+        let names = test_names("1 failed test:\nSmEdge::Test #61 Valid: Bad Edge [edge 7]").expect("a test line");
+        assert_eq!(names, ["SmEdge::Test #61 Valid: Bad Edge"]);
+    }
+
     #[test]
     fn a_failed_test_on_an_edge_keeps_its_owner_and_counts_with_the_others() {
         let line = |edge: u32| {
@@ -1569,7 +1576,7 @@ mod tests {
         let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
         assert_eq!(again, first);
         // A check given that is not the part's own is not the record's verdict.
-        let other = CheckFailure { failures: 1, tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), times: 1 }] };
+        let other = CheckFailure { failures: 1, tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }] };
         let fresh = box_with_a_slow_edge();
         let _ = crate::tolerance_heal::heal_given_check(&fresh, Some(&other));
         assert_eq!(tried(&fresh).tolerance.map(|h| h.on), Some(Some(other.clone())), "kept with the check it decided on");
