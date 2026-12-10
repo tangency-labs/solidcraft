@@ -13,8 +13,11 @@ not modelling a part through MCP.
 
 ## Review is strict: write every PR as if the strictest reviewer you know will read every line
 
-Maintainers read the whole diff. Shortcuts get PRs closed. The ones below will not be accepted, so
-do not even try them unless you have talked to the owner first and he said yes:
+Maintainers read the whole diff, and the maintainers' review agents flag every one of these straight to
+the owner, who will not be happy to see them. Shortcuts get PRs closed. Big new things (a new mode,
+workspace, panel or way of working) are discussed with the owner first, on Discord or in an issue, before
+any code. The ones below will not be accepted, so do not even try them unless you have talked to the
+owner first and he said yes:
 
 - **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
   new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
