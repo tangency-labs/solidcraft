@@ -1237,6 +1237,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.view.flat_pattern", "Flat Pattern"),
     ("drawing.view.section.planned", "Section View"),
     ("document.units", "Units"),
+    ("explode.create", "Explode"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -2285,7 +2286,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 17] = [
+        let tabs: [(&str, Slots, Option<&str>); 18] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -2294,6 +2295,7 @@ mod tests {
             ("SHEET METAL", |t| [t.sheet_fill, t.sheet_ink, t.sheet_soft], None),
             ("WELDMENTS", main, None),
             ("ASSEMBLE", main, None),
+            (ASSEMBLE_MODE_TAB, main, None),
             ("INSERT", main, None),
             ("INSPECT", main, None),
             ("ANNOTATE", main, None),
