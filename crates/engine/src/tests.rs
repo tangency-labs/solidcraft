@@ -11609,6 +11609,25 @@ fn renaming_a_body_keeps_its_copies_consistent_with_rebuilding() {
     }
 }
 
+/// Renaming a feature that a later feature's warning names gives the warning the new name, as
+/// building the renamed design does: a mirror of a suppressed feature says it is not copied.
+#[test]
+fn renaming_a_feature_a_warning_names_renames_it_in_the_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [25, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Vent"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Bore", "Vent"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Twin"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Bore"], "suppressed": true}));
+    let warning = |s: &Session| s.model.results.iter().find(|r| r.name == "Twin").and_then(|r| r.warning.clone());
+    assert_eq!(warning(&s).as_deref(), Some("`Bore` suppressed and not copied"));
+    run(&mut s, "timeline.rename", json!({"feature": "Bore", "name": "Drill"}));
+    assert_eq!(warning(&s).as_deref(), Some("`Drill` suppressed and not copied"));
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert_eq!(warning(&fresh), warning(&s));
+}
+
 /// #3044: on a design with thousands of bodies the cheap commands stay cheap: showing, hiding,
 /// selecting, colouring and renaming a body or a feature, and undoing them, recompute no feature
 /// (renames don't even look over the timeline) and leave every body's display mesh as it was, so
