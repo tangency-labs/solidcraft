@@ -87,6 +87,63 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
+/// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
+/// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
+/// its own. Shelled with the post, each body is the one got by shelling it first and joining
+/// the post after, the issue's expected result: on the issue's cylinder (radius 20, height 60;
+/// 22020.3248 mm³ in the issue), on a triangular prism (an equilateral triangle in a circle of
+/// radius 21, height 60), and on the cylinder with no pad (21909.7328 mm³ in the issue, which
+/// built before too).
+#[test]
+fn a_thin_post_beside_a_pad_stays_solid_in_a_closed_shell() {
+    let base = |kind: &str| match kind {
+        "cylinder" => vec![
+            json!({"command": "solid.cylinder", "params": {"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}}),
+        ],
+        _ => vec![
+            json!({"command": "sketch.create", "params": {"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}),
+            json!({"command": "sketch.polygon.inscribed", "params": {"center": [0, 0], "radius": 21, "sides": 3}}),
+            json!({"command": "sketch.finish", "params": {}}),
+            json!({"command": "solid.extrude", "params": {"sketch": "Base", "distance": 60, "operation": "new", "body_name": "Part"}}),
+        ],
+    };
+    let pad = |corner: [f64; 3]| json!({"command": "solid.box", "params": {"length": 4.8, "width": 4.8, "height": 4.8, "corner": corner, "operation": "join", "targets": ["Part"]}});
+    let post = vec![
+        json!({"command": "sketch.create", "params": {"name": "Sketch1", "plane": {"origin": [0, 0, 60], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}),
+        json!({"command": "sketch.rectangle.two_point", "params": {"p0": [-2, -2], "p1": [2, 2]}}),
+        json!({"command": "sketch.finish", "params": {}}),
+        json!({"command": "sketch.create", "params": {"name": "Sketch2", "plane": {"origin": [0, 0, 76], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}),
+        json!({"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 2}}),
+        json!({"command": "sketch.finish", "params": {}}),
+        json!({"command": "solid.loft", "params": {"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}], "operation": "join", "targets": ["Part"]}}),
+    ];
+    let shell = json!({"command": "solid.shell", "params": {"faces": [], "thickness": 2.4, "body": "Part"}});
+    let shelled = |kind: &str, corner: Option<[f64; 3]>, post_first: bool| {
+        let mut commands = base(kind);
+        commands.extend(corner.map(pad));
+        if post_first {
+            commands.extend(post.iter().cloned());
+            commands.push(shell.clone());
+        } else {
+            commands.push(shell.clone());
+            commands.extend(post.iter().cloned());
+        }
+        let s = replay(&json!({ "commands": commands }).to_string());
+        volume(&s, "Part")
+    };
+    for (kind, corner, issue) in
+        [("cylinder", Some([8.0, -2.4, 60.0]), Some(22020.3248)), ("triangle", Some([2.0, -8.0, 60.0]), None), ("cylinder", None, Some(21909.7328))]
+    {
+        let got = shelled(kind, corner, true);
+        let want = shelled(kind, corner, false);
+        assert!((got - want).abs() <= 1e-9 * want, "{kind} pad {corner:?}: volume {got}, shell first {want}");
+        if let Some(issue) = issue {
+            assert!((got - issue).abs() < 1e-4, "{kind} pad {corner:?}: volume {got}, issue {issue}");
+        }
+    }
+}
+
 /// #20585: a 65 × 50 × 28 plate whose edge y = -50 runs through the middle of a boss (a ring of
 /// radii 10 and 32.5 about (0, -50), extruded 24 mm each way from z = 14 and joined), so the plate
 /// fills half of the boss's bore. A circle of radius 10 sketched at z = 14 on the bore, cut 14 mm
