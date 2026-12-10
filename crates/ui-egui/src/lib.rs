@@ -53,6 +53,7 @@ pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
 mod context_menu_browser;
+mod context_menu_selection;
 mod context_menu_view;
 pub mod control;
 mod control_click;
