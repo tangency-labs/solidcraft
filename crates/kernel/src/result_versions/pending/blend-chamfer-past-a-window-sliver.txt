@@ -1,0 +1,1 @@
+blend: a chamfer whose rail passes a sliver of wall at an inner corner of a window builds as if the top face went on, and a blend not built there names a size that builds, where both failed (#27668)

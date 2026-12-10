@@ -1545,6 +1545,9 @@ pub(crate) enum Dragged {
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
+    /// A drawing balloon's arrow tip, by its id: `drawing.balloon.edit` with `set.tip` in mm from
+    /// the balloon's view centre.
+    BalloonTip(u64),
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
@@ -1629,6 +1632,10 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
             }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + by;
+                let _ = app.session.execute("drawing.balloon.edit", &json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
+            }
         }
     }
     // The sheet's things all move by one command, by the way the pointer has gone since the last step:

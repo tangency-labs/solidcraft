@@ -157,8 +157,12 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.holes",
     "inspect.interference",
     "inspect.socket_reach",
+    // Rebuilds the design once per value, 200 at most.
+    "inspect.parameter_sweep",
     "inspect.parameter_variants",
     "inspect.sweep_clearance",
+    // Every face against every other, on each body.
+    "inspect.machinability",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).

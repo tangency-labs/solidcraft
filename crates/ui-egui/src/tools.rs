@@ -532,6 +532,10 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 }
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
+    crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+}
+
+fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
@@ -1878,6 +1882,23 @@ pub(crate) fn preview_curve(
                 None,
             )
             .ok()?;
+        }
+        // The 3-Point Rectangle's second step previews the whole rectangle about to be made:
+        // the corners a click at the shown point would commit (#29733).
+        ("sketch.rectangle.three_point", [a, b]) => {
+            if a.dist(*b) <= 1e-9 || b.dist(hover) <= 1e-9 {
+                return None;
+            }
+            let corners = solidcraft_engine::kernel::affine::rectangle_three_point(
+                [a.x, a.y],
+                [b.x, b.y],
+                [hover.x, hover.y],
+                crate::sketch_dims::square_rectangle(t),
+            )?;
+            let corners = corners.map(Vec2::from);
+            for i in 0..4 {
+                sk.add_line(corners[i], corners[(i + 1) % 4], None, None, None).ok()?;
+            }
         }
         _ => return None,
     }
