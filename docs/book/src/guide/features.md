@@ -281,6 +281,14 @@ angular placement when opened, edited or copied; creating another revolve uses t
 To Object follows that same direction for each selected profile, including curved target faces.
 Pick a target away from the axis so its angular position is defined.
 
+Scripts and MCP can turn a revolve to a construction plane or point: `to: {plane: "Stop"}` (or
+just the plane's name) and `to: {construct_point: "P1"}`. The revolve follows the plane or the
+point when a parameter moves it. The plane must hold the axis: the revolve stops at the first
+half of the plane it meets, turning its own way; the half that holds the profile does not stop
+it. A plane that does not hold the axis gives no end, so it is refused. The
+Revolve dialog doesn't offer these picks yet; editing such a revolve in the dialog keeps its
+plane or point unless you pick another target.
+
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a
 complete cylinder or coaxial sleeve every profile wraps round the wall by arc length: straight edges

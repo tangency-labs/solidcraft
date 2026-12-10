@@ -539,9 +539,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             join_profile_arcs: _,
             join_profile_curves: _,
             to,
+            to_ref,
         } => {
             no_attachments(f)
                 && to.is_none()
+                && to_ref.is_none()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && local_axis(doc, components, axis, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
