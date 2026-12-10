@@ -649,6 +649,27 @@ fn move_features_re_expresses_a_square_to_line_planes_picks() {
     assert!(after.normal().dist(before.normal()) < 1e-9, "the plane turned: {before:?} -> {after:?}");
 }
 
+/// A Move of bodies moved into a turned component keeps moving them the same way in the world:
+/// its distance turns into the component's axes with it, as its pivot and axis do.
+#[test]
+fn move_features_turns_a_moves_distance_into_a_turned_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [10, 0, 0], "name": "Shift"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    // Part turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    // The 10 mm cube at the origin, moved 10 mm along X.
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]]);
+    run(&mut s, "component.move_features", json!({"features": ["BoxA", "Shift"], "component": part}));
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
@@ -997,6 +1018,38 @@ fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
     assert_eq!(probe(9.0, 8.0), Outside, "the bore stays at (9, 8) in the world");
     assert_eq!(probe(13.0, 8.0), Inside, "material beside the bore");
     assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
+}
+
+/// Editing a wedge that was moved into a turned component keeps its turn instead of swinging it
+/// back square to the component.
+#[test]
+fn editing_a_moved_wedge_keeps_its_turn() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 20, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}),
+    );
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "30 deg"}));
+    let wedge_id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Wedge { .. })).unwrap().id;
+    let wedge_name = s.doc.feature(wedge_id).unwrap().name.clone();
+    run(&mut s, "component.move_features", json!({"features": [wedge_id], "to": component}));
+    let turn_of = |s: &Session| match &s.doc.feature(wedge_id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Wedge { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "moving the wedge into a turned component records its turn");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": wedge_name, "command": "solid.wedge", "params": {"corner": [0, 0, 0], "length": 30, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 30, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}}),
+    );
+    assert_eq!(turn_of(&s), before, "editing the wedge keeps its turn");
+    let vol = s.world_state().unwrap().body("Ramp").unwrap().measure().unwrap().volume;
+    assert!((vol - 6000.0).abs() < 1e-6, "lengthened wedge volume: {vol}");
 }
 
 /// The step that puts a new feature's world geometry into the active component's frame

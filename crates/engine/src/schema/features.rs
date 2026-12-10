@@ -20,8 +20,8 @@ use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
     NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
-    feature_common, present,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam,
+    TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -194,11 +194,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub through_all2: Option<bool>,
     /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
-    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
-    /// not supported yet and is refused.
+    /// sketch (To Object for the second side), or up to a plane parallel to the sketch or a
+    /// construction point, followed when it moves, instead of `distance2`. A curved or slanted
+    /// face or plane is not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "ToPoint")]
-    pub to2: Option<ToPoint>,
+    #[schemars(with = "ToObject2")]
+    pub to2: Option<ToObject2>,
     /// How far past `to2` to go.
     #[serde(default)]
     pub to_offset2: Option<LengthExpr>,
@@ -341,8 +342,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
-    /// and `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
+    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
+    /// `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -2386,7 +2388,7 @@ fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
 
 fn thread_series_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
+        "description": "The thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (`UNC`, `Whitworth BSW`, `ISO metric coarse (M)`, `Custom`); matching ignores case and surrounding spaces. Without a designation the face is sized from the series' catalogue sizes; with one, the designation must name a thread of the series. custom is a thread off the standards' lists, made from its designation alone (`Custom 10x1.5x60`, `Custom Tr20x2.5`): it lists no sizes, so it needs one. Blank text is the same as left out. Default: the series `designation` names, else iso_metric_coarse.",
         "type": ["string", "null"]
     })
 }

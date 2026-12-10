@@ -168,6 +168,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 one_sided_direction: _,
                 to_ref: _,
                 from_ref: _,
+                to2_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
                 to_next,
@@ -506,6 +507,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 one_sided_direction: _,
                 to_ref,
                 from_ref,
+                to2_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
                 to_next,
@@ -519,6 +521,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !to_next
                 && to_ref.is_none()
                 && from_ref.is_none()
+                && to2_ref.is_none()
                 && picked_placements.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
@@ -536,9 +539,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             join_profile_arcs: _,
             join_profile_curves: _,
             to,
+            to_ref,
         } => {
             no_attachments(f)
                 && to.is_none()
+                && to_ref.is_none()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && local_axis(doc, components, axis, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
@@ -1083,7 +1088,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         params,
         features,
         marker,
-        next_id,
+        // `next_id` only hands out ids: every field whose values it numbers is compared here,
+        // so a placement that takes an id leaves every evaluation input as it was (#1147).
+        next_id: _,
         reserved_body_names,
         components,
         occurrences: _,
@@ -1163,7 +1170,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
-        && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
@@ -1230,13 +1236,15 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         participants,
         touching,
         keep_removed,
+        kept_names,
+        requested_kept_names: _, // Naming provenance never changes evaluated geometry.
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
         plate_face_history,
         pattern_names_in_order,
-        inserted,
+        made_component,
         link_faces,
         link_threads,
         profile_frame,
@@ -1256,6 +1264,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed
+        && *kept_names == b.kept_names
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
@@ -1263,7 +1272,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
-        && *inserted == b.inserted
+        && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && match (kind, &b.kind) {

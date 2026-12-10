@@ -240,8 +240,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -252,13 +261,13 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
-back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
+back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
@@ -277,8 +286,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -289,9 +307,9 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
@@ -335,7 +353,8 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    // Any other id takes its turn and is refused there, as when nothing is in flight.
+    let id = msg.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?.clone();
     if msg["method"] != "tools/call" {
         return None;
     }
