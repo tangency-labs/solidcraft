@@ -373,7 +373,16 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
-        return Err(bad(cmd, "unknown body name"));
+        // A body its feature failed to build is named by the feature's error, not as unknown
+        // (a Cable body at a pose its sweep failed at, #30248).
+        let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
+        let failed = missing.into_iter().find_map(|name| {
+            s.doc.features.iter().filter(|f| !f.suppressed && f.body_names.contains(name)).find_map(|f| {
+                let error = s.model.result(f.id)?.error.as_ref()?;
+                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
+            })
+        });
+        return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
     if let Some((region, inside)) = region {
         let bounds_list: Vec<solidcraft_kernel::Result<solidcraft_geom::Aabb3>> = if selected.len() > 1 {
