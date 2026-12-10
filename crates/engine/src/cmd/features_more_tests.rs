@@ -5589,6 +5589,34 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     assert!(err.contains("edges meet"), "{err}");
 }
 
+/// A two-sided chamfer refused for a bad size names that size: a second distance of 0, or a first
+/// distance of 0 beside a good angle, is not "the angle within 0°…180°". An angle out of range
+/// says the range. The 10 mm cube is left as it was.
+#[test]
+fn a_two_sided_chamfer_refusal_names_the_size_that_is_wrong() {
+    let cases = [
+        (json!({"distance": 2, "distance2": 0}), "the chamfer's second distance must be positive"),
+        (json!({"distance": 2, "distance2": -1}), "the chamfer's second distance must be positive"),
+        (json!({"distance": 0, "angle": "45 deg"}), "chamfer size must be positive"),
+        (json!({"distance": 0, "distance2": 2}), "chamfer size must be positive"),
+        (json!({"distance": 2, "angle": "0 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+        (json!({"distance": 2, "angle": "-10 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+        (json!({"distance": 2, "angle": "180 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+    ];
+    for (sizes, said) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let mut params = json!({"edges": [[10, 5, 10]]});
+        for (k, v) in sizes.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        let err = s.execute("solid.chamfer", &params).unwrap_err().to_string();
+        assert!(err.contains(said), "{sizes}: {err}");
+        assert!(!err.contains("0°…180°"), "{sizes}: {err}");
+        assert!((body_volume(&s, "Cube") - 1000.0).abs() < 1e-9, "{sizes}: {}", body_volume(&s, "Cube"));
+    }
+}
+
 /// #12906: a pick as near to two edges that do not meet there was refused as a point "where 2
 /// edges meet". Here the two long top edges of a window through a wall 3 mm thick, picked from
 /// the middle of the wall 5 mm below them: 1.5 mm across and 5 mm up to each, √27.25 = 5.220 mm.
@@ -6304,6 +6332,28 @@ fn draft_invalid_neutral_errors_name_neutral() {
         let err = s.execute("solid.draft", &json!({"faces": [[0, 10, 10]], "angle": 3, "neutral": neutral})).unwrap_err().to_string();
         assert!(err.contains("`neutral`"), "neutral={neutral}: {err}");
         assert!(!err.contains("`plane`"), "neutral={neutral}: {err}");
+    }
+}
+
+/// A draft angle of 0, however it is written, tilts nothing: it is refused naming the angles a
+/// draft takes, as 90° is, instead of SMLib's "invalid argument for SMLib". The smallest angle
+/// either side of 0 still drafts the 20 mm block's side wall.
+#[test]
+fn a_draft_angle_of_zero_is_refused_naming_the_angles_a_draft_takes() {
+    for angle in [json!(0), json!("0 deg"), json!("-0 deg"), json!("5 deg - 5 deg"), json!("90 deg")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        let err = s.execute("solid.draft", &json!({"faces": [[0, 10, 10]], "angle": angle, "neutral": "XY"})).unwrap_err().to_string();
+        assert!(err.contains("draft angle must be between −90° and 90°, and not 0°"), "angle={angle}: {err}");
+        assert!(!err.contains("SMLib"), "angle={angle}: {err}");
+        assert!((body_volume(&s, "Block") - 8000.0).abs() < 1e-9, "angle={angle}: {}", body_volume(&s, "Block"));
+    }
+    for angle in ["0.0001 deg", "-0.0001 deg"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.draft", json!({"faces": [[0, 10, 10]], "angle": angle, "neutral": "XY"}));
+        // The wall at x 0 leans 1.7e-6 mm per mm over its 20 mm: 0.007 mm3 in or out.
+        assert!((body_volume(&s, "Block") - 8000.0).abs() > 1e-3, "angle={angle}: {}", body_volume(&s, "Block"));
     }
 }
 

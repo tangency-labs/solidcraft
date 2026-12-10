@@ -1755,6 +1755,9 @@ pub struct ModelState {
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
+    /// What each cut that split a body says about the pieces (by feature id): absent when it split
+    /// none. Information, not a warning: cutting a part in two is often meant (#29302).
+    cut_splits: BTreeMap<u64, String>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -1920,6 +1923,7 @@ impl ModelState {
             cut_extents,
             fold_runs,
             hole_start_moved,
+            cut_splits,
             dogbones,
             tab_slots,
             grown,
@@ -1951,6 +1955,7 @@ impl ModelState {
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
+            cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
             grown: grown.clone(),
@@ -3520,6 +3525,19 @@ impl FeatureResult {
         self.hole_start_distance().map(|d| format!("Start moved {} mm to the first face along the axis.", show_mm(d)))
     }
 
+    /// Informational message for a cut that split a body: each piece with its volume.
+    pub fn cut_split_note(&self) -> Option<String> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.cut_splits.get(&self.id).cloned()
+    }
+
+    /// Everything the feature's timeline row says that is not a warning.
+    pub fn info_note(&self) -> Option<String> {
+        [self.hole_start_note(), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
+    }
+
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
     fn refingerprint(&mut self, fingerprint: u64, layouts: &mut BTreeMap<u64, ImportLayout>) {
         if let Some(layout) = layouts.get_mut(&self.id)
@@ -3738,6 +3756,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }) {
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
+        // Saved holes with a far seat, built before seats that meet were refused, are checked once.
+        "hole-seats-meet".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
@@ -4318,7 +4340,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         section_face_order,
         pattern_names_in_order,
-        inserted,
+        made_component,
         link_faces,
         link_threads,
         touching,
@@ -4351,7 +4373,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
-        && *inserted == b.inserted
+        && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && *touching == b.touching
@@ -11394,7 +11416,8 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or any failed feature's error quotes its old name: evaluate then.
+    /// feature failed, or an error, a warning or a sheet metal body's flat pattern quotes its old
+    /// name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
             return false;
@@ -11406,6 +11429,14 @@ impl Model {
         // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
         if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+            return false;
+        }
+        // So may a warning (a mirror of it while it is suppressed: "`{name}` suppressed and not
+        // copied"), apart from the notes worked out again below, and a sheet metal body it changed
+        // keeps its name for the flat pattern's refusal ("can't include {name}").
+        let quoted = self.results.iter().any(|r| without_retained_notes(r.warning.clone()).is_some_and(|w| w.contains(&old)));
+        let altered = self.results.iter().any(|r| r.state.surface_sheets.iter().any(|sk| sk.altered_by.as_deref() == Some(old.as_str())));
+        if quoted || altered {
             return false;
         }
         if let Some(r) = self.results.get_mut(at) {
@@ -18044,6 +18075,33 @@ fn hole_tools_reaching(
     if let (Some(seat), Some(fr)) = (far, far_reach) {
         let exit_at = *position + dir * fr.exit;
         let far_tools = far_seat_tools(vals, &exit_at, dir, r, seat, fr)?;
+        // Each seat is shallower than the hole, and so must both be together: seats that meet cut
+        // the bore away, leaving a hole only as wide as they are.
+        let cone = |rc: f64, half: f64| (rc - r) / half.det_tan();
+        let near = match hole {
+            HoleKind::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
+            HoleKind::Countersink { cs_diameter, cs_angle, head_clearance, .. } => {
+                let hc = head_clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                hc + cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+            }
+            HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
+        };
+        let far_depth = match seat {
+            crate::HoleSeat::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
+            crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
+                cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+            }
+        };
+        // Seats that only touch (within a micrometre, the exit being found on the faces) leave no
+        // bore either.
+        if !(near + far_depth < fr.exit - 1e-3) {
+            return Err(DocError::Invalid(format!(
+                "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
+                show_mm(near),
+                show_mm(far_depth),
+                show_mm(fr.exit)
+            )));
+        }
         if let Some(far_plane) = Plane::from_normal(exit_at, dir) {
             tools.extend(leave_out_above(far_tools, &fr.above, false, &far_plane, fr.rise));
         } else {
@@ -18720,7 +18778,7 @@ pub fn to_object_body(
     // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
     let (p, at) = if second {
         let [to_named, from_named, _] = extent.named_picks();
-        (extent.to2?, usize::from(to_named) + usize::from(from_named))
+        (extent.to2.filter(|_| extent.to2_ref.is_none())?, usize::from(to_named) + usize::from(from_named))
     } else {
         (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
     };
@@ -19331,25 +19389,39 @@ fn feature_tools_with_constructor(
             // (#18691), measured as the first side is, from where the extrude starts.
             let second_end = match (extent.through_all2, extent.to2) {
                 (_, Some(p)) => {
-                    let [to_named, from_named, _] = extent.named_picks();
-                    let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
-                    let face = object_face_at_level(&tst, name, p.0, &ss.plane);
-                    let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
-                    // A Join to it joins that body too, as for the first side.
-                    let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
-                    to_body.extend(second_body.filter(|name| !to_body.contains(name)));
                     let off = match &extent.to_offset2 {
                         Some(e) => val(vals, e, Kind::Length)?,
                         None => 0.0,
                     };
-                    // The second side ends on a level, so only a plane parallel to the sketch fits: the
-                    // first side cuts its tool back to a curved or slanted face, this one does not yet.
-                    if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
-                        return Err(DocError::Invalid(
-                            "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
-                        ));
-                    }
-                    let h = height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0);
+                    let h = match &extent.to2_ref {
+                        // A construction plane or point is found where it is now (#8527), as for the
+                        // first side. It has no face, so no body joins for it.
+                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
+                            ReferenceEnd::Level(h) => h,
+                            ReferenceEnd::Slanted(_) => {
+                                return Err(DocError::Invalid(
+                                    "not supported yet: the second side's To Object on a plane not parallel to the sketch; pick a plane parallel to the sketch or a point, or use a Distance".into(),
+                                ));
+                            }
+                        },
+                        None => {
+                            let [to_named, from_named, _] = extent.named_picks();
+                            let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
+                            let face = object_face_at_level(&tst, name, p.0, &ss.plane);
+                            let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
+                            // A Join to it joins that body too, as for the first side.
+                            let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
+                            to_body.extend(second_body.filter(|name| !to_body.contains(name)));
+                            // The second side ends on a level, so only a plane parallel to the sketch fits: the
+                            // first side cuts its tool back to a curved or slanted face, this one does not yet.
+                            if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
+                                return Err(DocError::Invalid(
+                                    "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
+                                ));
+                            }
+                            height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0)
+                        }
+                    };
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     let to = h + if h >= start { off } else { -off };
                     if (to - start).abs() < 1e-9 {
@@ -23140,8 +23212,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             continue;
         }
         let seed = match &kind {
-            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, *id)),
-            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, features),
+            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, feature_component, *id)),
+            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
         let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
@@ -23173,7 +23245,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     let start = ci.saturating_mul(old_per);
                     let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
                     let mut old = block.iter().copied();
-                    for m in &mats {
+                    // The copies are made in the pattern's component; the seed may sit in a
+                    // subassembly placed and turned inside it, as a chained pattern's may.
+                    let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
+                    for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = match old.next() {
                             Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
@@ -23277,8 +23352,8 @@ fn path_pattern_seed(doc: &Document, st: &ModelState, component: u64, bodies: &[
 }
 
 /// The origin of the first seed component referenced (directly or transitively) by a chained
-/// component pattern's `features`.
-fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option<Vec3> {
+/// component pattern's `features`, in the frame of component `own`.
+fn chained_pattern_seed_origin(doc: &Document, own: u64, features: &[FeatureId]) -> Option<Vec3> {
     let mut stack: Vec<(FeatureId, usize)> = features.iter().rev().map(|&id| (id, 0)).collect();
     let mut visited = std::collections::HashSet::new();
     while let Some((id, depth)) = stack.pop() {
@@ -23288,7 +23363,7 @@ fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option
         let Some(f) = doc.feature(id.0) else { continue };
         match &f.kind {
             FeatureKind::Pattern { components, .. } if !components.is_empty() => {
-                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, *cid)) {
+                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, own, *cid)) {
                     return Some(origin);
                 }
             }
@@ -23303,10 +23378,13 @@ fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option
     None
 }
 
-/// The origin of a component's first occurrence.
-fn occurrence_origin(doc: &Document, component: u64) -> Option<Vec3> {
-    let t = doc.occurrence_of(component)?.transform;
+/// The origin of a component's first occurrence, in the frame of component `own` (the pattern's,
+/// where its path is): the occurrence may sit in a subassembly placed inside it.
+fn occurrence_origin(doc: &Document, own: u64, component: u64) -> Option<Vec3> {
+    let o = doc.occurrence_of(component)?;
+    let t = o.transform;
     let p = Vec3::new(t[3][0], t[3][1], t[3][2]);
+    let p = component_in(doc, own, o.parent).map_or(p, |m| crate::apply_point(&m, p));
     [p.x, p.y, p.z].iter().all(|c| c.is_finite()).then_some(p)
 }
 
@@ -24802,10 +24880,9 @@ fn copy_plan<'a>(
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     match &f.kind {
         FeatureKind::Pattern { pattern, features, bodies, placements, components, .. } => {
-            let seed = components
-                .first()
-                .and_then(|id| occurrence_origin(doc, *id))
-                .or_else(|| (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, features)).flatten());
+            let seed = components.first().and_then(|id| occurrence_origin(doc, f.component, *id)).or_else(|| {
+                (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
+            });
             source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed })
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
@@ -25396,7 +25473,7 @@ fn replays_finite_to_object(f: &Feature) -> bool {
 /// neighbours, and a Join or Cut can fail on its application targets even with unchanged ends.
 fn finite_seed_body_reads<'a>(doc: &Document, f: &Feature, st: &'a ModelState) -> Option<Vec<&'a ModelBody>> {
     let FeatureKind::Extrude { extent, operation: Operation::NewBody, .. } = &f.kind else { return None };
-    if extent.to_ref.is_some() || extent.from_ref.is_some() {
+    if extent.to_ref.is_some() || extent.from_ref.is_some() || extent.to2_ref.is_some() {
         return None;
     }
     let picks = [extent.to, extent.from, extent.to2].into_iter().flatten();
@@ -27862,10 +27939,11 @@ pub fn keep_one_sided_direction(model: &Model, old: &Feature, new: &mut Feature)
 /// feature: by its face name or, failing that, at its pick point, with the component placements
 /// its pick measures against. An edit that keeps the From face on its plane leaves where a
 /// design saved before From Object followed a slanted face starts (`from_level`). Faces that are
-/// not supported analytically, or not found, don't count.
+/// not supported analytically, or not found, don't count, and nor does a From on a construction
+/// plane or point (#8527): its point is only a point on it, even where it lies on a face.
 pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &Feature) -> bool {
     let pick = |f: &Feature| match &f.kind {
-        FeatureKind::Extrude { extent, .. } => extent.from,
+        FeatureKind::Extrude { extent, .. } => extent.from.filter(|_| extent.from_ref.is_none()),
         _ => None,
     };
     let (Some(pa), Some(pb)) = (pick(a), pick(b)) else { return false };
@@ -28634,6 +28712,8 @@ fn eval_feature(
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    // The bodies there were before a cut, to tell which of them it split (#29302).
+    let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
     let result = eval_feature_kind(
         doc,
         vals,
@@ -28652,6 +28732,14 @@ fn eval_feature(
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
+    match names_before.as_deref().filter(|_| result.is_ok()).and_then(|before| cut_split_note(before, st)) {
+        Some(note) => {
+            st.cut_splits.insert(f.id, note);
+        }
+        None => {
+            st.cut_splits.remove(&f.id);
+        }
+    }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
     };
@@ -28667,6 +28755,29 @@ fn eval_feature(
         return Err(DocError::Invalid(format!("{error}. Did you mean \"{sketch}\", the sketch's own axis?")));
     }
     result
+}
+
+/// What a cut that split a body into pieces says (#29302): the piece that kept the body's name and
+/// the ones named `<name> (n)`, with their volumes. A script that targets the body by name then
+/// notices which piece it works on. None when no body of `before` was split.
+fn cut_split_note(before: &[String], st: &ModelState) -> Option<String> {
+    if st.bodies.len() <= before.len() {
+        return None;
+    }
+    let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
+    let volume = |b: &ModelBody| b.body.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()));
+    let notes: Vec<String> = before
+        .iter()
+        .filter_map(|base| {
+            let prefix = format!("{base} (");
+            let pieces: Vec<&ModelBody> = st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).collect();
+            (pieces.len() > 1).then(|| {
+                let each = pieces.iter().map(|b| format!("`{}` ({})", b.name, volume(b))).collect::<Vec<_>>().join(", ");
+                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
+            })
+        })
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// The world axis was refused before any body changed. Test the suggested axis against the
