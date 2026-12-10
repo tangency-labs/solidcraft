@@ -1428,7 +1428,7 @@ fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>>
         check_cancelled()?;
         triangles.push(triangle);
     }
-    Ok(Some(Mesh { positions, tri_face: vec![0; triangles.len()], triangles, ..Mesh::default() }))
+    Ok(Some(Mesh { positions, triangles, ..Mesh::default() }))
 }
 
 /// ASCII STL with one `solid <name>` ... `endsolid <name>` block per B-rep face of the given
@@ -1444,9 +1444,8 @@ fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>>
 pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: MeshQuality) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-        if let Some(mut mesh) = certified_lattice_mesh(b)? {
-            let faces = std::mem::take(&mut mesh.tri_face);
-            return Ok(((mesh, faces), Vec::new()));
+        if let Some(mesh) = certified_lattice_mesh(b)? {
+            return Ok(((mesh, Vec::new()), Vec::new()));
         }
         let (m, mut n) = body_mesh(b, body, quality)?;
         let count = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
@@ -1463,8 +1462,8 @@ pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: Me
     for (b, (mesh, faces)) in &items {
         let names = solidcraft_doc::naming::face_names(b);
         let mut by_face: std::collections::BTreeMap<u32, Vec<&[u32; 3]>> = std::collections::BTreeMap::new();
-        for (t, f) in mesh.triangles.iter().zip(faces) {
-            by_face.entry(*f).or_default().push(t);
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            by_face.entry(faces.get(i).copied().unwrap_or(0)).or_default().push(t);
         }
         for (face, tris) in by_face {
             let face_name = names.get(face as usize).cloned().unwrap_or_else(|| format!("face{face}"));
@@ -2254,16 +2253,14 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     }
     let (positions, triangles, origin) = if preserves_facets {
         let Mesh { positions, triangles, .. } = &mut m;
-        let count = u32::try_from(triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
-        (std::mem::take(positions), std::mem::take(triangles), (0..count).collect())
+        (std::mem::take(positions), std::mem::take(triangles), Vec::new())
     } else {
         weld_for_3mf(b, &m, tagged, &mut notes)?
     };
-    let face_of = |t: &u32| m.tri_face.get(*t as usize).copied().unwrap_or(0);
-    let tri_looks =
-        if looks.is_empty() { Vec::new() } else { origin.iter().map(|t| by_face.get(&(face_of(t) as usize)).copied().unwrap_or(0)).collect() };
+    let face_ids = || (0..triangles.len()).map(|i| origin.get(i).and_then(|t| m.tri_face.get(*t as usize)).copied().unwrap_or(0));
+    let tri_looks = if looks.is_empty() { Vec::new() } else { face_ids().map(|f| by_face.get(&(f as usize)).copied().unwrap_or(0)).collect() };
     let (tri_faces, faces) = if tagged {
-        let tri_faces: Vec<u32> = origin.iter().map(face_of).collect();
+        let tri_faces: Vec<u32> = face_ids().collect();
         let most = tri_faces.iter().max().map_or(0, |f| f.saturating_add(1));
         let faces = u32::try_from(b.body.face_count()).unwrap_or(u32::MAX).max(most);
         (tri_faces, faces)

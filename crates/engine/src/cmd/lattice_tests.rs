@@ -47,20 +47,44 @@ fn a_gyroid_period_holds_half_the_cube() {
     assert!(lo <= 32.0 && 32.0 <= hi, "32 outside [{lo}, {hi}]");
 }
 
+fn small_cell_clip() -> Value {
+    json!({"fill": "cubic", "size": 0.01, "radius": 0.004, "min": [1, 0, 0], "max": [1.0001, 0.0001, 0.0001], "tolerance": 0.0001})
+}
+
+fn ascii_stl_coordinates(bytes: &[u8]) -> Vec<f64> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("vertex "))
+        .flat_map(|vertex| vertex.split_whitespace().map(|coordinate| coordinate.parse::<f64>().unwrap()))
+        .collect()
+}
+
 #[test]
 fn stl_keeps_every_certified_facet_in_all_three_encodings() {
-    let mut s = Session::default();
-    run(&mut s, one_cell());
-    let state = s.world_state().unwrap();
-    let (positions, triangles) = state.body("Lattice").unwrap().body.triangle_mesh().unwrap();
-    assert!(positions.iter().all(|p| [p.x, p.y, p.z].iter().all(|c| f64::from(*c as f32) == *c)));
-    let expected: Vec<_> = triangles.iter().map(|tri| tri.map(|i| positions[i as usize].to_f32())).collect();
-    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
-        let bytes = solidcraft_io::export(&state, &[], format, "Cell").unwrap();
+    for params in [one_cell(), small_cell_clip()] {
+        let mut s = Session::default();
+        run(&mut s, params);
+        let state = s.world_state().unwrap();
+        let body = state.body("Lattice").unwrap();
+        let source = body.lattice_certificate().unwrap();
+        let expected: Vec<_> = source.indices().iter().map(|tri| tri.map(|i| source.positions()[i as usize])).collect();
+        let (positions, triangles) = body.body.triangle_mesh().unwrap();
+        assert_eq!(positions, source.points());
+        assert_eq!(triangles, source.indices());
+        let expected_coordinates: Vec<_> = expected.iter().flatten().flatten().copied().map(f64::from).collect();
+        let check_ascii = |bytes: &[u8]| {
+            assert_eq!(solidcraft_io::read_stl(bytes).unwrap(), expected);
+            assert_eq!(ascii_stl_coordinates(bytes), expected_coordinates);
+        };
+
+        let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Cell").unwrap();
         assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
+        let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlAscii, "Cell").unwrap();
+        check_ascii(&bytes);
+        let (bytes, _) = solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap();
+        check_ascii(&bytes);
     }
-    let (bytes, _) = solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap();
-    assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
 }
 
 #[test]
@@ -249,15 +273,17 @@ fn identity_transfer_drops_the_lattice_certificate() {
 
 #[test]
 fn both_3mf_writers_round_trip_the_certified_mesh() {
-    let mut s = Session::default();
-    run(&mut s, one_cell());
-    let state = s.world_state().unwrap();
-    let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
-    for format in [solidcraft_io::Format::ThreeMf, solidcraft_io::Format::ThreeMfTagged] {
-        let bytes = solidcraft_io::export(&state, &[], format, "Cell").unwrap();
-        let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
-        assert_eq!(objects[0].positions, source.points());
-        assert_eq!(objects[0].triangles, source.indices());
+    for params in [one_cell(), small_cell_clip()] {
+        let mut s = Session::default();
+        run(&mut s, params);
+        let state = s.world_state().unwrap();
+        let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
+        for format in [solidcraft_io::Format::ThreeMf, solidcraft_io::Format::ThreeMfTagged] {
+            let bytes = solidcraft_io::export(&state, &[], format, "Cell").unwrap();
+            let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
+            assert_eq!(objects[0].positions, source.points());
+            assert_eq!(objects[0].triangles, source.indices());
+        }
     }
 }
 

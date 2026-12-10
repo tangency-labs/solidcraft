@@ -2,6 +2,8 @@
 //! proved distance bound and a proved volume, for printing.
 //!
 //! STL and 3MF preserve the certificate for the unchanged lattice in its build placement.
+//! For text exports the bound applies to the vertex coordinates recovered by parsing the file
+//! as 32-bit or 64-bit floats.
 //! Placed or moved occurrences, body transfers, native links and geometry edits export as ordinary
 //! meshes. The two bounds describe the exact solid represented by the original mesh:
 //!
@@ -47,14 +49,14 @@ pub use grade::Grade;
 use field::{Field, Gyroid, Lattice, Region, Solid};
 
 /// The largest coordinate, size or value, in millimetres.
-pub const MAX_COORD: f64 = 1e5;
+const MAX_COORD: f64 = 1e5;
 /// The smallest cell size or gyroid period, in millimetres.
-pub const MIN_SIZE: f64 = 0.01;
+const MIN_SIZE: f64 = 0.01;
 /// The finest tolerance, in millimetres.
-pub const MIN_TOLERANCE: f64 = 1e-4;
+const MIN_TOLERANCE: f64 = 1e-4;
 /// The largest gyroid level: `g` lies in `[-3/2, 3/2]`, so a level past it fills the box or
 /// leaves it empty.
-pub const MAX_LEVEL: f64 = 1.5;
+const MAX_LEVEL: f64 = 1.5;
 
 /// What fills the box.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,7 +179,7 @@ impl LatticeSpec {
                 }
                 if !(high < 0.5 * size) {
                     return Err(LatticeError::Parameter(format!(
-                        "the strut radius must be less than half the cell size ({} mm), not {high}: thicker struts merge into a solid block",
+                        "the strut radius must be less than half the cell size ({} mm), not {high}: the search checks only the current cell and its neighbours",
                         0.5 * size
                     )));
                 }

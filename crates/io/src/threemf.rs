@@ -1276,13 +1276,16 @@ pub(crate) mod tests {
     fn untagged_3mf_uses_full_precision_only_for_the_certified_object() {
         let mut ordinary = tetra("Ordinary");
         let mut certified = tetra("Certified");
-        let x = f64::from(0.1_f32);
-        ordinary.positions[1].x = x;
-        certified.positions[1].x = x;
+        ordinary.positions[1].x = f64::from(0.1_f32);
+        certified.positions[1].x = f64::from(f32::from_bits(1.0_f32.to_bits() + 112));
+        certified.positions[2].y = f64::from(0.1_f32);
+        certified.positions[3].z = f64::from(0.3_f32);
 
-        let bytes = write_3mf_export(&[ordinary, certified.clone()], &[], &[], None, &[false, true]).unwrap();
+        let bytes = write_3mf_export(&[ordinary.clone(), certified.clone()], &[], &[], None, &[false, true]).unwrap();
         let (objects, _) = read_3mf(&bytes).unwrap();
-        assert!(objects[0].positions.iter().any(|p| p.x == 0.1_f64));
+        ordinary.positions[1].x = 0.1;
+        assert_eq!(objects[0].positions, ordinary.positions);
+        assert_eq!(objects[0].triangles, ordinary.triangles);
         assert_eq!(objects[1].positions, certified.positions);
         assert_eq!(objects[1].triangles, certified.triangles);
     }

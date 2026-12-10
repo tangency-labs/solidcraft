@@ -267,6 +267,21 @@ fn exact_gyroid_phase_lines_include_the_boundary() {
 }
 
 #[test]
+fn graded_gyroid_classifies_equal_field_values_at_different_levels() {
+    let level = Grade::Linear { from: Vec3::ZERO, to: v(0.0, 0.0, 2.0), start: 0.5, end: 1.4 };
+    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level }, min: Vec3::ZERO, max: v(4.0, 4.0, 4.0), tolerance: 0.22 };
+    let solid = spec.solid();
+    let delta = 1.0 / 1024.0;
+    // Along the z axis the field is sin(πz/2). Both points have value cos(π/16),
+    // between the two levels 0.89375 and 1.00625. The surrounding boxes are small enough
+    // to retain those signs: each partial derivative of the field is at most π in magnitude.
+    for (z, inside, state) in [(0.875, false, field::BoxState::Outside), (1.125, true, field::BoxState::Inside)] {
+        assert_eq!(solid.inside([0.0, 0.0, z]).unwrap(), inside);
+        assert_eq!(solid.box_state([delta, delta, z - delta], [2.0 * delta, 2.0 * delta, z + delta]), state);
+    }
+}
+
+#[test]
 fn hostile_parameters_are_refused_with_their_cause() {
     let good = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.5);
     let refused = |spec: LatticeSpec| match build_with_cancel(&spec, &Limits::default(), || false) {
@@ -279,7 +294,14 @@ fn hostile_parameters_are_refused_with_their_cause() {
     s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: -0.4 } };
     assert!(refused(s).contains("positive"));
     s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: 5.0 } };
-    assert!(refused(s).contains("less than half the cell size"));
+    let why = refused(s);
+    assert!(why.contains("less than half the cell size") && why.contains("search checks only the current cell and its neighbours"));
+    s.fill =
+        Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius: Grade::Linear { from: Vec3::ZERO, to: v(0.0, 0.0, 2.0), start: 0.5, end: 2.1 } };
+    assert_eq!(
+        refused(s),
+        "the strut radius must be less than half the cell size (2 mm), not 2.1: the search checks only the current cell and its neighbours"
+    );
     s.fill = Fill::Struts {
         cell: CellKind::Octet,
         size: 4.0,

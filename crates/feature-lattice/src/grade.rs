@@ -39,7 +39,7 @@ const MIN_GRADE_LENGTH: f64 = 1e-3;
 impl Grade {
     /// The smallest and the largest value it takes.
     #[must_use]
-    pub fn range(&self) -> (f64, f64) {
+    pub(super) fn range(&self) -> (f64, f64) {
         match *self {
             Grade::Constant { value } => (value, value),
             Grade::Linear { start, end, .. } => (start.min(end), start.max(end)),
