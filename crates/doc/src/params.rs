@@ -1415,8 +1415,15 @@ impl Document {
                 if target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
+                // A text column's cell names parameters only when it is built from them.
+                let text = self.text_param(target).is_some();
+                let references = |value: &String| match text {
+                    true if crate::text_params::is_built(value) => crate::text_params::references(value),
+                    true => Vec::new(),
+                    false => expr::references(value),
+                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| expr::references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -1771,22 +1778,29 @@ impl Document {
         for rule in &mut self.configs.rules {
             rule.rename_parameter(old, new, rename);
         }
-        // A text parameter's cells are texts, not expressions.
+        // A text parameter's cells are texts, not expressions: only one built from parameters
+        // names them, in its own words (`'STRIP-' + number(k, 0)`).
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
         // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            if text {
-                break;
-            }
             let changed: Vec<(usize, String)> = self
                 .configs
                 .columns
                 .iter()
                 .zip(&r.cells)
                 .enumerate()
-                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
-                .filter_map(|(i, (_, cell))| {
-                    let renamed = rename(cell, old, new);
+                .filter_map(|(i, (column, cell))| {
+                    let crate::config::Column::Param(c) = column else { return None };
+                    let renamed = if texts.contains(c) {
+                        if !crate::text_params::is_built(cell) {
+                            return None;
+                        }
+                        crate::text_params::rename_reference(cell, old, new)
+                    } else if text {
+                        return None;
+                    } else {
+                        rename(cell, old, new)
+                    };
                     (renamed != *cell).then_some((i, renamed))
                 })
                 .collect();
