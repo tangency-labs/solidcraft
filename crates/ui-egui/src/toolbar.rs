@@ -8938,7 +8938,7 @@ mod fill_width_tests {
                 for (panel, cmds, promote) in &lists {
                     let Some(rect) = crate::scenario::rect_of(&format!("panel:{tab}:{panel}")) else { continue };
                     on_bar += 1;
-                    if *panel != "FINISH SKETCH" {
+                    if !exit_panel(tab, panel) {
                         end = end.max(rect.right() + ribbon::PANEL_GAP);
                     }
                     if crate::toolbar_custom::buttons(&h.app, tab, panel, cmds, *promote).is_empty() {
@@ -9056,7 +9056,7 @@ mod fill_width_tests {
 }
 
 #[cfg(test)]
-mod sketch_return_tab_tests {
+mod mode_return_tab_tests {
     use super::*;
 
     /// #3250: finishing a sketch goes back to the tab it was started from, not always to MODEL.
@@ -9077,7 +9077,7 @@ mod sketch_return_tab_tests {
     /// A second sketch started from another tab returns to that tab, and a start tab that is
     /// not a normal toolbar tab (a stale name) falls back to MODEL.
     #[test]
-    fn sketch_return_tab_follows_each_sketch_and_falls_back_to_model() {
+    fn mode_return_tab_follows_each_sketch_and_falls_back_to_model() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         for start in ["SURFACE", "INSPECT"] {
