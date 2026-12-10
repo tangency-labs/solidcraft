@@ -2063,6 +2063,26 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
     }
 
+    /// New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma. A Shift chord on those keys
+    /// that the user bound runs its command, as a bound Ctrl+Shift+W does; unbound, it acts as before.
+    #[test]
+    fn a_bound_ctrl_shift_chord_on_new_open_or_preferences_runs_its_command() {
+        for key in ["N", "O", "Comma"] {
+            let mut h = box_harness();
+            bind(&mut h.app, "edit.undo", &format!("Ctrl+Shift+{key}"), true).unwrap();
+            let done = h.app.session.undo.len();
+            h.step(&json!({"key": key, "cmd": true, "shift": true})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Shift+{key} runs the command bound to it");
+            assert_eq!(h.app.docs.count(), 1, "Ctrl+Shift+{key} makes no new design");
+            assert!(!h.app.prefs_window.shell.open, "Ctrl+Shift+{key} doesn't open Preferences");
+        }
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
+    }
+
     /// A key press, the text the layout typed with it, and its release, in one frame's order as
     /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
     fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {

@@ -710,6 +710,21 @@ fn polygon_macro(n: usize) -> String {
 }
 
 #[test]
+fn a_macro_outline_that_gives_fewer_points_than_it_claims_is_skipped() {
+    // A triangle claiming 10,000 points: building the 9,997 it leaves out took half a second per
+    // definition for 4,000 such primitives, whatever the file's size.
+    let l = layer("%AMT*4,1,10000,0,0,1,0,1,1,0*%%ADD10T*%D10*X0Y0D03*");
+    assert!(l.loops.is_empty(), "{:?}", l.loops);
+    assert!(l.warnings.iter().any(|w| w.contains("outline needs 10001 points and lists 3")), "{:?}", l.warnings);
+    // The same triangle listing all its points, with and without its rotation, is drawn.
+    for outline in ["4,1,3,0,0,1,0,1,1,0,0,0", "4,1,3,0,0,1,0,1,1,0,0"] {
+        let l = layer(&format!("%AMT*{outline}*%%ADD10T*%D10*X0Y0D03*"));
+        assert_eq!(l.loops.len(), 1, "{outline}: {:?}", l.warnings);
+        assert!((covered(&l) - 0.5).abs() < 1e-9, "{outline}: {}", covered(&l));
+    }
+}
+
+#[test]
 fn a_file_with_too_many_aperture_definitions_is_refused() {
     // Redefining one number keeps one shape, but each definition still runs again.
     let defs = "%ADD10C,1*%".repeat(MAX_APERTURE_DEFINITIONS);
