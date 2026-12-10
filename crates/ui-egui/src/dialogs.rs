@@ -1032,9 +1032,6 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
-    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
-    /// only that gesture moves its value or applies it on release.
-    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1423,7 +1420,6 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
-            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
@@ -2926,11 +2922,11 @@ impl Dialog {
         (from_active || object_target(s, &reference, &sel)).then_some(sel)
     }
 
-    /// A Revolve's To Object takes an origin or construction plane, or a construction point, as
-    /// Extrude's does, and the revolve follows it (#8527). The command refuses a plane that does
-    /// not hold the axis.
+    /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
+    /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
+    /// hole runs along, or one that does not hold the revolve's axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
-        if !matches!(self.kind, Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
+        if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
         }
         match h {
@@ -12899,8 +12895,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             modeled,
             ease_out,
             to,
-            // Shown as its point; sent back unchanged, the edit keeps it (`timeline.redefine`, #8527).
-            to_ref: _,
+            to_ref,
             references,
             from_position,
             position_in_component,
@@ -13114,7 +13109,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 if let Kind::Hole { opts, .. } = &mut d.kind {
                     opts.all = false;
                 }
-                if *position_in_component {
+                // A plane or construction point To Object shows as itself (#8527).
+                if let Some(pick) = to_ref.as_ref().and_then(|r| reference_pick(s, r)) {
+                    set_to_object(&mut d.inputs, &mut d.active, true);
+                    if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
+                        input.items = vec![pick];
+                    }
+                } else if *position_in_component {
                     set_to_object(&mut d.inputs, &mut d.active, true);
                     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
                         let point = solidcraft_engine::doc::apply_point(&frame, to.0);

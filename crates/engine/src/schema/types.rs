@@ -257,14 +257,14 @@ macro_rules! target_point {
 }
 
 target_point!(
-    /// Extrude's `to2` and Surface Extrude's `to`: a [`Point3`], with the handler's message.
+    /// Surface Extrude's `to`: a [`Point3`], with the handler's message.
     ToPoint,
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to` and `from` and Revolve's `to`: a [`Point3`], or a construction plane or point
-/// the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
-/// The schema says what a plane and a construction point do: by default, for an extrude.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
+/// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         object_target!(
@@ -328,6 +328,13 @@ object_target!(
     /// Extrude's `from`: a point, a plane or a construction point, with the handler's message.
     FromObject,
     "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+);
+object_target!(
+    /// Extrude's `to2`: a point, a plane or a construction point, with the handler's message.
+    ToObject2,
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
 );
 
 object_target!(
