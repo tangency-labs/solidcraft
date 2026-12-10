@@ -1614,23 +1614,16 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             continue;
         }
 
-        // try bigger steps when this one was easy (never grow past a singular point:
-        // keeping the singular point on the curve lets the next step orient its tangent
-        // continuously across the sign change of `n1 x n2`, whereas stepping past it
-        // drops the singularity)
+        // try bigger steps when this one was easy
         if !st.clipped
             && !decreased_step_size
-            && v.intersector().point(next)?.point_type != IntersectionPointType::Singularity
             && st.deviation < v.intersector().this_approx_tol_3d / 8.0
             && st.angle_found < v.intersector().this_ang_tol_rad / 4.0
         {
             last_curve_param = v.intersector().point(next)?.curve_parameter;
 
             let mut tries = 0usize;
-            while st.found_good_point
-                && !st.clipped
-                && v.intersector().point(next)?.point_type != IntersectionPointType::Singularity
-            {
+            while st.found_good_point && !st.clipped {
                 tries += 1;
                 if tries > MAX_STEP_TRIES {
                     return Err(too_many(OP_TRACE));
