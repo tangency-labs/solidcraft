@@ -1030,8 +1030,9 @@ mod tests {
         json!(ids_of.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>())
     }
 
-    /// A revision tag is selected and deleted like a note: by its id, in one undo step that brings
-    /// it back; a dry run lists it and changes nothing. Its revision row stays.
+    /// A revision tag is selected and deleted like a note: Select All on its sheet takes it, and it
+    /// goes by its id, in one undo step that brings it back; a dry run lists it and changes nothing.
+    /// Its revision row stays.
     #[test]
     fn a_selected_revision_tag_is_deleted_in_one_undo_step() {
         let (mut s, [front, ..], _, _, drawing) = sheet_objects();
@@ -1039,6 +1040,8 @@ mod tests {
         let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
         let tag = run(&mut s, "drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [200.0, 40.0]}))["tag"].clone();
         let tag = ids::decode(tag.as_str().unwrap()).unwrap();
+        run(&mut s, "select.all", json!({"sheet": sheet}));
+        assert!(s.selection.contains(&Sel::Drawing { drawing, object: tag }), "Select All takes the sheet's tags: {:?}", s.selection);
         run(&mut s, "select.set", json!({"items": [item(drawing, tag)]}));
         assert_eq!(s.selection, [Sel::Drawing { drawing, object: tag }]);
         let record = s.drawing("test").unwrap().clone();
