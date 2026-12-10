@@ -77,13 +77,13 @@ fn poses_are_kept_in_order_one_for_each_pair() {
     let mut world = IDENTITY;
     world[3][0] = 250.0;
     let copy = |occurrence: u64, inner: u64, world: Mat| PlacedCopy { occurrence, through: Vec::new(), inner, world };
-    assert!(doc.apply_placed(&[copy(11, 20, world)]));
+    assert!(Document::apply_placed(&mut doc, &[copy(11, 20, world)]));
     assert_eq!(doc.assembly.poses, [pose(10, 20, 2.0), pose(11, 20, 50.0)]);
-    assert!(!doc.apply_placed(&[copy(11, 20, world)]), "the same again changes nothing");
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 20, world)]), "the same again changes nothing");
     // One that is no placement of an occurrence is not kept.
     world[3][0] = f64::NAN;
-    assert!(!doc.apply_placed(&[copy(11, 20, world)]));
-    assert!(!doc.apply_placed(&[copy(11, 99, IDENTITY), copy(99, 20, IDENTITY)]), "occurrences the design has not got");
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 20, world)]));
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 99, IDENTITY), copy(99, 20, IDENTITY)]), "occurrences the design has not got");
 }
 
 #[test]
@@ -140,6 +140,7 @@ fn two_flexible() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -321,6 +322,7 @@ fn two_hinges_in_a_unit() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -445,6 +447,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -537,6 +540,27 @@ fn a_pose_kept_from_the_linked_design_is_listed_where_the_flexible_occurrence_ab
     assert_eq!(listed(&doc), [(10, vec![], 21, 105.0, 5.0), (10, vec![21], 31, 105.0, 9.0), (21, vec![], 31, 105.0, 9.0)]);
     // The same transform as the placement the world shows, to the last bit.
     assert_eq!(doc.posed_worlds().last().map(|c| c.world), doc.path_placement(&[10, 21, 31]).map(|(_, m)| m));
+}
+
+/// `with_joint_solution` writes what `apply_joint_solution` writes, to the bit, on a copy it makes
+/// at the first write, and makes none when nothing moves (#28896): poses of copies, placements,
+/// and joint values (a joint the design has, or not).
+#[test]
+fn a_solution_written_to_a_copy_is_the_one_applied_in_place() {
+    let st = ModelState::default();
+    let bits = |d: &Document| format!("{:?} {:?}", d.occurrences, d.assembly);
+    for mut doc in [two_flexible(), two_hinges_in_a_unit(), an_arm_on_a_carriage_that_moves()] {
+        let first = doc.assembly.joints.first().map_or(0, |j| j.id);
+        let values = |id: u64| Solution { values: BTreeMap::from([(id, vec![0.25])]), ..Solution::default() };
+        // The solve's solution twice (the second time it moves nothing), then values alone.
+        let solved = super::super::solve(&doc, &st);
+        for sol in [solved.clone(), solved, values(9999), values(first)] {
+            let copy = doc.with_joint_solution(&sol);
+            let moved = doc.apply_joint_solution(&sol);
+            assert_eq!(copy.is_some(), moved);
+            assert!(copy.is_none_or(|copy| copy == doc && bits(&copy) == bits(&doc)));
+        }
+    }
 }
 
 // `occurrence_worlds` against `occurrence_world` called once for each occurrence, which is what

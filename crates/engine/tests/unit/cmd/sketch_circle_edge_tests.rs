@@ -4,6 +4,7 @@
 //! inside the other); it drives that distance, follows its parameter, and survives undo and
 //! reopening.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -41,7 +42,7 @@ fn add_circle(s: &mut Session, centre: [f64; 2], r: f64, fixed: bool) -> String 
 /// A circle of radius 5 with its centre fixed at (20, 15) (`c1`) and a point `pt` at `at`, kept
 /// level with the centre.
 fn circle_and_point(at: [f64; 2]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     add_circle(&mut s, [20.0, 15.0], 5.0, true);
     run(&mut s, "sketch.point", json!({"point": at, "id": "pt"}));
@@ -52,7 +53,7 @@ fn circle_and_point(at: [f64; 2]) -> Session {
 /// A circle of radius `ra` with its centre fixed at (10, 10) (`c1`) and a circle of radius `rb`
 /// (`c2`) `x` to its right, kept level with it.
 fn two_circles(ra: f64, x: f64, rb: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     add_circle(&mut s, [10.0, 10.0], ra, true);
     add_circle(&mut s, [10.0 + x, 10.0], rb, false);
@@ -148,7 +149,7 @@ fn a_tube_keeps_its_bore_when_its_inner_diameter_changes() {
             let annulus = ss.profiles.iter().find(|p| p.outer_curves == ["outside"]).unwrap();
             assert_eq!(annulus.hole_curves, [vec!["bore"]]);
         }
-        let area = std::f64::consts::PI * ((inner + 10.0).powi(2) - inner.powi(2));
+        let area = std::f64::consts::PI * ((inner + 10.0).det_powi(2) - inner.det_powi(2));
         let m = run(s, "inspect.measure", json!({}));
         assert_eq!(m["body_count"], 1, "{m}");
         let volume = m["total"]["volume_mm3"].as_f64().unwrap();
@@ -166,7 +167,7 @@ fn a_tube_keeps_its_bore_when_its_inner_diameter_changes() {
         );
     }
     for dimension_first in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.circle.center", json!({"center": "origin", "radius": 20, "id": "outside"}));
         run(&mut s, "sketch.circle.center", json!({"center": "origin", "radius": 10, "id": "bore"}));
@@ -184,7 +185,7 @@ fn a_tube_keeps_its_bore_when_its_inner_diameter_changes() {
         check(&mut s, 10.0);
         run(&mut s, "edit.redo", json!({}));
         check(&mut s, 25.0);
-        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         check(&mut reopened, 25.0);
         run(&mut reopened, "parameters.change", json!({"name": name, "expression": "6 mm"}));
         check(&mut reopened, 3.0);
@@ -193,7 +194,7 @@ fn a_tube_keeps_its_bore_when_its_inner_diameter_changes() {
 
 #[test]
 fn arcs_dimension_to_their_circles() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [20, 20], "start": [26, 20], "end": [14, 20]}));
     run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 4}));
@@ -216,7 +217,7 @@ fn the_dimensions_undo_and_reopen() {
     run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "value": 9}));
     let saved = s.doc.to_json();
     assert!(saved.contains("\"point_circle_distance\"") && saved.contains("\"circle_circle_distance\""), "not saved");
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
     near(&reopened, "c2.center", [24.0, 10.0]);
     near(&reopened, "pt", [10.0, 24.0]);

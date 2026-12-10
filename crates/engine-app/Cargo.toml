@@ -1,0 +1,36 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-engine-app"
+description = "SolidCraft engine with every command family: install() hands the engine the commands that live in crates of their own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that the `test-support`
+# install at load (src/lib.rs) can allow it: placing a function in the loader's start-up list
+# needs an unsafe `link_section`. Keep the rest in sync with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-cam/solidcore"]
+# Test binaries only, turned on from [dev-dependencies]: install() runs when the binary loads, so
+# every test sees every command family without calling it. Never a normal dependency's feature:
+# a program that forgets install() must still panic at its first lookup.
+test-support = []
+
+[dependencies]
+solidcraft-engine = { workspace = true }
+solidcraft-engine-cam = { workspace = true }

@@ -49,7 +49,6 @@ mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
-pub mod develop;
 pub mod eval;
 pub mod faceted_exchange;
 pub mod geom;
@@ -67,6 +66,7 @@ pub mod query;
 pub mod surface;
 pub mod sweep;
 
+pub use beside::{count_apart, work_out_beside, works_alone, Beside};
 pub use error::EntityRef;
 pub use error::Result;
 pub use error::SolidError;

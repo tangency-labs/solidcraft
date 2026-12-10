@@ -580,7 +580,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                 }
             }
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
-            Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
+            Some(Sel::Plane { name, .. }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
             None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
@@ -603,7 +603,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                                 }
                             } else if feat.kind.is_construction() {
                                 let sel = browser_find::construction_sel(feat);
-                                if !matches!(&sel, Sel::Plane { name } if !planes.insert(name.clone())) && !items.contains(&sel) {
+                                if !matches!(&sel, Sel::Plane { name, .. } if !planes.insert(name.clone())) && !items.contains(&sel) {
                                     items.push(sel);
                                 }
                             }

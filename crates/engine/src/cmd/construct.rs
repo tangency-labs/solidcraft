@@ -341,8 +341,9 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             if ["x", "y", "z"].contains(&a.to_ascii_lowercase().as_str()) {
                 GeoRef::World { axis: a.to_ascii_uppercase() }
             } else {
-                match s.doc.find_feature(a).map(|f| &f.kind) {
-                    Some(FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { name: a.into() },
+                // Kept by its id (#28953): an id or a name finds the axis here, once.
+                match construction_feature(s, a, "construction axis", cmd)? {
+                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
                         Some(datum) => GeoRef::Datum { datum },
@@ -352,8 +353,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             }
         }
         Ok(GeoForm::ConstructPoint(n)) => {
-            match s.doc.find_feature(n).map(|f| &f.kind) {
-                Some(FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { name: n.into() },
+            match construction_feature(s, n, "construction point", cmd)? {
+                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => GeoRef::Datum { datum },
@@ -366,6 +367,19 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
     };
     g.name_picks(st);
     Ok(g)
+}
+
+/// The construction axis, point or plane (`what`) a command names by its id or its name (#28953):
+/// a name that several construction features share is refused with their ids, for the caller to
+/// give one. `None`: no construction feature has that id or name.
+pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let construction = |f: &solidcraft_doc::Feature| {
+        matches!(f.kind, FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. } | FeatureKind::ConstructionPlane { .. })
+    };
+    s.doc.find_one_feature_in(key, Some(s.active_component), construction).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
+    })
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {

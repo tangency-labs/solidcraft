@@ -1,5 +1,6 @@
 //! Split Face: the top of a box divided by a plane, by another body's face and by sketch curves.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -19,7 +20,7 @@ fn faces_volume(s: &mut Session, b: &str) -> (u64, f64) {
 }
 
 fn boxed() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
     s
 }
@@ -77,7 +78,7 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let split = doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap();
     split["drawn_polylines"] = Value::Bool(true);
-    let mut old = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     assert!(edges(&mut old) > 40, "{}", edges(&mut old));
     assert_eq!(faces_volume(&mut old, "B").0, 7);
 }
@@ -279,7 +280,7 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     // As an older build saved the Offset Face's pick: the disc by the top's bare name.
     let mut old: solidcraft_doc::Document = (*s.doc).clone();
     old.features[k].face_names = vec![top.clone()];
-    let mut t = Session::new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&old.to_json()).unwrap());
     t.refresh();
     assert!(t.model.results.iter().all(|r| r.error.is_none()), "{:?}", t.model.results);
     assert!((faces_volume(&mut t, "B").1 - raised).abs() < 1e-9 * raised);
@@ -311,11 +312,11 @@ const SPLIT_TWICE_049: &str = r#"{"features":[{"axis":[0.0,0.0,1.0],"base":[0.0,
 #[test]
 fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
     let old = solidcraft_doc::Document::from_json(SPLIT_TWICE_049).unwrap();
-    let mut t = Session::new(old.clone());
+    let mut t = crate::session_new(old.clone());
     t.refresh();
     let errors: Vec<_> = t.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
     assert!(errors.is_empty(), "{errors:?}");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "body_name": "C"}));
     run(&mut s, "solid.box", json!({"corner": [15, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
     run(&mut s, "solid.box", json!({"corner": [-25, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
@@ -333,7 +334,7 @@ fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
     let k = old.features.iter().position(|f| f.name == "SplitFace3").unwrap();
     let mut both = old;
     both.features[k].face_names = vec!["F1:side#[F1:top,F2:-y,F3:-y]".to_string()];
-    let mut u = Session::new(both);
+    let mut u = crate::session_new(both);
     u.refresh();
     let error = u.model.results.get(k).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("reselect"), "{error}");
@@ -346,7 +347,7 @@ fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
 const R: f64 = 29.0;
 
 fn half() -> f64 {
-    (20.0 / R).asin()
+    (20.0 / R).det_asin()
 }
 
 /// The whole sheet's area.
@@ -356,7 +357,7 @@ fn sheet_area() -> f64 {
 
 /// The sheet, and a sketch `Marks` with 3D Sketch on, left open for the curves.
 fn sheet() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, 8]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -393,7 +394,7 @@ fn split_face_by_a_3d_line_lying_on_a_curved_sheet() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.split_face", json!({"faces": [[20, 8, 15]], "body": "Sheet", "sketch": "Marks"}));
     let a = sheet_faces(&mut s);
-    let side = R * (half() - (10.0 / R).asin()) * 30.0;
+    let side = R * (half() - (10.0 / R).det_asin()) * 30.0;
     assert_eq!(a.len(), 2, "{a:?}");
     assert!(close(a[0], side) && close(a[1], sheet_area() - side), "{a:?} against {side} and {}", sheet_area() - side);
     assert!(close(a[0] + a[1], sheet_area()));
@@ -547,11 +548,11 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
 /// 1 807 848.90 mm² (measured before the change; the split's geometry is not touched by it).
 #[test]
 fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
-    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5)];
+    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.det_powi(5)];
     let (nu, nv) = (5, 4);
-    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).det_powf(1.6)).collect();
     let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create3d", json!({"name": "Net"}));
     for &t in &ts {
         run(&mut s, "sketch.spline3d", json!({"points": ss.iter().map(|&u| surface(u, t)).collect::<Vec<_>>()}));
@@ -569,7 +570,7 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     let mut pts: Vec<[f64; 3]> = (0..n)
         .map(|k| {
             let a = 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(n);
-            let (c, sn) = (a.cos(), a.sin());
+            let (c, sn) = (a.det_cos(), a.det_sin());
             [380.0 * c.abs().sqrt().copysign(c), 1900.0, 950.0 + 90.0 * sn.abs().sqrt().copysign(sn)]
         })
         .collect();

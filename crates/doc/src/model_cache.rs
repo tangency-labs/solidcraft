@@ -1003,6 +1003,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1426,6 +1429,8 @@ impl SavedModel {
                 // What a join added is read against the evaluation that made it.
                 grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
+                // Like the hole's note, read from the evaluation that made the cut.
+                cut_splits: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1766,6 +1771,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1857,6 +1865,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2370,6 +2382,11 @@ fn cache_adopted_result(
     key.reached
 }
 
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2402,7 +2419,7 @@ mod tests {
     #[test]
     fn a_legacy_face_name_on_a_nested_plane_still_prevents_caching() {
         let mut doc = Document::new("legacy sketch plane");
-        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None };
+        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None, centred: false };
         let plane = PlaneRef::Offset { base: Box::new(base), distance: "2".into() };
         doc.add_feature(FeatureKind::Sketch { plane, sketch: Sketch::new() }, None).unwrap();
         assert!(has_legacy_names(&doc));

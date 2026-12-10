@@ -64,7 +64,7 @@ impl Win {
 /// A design whose timeline takes a while to rebuild: a plate with `n` posts joined and `n`
 /// holes cut, saved into `dir`.
 fn large_design(dir: &std::path::Path, n: usize) -> String {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 400, "width": 400, "height": 10, "corner": [-200, -200, 0]})).unwrap();
     for i in 0..n {
         let (x, y) = ((i % 12) as f64 * 30.0 - 165.0, (i / 12) as f64 * 30.0 - 165.0);
@@ -103,7 +103,7 @@ fn fingerprint(s: &Session) -> serde_json::Value {
 fn the_window_keeps_drawing_and_moving_while_a_large_design_opens() {
     let dir = scratch("drag");
     let path = large_design(&dir, 4);
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     sync.execute("doc.open", &json!({"path": path})).unwrap();
 
     // The card over the design, with its Cancel: the design waits (Preferences > Wait for files).
@@ -203,7 +203,7 @@ fn update_links_names_the_design_it_reads_while_the_window_draws() {
     // A plate with two holes (three features: the read can be held at the third), saved without
     // its model so reading it rebuilds the features.
     let save_part = |height: f64| {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 20, "height": height})).unwrap();
         for x in [10, 30] {
             s.execute("solid.cylinder", &json!({"radius": 2, "height": 200, "base": [x, 10, -1], "operation": "cut"})).unwrap();
@@ -277,7 +277,7 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     // A plate with two holes (three features: the read can be held at the third), saved without
     // its model so inserting it rebuilds the features.
     let part = h.dir.join("plate.solidcraft");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 5})).unwrap();
     for x in [10, 30] {
         s.execute("solid.cylinder", &json!({"radius": 2, "height": 200, "base": [x, 10, -1], "operation": "cut"})).unwrap();
@@ -517,7 +517,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     let case = dir.join("case.solidcraft");
     let crafted = r"\\evil.example\share\plate.solidcraft";
     let save_part = |height: f64| {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": height})).unwrap();
         s.execute("file.save", &json!({"path": part})).unwrap();
         // The same file under the crafted name, beside the design (a plain file name on Unix).
@@ -656,7 +656,7 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
     let paths: Vec<String> = [("a", 5), ("b", 6)]
         .into_iter()
         .map(|(name, side)| {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": side, "width": side, "height": side})).unwrap();
             let path = dir.join(format!("{name}.solidcraft")).to_string_lossy().into_owned();
             s.execute("file.save", &json!({"path": path})).unwrap();
@@ -717,7 +717,7 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
 fn a_control_open_answers_after_loading_without_freezing_the_window() {
     let dir = scratch("control");
     let path = large_design(&dir, 4);
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     let expected = sync.execute("doc.open", &json!({"path": path})).unwrap();
     let mut w = Win::new();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -761,7 +761,7 @@ fn a_control_open_answers_after_loading_without_freezing_the_window() {
 fn a_control_import_passes_up_and_names_on() {
     let dir = scratch("import-options");
     let path = dir.join("tall_in_y.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     // Another program's file: SolidCraft's own exports are not offered (#5150).
@@ -788,7 +788,7 @@ fn a_control_import_passes_up_and_names_on() {
         }
         let reply = reply.expect("the import was answered");
         assert_eq!(reply["ok"], true, "{params}: {reply}");
-        let mut sync = Session::default();
+        let mut sync = solidcraft_engine_app::session();
         assert_eq!(reply["result"], sync.execute("file.insert_step", &params).unwrap(), "the window's reply is the session's");
         let b = solidcraft_engine::view::bounds(&w.app.session).unwrap();
         (reply, [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z], w.app.stand_up.is_some())
@@ -813,7 +813,7 @@ fn a_control_import_passes_up_and_names_on() {
 fn stand_up_memory_applies_after_an_off_thread_open() {
     let dir = scratch("stand-up-memory");
     let path = dir.join("plate.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap().replace("'SolidCraft','SolidCraft'", "'SolidCraft','Example CAD'");
@@ -851,7 +851,7 @@ fn stand_up_memory_applies_after_an_off_thread_open() {
 fn a_control_import_passes_its_matrix_and_name_on() {
     let dir = scratch("import-matrix");
     let path = dir.join("plate.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 60, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let params = json!({"path": path, "matrix": [1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0], "name": "Bracket"});
@@ -870,7 +870,7 @@ fn a_control_import_passes_its_matrix_and_name_on() {
     }
     let reply = reply.expect("the import was answered");
     assert_eq!(reply["ok"], true, "{reply}");
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     assert_eq!(reply["result"], sync.execute("file.insert_step", &params).unwrap(), "the window's reply is the session's");
     let b = solidcraft_engine::view::bounds(&w.app.session).unwrap();
     assert!((b.min.x - 100.0).abs() < 1e-6 && (b.max.x - 160.0).abs() < 1e-6, "moved by the matrix: {b:?}");
@@ -1004,7 +1004,7 @@ fn a_screenshot_after_an_open_waits_for_the_whole_design() {
 /// An assembly of a few rounded parts placed many times, as a STEP file: an import that takes a
 /// while to read, place and mesh.
 fn step_assembly(dir: &std::path::Path) -> String {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     // Distinct parts (each meshed on its own), each placed a few times (placed copies share it).
     for k in 0..40 {
         let len = 30.0 + k as f64;
@@ -1078,10 +1078,10 @@ fn opening_a_large_design_never_stalls_the_window() {
 fn cancelling_a_step_open_releases_the_slot_before_the_worker_returns() {
     let dir = scratch("step-cancel-reopen");
     let path = dir.join("box.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
-    let mut expected = Session::default();
+    let mut expected = solidcraft_engine_app::session();
     expected.execute("doc.open", &json!({"path": path})).unwrap();
 
     // The card over the design, with its Cancel: the design waits (Preferences > Wait for files).
@@ -1207,7 +1207,7 @@ fn an_opened_design_comes_up_at_the_home_view() {
 fn a_newer_design_opens_with_a_notice_and_no_dialog() {
     let mut app = SolveApp::new(Session::default(), Default::default());
     let dir = scratch("newer_design");
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: serde_json::Value = serde_json::from_str(&design.doc.to_json()).unwrap();
     let (reads, newer) = (solidcraft_engine::doc::format::FORMAT, solidcraft_engine::doc::format::FORMAT + 1);
@@ -1235,7 +1235,7 @@ fn newer_drawing_notices_put_the_name_in_the_translated_sentence() {
     use solidcraft_engine::doc::format::DRAWING;
 
     let dir = scratch("newer_drawing_notice");
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
     design.execute("drawing.create", &json!({"name": "Plate {format}"})).unwrap();
     let source = serde_json::from_str::<serde_json::Value>(&design.doc.to_json()).unwrap();
@@ -1280,7 +1280,7 @@ fn a_design_with_a_missing_plugins_data_opens_and_names_the_plugin() {
     let mut app = SolveApp::new(Session::default(), Default::default());
     let dir = scratch("missing_plugin_data");
     app.session.plugin_state.plugins_dir = Some(dir.join("plugins"));
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let meta = br#"{"plugin":"manufacture","name":"Manufacture","plugin_version":"1.4","format":3}"#;
     let data = design.doc_mut();
@@ -1337,7 +1337,7 @@ fn editing_an_imported_body_reports_nothing_to_edit() {
 /// A STEP file of a 10 x 20 x 30 box in `dir`.
 fn step_box(dir: &std::path::Path) -> String {
     let path = dir.join("box.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     path
@@ -1544,7 +1544,7 @@ fn a_waiting_result_does_not_hold_the_queue_and_a_closed_tab_releases_it() {
     let (started, release) = hold_next(&mut w);
     crate::file_load::begin(&mut w.app, &step, true);
     started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-    crate::documents::open_tab(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
     release.send(()).unwrap();
     frames_until(&mut w, "the insert is ready", |app| crate::operations::current(app).iter().any(|r| r.waiting));
     // An open runs while that result waits: the waiting one is out of the worker's way.
@@ -1577,7 +1577,7 @@ fn an_insert_waits_for_its_designs_tab() {
     let (started, release) = hold_next(&mut w);
     crate::file_load::begin(&mut w.app, &step, true);
     started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-    crate::documents::open_tab(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
     release.send(()).unwrap();
     frames_until(&mut w, "the insert is ready", |app| crate::operations::current(app).iter().any(|r| r.waiting));
     for _ in 0..5 {
@@ -1601,7 +1601,7 @@ fn an_insert_waits_for_its_designs_tab() {
 fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
     let dir = scratch("stand-up-later");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     // Tall in Z, thin in Y: it rests on faces across Y, a Y-up part lying on its back here.
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
@@ -1641,7 +1641,7 @@ fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
 fn a_waiting_stand_up_offer_follows_the_preferences_when_it_is_made() {
     let dir = scratch("stand-up-later-prefs");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1679,7 +1679,7 @@ fn a_waiting_stand_up_offer_follows_the_preferences_when_it_is_made() {
 fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     let dir = scratch("stand-up-settle");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1996,7 +1996,7 @@ fn importer_with_expected_options(h: &mut crate::scenario::Harness, expected: se
         .plugin_importer_options
         .insert("sample".into(), [("convert".into(), crate::plugin_menu::ImporterMemory::new(json!({"size":7}), false))].into());
     let path = h.dir.join("bracket.smp");
-    std::fs::write(&path, solidcraft_engine::io::write_design(&Session::default().doc).unwrap()).unwrap();
+    std::fs::write(&path, solidcraft_engine::io::write_design(&solidcraft_engine_app::session().doc).unwrap()).unwrap();
     path.to_string_lossy().into_owned()
 }
 
@@ -2352,6 +2352,11 @@ fn insert_design_configuration_picker_refuses_a_row_replaced_after_it_was_offere
     let identity = ask.rows.row_identity(row);
 
     source.execute("edit.undo", &json!({})).unwrap();
+    // SolidCraft never gives a row id twice (#28014): the counter set back, as in a file another
+    // program wrote, gives the replacement the offered row's id.
+    let mut design = (*source.doc).clone();
+    design.next_id = row;
+    source = Session::new(design);
     source.execute("config.row", &json!({"name": "Replacement", "values": {"L": "35 mm"}})).unwrap();
     assert_eq!(source.doc.configs.rows.iter().find(|choice| choice.name == "Replacement").unwrap().id, row);
     assert_ne!(source.doc.configs.row_identity(row), identity);
@@ -2428,13 +2433,13 @@ fn importer_folder_prompt_is_reserved_for_interactive_opens() {
 fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
     let dir = scratch("open-link-cycle");
     let (a, b, c) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("c.sc"));
-    let mut part = Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     part.execute("file.save", &json!({"path": b})).unwrap();
-    let mut assembly = Session::default();
+    let mut assembly = solidcraft_engine_app::session();
     assembly.execute("component.insert_design", &json!({"path": b})).unwrap();
     assembly.execute("file.save", &json!({"path": a})).unwrap();
-    let mut outer = Session::default();
+    let mut outer = solidcraft_engine_app::session();
     outer.execute("component.insert_design", &json!({"path": a})).unwrap();
     outer.execute("file.save", &json!({"path": c})).unwrap();
     // Copy a saved design with a relative link to A into B, closing A → B → A on disk.
@@ -2505,7 +2510,7 @@ fn meshes_dropped_at_once_join_the_empty_design_instead_of_opening_tabs() {
     assert_eq!(bodies.len(), 2, "both meshes are bodies of the one design: {bodies:?}");
 
     let design = h.dir.join("plate.sc");
-    let mut saved = Session::default();
+    let mut saved = solidcraft_engine_app::session();
     saved.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2})).unwrap();
     saved.execute("file.save_as", &json!({"path": design})).unwrap();
     h.drop_files(egui::pos2(800.0, 500.0), vec![dropped(&design)]);
@@ -2537,7 +2542,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
 #[test]
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn insert_routing_uses_an_installed_importer() {
-    let mut source = solidcraft_engine::Session::default();
+    let mut source = solidcraft_engine_app::session();
     source.execute("solid.box", &json!({"length": 1, "width": 2, "height": 3})).unwrap();
     let bytes = solidcraft_engine::io::write_design(&source.doc).unwrap();
     let (mut h, path) = importer_window("insert-routing", &bytes, "unused");
@@ -2558,7 +2563,7 @@ fn mcp_doc_open_new_tab_completes_when_tab_switches_or_ui_is_busy() {
     w.app.control_rx = Some(rx);
 
     w.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-    crate::documents::open_tab_behind(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab_behind(&mut w.app, solidcraft_engine_app::session()).unwrap();
     crate::documents::switch(&mut w.app, 0);
     assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0));
 
@@ -2751,4 +2756,184 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(!w.app.request_must_hold(&comp_links, true, false));
     assert!(w.app.request_must_hold(&mutate_box, true, false));
     assert!(w.app.request_must_hold(&open_req, true, false));
+}
+
+/// A watcher of frames that do not end (#29140) writing its lines to a channel: written down
+/// once a frame has run `stuck_ms`, looking every `look_ms`.
+fn stuck_watcher(stuck_ms: u64, look_ms: u64) -> (crate::frame_watch::Watcher, std::sync::mpsc::Receiver<crate::frame_watch::Line>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = crate::frame_watch::Watcher::start(
+        stuck_ms,
+        look_ms,
+        Box::new(move |line| {
+            let _ = tx.send(line);
+        }),
+    )
+    .unwrap();
+    (watcher, rx)
+}
+
+/// A frame held in one place is written down once while it is held, naming the agent request it
+/// runs and the step it is in, or the last step that ended; the frame's end adds its own line.
+/// The window thread here is held until the line comes: no time is guessed.
+#[test]
+fn a_frame_that_does_not_end_is_written_down_once_naming_where_it_is() {
+    use crate::frame_watch::{self, Line};
+    let wait = std::time::Duration::from_secs(120);
+    let mut w = Win::new();
+    let (watcher, lines) = stuck_watcher(20, 1);
+    w.app.frame_watch.watcher = Some(watcher);
+    // An agent's request in the frame's control jobs.
+    frame_watch::begin(&mut w.app);
+    frame_watch::step(&mut w.app, "background ticks");
+    frame_watch::enters(&mut w.app, "control jobs");
+    let (req, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.fillet", "params": {}}));
+    let was = frame_watch::request_begins(&w.app, &req);
+    let Ok(Line::Stuck { what, ms }) = lines.recv_timeout(wait) else { panic!("the held frame is written down while it is held") };
+    assert_eq!(what, "running engine.execute solid.fillet (in the step \"control jobs\", idle)");
+    assert!(ms >= 20, "{ms}");
+    frame_watch::request_ends(&w.app, was);
+    frame_watch::step(&mut w.app, "control jobs");
+    frame_watch::end(&mut w.app);
+    assert!(matches!(lines.try_recv(), Ok(Line::Ended { ms }) if ms >= 20), "its end follows its line");
+    // No request: the last step that ended.
+    frame_watch::begin(&mut w.app);
+    frame_watch::step(&mut w.app, "model scene");
+    let Ok(Line::Stuck { what, .. }) = lines.recv_timeout(wait) else { panic!("the held frame is written down while it is held") };
+    assert_eq!(what, "after the step \"model scene\" (idle)");
+    frame_watch::end(&mut w.app);
+    assert!(matches!(lines.try_recv(), Ok(Line::Ended { .. })));
+    // Stopped and joined: every line it would ever write is in, one per held frame.
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 0, "one line per held frame");
+}
+
+/// A frame that ends writes nothing, with an agent's request in it or not, and nothing runs
+/// between frames however long the window waits, after a drawn frame or a logic-only pass. The
+/// window's frames go through the steps the watcher names, the agent's requests in their own.
+#[test]
+fn a_frame_that_ends_writes_nothing() {
+    use crate::frame_watch::{self, STUCK_MS};
+    let mut w = Win::new();
+    // Looks only when this test asks it to.
+    let (watcher, lines) = stuck_watcher(STUCK_MS, 3_600_000);
+    let live = std::sync::Arc::clone(&watcher.live);
+    w.app.frame_watch.watcher = Some(watcher);
+    // Just under the time, a frame in progress is not written down.
+    frame_watch::begin(&mut w.app);
+    let began = live.began().unwrap();
+    assert!(!live.look(began + STUCK_MS - 1, 0));
+    frame_watch::end(&mut w.app);
+    assert_eq!(live.began(), None);
+    assert!(!live.look(began + 100 * STUCK_MS, 0), "between frames");
+    // The window's frames answering an agent's request.
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+    let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.inspect", "params": {}}));
+    tx.send(req).unwrap();
+    w.app.home.open = false;
+    let mut answered = false;
+    for _ in 0..2000 {
+        w.frame(vec![]);
+        assert_eq!(live.began(), None, "every drawn frame ends");
+        assert!(!live.look(live.ms() + 100 * STUCK_MS, 0), "between frames");
+        let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+        let at = |n: &str| names.iter().position(|m| *m == n);
+        let order = (at("background ticks"), at("control jobs"), at("viewport before the model"));
+        assert!(matches!(order, (Some(a), Some(b), Some(c)) if a < b && b < c), "{names:?}");
+        if reply.try_recv().is_ok() {
+            answered = true;
+            break;
+        }
+    }
+    assert!(answered, "the request is answered");
+    // A pass of the logic alone, between drawn frames, does not leave its frame running.
+    let _ = w.ctx.run_logic(&RawInput::default(), |ctx| w.app.logic(ctx));
+    assert_eq!(live.began(), None, "a logic-only pass ends its frame");
+    assert!(!live.look(live.ms() + 100 * STUCK_MS, 0));
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 0, "nothing written");
+}
+
+/// The watcher stops at once when the window closes, without waiting for its next look: the
+/// close drops it, which wakes and joins its thread.
+#[test]
+fn the_frame_watcher_stops_when_the_window_closes() {
+    let mut w = Win::new();
+    let (watcher, lines) = stuck_watcher(crate::frame_watch::STUCK_MS, 3_600_000);
+    let live = std::sync::Arc::clone(&watcher.live);
+    w.app.frame_watch.watcher = Some(watcher);
+    w.frame(vec![]);
+    assert_eq!(std::sync::Arc::strong_count(&live), 3, "the app, its thread and this test");
+    drop(w);
+    assert_eq!(std::sync::Arc::strong_count(&live), 1, "its thread ended with the app");
+    assert_eq!(lines.try_iter().count(), 0);
+}
+
+/// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down
+/// while it is held, by the app's own watcher times; a frame that ends pays the watcher's
+/// bookkeeping only. Alternates frames without and with a watcher, so both sides see the same
+/// machine.
+#[test]
+#[ignore = "measurement"]
+fn measure_the_frame_watcher() {
+    use crate::frame_watch::{self, LOOK_MS, Line, STUCK_MS};
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let mut w = Win::new();
+    // A held frame, at the app's own times: when its line comes.
+    let (watcher, lines) = stuck_watcher(STUCK_MS, LOOK_MS);
+    w.app.frame_watch.watcher = Some(watcher);
+    let t = std::time::Instant::now();
+    frame_watch::begin(&mut w.app);
+    frame_watch::step(&mut w.app, "background ticks");
+    frame_watch::enters(&mut w.app, "control jobs");
+    let Ok(Line::Stuck { what, ms }) = lines.recv_timeout(std::time::Duration::from_secs(60)) else { panic!("written down") };
+    println!("MEASURE held_frame line_after_ms={:.0} reported_ms={ms} what={what:?}", t.elapsed().as_secs_f64() * 1000.0);
+    frame_watch::end(&mut w.app);
+    w.app.frame_watch.watcher = None;
+    // The bookkeeping of a frame: begin, eight steps, end.
+    let bookkeeping = |w: &mut Win| {
+        let n = 200_000;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            frame_watch::begin(&mut w.app);
+            for name in
+                ["background ticks", "control jobs", "viewport before the model", "display refinement", "model scene", "highlight scene", "a", "b"]
+            {
+                frame_watch::step(&mut w.app, name);
+            }
+            frame_watch::end(&mut w.app);
+        }
+        t.elapsed().as_secs_f64() * 1e9 / n as f64
+    };
+    // Whole frames of the window with a design.
+    w.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let frames = |w: &mut Win| {
+        let n = 200;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            w.frame(vec![]);
+        }
+        t.elapsed().as_secs_f64() * 1e6 / n as f64
+    };
+    let (mut book, mut frame) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+    let mut written = 0;
+    for round in 0..10 {
+        for with in [round % 2 == 1, round % 2 == 0] {
+            let (watcher, lines) = stuck_watcher(STUCK_MS, LOOK_MS);
+            w.app.frame_watch.watcher = with.then_some(watcher);
+            book[usize::from(with)].push(bookkeeping(&mut w));
+            frame[usize::from(with)].push(frames(&mut w));
+            w.app.frame_watch.watcher = None;
+            written += lines.try_iter().count();
+        }
+    }
+    let [book_off, book_on] = book.map(median);
+    let [frame_off, frame_on] = frame.map(median);
+    println!("MEASURE bookkeeping_ns_per_frame without={book_off:.0} with={book_on:.0}");
+    println!("MEASURE window_frame_us without={frame_off:.0} with={frame_on:.0}");
+    println!("MEASURE lines_written_by_ending_frames={written}");
 }
