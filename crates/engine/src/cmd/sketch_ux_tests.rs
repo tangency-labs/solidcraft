@@ -234,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
