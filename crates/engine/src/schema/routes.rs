@@ -199,6 +199,46 @@ pub struct RouteShown {
     pub anchors: Vec<RouteAnchorShown>,
     /// The cable's length on each span, in mm, or `null`: the route is a path.
     pub lengths: Option<Vec<f64>>,
+    /// The installation the user accepted, or `null`: none was (the solve starts cold).
+    pub accepted: Option<RouteAcceptedListed>,
+}
+
+/// An accepted installation, as `route.list` reads it back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteAcceptedListed {
+    /// How many spans its centreline lists.
+    pub spans: usize,
+    /// Its whole length, in mm.
+    pub length_mm: f64,
+}
+
+/// Accept a route's installation: solve the cable's shape where the parts are placed now and
+/// save it on the route, with the anchor placements it was accepted at. Route Check's pose
+/// chain and the Cable body's rebuild are seeded from it, so a cable with two mirror shapes
+/// follows the side the user installed instead of whichever side a cold solve lands on. One
+/// undo step. Editing the route's anchors or lengths clears it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteAcceptParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+}
+
+/// What `route.accept` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteAccepted {
+    /// The route's id, unchanged by the acceptance.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// How many spans the accepted installation's centreline lists.
+    pub spans: usize,
+    /// The accepted installation's whole length, in mm.
+    pub length_mm: f64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `route.list` returns.

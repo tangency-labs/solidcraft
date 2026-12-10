@@ -593,7 +593,8 @@ fn build_to(
         } else {
             unique(&format!("{} Base", body.name), &mut used_features, false)
         };
-        let id = scratch.doc_mut().add_feature(
+        let into = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
+        let id = scratch.doc_mut().add_feature_in(
             FeatureKind::Import {
                 file: format!("{} independent base", body.name),
                 step,
@@ -603,9 +604,9 @@ fn build_to(
                 body_index: None,
             },
             Some(&feature_name),
+            into,
         )?;
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
-            f.component = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
             f.body_names = vec![new_name];
         }
         // The writer identifies each source B-rep face, and the reader retains that STEP
@@ -655,7 +656,8 @@ fn build_to(
         // has none of the original ones).
         let mut kind = f.kind.clone();
         transfer_into_copy(&mut kind, &components)?;
-        let id = scratch.doc_mut().add_feature(kind, Some(&name))?;
+        let into = *components.get(&f.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
         if let Some(new) = scratch.doc.feature(id) {
             for (old, pn) in f.param_names.iter().zip(&new.param_names) {
                 parameters.insert(old.clone(), pn.clone());
@@ -900,10 +902,8 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id = scratch.doc_mut().add_feature(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name))?;
-        if let Some(f) = scratch.doc_mut().feature_mut(id) {
-            f.component = root;
-        }
+        let id =
+            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
         new_ids.push(id);
     }
     for face in &source.appearances.faces {

@@ -334,6 +334,7 @@ pub struct WorkCounters {
     band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    cylinder_rings: Cell<u64>,
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
@@ -872,6 +873,16 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Whole cylinder walls moved by a ring and committed
+    /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
+    /// Boolean ran and its result passed the local operation's final gate; a call that is then
+    /// not kept (cancelled, out of fuel, refused) puts the count back
+    /// ([`WorkCounters::set_cylinder_rings`]). Not the fork's.
+    #[must_use]
+    pub fn cylinder_rings(&self) -> u64 {
+        self.cylinder_rings.get()
+    }
+
     /// Unions of two solids proved apart made side by side, without a boolean
     /// (`boolean::apart::union_apart`). Not the fork's.
     #[must_use]
@@ -1015,6 +1026,7 @@ impl WorkCounters {
         self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.cylinder_rings.set(0);
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
@@ -1089,6 +1101,18 @@ impl WorkCounters {
     /// Counts one boolean of two B-reps.
     pub(crate) fn add_boolean(&self) {
         self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one cylinder wall moved by a ring and committed.
+    pub fn add_cylinder_ring(&self) {
+        self.cylinder_rings
+            .set(self.cylinder_rings.get().saturating_add(1));
+    }
+
+    /// Puts the count of [`WorkCounters::cylinder_rings`] back to `n`, taken before a call
+    /// whose edit was then not kept: its ring was rolled back with the body.
+    pub fn set_cylinder_rings(&self, n: u64) {
+        self.cylinder_rings.set(n);
     }
 
     /// Counts one union of two solids made side by side.
@@ -1353,6 +1377,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1428,6 +1453,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
