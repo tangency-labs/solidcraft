@@ -240,6 +240,10 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect (sizes, \
+dof, joint travel, clearances, interference through the motion, manufacturing limits); build, run them with analysis commands \
+(numbers, not screenshots), fix and repeat until all pass. Report each result and say plainly what still fails; never say done \
+without a passing check. The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
 will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
@@ -277,6 +281,10 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect (sizes, \
+dof, joint travel, clearances, interference through the motion, manufacturing limits); build, run them with analysis commands \
+(numbers, not screenshots), fix and repeat until all pass. Report each result and say plainly what still fails; never say done \
+without a passing check. The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
 will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \

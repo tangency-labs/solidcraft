@@ -8,6 +8,8 @@ description: "Use when changing, fixing or extending an existing SolidCraft desi
 ## Overview
 Edit an existing design through its parameters instead of rebuilding it. Every sketch dimension and feature input is already a parameter (`d1`, `d2`, ...), so most edits are a `parameters.change` each, sent together in one batch. Map the design with a few compact calls rather than walking the timeline one feature at a time. For command shapes and traps, in SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. Elsewhere, use `reference.md` from the `solidcraft-modeling` skill.
 
+**Build, check, fix.** Before the edit, write down what the design must still pass afterwards and what the edit must change, with numbers. Edit, run the checks, fix and repeat until they pass, and report the results. "The check loop" in `solidcraft-checking` has the loop and the command for each check.
+
 ## Map the design (3-4 calls)
 1. **Open:** if the design is not open yet, run `open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
 2. **Overview:** `inspect_design {"measure":false,"sketches":false}` lists the user parameters, the sketch dimensions (`d1`, `d2`, ... with their expressions), the features in order, and their errors.

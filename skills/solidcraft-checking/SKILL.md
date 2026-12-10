@@ -1,11 +1,22 @@
 ---
 name: solidcraft-checking
-description: Use alongside solidcraft-modeling and solidcraft-editing whenever you build, change or port a SolidCraft design. Checks for errors SolidCraft does not report (parameter ranges, every allowed value, exact STEP comparison), regression tests, designs kept in git, porting from build123d, CadQuery, OpenSCAD or STEP.
+description: Use alongside solidcraft-modeling and solidcraft-editing whenever you build, change or port a SolidCraft design. The build, check, fix loop (checks written before building, the analysis command for each), checks for errors SolidCraft does not report (parameter ranges, every allowed value, exact STEP comparison), regression tests, designs kept in git, porting from build123d, CadQuery, OpenSCAD or STEP.
 ---
 
 # SolidCraft checking
 
 `solidcraft-modeling` and `solidcraft-editing` cover the commands, plane axes, ids, edge picks and the MCP workflow: load the one that fits first. This skill adds checks for errors SolidCraft does not report, and the work around a design kept in a repo.
+
+## The check loop
+
+Work like coding with tests, but for CAD. One build that reports `ok` proves nothing.
+1. **Write the checks first,** before the first build call: each thing the result must satisfy, the command that measures it, the number you expect (worked out by hand) and the tolerance. Dimensions and volume, degrees of freedom, joint travel and limits, clearances, interference through the whole motion, mass and stability, manufacturing limits (wall, inside radius, cutter reach).
+2. **Build** a stage.
+3. **Run the checks** with analysis commands and read the numbers. A screenshot is for the user to look at, never a check.
+4. **Fix** what failed, then run every check again, not only the one that failed. Repeat until all pass.
+5. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
+
+Which command answers each check, with a single-cylinder engine and a robot arm worked through: in SolidCraft's own chat or any MCP client, `skill_reference {"skill":"solidcraft-checking","file":"reference/check-loop.md"}`; elsewhere, `$SKILL/reference/check-loop.md`.
 
 `$SKILL` below is the folder this file is in (`~/.claude/skills/solidcraft-checking` for a user install). The count, circumscribed-polygon and sign facts were checked against SolidCraft 0.46.2; the remaining facts were last recorded against 0.21.0. `scripts/tests/test_facts.py` checks every trap and convention below, and the facts behind the corrections in `solidcraft-modeling`. After a SolidCraft upgrade, run the tests and fix the text where they fail:
 `PYTHONDONTWRITEBYTECODE=1 uv run --no-project --with pytest --with build123d pytest -p no:cacheprovider $SKILL/scripts/tests`

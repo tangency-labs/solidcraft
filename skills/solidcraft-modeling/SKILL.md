@@ -8,6 +8,8 @@ description: Use when building a new part, enclosure, bracket, plate, flange or 
 ## Overview
 Work the part out as numbers first. Then build it in a few large `batch` calls, and check each stage with `measure` against values you computed yourself. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
 
+**Build, check, fix.** Before you build, write down the checks the part must pass (sizes, volume, hole positions, wall thickness, manufacturing limits) with the numbers you expect. Build, run them, fix what fails and run them again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. The loop and the command for each check: "The check loop" in `solidcraft-checking`.
+
 ## Python or tool calls
 When you can run Python and the part needs loops, computed positions or NumPy, script it with the `solidcraft` package from PyPI (`pip install solidcraft`): every command and MCP tool is a typed method, and a script costs fewer tokens than the same work as separate tool calls. Call the MCP tools directly when you have no Python, for a few quick changes, or to work in the user's open app. The script follows the same plan and checks as below:
 
