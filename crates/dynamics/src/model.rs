@@ -1,6 +1,7 @@
 //! What a simulation is made of: rigid bodies, joints between frames on them, force elements
 //! and the solver's settings. Everything is checked by [`Model::validate`] before a run.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Vec3;
@@ -232,7 +233,7 @@ impl Profile {
                     return (*to, 0.0, 0.0);
                 }
                 let span = to - from;
-                let (s, c) = (std::f64::consts::TAU * tau).sin_cos();
+                let (s, c) = (std::f64::consts::TAU * tau).det_sin_cos();
                 (
                     from + span * (tau - s / std::f64::consts::TAU),
                     span / duration * (1.0 - c),
@@ -241,7 +242,7 @@ impl Profile {
             }
             Profile::Harmonic { offset, amplitude, frequency, phase } => {
                 let w = std::f64::consts::TAU * frequency;
-                let (s, c) = (w * t + phase).sin_cos();
+                let (s, c) = (w * t + phase).det_sin_cos();
                 (offset + amplitude * s, amplitude * w * c, -amplitude * w * w * s)
             }
             Profile::Table { points } => {

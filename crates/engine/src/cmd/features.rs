@@ -90,7 +90,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
-            "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; a curved or slanted face is not supported yet and is refused) with to_offset2?: expr (past it); ",
+            "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; a curved or slanted face is not supported yet and is refused), or a plane parallel to the sketch or a construction point the second side follows when it moves, as for `to` (a plane at a slant is refused), with to_offset2?: expr (past it); ",
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
@@ -99,7 +99,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
-            "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
+            "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override); ",
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
@@ -119,8 +119,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "angle2?: expr (Two Sides: the other side's angle); ",
             "direction?: symmetric (angle split either side, independent of axis direction); ",
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
-            "to?: [x,y,z] (To Object: turn until that face, vertex or point); ",
-            "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
+            "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis is refused), {construct_point: name}; ",
+            "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
         .at("SOLID", "CREATE")
@@ -141,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
             "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
-            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
         "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
@@ -151,7 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
         "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
         "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; not with rails, an apex, a centerline, connectors or an end angle or strength); ",
-        "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
+        "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
         .at("SOLID", "CREATE")
@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "length, width, height: expr; ",
             "corner?: [x,y,z] | center?: [x,y,z] (numbers in mm or length expressions; default: the origin; a box placed by its center stays centred there when its size changes); ",
-            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.cylinder", "Cylinder", crate::checked!("solid.cylinder", prim_cylinder)).begins_edit()
         .at("SOLID", "CREATE")
@@ -173,20 +173,20 @@ pub static COMMANDS: &[CommandSpec] = &[
             "base?: [x,y,z] (centre of the bottom: numbers in mm or length expressions; default: the origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only), or [{circle: [x,y,z], offset?: [x,y]}] (as solid.hole's: on the centre of a circle or arc edge square to the axis); ",
-            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.sphere", "Sphere", crate::checked!("solid.sphere", prim_sphere)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("sphere")
         .contract(&SPHERE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("radius | diameter: expr; center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?"),
+        .params("radius | diameter: expr; center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?"),
     CommandSpec::new("solid.torus", "Torus", crate::checked!("solid.torus", prim_torus)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("torus")
         .contract(&TORUS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?"),
+        .params("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?"),
     CommandSpec::new("solid.wedge", "Wedge", crate::checked!("solid.wedge", prim_wedge)).begins_edit()
         .icon("wedge")
         .contract(&WEDGE_CONTRACT)
@@ -195,7 +195,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "length, width, height: expr (the box along x, y, z); ",
             "top_x_min, top_x_max, top_z_min, top_z_max: expr (the x and z spans of the face at y = width, from the corner); ",
             "corner?: [x,y,z] (numbers in mm or length expressions; default: the origin); ",
-            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.cone", "Cone", crate::checked!("solid.cone", prim_cone)).begins_edit()
         .at("SOLID", "CREATE")
@@ -208,7 +208,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "base?: [x,y,z] (centre of the base circle: numbers in mm or length expressions; default: the origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
             "references?: as solid.cylinder's (up to two straight edges of the face it stands on with their distances, or one circle with an offset; with a numeric base only); ",
-            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?: [body], name?, body_name?",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.fillet", "Fillet", crate::checked!("solid.fillet", fillet)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -385,7 +385,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("pipe")
         .contract(&PIPE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr; wall?: expr (hollow); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), targets?, name?, body_name?"),
+        .params("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr; wall?: expr (hollow); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false), targets?, name?, body_name?"),
     CommandSpec::new("solid.bounding_solid", "Bounding Solid", crate::checked!("solid.bounding_solid", bounding_solid)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("bounding_solid")
@@ -852,7 +852,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
-        let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
+        let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         return match f.kind {
             FeatureKind::Sketch { .. } => Ok(f.id),
             _ => Err(bad(cmd, format!("`{key}` is not a sketch"))),
@@ -1203,6 +1203,17 @@ pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str
     s.doc.eval(e, kind).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
+/// A number or an expression under `key` that may be left out: `None` when absent, null or blank
+/// (a dialog sends an empty field). A value given that is neither (a number past 1e9, `true`, a
+/// list) is refused naming it, never read as left out, which would build the default instead.
+fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
 /// A pattern count: a whole, unit-less number (see `expr::eval_count`).
 pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result<()> {
     let (vals, _) = s.doc.param_values();
@@ -1278,6 +1289,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         None | Some(Value::Null) => Touching::Separate,
         Some(v) => v.as_str().and_then(Touching::parse).ok_or_else(|| EngineError::Other("`touching` must be separate or one_body".into()))?,
     };
+    // A cut that keeps the material it removes as new bodies (#29393).
+    let keep_removed = match p.get("keep_removed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(EngineError::Other("`keep_removed` must be true or false".into())),
+    };
+    if keep_removed && !solidcraft_doc::keeps_removed_material(&kind) {
+        return Err(EngineError::Other("`keep_removed` needs a cut: a feature with operation cut that makes its own tool".into()));
+    }
     // The bodies before the feature, to say which ones it changed or removed.
     let before = s.model.state();
     // Commands speak world coordinates; the feature is authored in the active component.
@@ -1432,6 +1452,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.plate_face_history = plate_face_history;
         f.participants = participants;
         f.touching = touching;
+        f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
         f.face_names = face_names;
@@ -1446,11 +1467,28 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
-        f.body_names = names.clone();
-        f.requested_body_names = names.clone();
-        while f.requested_body_names.last().is_some_and(String::is_empty) {
-            f.requested_body_names.pop();
+        if f.keep_removed {
+            // A cut that keeps what it removes names the bodies of that material (#29393), in a
+            // list of their own: the pieces it splits a body into keep theirs.
+            f.kept_names = names.clone();
+        } else {
+            f.body_names = names.clone();
+            f.requested_body_names = names.clone();
+            while f.requested_body_names.last().is_some_and(String::is_empty) {
+                f.requested_body_names.pop();
+            }
         }
+    }
+    // A revolve To a plane through its axis stores the point it turns to, not the plane's origin
+    // (#8527). Where it can't be found the revolve's own build says why.
+    let to_plane = s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Revolve { to_ref: Some(_), .. })).and_then(|f| {
+        let (vals, _) = s.doc.param_values();
+        solidcraft_doc::revolve_to_plane_point(&s.doc, &vals, &before, f).ok().flatten()
+    });
+    if let Some(point) = to_plane
+        && let Some(FeatureKind::Revolve { to, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind)
+    {
+        *to = Some(FacePick(point));
     }
     s.active_sketch = None;
     s.sketching_view = None;
@@ -1465,7 +1503,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // keep them even when the profiles are later picked in another order.
     // Pattern layouts pin each made name in its own slot after this command. Compacting
     // them here would give a skipped copy the next copy's name on a fresh evaluation.
-    if names.first().is_some_and(|n| !n.trim().is_empty()) && s.model.state().pattern_body_layout(id).is_none() {
+    if names.first().is_some_and(|n| !n.trim().is_empty()) && !keep_removed && s.model.state().pattern_body_layout(id).is_none() {
         let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
         if made.len() > names.len()
             && let Some(f) = s.doc_mut().feature_mut(id)
@@ -2334,7 +2372,7 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => ThinSide::Center,
         Some(o) => ThinSide::parse(o).ok_or_else(|| bad(cmd, format!("unknown side `{o}` (center, inside, outside or two_sides)")))?,
     };
-    let thickness2 = expr(p, "thickness2");
+    let thickness2 = optional_expr(p, "thickness2", cmd)?;
     match (&thickness2, side) {
         (Some(t), ThinSide::TwoSides) => check_expr(s, t, Kind::Length, cmd, "thickness2")?,
         (None, ThinSide::TwoSides) => return Err(bad(cmd, "`side: two_sides` needs `thickness2` (the thickness outside)")),
@@ -2378,10 +2416,13 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance =
-        if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance = if through_all || to_object || to_next_given(p) {
+        optional_expr(p, "distance", cmd)?.unwrap_or_else(|| "0".into())
+    } else {
+        req_expr(cmd, p, "distance")?
+    };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let taper = expr(p, "taper");
+    let taper = optional_expr(p, "taper", cmd)?;
     if let Some(t) = &taper {
         check_expr(s, t, Kind::Angle, cmd, "taper")?;
     }
@@ -2398,35 +2439,34 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     // The second side of Two Sides takes the extent types of the first (#18691). Its distance is
     // then unused, and kept as 0 as the first side's is.
     let through_all2 = bool_(p, "through_all2").unwrap_or(false);
-    let to2 = p.get("to2");
-    if to2.is_some() && to2.and_then(vec3).is_none() {
-        return Err(bad(cmd, "`to2` must be a point [x, y, z] on the face, vertex or point the second side extrudes to"));
-    }
+    let (to2, to2_ref) = object_param(s, p.get("to2"), cmd, "to2", "on the face, vertex or point the second side extrudes to")?;
     if through_all2 && to2.is_some() {
         return Err(bad(cmd, "give `through_all2` or `to2` for the second side, not both"));
     }
     if (through_all2 || to2.is_some()) && direction == Direction::Symmetric {
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
-    let to_offset2 = expr(p, "to_offset2");
+    let to_offset2 = optional_expr(p, "to_offset2", cmd)?;
     if let Some(d) = &to_offset2 {
         check_expr(s, d, Kind::Length, cmd, "to_offset2")?;
     }
-    let distance2 = if through_all2 || to2.is_some() { Some(expr(p, "distance2").unwrap_or_else(|| "0".into())) } else { expr(p, "distance2") };
+    let distance2 = optional_expr(p, "distance2", cmd)?;
+    let distance2 = if through_all2 || to2.is_some() { Some(distance2.unwrap_or_else(|| "0".into())) } else { distance2 };
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
     // The second side's taper, as `thickness2` goes with a two-sided wall.
-    let taper2 = expr(p, "taper2");
+    let taper2 = optional_expr(p, "taper2", cmd)?;
     match (&taper2, &distance2) {
         (Some(t), Some(_)) => check_expr(s, t, Kind::Angle, cmd, "taper2")?,
         (Some(_), None) => return Err(bad(cmd, "`taper2` goes with `distance2` (the second side's taper)")),
         (None, _) => {}
     }
-    let start_offset = expr(p, "start_offset");
+    let start_offset = optional_expr(p, "start_offset", cmd)?;
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
+    let to_offset = optional_expr(p, "to_offset", cmd)?;
     let symmetric_offset = bool_(p, "symmetric_offset").unwrap_or(false);
     // A Join To Object can leave the body it runs to apart (#19671): the extent says so, and the
     // command refuses it where no body would be taken.
@@ -2464,11 +2504,11 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         taper2,
         corner,
         to,
-        to_offset: expr(p, "to_offset"),
+        to_offset,
         from,
         to_body_apart,
         through_all2,
-        to2: to2.and_then(vec3).map(FacePick),
+        to2,
         to_offset2,
         from_level: false,
         pick_clamped: false,
@@ -2477,6 +2517,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         one_sided_direction: None,
         to_ref,
         from_ref,
+        to2_ref,
         extend_to_face: extend,
         to_snapped_face: false,
         to_next: false,
@@ -2567,20 +2608,18 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => (feature_sketch(s, p, cmd)?, None, None),
     };
     let axis = axis_param(s, sketch, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let profiles = match face_profile {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
-    let angle2 = expr(p, "angle2");
+    let angle2 = optional_expr(p, "angle2", cmd)?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let to = match p.get("to") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] to turn to"))?),
-        None => None,
-    };
+    // A point, or a construction plane or point the revolve follows (#8527).
+    let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "to turn to")?;
     let symmetric =
         matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
@@ -2631,7 +2670,8 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         convention,
         join_profile_arcs,
         join_profile_curves,
-        to: to.map(FacePick),
+        to,
+        to_ref,
     };
     add_feature(s, &p, kind)
 }
@@ -2709,7 +2749,7 @@ fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
-    match (expr(p, "radius"), expr(p, "diameter")) {
+    match (optional_expr(p, "radius", cmd)?, optional_expr(p, "diameter", cmd)?) {
         (Some(r), _) => Ok(r),
         (None, Some(d)) => {
             let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
@@ -2731,11 +2771,14 @@ pub(super) fn typed_length_unit(s: &Session) -> String {
 /// bare number is read in the design's units of the moment, and changing them would resize the
 /// part (#716). Next to a unit-less expression that is not a bare number (`2 * 5`, a unit-less
 /// parameter), which is read in the design's units itself, they stay bare and are read with it,
-/// as before.
+/// as before. A formula's `=` (`=w`) is left out, as the expression goes inside a larger one.
 pub(super) fn length_operands<const N: usize>(s: &Session, operands: [(&str, &str); N]) -> [String; N] {
-    use solidcraft_doc::expr::is_bare_number;
+    use solidcraft_doc::expr::{is_bare_number, without_formula_marker};
     let follows = operands.iter().any(|(e, _)| !is_bare_number(e) && s.doc.eval(e, Kind::Unitless).is_ok());
-    operands.map(|(e, unit)| if !follows && is_bare_number(e) { format!("{} {unit}", e.trim()) } else { e.to_string() })
+    operands.map(|(e, unit)| {
+        let operand = without_formula_marker(e).trim();
+        if !follows && is_bare_number(e) { format!("{operand} {unit}") } else { operand.to_string() }
+    })
 }
 
 /// A placement point: `[x, y, z]` (or `{x, y, z}`) of numbers (mm) or length expressions;
@@ -3581,10 +3624,11 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     // Pushed in: the extrude cuts the other way by as much (a bare number stays one, so it keeps
     // being read as a bare number typed into the extrude). The number is read as an expression
     // reads it: `-2,5`, `-2 1/2` and `=-2.5` are bare numbers too, which Rust's parser refuses.
+    // A formula's `=` (`=-w`, #4681) is read only at the start, so it stays out of `-(…)`.
     let read = solidcraft_doc::expr::eval_with(&distance, &|name| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))));
     let flipped = match read {
         Ok(v) if solidcraft_doc::expr::is_bare_number(&distance) => Expr::new(format!("{}", -v.v)),
-        _ => Expr::new(format!("-({distance})")),
+        _ => Expr::new(format!("-({})", distance.trim_start().strip_prefix('=').unwrap_or(distance.as_str()))),
     };
     let (dist, dir, op) = if d > 0.0 { (distance, "positive", "join") } else { (flipped, "negative", "cut") };
     let mut q = json!({"face": face, "distance": dist, "direction": dir, "operation": op});
@@ -3776,7 +3820,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let (distance2, angle) = (expr(p, "distance2"), expr(p, "angle"));
+    let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
@@ -4752,6 +4796,21 @@ fn finish_pattern(
         if body_name_template.is_some() && is_comp_pattern {
             return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
         }
+        // A pattern of a component pattern places occurrences, as a pattern of components does:
+        // neither leaves one out.
+        let skips_members = match &pattern {
+            solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+            | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+            | solidcraft_doc::PatternKind::Path { skip_members, .. } => !skip_members.is_empty(),
+        };
+        if is_comp_pattern && (!pattern.skips().is_empty() || skips_members) {
+            let command = match &pattern {
+                solidcraft_doc::PatternKind::Rectangular { .. } => RECTANGULAR_PATTERN,
+                solidcraft_doc::PatternKind::Circular { .. } => CIRCULAR_PATTERN,
+                solidcraft_doc::PatternKind::Path { .. } => PATH_PATTERN,
+            };
+            return Err(bad(command, "skipping instances is available for features and bodies"));
+        }
         let copied = bodies.clone();
         let sources = features.clone();
         let mut kind = FeatureKind::Pattern {
@@ -5388,7 +5447,7 @@ fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     let (origin, axis, axis_ref, axis_feature) = axis_line_exprs(s, p, cmd)?;
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let skip = pattern_placement_exclusions(p, cmd)?;
     let skip_members = pattern_member_exclusions(s, p, cmd)?;
@@ -5431,7 +5490,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let (spacing, extent) = match (expr(p, "spacing"), expr(p, "distance")) {
+    let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
@@ -6680,10 +6739,11 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
     }
     let mm = |x: f64| format!("{} mm", (x * 1e6).round() / 1e6);
     let plain = solidcraft_doc::expr::references(gap.as_str()).is_empty();
-    let diameter = if plain { Expr::new(mm(dk + 2.0 * g)) } else { Expr::new(format!("{dk} mm + 2 * ({})", gap.as_str())) };
+    let gap = solidcraft_doc::expr::without_formula_marker(gap.as_str());
+    let diameter = if plain { Expr::new(mm(dk + 2.0 * g)) } else { Expr::new(format!("{dk} mm + 2 * ({gap})")) };
     Ok(Some(match countersunk {
         Some(_) => HeadRecess::Countersink(diameter),
-        None => HeadRecess::Counterbore(diameter, if plain { Expr::new(mm(k + g)) } else { Expr::new(format!("{k} mm + ({})", gap.as_str())) }),
+        None => HeadRecess::Counterbore(diameter, if plain { Expr::new(mm(k + g)) } else { Expr::new(format!("{k} mm + ({gap})")) }),
     }))
 }
 
@@ -7444,7 +7504,11 @@ fn body_with_face_at(
 ///
 /// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
 /// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
-fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
+///
+/// `face::face_at_state` measures with `point_triangle_dist`, whose inside test is absolute: a
+/// sliver triangle can call a point far past its ends inside it, so nearer than its box. A body
+/// skipped here gives no such distance.
+pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
         return false;
@@ -7673,10 +7737,30 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn sketch_id(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<u64> {
     let key = sketch_key(v).ok_or_else(|| bad(cmd, format!("`{what}` must be a sketch id or name")))?;
-    match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => Ok(f.id),
-        _ => Err(bad(cmd, format!("no sketch `{key}`"))),
+    match find_sketch(s, &key, cmd)? {
+        Some(f) => Ok(f.id),
+        None => Err(bad(cmd, format!("no sketch `{key}`"))),
     }
+}
+
+/// The sketch `key` names: a sketch's id first, as sketch lookups always read one, then a name by
+/// the one rule every name lookup follows (#11258, #28953). The active component's own sketch
+/// wins, and a name several sketches share there is refused with their ids, never read as the
+/// first of them. `Ok(None)`: no sketch has that id or name.
+pub(crate) fn find_sketch<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::Sketch { .. });
+    if let Some(f) = key.parse::<u64>().ok().and_then(|id| s.doc.feature(id)).filter(|f| is_sketch(f)) {
+        return Ok(Some(f));
+    }
+    s.doc.find_one_feature_in(key, Some(s.active_component), is_sketch).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several sketches are called `{key}` (ids {ids}): give the sketch's id"))
+    })
+}
+
+/// [`find_sketch`], else the feature `key` names when it is no sketch, so the caller can say so.
+pub(crate) fn sketch_or_feature<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(find_sketch(s, key, cmd)?.or_else(|| s.doc.find_feature(key)))
 }
 
 /// The key [`sketch_id`] and [`feature_sketch`] look a sketch up by: an id (a number) or a name.
@@ -8414,11 +8498,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let ease_out = runout_param(s, p, cmd, "ease_out")?;
-    let length = expr(p, "length");
+    let length = optional_expr(p, "length", cmd)?;
     if let Some(l) = &length {
         check_expr(s, l, Kind::Length, cmd, "length")?;
     }
-    let offset = expr(p, "offset");
+    let offset = optional_expr(p, "offset", cmd)?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
         let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
@@ -8540,7 +8624,7 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_sketch, path, path_body, path_edges) = one_sketch_path(s, p, cmd)?;
     let diameter = req_expr(cmd, p, "diameter")?;
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    let wall = expr(p, "wall");
+    let wall = optional_expr(p, "wall", cmd)?;
     if let Some(w) = &wall {
         // A wall is a thickness. A word such as "hollow" is not one, and the message says so
         // instead of naming an unknown parameter (#18344).
@@ -8564,7 +8648,7 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
-    let margin = expr(p, "margin").unwrap_or_else(|| "0".into());
+    let margin = optional_expr(p, "margin", cmd)?.unwrap_or_else(|| "0".into());
     check_expr(s, &margin, Kind::Length, cmd, "margin")?;
     let margins = match p.get("margins").and_then(Value::as_array) {
         Some(a) if a.len() == 6 => {
@@ -8620,7 +8704,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`factors` must have three values")),
         None => None,
     };
-    let factor = match (&factors, expr(p, "factor")) {
+    let factor = match (&factors, optional_expr(p, "factor", cmd)?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
         (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
@@ -8731,12 +8815,96 @@ mod move_in_sketch_tests;
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
 
+/// A size or an angle a solid command may leave out, given as no number or expression (a number
+/// past 1e9, `true`, a list), is refused naming it, as Extrude's `distance` is. Before, it was
+/// read as left out: a taper of 1e10 extruded straight, a revolve angle of `true` turned a whole
+/// turn, and a cylinder's radius of 1e10 "needs `radius` or `diameter`". Left out, null or blank
+/// (a dialog's empty field), each still takes its default.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod optional_value_tests {
+    use super::*;
+
+    fn run(s: &mut Session, id: &str, p: Value) {
+        if let Err(e) = s.execute(id, &p) {
+            panic!("{id} {p}: {e}");
+        }
+    }
+
+    fn rectangle(s: &mut Session, center: [f64; 2]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(s, "sketch.rectangle.center", json!({"center": center, "corner": [center[0] + 5.0, center[1] + 5.0]}));
+        run(s, "sketch.line", json!({"points": [[0, 40], [30, 40]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+
+    #[test]
+    fn a_value_given_that_is_no_number_is_refused_naming_it() {
+        let profile = |s: &mut Session| rectangle(s, [0.0, 0.0]);
+        let off_axis = |s: &mut Session| rectangle(s, [20.0, 0.0]);
+        let cube = |s: &mut Session| run(s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+        let nothing = |_: &mut Session| {};
+        let both = |s: &mut Session| {
+            profile(s);
+            cube(s);
+        };
+        let axis = json!({"origin": [0, 0, 0], "dir": [0, 1, 0]});
+        let cases: [(&dyn Fn(&mut Session), &str, Value, &[&str]); 11] = [
+            (&profile, "solid.extrude", json!({"distance": 10}), &["taper", "distance2", "start_offset"]),
+            (&profile, "solid.extrude", json!({"distance": 10, "distance2": 5}), &["taper2"]),
+            (&off_axis, "solid.revolve", json!({"axis": axis}), &["angle", "angle2"]),
+            (&cube, "solid.chamfer", json!({"edges": [[10, 0, 20]], "distance": 2}), &["distance2", "angle"]),
+            (&cube, "solid.pattern.circular", json!({"bodies": ["B"], "axis": "Z", "count": 3}), &["angle"]),
+            (&both, "solid.pattern.path", json!({"bodies": ["B"], "path_sketch": "Profile", "path": ["l5"], "count": 2}), &["spacing"]),
+            (&profile, "solid.pipe", json!({"path_sketch": "Profile", "path": ["l5"], "diameter": 5}), &["wall"]),
+            (&cube, "solid.bounding_solid", json!({}), &["margin"]),
+            (&cube, "solid.scale", json!({"bodies": ["B"]}), &["factor"]),
+            (&nothing, "solid.cylinder", json!({"height": 10}), &["radius", "diameter"]),
+            (&nothing, "solid.cone", json!({"radius": 5, "height": 10}), &["radius"]),
+        ];
+        let mut wrong = Vec::new();
+        for (setup, cmd, base, keys) in &cases {
+            for key in *keys {
+                for (given, want) in [
+                    (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                    (json!(true), format!("`{key}` must be a number or an expression")),
+                    (json!([]), format!("`{key}` must be a number or an expression")),
+                ] {
+                    let mut s = Session::default();
+                    setup(&mut s);
+                    let before = s.doc.features.len();
+                    let mut p = base.clone();
+                    p[*key] = given.clone();
+                    match s.execute(cmd, &p) {
+                        Ok(_) => wrong.push(format!("{cmd} {key}={given}: accepted")),
+                        Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{cmd} {key}={given}: {e}")),
+                        Err(_) => assert_eq!(s.doc.features.len(), before, "{cmd} {key}={given}"),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Left out, null or blank, a value takes its default.
+        for (key, given) in [("taper", json!(null)), ("taper", json!("")), ("distance2", json!(" ")), ("start_offset", json!(""))] {
+            let mut s = Session::default();
+            profile(&mut s);
+            let mut p = json!({"distance": 10});
+            p[key] = given.clone();
+            run(&mut s, "solid.extrude", p);
+        }
+        let mut s = Session::default();
+        off_axis(&mut s);
+        run(&mut s, "solid.revolve", json!({"axis": axis, "angle": ""}));
+    }
+}
+
 /// `solid.fillet corner?: rolling|g2`: the default keeps the rolling ball's sphere corner, `g2`
 /// sets the corner back and fills it with the G2 patch (`solidcraft_kernel::fillet_g2_corners`),
 /// with `setbacks` naming its distance, and an unknown word is refused.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod corner_tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -8862,8 +9030,8 @@ mod corner_tests {
                 for j in 0..=4 {
                     let p = eval.point([u0 + (u1 - u0) * f64::from(i) / 4.0, v0 + (v1 - v0) * f64::from(j) / 4.0]).unwrap();
                     let (cx, cy) = (if p.x < 20.0 { 15.0 } else { 25.0 }, if p.y < 15.0 { 10.0 } else { 20.0 });
-                    let rho = (p.x - cx).hypot(p.y - cy);
-                    let off = ((rho - r).powi(2) + (p.z - 10.0 - r).powi(2)).sqrt() - r;
+                    let rho = (p.x - cx).det_hypot(p.y - cy);
+                    let off = ((rho - r).det_powi(2) + (p.z - 10.0 - r).det_powi(2)).sqrt() - r;
                     assert!(off.abs() < 1e-9, "{p:?} is {off} off the horn torus");
                 }
             }
@@ -9076,7 +9244,7 @@ mod corner_tests {
         let (_, swept) = tube(Some("swept"));
         assert!((swept - saved_volume).abs() < 1e-9 * saved_volume, "{swept} against the saved design's {saved_volume}");
         let (mut fresh, mitred) = tube(None);
-        let want = 50.0 * (100.0f64.powi(2) - 80.0f64.powi(2)) - 2.0 * (1.0 - PI / 4.0) * 25.0 * 720.0;
+        let want = 50.0 * (100.0f64.det_powi(2) - 80.0f64.det_powi(2)) - 2.0 * (1.0 - PI / 4.0) * 25.0 * 720.0;
         assert!((mitred - want).abs() < 1e-9 * want, "{mitred} against {want}");
         assert_eq!(face_types(&mut fresh, "Body2").get("torus"), None);
         assert_eq!(mitres(&mut fresh, "Body2", 100.0, 100.0, 50.0), 8);
@@ -9227,8 +9395,8 @@ mod corner_tests {
         run(&mut s, "solid.chamfer", &json!({"body": "B", "edges": [[7.5, 20, 0]], "distance": 5, "tangent_chain": false}));
         run(&mut s, "solid.fillet", &json!({"body": "B", "edges": [[7.5, 25, 0]], "radius": 2, "tangent_chain": false}));
 
-        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
-        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.det_tan() - std::f64::consts::FRAC_PI_8.det_sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.det_cos() - 1.0);
         let want_mid = Vec3::new(15.0, y_mid, z_mid);
 
         let st = s.world_state().unwrap();
@@ -9257,10 +9425,10 @@ mod corner_tests {
 
     #[test]
     fn shallow_tangent_arc_midpoint_on_a_large_body_is_not_confused_with_its_tangent_edge() {
-        let end_x = 380.0 + 10.0 * 12f64.to_radians().sin();
-        let end_y = 10.0 - 10.0 * 12f64.to_radians().cos();
-        let mid_x = 380.0 + 10.0 * 6f64.to_radians().sin();
-        let mid_y = 10.0 - 10.0 * 6f64.to_radians().cos();
+        let end_x = 380.0 + 10.0 * 12f64.to_radians().det_sin();
+        let end_y = 10.0 - 10.0 * 12f64.to_radians().det_cos();
+        let mid_x = 380.0 + 10.0 * 6f64.to_radians().det_sin();
+        let mid_y = 10.0 - 10.0 * 6f64.to_radians().det_cos();
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", &json!({"plane": "XY"}));

@@ -116,7 +116,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Coil's axis may also be a reference (a named axis, an edge, `{origin, dir}`); `Axis`
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
-        "solid.fillet" | "solid.chamfer" => &[("edges", Picks), ("body", Body)],
+        // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
+        // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
+        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         "solid.hole" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
@@ -163,7 +166,6 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
-        "inspect.curvature_comb" | "inspect.minimum_radius" | "inspect.isocurve" => &[("edges", Picks), ("faces", Picks)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
         "parts.insert" | "parts.fastener" => &[("point", Make), ("direction", Dir)],
@@ -234,7 +236,7 @@ fn minus(a: &Value, b: &Value) -> Option<(Value, Option<String>)> {
     }
     let text = |v: &Value| match v {
         Value::Number(n) => crate::params::number_text(n),
-        Value::String(t) => Some(t.trim().to_string()),
+        Value::String(t) => Some(solidcraft_doc::expr::without_formula_marker(t).trim().to_string()),
         _ => None,
     };
     let a = text(a)?;
@@ -397,6 +399,15 @@ impl Mapper<'_> {
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
+        // A plane an extrude or revolve ends on, given as a plane object (`{plane: {origin,
+        // normal}}`, #8527): the plane into the active component's frame, as a new sketch's plane
+        // goes. A plane name stays: the command reads it in the active component.
+        if let Some(plane) = v.get("plane").filter(|p| p.is_object()) {
+            let mapped = self.active_plane(plane)?;
+            let mut out = v.as_object()?.clone();
+            out.insert("plane".into(), mapped);
+            return Some(Value::Object(out));
+        }
         let m = self.f.active;
         // A point written `{x, y, z}` (as `point_param` reads it) maps like `[x, y, z]`.
         let xyz = v.as_object().and_then(|o| Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()])));
@@ -726,6 +737,30 @@ impl Mapper<'_> {
             }
         }
         Some(Value::Object(m))
+    }
+
+    /// A plane object into the active component's frame: its face pick, origin and directions
+    /// all there, whatever frame the command's other picks are in.
+    fn active_plane(&mut self, v: &Value) -> Option<Value> {
+        let (sketch, first) = (self.f.sketch, self.first.take());
+        self.f.sketch = self.f.active;
+        self.here = true;
+        let expressed = v.get("origin").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
+        let r = if expressed {
+            // A sketch's plane has no normal; a plane a feature ends on may.
+            let normal = v.get("normal").and_then(|n| self.dir(n));
+            self.expressed_plane(v).map(|mut p| {
+                if let (Some(n), Some(o)) = (normal, p.as_object_mut()) {
+                    o.insert("normal".into(), n);
+                }
+                p
+            })
+        } else {
+            self.plane(v)
+        };
+        self.here = false;
+        (self.f.sketch, self.first) = (sketch, first);
+        r
     }
 
     /// An explicit plane whose `origin` has length expressions: the origin (kept as expressions)

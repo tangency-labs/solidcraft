@@ -51,6 +51,7 @@ pub use design::SAVED_MODEL_LEVELS;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
+pub use design::UnreadStale;
 pub use design::design_content_sha256;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
@@ -64,6 +65,7 @@ pub use design::large_file_text;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
+pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
@@ -2415,10 +2417,26 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
-            p.children.push((child, o.transform, o.name.clone()));
+            p.children.push((child, step_placement(&o.transform), o.name.clone()));
         }
     }
     Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+}
+
+/// An occurrence's placement as the STEP writer takes it: its rotation made exact
+/// ([`solidcraft_doc::nearest_rotation`]) and its translation kept. The document takes a
+/// rotation within [`solidcraft_doc::ROTATION_TOLERANCE`] of one (a design file's entries written
+/// to a few decimals), the writer only one within float noise. An exact rotation is kept as it is.
+fn step_placement(m: &solidcraft_doc::Mat) -> solidcraft_doc::Mat {
+    let mut turn = *m;
+    turn[3] = [0.0, 0.0, 0.0, 1.0];
+    match solidcraft_doc::nearest_rotation(&turn) {
+        Some(mut exact) => {
+            exact[3] = m[3];
+            exact
+        }
+        None => *m,
+    }
 }
 
 /// The products that the posed occurrences of a design need for themselves in a STEP assembly.
@@ -2524,7 +2542,7 @@ impl<'d> Posed<'d> {
             let local = self.doc.posed_local(&below, x);
             let child = self.product(products, x.component, &below, depth + 1)?;
             below.pop();
-            children.push((child, local, x.name.clone()));
+            children.push((child, step_placement(&local), x.name.clone()));
         }
         if let Some(product) = products.get_mut(at) {
             product.children = children;
@@ -2684,6 +2702,7 @@ mod test_unmeshable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
 
@@ -2839,7 +2858,7 @@ mod tests {
             solidcraft_kernel::measure(&solidcraft_kernel::mesh_body(&pos, &tris).unwrap()).unwrap().volume
         };
         assert!((volume(1.0) - 1000.0).abs() < 1e-6);
-        assert!((volume(25.4) - 1000.0 * 25.4f64.powi(3)).abs() < 1e-3 * 25.4f64.powi(3));
+        assert!((volume(25.4) - 1000.0 * 25.4f64.det_powi(3)).abs() < 1e-3 * 25.4f64.det_powi(3));
         assert!(mesh_import_feature_in(&stl, "x.stl", 0.0).is_err());
         assert!(mesh_import_feature_in(&stl, "x.stl", f64::NAN).is_err());
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
@@ -2998,7 +3017,7 @@ mod tests {
             }
         }
         assert!(sides.values().all(|n| *n == 0), "every side is run once each way");
-        let corner = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a).len().atan2((b - a).dot(c - a)).to_degrees();
+        let corner = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a).len().det_atan2((b - a).dot(c - a)).to_degrees();
         let (mut area, mut volume) = (0.0, 0.0);
         for t in &tris {
             let [a, b, c] = t.map(|i| points[i - 1]);
@@ -3540,7 +3559,7 @@ mod tests {
                 let p = |k: usize| Vec3::new(t[k][0] as f64, t[k][1] as f64, t[k][2] as f64);
                 let corner = |a: Vec3, b: Vec3, c: Vec3| {
                     let (u, v) = (b - a, c - a);
-                    u.cross(v).len().atan2(u.dot(v)).to_degrees()
+                    u.cross(v).len().det_atan2(u.dot(v)).to_degrees()
                 };
                 let (a, b, c) = (p(0), p(1), p(2));
                 corner(a, b, c).min(corner(b, c, a)).min(corner(c, a, b))
@@ -3564,7 +3583,7 @@ mod tests {
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
         let share = PartMesh::new(part.clone());
         let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
-        let (c, s) = (angle.cos(), angle.sin());
+        let (c, s) = (angle.det_cos(), angle.det_sin());
         let t = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [shift.x, shift.y, shift.z, 1.]];
         let spec = solidcraft_kernel::MeshSpec::chord(part.size() * 2e-4);
         let (original, stats) = part.export_mesh(&spec).unwrap();

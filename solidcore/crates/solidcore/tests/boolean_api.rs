@@ -3363,3 +3363,55 @@ fn solids_touching_along_a_line_boolean_exactly_with_or_without_a_naming_scheme(
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+// ---- a bore recut coaxially at its own radius ------------------------------------------
+
+/// A body written as a binary `.smb` file.
+fn read_smb(k: &mut Kernel, bytes: &[u8]) -> Brep {
+    use solidcore::topology::api_files::read_brep_from_file;
+    use solidcore::topology::brep::p10::TopologyEnv;
+    use solidcore::topology::topology::NotifyRecords;
+    let fresh = Brep::new();
+    let mut store = AttributeStore::new();
+    let mut records = NotifyRecords::new();
+    let key_of = |e| fresh.owner_identity(e);
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut store,
+        key_of: &key_of,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// tangency-labs/solidcore#3655: a 4.5 x 4.5 x 14 block SolidCraft cut from the part of
+/// `CADGenBench` task 224 (imported from STEP; `data/issue_3655_bore_block.smb`) around a bore
+/// of radius 1.678160479919 along z about (8.684480280249, 8.747533987762), cut by a cylinder
+/// of that radius on the bore's own axis, 17 high from z = 0, as SolidCraft hands it to the
+/// boolean (`data/issue_3655_recut_cylinder.smb`, its seam 35 degrees round from the bore's).
+/// The bore ends below on a B-spline face along an imported intersection edge that stands up
+/// to 1.6 micron off the bore's cylinder. The coincident pair of the bore and the tool copied
+/// that edge onto the tool's face, and the B-spline face's curve with the tool ran along it
+/// 1.7 micron away and made a second edge there: "another entity is already related to the
+/// other one". The tool and the bore are one cylinder by their definitions, so that curve is
+/// the edge and is dropped. The part holds no material within the bore's radius over the
+/// tool's height (the bore above, open space below), so the cut removes nothing: the block
+/// keeps its volume.
+#[test]
+fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
+    let mut k = rig_kernel();
+    let mut block = read_smb(&mut k, include_bytes!("data/issue_3655_bore_block.smb"));
+    let tool = read_smb(&mut k, include_bytes!("data/issue_3655_recut_cylinder.smb"));
+    let want = volume_of(&k, &mut block);
+    let mut cut = boolean_difference(&mut k, block, tool).unwrap();
+    let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+    assert!(check.is_valid(), "Level2 {:?}", check.lines());
+    let got = volume_of(&k, &mut cut);
+    assert!(
+        (got - want).abs() <= VOLUME_REL_TOL * want,
+        "volume {got} vs {want}"
+    );
+}

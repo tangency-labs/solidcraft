@@ -2,6 +2,7 @@
 //! sketch's own geometry held on it. The new entities are made first; the sketch's curves and
 //! constraints on the old ones move to the new ones that match them (the same corner, the same
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -185,12 +186,12 @@ type CircleGrid = BTreeMap<(i32, i64, i64), Vec<Circle>>;
 
 /// The radius class of a circle of radius `r` ([`CircleGrid`]).
 fn circle_class(r: f64) -> i32 {
-    (1.0 + r.abs()).log2().floor().clamp(0.0, 1000.0) as i32
+    (1.0 + r.abs()).det_log2().floor().clamp(0.0, 1000.0) as i32
 }
 
 /// The side of the cells of radius class `class` ([`CircleGrid`]).
 fn class_side(class: i32) -> f64 {
-    CONCENTRIC * 2f64.powi(class.saturating_add(1))
+    CONCENTRIC * 2f64.det_powi(class.saturating_add(1))
 }
 
 /// The cell of side `side` point `p` is in (`as` saturates far out).
