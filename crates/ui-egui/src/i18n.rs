@@ -204,9 +204,10 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
         }
         if let Some(number) = split_numbered_prefix(text, kind.prefix()) {
             // Prefer the `#23850` `feature_name.<Prefix>` `{number}` message when present in the
-            // active catalog, falling back to the feature's existing UI label key otherwise.
+            // active catalog, falling back to the feature's existing UI label key otherwise. The
+            // message comes in display order already, so it is not reordered again.
             if locale.reading(kind.message_id()).is_some() {
-                return Some(solidcraft_ui_text::bidi::visual(&locale.format(kind.message_id(), &[("number", number)])).into_owned());
+                return Some(locale.format(kind.message_id(), &[("number", number)]));
             }
             if let Some(fallback_id) = kind.fallback_ui_id()
                 && let Some(translated) = locale.reading(fallback_id)
@@ -2239,6 +2240,13 @@ mod tests {
         assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
         assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
         assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
+        // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
+        // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
+        assert_eq!(fr.given_name("Cable2"), "Câble2");
+        assert_eq!(de.given_name("Cable2"), "Kabel 2");
+        assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
+        assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");
+        assert_eq!(Locale::for_language("he").given_name("Cable2"), "2כבל");
         // English preserves raw default names verbatim.
         for en_id in ["en", "en-GB"] {
             let en = Locale::for_language(en_id);
@@ -2276,6 +2284,14 @@ mod tests {
         let locale = Locale::new(&WITH_FEATURE_NAMES);
         assert_eq!(locale.given_name("Groove2"), "Rainure2");
         assert_eq!(locale.given_name("Draft1"), "Dépouille 1");
+        // Every `feature_name.<Prefix>` message, in every language, places the number.
+        for catalog in solidcraft_ui_text::locales() {
+            for id in english.keys().filter(|id| id.starts_with("feature_name.")) {
+                if let Some(text) = Locale::new(catalog).reading(id) {
+                    assert!(text.contains("{number}"), "{}: `{id}` names no {{number}}: {text:?}", catalog.id);
+                }
+            }
+        }
     }
 
     #[test]
