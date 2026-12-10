@@ -360,7 +360,7 @@ impl BoxIndex {
                         .zip(hi)
                         .all(|(a, b)| a.is_finite() && b.is_finite() && a <= b) =>
                 {
-                    finite.push((i, *lo, *hi))
+                    finite.push((i, *lo, *hi));
                 }
                 _ => unbounded.push(i),
             }
@@ -387,9 +387,11 @@ impl BoxNode {
         let first = items.first()?;
         let (mut lo, mut hi) = (first.1, first.2);
         for (_, a, b) in items.iter() {
-            for axis in 0..3 {
-                lo[axis] = lo[axis].min(a[axis]);
-                hi[axis] = hi[axis].max(b[axis]);
+            for (l, v) in lo.iter_mut().zip(a) {
+                *l = l.min(*v);
+            }
+            for (h, v) in hi.iter_mut().zip(b) {
+                *h = h.max(*v);
             }
         }
         let edge = first.0;
@@ -397,7 +399,10 @@ impl BoxNode {
             let axis = depth % 3;
             let mid = items.len() / 2;
             items.select_nth_unstable_by(mid, |a, b| {
-                a.1[axis].total_cmp(&b.1[axis]).then(a.0.cmp(&b.0))
+                let (ka, kb) = (a.1.get(axis), b.1.get(axis));
+                ka.zip(kb)
+                    .map_or(std::cmp::Ordering::Equal, |(x, y)| x.total_cmp(y))
+                    .then(a.0.cmp(&b.0))
             });
             // Each half is built in turn, so neither needs the other borrowed.
             let left = Self::build(items.get_mut(..mid)?, depth + 1)?;
