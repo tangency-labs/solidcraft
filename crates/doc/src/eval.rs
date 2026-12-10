@@ -11414,7 +11414,8 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or any failed feature's error quotes its old name: evaluate then.
+    /// feature failed, or an error, a warning or a sheet metal body's flat pattern quotes its old
+    /// name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
             return false;
@@ -11426,6 +11427,14 @@ impl Model {
         // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
         if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+            return false;
+        }
+        // So may a warning (a mirror of it while it is suppressed: "`{name}` suppressed and not
+        // copied"), apart from the notes worked out again below, and a sheet metal body it changed
+        // keeps its name for the flat pattern's refusal ("can't include {name}").
+        let quoted = self.results.iter().any(|r| without_retained_notes(r.warning.clone()).is_some_and(|w| w.contains(&old)));
+        let altered = self.results.iter().any(|r| r.state.surface_sheets.iter().any(|sk| sk.altered_by.as_deref() == Some(old.as_str())));
+        if quoted || altered {
             return false;
         }
         if let Some(r) = self.results.get_mut(at) {

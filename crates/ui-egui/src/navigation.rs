@@ -519,6 +519,14 @@ fn zoom_in_view(app: &mut SolveApp, factor: f64, anchor: Option<Vec3>) {
     with_fov(&mut app.cam, fov, |cam| cam.zoom_at(factor, anchor));
 }
 
+/// `Camera::pan` on the app's camera at the drawn angle: the model at the view's centre moves
+/// with the pointer. The stored angle (0 unless a saved view set one) would pan a perspective view
+/// faster than the pointer, as the touchpad's and the 3D mouse's pans never did.
+fn pan_in_view(app: &mut SolveApp, dx: f64, dy: f64, height: f64) {
+    let fov = crate::viewport::drawn_camera(app).fov;
+    with_fov(&mut app.cam, fov, |cam| cam.pan(dx, dy, height));
+}
+
 /// Zoom anchor: the model point under the cursor, else the target's depth.
 /// Preferences › Navigation › Zoom to the cursor (off: toward the view's centre).
 pub(crate) fn zoom_anchor(app: &mut SolveApp, rect: egui::Rect, hover: Option<egui::Pos2>, surface: bool) -> Option<Vec3> {
@@ -1187,7 +1195,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             camera_motion(app, rect, json!({"motion":"pan","delta":[pan.x,pan.y]}));
         } else {
             app.cancel_view_animation();
-            app.cam.pan(f64::from(pan.x), f64::from(pan.y), h);
+            pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h);
         }
     }
     if wheel_inside && caps.orbit && trackpad_orbit && orbit_points != egui::Vec2::ZERO {
@@ -1479,7 +1487,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.mode == Some(NavMode::Orbit) && caps.orbit && touch.delta != egui::Vec2::ZERO {
             orbit(app, rect, f64::from(touch.delta.x), f64::from(touch.delta.y), touch.centre);
         } else if touch.mode == Some(NavMode::Pan) && touch.delta != egui::Vec2::ZERO {
-            app.cam.pan(f64::from(touch.delta.x), f64::from(touch.delta.y), h);
+            pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h);
         }
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
@@ -1569,7 +1577,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 app.cancel_view_animation();
             }
             match mode {
-                Some(NavMode::Pan) => app.cam.pan(f64::from(delta.x), f64::from(delta.y), h),
+                Some(NavMode::Pan) => pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h),
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
@@ -3599,6 +3607,34 @@ mod tests {
         }
         let after = projection(&h.app, rect).to_screen(model).expect("the model is on screen");
         assert!(after.distance(before) < 0.5, "the model swung from {before:?} to {after:?}");
+    }
+
+    /// A middle-button drag moves the model at the view's centre with the pointer, in perspective
+    /// as in a parallel view. The stored camera keeps its own angle (0) while the view is drawn at
+    /// the perspective preference's; the pan took the stored one, and in perspective the model ran
+    /// ahead of the pointer by 0.4 / tan(0.3), about 1.29 times.
+    #[test]
+    fn a_middle_drag_pan_moves_the_model_with_the_pointer_in_both_projections() {
+        use super::*;
+        for perspective in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.settle();
+            h.app.animate_view("home");
+            h.settle();
+            h.app.ui.auto_ortho_faces = false;
+            h.app.ui.perspective = perspective;
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            assert_eq!(h.app.cam.fov, 0.0, "the stored camera keeps its own angle");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let centre = h.app.cam.target;
+            let before = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            h.call("ui.drag", json!({"x0": rect.left() + 300.0, "y0": rect.top() + 300.0, "x1": rect.left() + 360.0, "y1": rect.top() + 340.0, "button": "middle", "steps": 6}));
+            h.settle();
+            let after = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            let moved = after - before;
+            assert!((moved - egui::vec2(60.0, 40.0)).length() < 0.5, "perspective {perspective}: moved {moved:?} for a drag of (60, 40)");
+        }
     }
 
     fn touchpad_frame(app: &mut crate::SolveApp, ctx: &egui::Context, caps: super::NavCaps, at: egui::Pos2, mods: egui::Modifiers, time: &mut f64) {
