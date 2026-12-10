@@ -23,7 +23,7 @@ drills the imprints into them as ordinary Hole features, and keeps them followin
 
 **One idea runs through every section: the part knows, the receiving design keeps the result.** The
 interface belongs to the part and travels with it into every design that uses it. What it makes in
-a receiving design are plain Hole features, so that design builds and opens with nothing special.
+a receiving design are plain Hole features, so that design's geometry builds from them on its own.
 
 ## Decisions
 
@@ -91,7 +91,7 @@ into its bodies as Hole features after the row.
 | | |
 |---|---|
 | The row | The occurrence, the interface by name, the bodies per imprint, the holes it made, and the values they were made with. One new file in `crates/doc/src/format/pending/`. |
-| The holes | Ordinary Hole features: they build with or without the row, and a design with them opens on any SolidCraft that reads Hole features. |
+| The holes | Ordinary Hole features: they build with or without the row. A SolidCraft from before this RFC builds the holes too, but shows the Imprint row it doesn't know as an unknown feature with an error, as it does any newer row. |
 | Edit | The row's dialog changes the part, the interface or the targets; the holes are made again in place. |
 | Suppress | Suppressing the row suppresses its holes, and only with it. |
 | Refused | An imprint whose axis meets no material of its target is refused with a message naming it, instead of cutting a sliver. |
@@ -111,7 +111,10 @@ resizes its holes, as a sketch-driven hole would follow its sketch point.
 
 `interface.check {part?}` lists the bodies of other parts that take room a keep-out keeps, with the
 volume of each clash. A keep-out is a cylinder its diameter wide along the frame's axis, from its
-start to its depth. It is never cut: a keep-out is a promise about room, not a shape. It belongs
+start to its end when it has one, else `depth` long from its start (along the axis, or against it
+with `against`). An `end` wins over a `depth`; a keep-out with neither is refused when the interface
+is defined, as its room would have no length. It is never cut: a keep-out is a promise about room,
+not a shape. It belongs
 next to Interference, and the same report could show both.
 
 ## 6. What this does not do
