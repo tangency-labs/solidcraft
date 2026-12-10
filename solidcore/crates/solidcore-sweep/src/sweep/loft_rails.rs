@@ -40,10 +40,12 @@
 //! plane in every section, a plane one of its one or two rails lies in, keeps it: the station is
 //! sized along and across the plane instead of turned ([`mod@side_planes`]), so a half
 //! body's face on its symmetry plane stays flat there. Which move a station gets is decided
-//! from the geometry before either is built: it is turned as before where the sizes the rails
-//! ask cannot keep every kept plane (a rail crossing a plane, a way the chord does not run, two
-//! almost parallel kept planes the rails size apart; [`mod@side_planes`], "When the station
-//! turns instead"). With three or more rails ([`MAX_RAILS`] at
+//! from the geometry before either is built: it is sized that way only where the geometry
+//! certifies that the move lands its guided points and keeps every kept plane, and it is turned
+//! as before elsewhere (a rail crossing a plane, a way the chord does not run, two almost
+//! parallel kept planes the rails size apart, a move whose rounding would pass the tolerance;
+//! [`mod@side_planes`], "What a kept move guarantees" and "When the station turns instead").
+//! With three or more rails ([`MAX_RAILS`] at
 //! most) each station is warped instead ([`warp`]): the curves are refined to
 //! [`warp::WARP_SPANS`] spans or one per rail, whichever is more, one affine move fits the guided points, and an
 //! inverse-multiquadric field takes up the rest, solved through the curves.
@@ -727,9 +729,9 @@ pub fn loft_side_planes(
 /// rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
 /// loft's unit direction there, `size` the loft's size and `planes` the planes the loft keeps
 /// ([`loft_side_planes`]): turned about `dir` and sized, or with them sized along and across them
-/// where the sizes the rails ask keep every plane, decided from the geometry before the move is
-/// built (else turned; [`mod@side_planes`], "When the station turns instead"). The curves keep
-/// their degree, knots and weights.
+/// where the geometry certifies that this lands the guided points and keeps every plane, decided
+/// before the move is built (else turned; [`mod@side_planes`], "What a kept move guarantees" and
+/// "When the station turns instead"). The curves keep their degree, knots and weights.
 ///
 /// # Errors
 ///
@@ -968,8 +970,9 @@ impl Affine {
 /// its rail's point), the station's middle `middle`, the loft's unit direction there `dir`,
 /// `size` the loft's size (module docs). With `planes` (the planes the loft keeps,
 /// [`side_planes()`]) the station is sized along and across them instead of turned where the
-/// geometry lets the sizes keep them ([`kept_map`], decided before it builds a move); else, and
-/// always first for its refusals, it is turned ([`turn_map`]).
+/// geometry certifies that this lands the guided points and keeps the planes ([`kept_map`],
+/// decided before it builds a move); else, and always first for its refusals, it is turned
+/// ([`turn_map`]).
 fn station_map(
     pairs: &[(Point3, Point3)],
     planes: &[SidePlane],
