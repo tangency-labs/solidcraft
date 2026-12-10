@@ -160,6 +160,7 @@ drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.repair          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.snaps           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.export                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.fill.delete               a drawing fill: crates/engine/src/cmd/drawing_tests.rs
 drawing.fill.edit                 a drawing fill: crates/engine/src/cmd/drawing_tests.rs

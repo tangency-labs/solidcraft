@@ -29,8 +29,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
+/// How far a dimension's line stands past what it measures, on paper: a new one's place, and where a
+/// dragged one snaps (#29986). Until the drafting profile gives it.
+pub(crate) const PART_OFFSET_MM: f64 = 10.0;
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
-const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
+const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: PART_OFFSET_MM, above: true };
 
 /// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
 /// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
@@ -80,8 +83,9 @@ const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
-/// gaps. Until the drafting profile (#4896, W09d) gives it.
-const STACK_MM: f64 = 7.0;
+/// gaps, and the spacing a dragged dimension snaps to beside a parallel one (#29986). Until the
+/// drafting profile (#4896, W09d) gives it.
+pub(crate) const STACK_MM: f64 = 7.0;
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
 /// The minimum offset when moving a dimension set in to fit, equal to the spacing between

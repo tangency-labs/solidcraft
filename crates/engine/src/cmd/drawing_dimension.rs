@@ -1,12 +1,15 @@
-//! `drawing.dimension.add`, `.edit`, `.repair` and `.inspect` (W19d, #4896; B5, #4892): a dimension
-//! on a saved view of the open drawing, its settings, a new name for a reference it lost, and what
-//! it reads now. What a dimension measures is picked (a point, or an edge's index) and saved by
+//! `drawing.dimension.add`, `.edit`, `.repair`, `.inspect` and `.snaps` (W19d, #4896; B5, #4892;
+//! #29986): a dimension on a saved view of the open drawing, its settings, a new name for a reference
+//! it lost, what it reads now, and where its text snaps while it is dragged. What a dimension measures is picked (a point, or an edge's index) and saved by
 //! name, never by the point picked ([`solidcraft_doc::Document::edge_reference`]); its value comes
 //! from the model each time it is read ([`solidcraft_doc::Document::resolve_dimensions`]). Adding,
 //! editing and repairing are one undo step of the drawing each, and none of the commands evaluates
 //! the model.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use cad_geom::dimension_snap::{Distances, Drawn, Snap, SnapKind, Snaps};
 
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
@@ -27,13 +30,16 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NEAREST_SET_MM, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
+use crate::drawing_dimension_paper::{
+    Drag, GAP_MM, LineRole, NEAREST_SET_MM, NotDragged, PART_OFFSET_MM, SET_STEP_MM, STACK_MM, TextDirection, dragged, paper_group,
+};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
-    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, SnapResult, SnapsParams,
+    SnapsResult, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -46,10 +52,13 @@ const INSPECT: &str = "drawing.dimension.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
 const REPAIR: &str = "drawing.dimension.repair";
 const REPAIR_CONTRACT: TypedContract<RepairParams> = TypedContract::new();
+const SNAPS: &str = "drawing.dimension.snaps";
+const SNAPS_CONTRACT: TypedContract<SnapsParams> = TypedContract::new();
 
 /// How far a new dimension's line is from what it measures, on paper, until a dimension style
-/// gives it (D1). A new linear, length or chain dimension takes its side ([`side_by_default`]).
-const DEFAULT_OFFSET_MM: f64 = 10.0;
+/// gives it (D1): the part offset a dragged one snaps to. A new linear, length or chain dimension
+/// takes its side ([`side_by_default`]).
+const DEFAULT_OFFSET_MM: f64 = PART_OFFSET_MM;
 /// How far beside a line's middle, on paper, [`side_by_default`] looks for material.
 const LOOK_PAST_MM: f64 = 0.5;
 /// How near the middle of a view's model box, in model mm, a line's middle is on it.
@@ -129,6 +138,22 @@ pub static COMMANDS: &[CommandSpec] = &[
              limits, or on a view whose lines fail, still has one, and drawing.scene's drawn says; none while its text waits for a \
              font, which is never waited for here), layout_why?: why it has no layout, or no box for its text, when status \
              doesn't say}. Read-only; no model is evaluated.",
+        ),
+    CommandSpec::new(SNAPS, "Drawing Dimension Snaps", crate::checked!("drawing.dimension.snaps", snaps))
+        .icon("dimension")
+        .in_drawing()
+        .noundo()
+        .doc_only()
+        .contract(&SNAPS_CONTRACT)
+        .output(output_schema_for::<SnapsResult>)
+        .params(
+            "dimension: its id → {dimension, unit?: its line's unit direction on the sheet, across: [{at_mm, kind, steps?, fraction?}], \
+             along: [{at_mm, kind: centre}]}: where its text's centre snaps while it is dragged, in paper mm from the sheet's lower-left \
+             corner, across its line (along unit turned a quarter left) and along it. Across: part_offset, 10 mm past the outermost \
+             point it measures; spacing (steps 1 to 3), whole 7 mm spacings either side of each parallel dimension line beside it on the \
+             sheet; fraction ([num, den]: 1/2, 1/3, 2/3, 1/4, 3/4) of the gap between two of them next to each other. Along: centre, the \
+             middle between its extension lines. Only a linear, length, cylinder, silhouettes or faces dimension's text is dragged along \
+             a line: the others have none. Put its text there with drawing.dimension.edit's text_to_mm. Read-only; no model is evaluated.",
         ),
 ];
 
@@ -990,6 +1015,90 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let request: InspectParams = crate::schema::read(INSPECT, p)?;
     answer(s, INSPECT, request.dimension.0)
+}
+
+fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: SnapsParams = crate::schema::read(SNAPS, p)?;
+    let id = request.dimension.0;
+    let d = s.drawing(SNAPS)?.clone();
+    let dimension = d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
+    let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, &d, dimension)? } else { None };
+    let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();
+    let reply = SnapsResult {
+        dimension: ids::encode(id),
+        unit: found.as_ref().map(|f| [f.unit.x, f.unit.y]),
+        across: found.as_ref().map_or_else(Vec::new, |f| list(&f.across)),
+        along: found.as_ref().map_or_else(Vec::new, |f| list(&f.along)),
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Whether a dimension of `kind` has its text dragged along a straight line ([`dragged`]): the
+/// kinds that snap.
+fn text_dragged_along_a_line(kind: &DimensionKind) -> bool {
+    matches!(
+        kind,
+        DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Faces { .. }
+    )
+}
+
+/// The snaps of `dimension` of `d` ([`cad_geom::dimension_snap::snaps`]), beside the straight
+/// dimension lines of the other dimensions on its sheet: each laid out as the sheet draws it
+/// ([`paper_group`]), all read in one pass and each view placed once. None when it isn't laid out
+/// (its view isn't drawn, it has no place, or its text waits for a font).
+fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Option<Snaps>> {
+    let sheet = d.view(dimension.view).map(|v| v.sheet);
+    // A chain's and a baseline set's lines stand beside it too; an ordinate set's leaders run across.
+    let lined =
+        |kind: &DimensionKind| text_dragged_along_a_line(kind) || matches!(kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. });
+    let on_sheet: Vec<(u64, u64)> =
+        d.dimensions.iter().filter(|o| lined(&o.kind) && d.view(o.view).map(|v| v.sheet) == sheet).map(|o| (o.id, o.view)).collect();
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(d, &on_sheet, solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| bad(SNAPS, e.to_string()))?;
+    let fonts = PaperFonts::new(&d.font, &d.language, false);
+    let mut views = BTreeMap::new();
+    let (mut own, mut others) = (None, Vec::new());
+    for (&(id, view), r) in on_sheet.iter().zip(&read) {
+        let (Some(one), Some(on)) =
+            (d.dimension(id), views.entry(view).or_insert_with(|| crate::drawing_view::view_on_sheet(s, d, view, true, SNAPS).ok()).as_ref())
+        else {
+            continue;
+        };
+        let direction = TextDirection::of(d);
+        let Some(paper) = paper_group(one, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, direction, &fonts, Default::default())
+        else {
+            continue;
+        };
+        // Its straight lines of `role`, each its two ends, moved to its view's centre on the sheet.
+        let lines = |role: LineRole| -> Vec<[Vec2; 2]> {
+            let of_role = paper.layout.lines.iter().filter(|(of, _)| *of == role);
+            of_role.filter_map(|(_, line)| if let &[a, b] = line.as_slice() { Some([a + on.centre, b + on.centre]) } else { None }).collect()
+        };
+        if id != dimension.id {
+            others.extend(lines(LineRole::Dimension));
+        } else if !paper.pending {
+            let text = paper.layout.text_boxes.first().map(|corners| corners.iter().fold(on.centre, |sum, c| sum + *c * 0.25));
+            own = lines(LineRole::Dimension).first().copied().zip(text).map(|(line, text)| (line, lines(LineRole::Extension), text));
+        }
+    }
+    let distances = Distances { part_offset: PART_OFFSET_MM, spacing: STACK_MM, gap: GAP_MM };
+    Ok(own.and_then(|(line, extensions, text)| cad_geom::dimension_snap::snaps(Drawn { line, extensions: &extensions, text }, &others, distances)))
+}
+
+/// A snap as `drawing.dimension.snaps` answers it.
+fn snap_result(snap: Snap) -> SnapResult {
+    let (kind, steps, fraction) = match snap.kind {
+        SnapKind::PartOffset => ("part_offset", None, None),
+        SnapKind::Spacing { steps } => ("spacing", Some(steps), None),
+        SnapKind::Fraction { num, den } => ("fraction", None, Some([num, den])),
+        SnapKind::Centre => ("centre", None, None),
+    };
+    SnapResult { at_mm: snap.at, kind: kind.to_string(), steps, fraction }
 }
 
 /// Dimension `id` of the open drawing as the model has it now. A value read is kept as its last

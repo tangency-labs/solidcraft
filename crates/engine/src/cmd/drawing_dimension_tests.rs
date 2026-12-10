@@ -5201,3 +5201,88 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
         .to_string();
     assert!(note_err.contains("end-on"), "{note_err}");
 }
+
+/// Dimension `id`'s snaps (`drawing.dimension.snaps`), checked against its schema.
+fn snaps_of(s: &mut Session, id: &Value) -> Value {
+    let reply = s.execute(SNAPS, &json!({"dimension": id})).unwrap_or_else(|e| panic!("{SNAPS}: {e}"));
+    let schema = output_schema_for::<SnapsResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+/// The sheet point of `snaps`' across snap of `kind` (and `steps` or `[num, den]`), with its text in
+/// the middle: where its text's centre goes for its line to stand there.
+fn snap_point(snaps: &Value, kind: &str, detail: Option<Value>) -> Vec2 {
+    let unit = xy(&snaps["unit"]);
+    let find = |list: &str, kind: &str, detail: Option<&Value>| {
+        let all = snaps[list].as_array().unwrap();
+        let hit = all.iter().find(|s| s["kind"] == kind && detail.is_none_or(|d| s["steps"] == *d || s["fraction"] == *d));
+        hit.unwrap_or_else(|| panic!("no {list} snap {kind} {detail:?}: {snaps}"))["at_mm"].as_f64().unwrap()
+    };
+    let (across, along) = (find("across", kind, detail.as_ref()), find("along", "centre", None));
+    unit * along + unit.perp() * across
+}
+
+/// The offset a dimension's text dragged to `p` gives it.
+fn offset_dragged_to(s: &mut Session, id: &Value, p: Vec2) -> f64 {
+    edit(s, id, json!({"text_to_mm": [p.x, p.y]}));
+    let read = run(s, INSPECT, json!({"dimension": id}));
+    read["record"]["offset_mm"].as_f64().unwrap()
+}
+
+/// The box's top front edge, measured across the front view, `offset` above it.
+fn top_edge(s: &mut Session, view: u64, offset: f64) -> Value {
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    run(s, ADD, json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}))["dimension"].clone()
+}
+
+/// A dimension alone on its sheet snaps to the part offset from what it measures, and its text to
+/// the middle between its extension lines; its text taken there gives the part offset back.
+#[test]
+fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    let snaps = snaps_of(&mut s, &id);
+    let kinds: Vec<&str> = snaps["across"].as_array().unwrap().iter().filter_map(|s| s["kind"].as_str()).collect();
+    assert_eq!(kinds, ["part_offset"], "{snaps}");
+    let p = snap_point(&snaps, "part_offset", None);
+    assert!((offset_dragged_to(&mut s, &id, p) - 10.0).abs() < 1e-9);
+    // The middle along is the middle of the edge: the view's centre on the sheet.
+    let along = snaps["along"][0]["at_mm"].as_f64().unwrap();
+    assert!((along.abs() - 200.0).abs() < 1e-9, "{snaps}");
+}
+
+/// Beside two parallel dimensions, a dimension snaps a spacing short of the nearer one and to the
+/// middle of the gap between them; a vertical one on the sheet and a chain's members give nothing.
+#[test]
+fn a_dimension_snaps_to_spacings_and_fractions_of_its_parallel_neighbours() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    top_edge(&mut s, view, 50.0);
+    run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"linear": {"a": [0, 0, 0], "b": [0, 0, 30], "direction": "vertical"}}}));
+    let snaps = snaps_of(&mut s, &id);
+    let spaced = snap_point(&snaps, "spacing", Some(json!(1)));
+    let between = snap_point(&snaps, "fraction", Some(json!([1, 2])));
+    let third = snap_point(&snaps, "fraction", Some(json!([1, 3])));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 23.0).abs() < 1e-9, "30 less 7: {snaps}");
+    assert!((offset_dragged_to(&mut s, &id, between) - 40.0).abs() < 1e-9, "half of 30 to 50: {snaps}");
+    assert!((offset_dragged_to(&mut s, &id, third) - (30.0 + 20.0 / 3.0)).abs() < 1e-9, "{snaps}");
+    // Only the horizontal ones are its neighbours: two of them give at most six spacings each.
+    let spacings = snaps["across"].as_array().unwrap().iter().filter(|s| s["kind"] == "spacing").count();
+    assert!(spacings <= 12, "{snaps}");
+}
+
+/// A dimension whose text isn't dragged (a chain's members) has no snaps, and an id that isn't a
+/// dimension, or a request that isn't one, is refused in words.
+#[test]
+fn a_chain_has_no_snaps_and_a_bad_request_is_refused() {
+    let (mut s, view) = front_view();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [40, 0, 0], [80, 0, 0]]}}))["dimension"].clone();
+    let snaps = snaps_of(&mut s, &chain);
+    assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
+    for bad in [json!({}), json!({"dimension": "nope"}), json!({"dimension": ids::encode(987_654)}), json!({"dimension": chain, "extra": 1})] {
+        let refused = s.execute(SNAPS, &bad).err().map(|e| e.to_string());
+        assert!(refused.as_deref().is_some_and(|why| why.contains(SNAPS)), "{bad}: {refused:?}");
+    }
+}

@@ -579,6 +579,43 @@ pub struct InspectParams {
     pub dimension: DimensionIdParam,
 }
 
+/// What `drawing.dimension.snaps` takes: the dimension being dragged.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SnapsParams {
+    pub dimension: DimensionIdParam,
+}
+
+/// One place a dragged dimension's text snaps to (#29986).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapResult {
+    /// How far across its line (along `unit` turned a quarter left), or along it, from the sheet's
+    /// lower-left corner, in paper mm, for its text's centre.
+    pub at_mm: f64,
+    /// `part_offset`, `spacing`, `fraction` or `centre`.
+    pub kind: String,
+    /// A spacing's count of spacings from the parallel dimension beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u8>,
+    /// A fraction's numerator and denominator, of the gap between two parallel dimensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<[u8; 2]>,
+}
+
+/// What `drawing.dimension.snaps` answers: where a dimension's text snaps while it is dragged.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapsResult {
+    pub dimension: String,
+    /// The unit direction of its line on the sheet; none when it has no snaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<[f64; 2]>,
+    /// The places across its line, in order.
+    pub across: Vec<SnapResult>,
+    /// The places along its line: the middle between its extension lines.
+    pub along: Vec<SnapResult>,
+}
+
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
