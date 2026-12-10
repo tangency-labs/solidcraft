@@ -144,10 +144,10 @@ pub(crate) struct Picked {
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
     outline: Option<DrawingOutline>,
-    /// For an outline, the curved surface its face lies on, read off the face of the model its view
-    /// draws once at the click ([`with_outline`]): what one outline measures ([`outline_kind`]).
-    /// None for an edge or a hover; an outline whose face is on no such surface (a torus) is not
-    /// picked.
+    /// For an outline, the surface its face lies on, read off the face of the model its view draws
+    /// once at the click ([`with_outline`]): what one outline measures ([`outline_kind`]). An
+    /// outline whose face is on another surface (a torus) is not picked. None for an edge, a hover,
+    /// or a face that couldn't be read, which goes on as a cylinder's so the engine says why.
     round: Option<RoundFace>,
 }
 
@@ -401,22 +401,27 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
 /// The `kind` outline picks make. A curved face seen side on is measured by its outline, by the
 /// surface the face lies on ([`Picked::round`]): one of its outline lines, or both, is a
 /// cylinder's Ø, a cone's included angle (#24658) or a sphere's SØ or SR. One outline of only part
-/// of a cylinder (a fillet's quarter round) has no Ø, and one of any other surface (a torus) no
-/// size the engine reads: either measures nothing until a second line is picked (#27328). Two
+/// of a cylinder (a fillet's quarter round) has no Ø and measures nothing until a second line is
+/// picked (#27328); an outline of any other surface (a torus) is never picked (`no_size` in
+/// [`on_sheet`]). Two
 /// outlines of different cylinders, parallel on paper, are the distance across them, each by the
 /// silhouette it is ([`DrawingOutline::sides`]). An outline with an edge measures nothing.
 fn outline_kind(picks: &[Picked]) -> Option<Value> {
-    let of_face = |p: &Picked| {
+    // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
+    // engine's own reason shows.
+    let of_face = |p: &Picked, part_waits: bool| {
         let face = json!({"face": p.edge()});
-        match p.round? {
-            RoundFace::Cylinder => (!p.is_part_of_cylinder()).then(|| json!({"cylinder": face})),
-            RoundFace::Cone => Some(json!({"cone": face})),
-            RoundFace::Sphere => Some(json!({"sphere": face})),
+        match p.round {
+            Some(RoundFace::Cylinder) | None => (!(part_waits && p.is_part_of_cylinder())).then(|| json!({"cylinder": face})),
+            Some(RoundFace::Cone) => Some(json!({"cone": face})),
+            Some(RoundFace::Sphere) => Some(json!({"sphere": face})),
+            Some(RoundFace::Other) => None,
         }
     };
     match picks {
-        [one] => of_face(one),
-        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => of_face(a),
+        [one] => of_face(one, true),
+        // Two outlines of one face: its size, or for part of a cylinder the engine's reason why not.
+        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => of_face(a, false),
         [a, b] => {
             let (Shape::Straight(on_a), Shape::Straight(on_b)) = (a.shape, b.shape) else { return None };
             // Lines that meet at an angle ([`smaller_angle`]) aren't parallel: no distance across.
@@ -518,9 +523,8 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> R
 fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
-    let outline = at.and_then(|at| solidcraft_engine::cmd::drawing_outline(&app.session, view, &picked.body, face, &picked.path, at));
-    let round = solidcraft_engine::cmd::drawing_face_round(&app.session, view, &picked.body, face, &picked.path);
-    Picked { outline, round, ..picked }
+    let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
+    Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ..picked }
 }
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
@@ -681,16 +685,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             hit => hit,
         };
         let hit = hit.map(|(view, picked)| (view, with_outline(app, view, picked)));
-        // An outline of a face on no surface the tool reads a size off (a torus) has none of its own
-        // and pairs with no second line: it is not picked, and the status bar says why.
-        let hit = match hit {
-            Some((_, picked)) if picked.is_outline() && picked.round.is_none() => {
-                app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
-                None
-            }
-            hit => hit,
-        };
+        // An outline of a face on a surface the tool reads no size off (a torus) has none of its own
+        // and pairs with no second line: the click ends there, the picks stay, nothing is placed, and
+        // the status bar says why.
+        let no_size = hit.as_ref().is_some_and(|(_, picked)| picked.is_outline() && picked.round == Some(RoundFace::Other));
+        if no_size {
+            app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
+        }
         match (&mut draft, hit) {
+            _ if no_size => {}
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, preview: None }),
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {

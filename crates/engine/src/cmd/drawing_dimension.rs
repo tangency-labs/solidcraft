@@ -1199,14 +1199,42 @@ impl Outline {
 /// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
 /// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
 pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+    picked_outline(s, view, body, face, path, at_mm)?.outline
+}
+
+/// What a picked outline is: the surface its face lies on and, on a cylinder, its [`Outline`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickedOutline {
+    pub round: RoundFace,
+    pub outline: Option<Outline>,
+}
+
+/// The outline of face `face` (as [`outline`] takes it) through `at_mm`: the face is named once, on
+/// the placed design, as `drawing.dimension.add` names a picked face, then read on the session its
+/// view draws, where the surface it lies on and, on a cylinder, its outline are found. None when
+/// the face can't be named or read there (a lost or mesh body), or the view can't be placed.
+pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<PickedOutline> {
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
     let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    // Named as `drawing.dimension.add` names a picked face, then read on the session its view draws.
     let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path).ok()?;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(d, view);
-    let seen = from.doc.seen_cylinder(&from.model, &face, &basis).ok()?;
+    let round = from.doc.face_round(&from.model, &face)?;
+    let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
+    Some(PickedOutline { round, outline })
+}
+
+/// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
+/// `on` its sheet, draws through `at_mm` ([`outline`]).
+fn cylinder_outline(
+    from: &Session,
+    face: &ModelFace,
+    basis: &cad_values::Plane,
+    on: &crate::drawing_view::ViewOnSheet,
+    at_mm: Vec2,
+) -> Option<Outline> {
+    let seen = from.doc.seen_cylinder(&from.model, face, basis).ok()?;
     let c = seen.cylinder;
     let way = match seen.on {
         [true, false] => seen.way,
@@ -1221,16 +1249,6 @@ pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at
         }
     };
     Some(Outline { seen, way })
-}
-
-/// The curved surface face `face` (as [`outline`] names it) lies on, read on the model view `view`
-/// draws, as `drawing.dimension.add` measures it there: a cylinder, a cone or a sphere, else none
-/// (a torus, a flat face, a pick that finds no face, a view that can't be read).
-pub fn face_round(s: &Session, view: u64, body: &str, face: usize, path: &[u64]) -> Option<RoundFace> {
-    let d = s.drawing(ADD).ok()?;
-    let mut sessions = crate::drawing_view::ViewSessions::new(s);
-    let from = sessions.of_view(d, view);
-    from.doc.face_round(&from.model, &EdgePick::Index { body: body.to_owned(), index: face }, path)
 }
 
 /// How a command's answer says where a reference stands with the model: the status's word, why

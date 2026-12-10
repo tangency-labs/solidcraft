@@ -841,20 +841,27 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
-    /// The curved surface the face `pick` names lies on, found as [`Document::face_reference`]
-    /// finds it and read exactly off the body's face (never its mesh), when it is one a `cylinder`,
-    /// `cone` or `sphere` dimension measures; none for any other face (a torus, a spline, a flat
-    /// face) or a pick that finds none.
-    pub fn face_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<RoundFace> {
-        let mut picker = Picker::new(self, model, path);
-        let (body, face) = picker.face(pick).ok()?;
-        let b = picker.state.bodies.get(body)?;
-        match face_surface(&b.body, face)? {
-            FaceSurface::Cylinder { .. } => Some(RoundFace::Cylinder),
-            FaceSurface::Cone { .. } => Some(RoundFace::Cone),
-            FaceSurface::Sphere { .. } => Some(RoundFace::Sphere),
-            _ => None,
-        }
+    /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
+    /// exactly off the body's face (never its mesh): a cylinder, a cone or a sphere, which a
+    /// dimension measures off its outline, or another surface (a torus, a spline, a flat face).
+    /// None when the face isn't found on one surface (a lost or mesh body, a name that finds faces
+    /// on different surfaces).
+    pub fn face_round(&self, model: &Model, face: &ModelFace) -> Option<RoundFace> {
+        let lookup = Lookup::new(self, model);
+        let (i, _) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+        let b = lookup.state.bodies.get(i)?;
+        let (found, _) = faces_named(b, &face.name);
+        let kinds: Vec<RoundFace> = found
+            .iter()
+            .map(|&f| match face_surface(&b.body, f) {
+                Some(FaceSurface::Cylinder { .. }) => RoundFace::Cylinder,
+                Some(FaceSurface::Cone { .. }) => RoundFace::Cone,
+                Some(FaceSurface::Sphere { .. }) => RoundFace::Sphere,
+                _ => RoundFace::Other,
+            })
+            .collect();
+        let first = *kinds.first()?;
+        kinds.iter().all(|k| *k == first).then_some(first)
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -1359,13 +1366,15 @@ struct OnSurface {
     exact: bool,
 }
 
-/// The curved surface a face lies on, of those a dimension measures off its outline in a view:
-/// a cylinder's Ø, a cone's included angle, a sphere's SØ or SR ([`Document::face_round`]).
+/// The surface a face lies on, as a dimension reads its outline in a view: a cylinder's Ø, a cone's
+/// included angle, a sphere's SØ or SR, or none of them ([`Document::face_round`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundFace {
     Cylinder,
     Cone,
     Sphere,
+    /// Any other surface: a torus, a spline, a flat face. No dimension reads a size off its outline.
+    Other,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
