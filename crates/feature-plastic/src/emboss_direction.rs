@@ -9,7 +9,7 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 /// How much Normal to face lets a length change on a face that does not unroll (a sphere, cone,

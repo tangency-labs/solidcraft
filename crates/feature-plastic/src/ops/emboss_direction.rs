@@ -9,7 +9,7 @@
 //! the tolerances and reports.
 
 use crate::emboss_direction as k;
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 
 use crate::ops::lay_frame::{
     LaySurface, central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step, projected_stretch, roll_frame, toward,
@@ -535,7 +535,7 @@ pub fn distance(a: Vec3, b: Vec3) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]), holes: vec![] }
