@@ -4322,6 +4322,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         link_faces,
         link_threads,
         touching,
+        keep_removed,
         profile_frame,
         plate_face_history,
         kind,
@@ -4354,6 +4355,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && *touching == b.touching
+        && *keep_removed == b.keep_removed
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && file == file_b
@@ -12520,6 +12522,28 @@ fn voids(b: &Body) -> usize {
 }
 
 /// The operation of a feature that makes or changes bodies with one.
+/// Whether a feature of this kind can keep the material its cut removes (`Feature::keep_removed`,
+/// #29393): it cuts with a tool it makes itself. A Boundary Fill and a Surface Network, which cut
+/// with cells or surfaces they find among other bodies, don't.
+pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Extrude { operation, .. }
+        | FeatureKind::Revolve { operation, .. }
+        | FeatureKind::Box { operation, .. }
+        | FeatureKind::Cylinder { operation, .. }
+        | FeatureKind::Sphere { operation, .. }
+        | FeatureKind::Torus { operation, .. }
+        | FeatureKind::Cone { operation, .. }
+        | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Loft { operation, .. }
+        | FeatureKind::Sweep { operation, .. }
+        | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::Coil { operation, .. }
+        | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
+        _ => false,
+    }
+}
+
 pub fn feature_operation(f: &Feature) -> Option<Operation> {
     Some(match &f.kind {
         FeatureKind::Extrude { operation, .. }
@@ -13272,6 +13296,9 @@ fn apply_traced_with(
         }
         Operation::Cut | Operation::Intersect => {
             let bop = if op == Operation::Cut { BoolOp::Cut } else { BoolOp::Intersect };
+            // A cut that keeps what it removes (#29393): its tools as one body, which each target
+            // meets in the material the cut takes away.
+            let keep_tools = if op == Operation::Cut && f.keep_removed { Some(intersection_tool_union(tools.clone())?) } else { None };
             let tools = if op == Operation::Cut { clear_tools_as_one_slotted(tools, cut_slots)? } else { tools };
             let mut remove = Vec::new();
             // A cut hands a body its tools cannot reach back as it was, but only after a whole
@@ -13304,9 +13331,10 @@ fn apply_traced_with(
                 }
                 jobs.push((ti, into));
             }
+            // Each outcome carries the material the cut took from the target, when it keeps it.
             enum CutOutcome {
-                Replace(Box<Traced>),
-                Remove,
+                Replace(Box<Traced>, Option<Traced>),
+                Remove(Option<Traced>),
             }
             let run_one = |&(ti, into): &(usize, Option<Mat>)| -> Result<CutOutcome> {
                 let Some(target) = state.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
@@ -13317,6 +13345,20 @@ fn apply_traced_with(
                         &placed
                     }
                     None => &tools,
+                };
+                let removed = match &keep_tools {
+                    Some(keep) => {
+                        let placed_keep;
+                        let local_keep: &[Traced] = match into {
+                            Some(into) => {
+                                placed_keep = keep.iter().map(|t| tool_in(t, Some(into))).collect::<Result<Vec<_>>>()?;
+                                &placed_keep
+                            }
+                            None => keep,
+                        };
+                        target.cut(local_keep, BoolOp::Intersect)?.filter(|b| b.body.face_count() > 0)
+                    }
+                    None => None,
                 };
                 let acc = target.cut(local_tools, bop)?;
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
@@ -13333,12 +13375,12 @@ fn apply_traced_with(
                     if named || met {
                         return Err(empty_intersection(&[target.name.as_str()]));
                     }
-                    return Ok(CutOutcome::Remove);
+                    return Ok(CutOutcome::Remove(None));
                 }
                 match acc {
-                    Some(b) => Ok(CutOutcome::Replace(Box::new(b))),
+                    Some(b) => Ok(CutOutcome::Replace(Box::new(b), removed)),
                     None if op == Operation::Cut && !more::tools_may_cover(&target.body, local_tools) => Err(more::failed_cut(&target.name)),
-                    None => Ok(CutOutcome::Remove),
+                    None => Ok(CutOutcome::Remove(removed)),
                 }
             };
             let outcomes: Vec<Result<CutOutcome>> = if jobs.len() > 1 {
@@ -13352,18 +13394,30 @@ fn apply_traced_with(
             // Each cut target's piece count before the cut: a body joined from separate pieces
             // stays one, and untouched targets never extract lumps.
             let mut affected: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            // The material kept from each target (#29393): beside the target that is left, or,
+            // for a target the cut took whole, after every other body.
+            let mut kept: std::collections::BTreeMap<String, Traced> = std::collections::BTreeMap::new();
+            let mut kept_whole: Vec<(ModelBody, Traced)> = Vec::new();
             for ((ti, _), outcome) in jobs.into_iter().zip(outcomes) {
                 #[cfg(test)]
                 cost_tests::count(|c| c.cut += 1);
                 match outcome? {
-                    CutOutcome::Replace(b) => {
+                    CutOutcome::Replace(b, removed) => {
                         if let Some(mb) = state.bodies.get_mut(ti) {
                             let had = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
                             affected.insert(mb.name.clone(), had);
                             *mb = mb.remade(*b);
+                            if let Some(removed) = removed {
+                                kept.insert(mb.name.clone(), removed);
+                            }
                         }
                     }
-                    CutOutcome::Remove => remove.push(ti),
+                    CutOutcome::Remove(removed) => {
+                        if let (Some(removed), Some(mb)) = (removed, state.bodies.get(ti)) {
+                            kept_whole.push((mb.clone(), removed));
+                        }
+                        remove.push(ti);
+                    }
                 }
             }
             if op == Operation::Intersect && target_idx.iter().all(|i| remove.contains(i)) {
@@ -13393,24 +13447,35 @@ fn apply_traced_with(
             let mut extra = 0usize;
             let mut split: Vec<ModelBody> = Vec::new();
             for mb in std::mem::take(&mut state.bodies) {
+                // The material kept from this body comes right after it, and takes the first of
+                // this feature's names, ahead of the pieces the cut split the body into: a cut that
+                // leaves the body whole names the kept body with its Body Name.
+                let removed = kept.remove(&mb.name).map(|removed| kept_pieces(&mb, removed, state, &mut taken, f, &mut extra));
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
-                let Some(&had) = affected.get(&mb.name).filter(|_| !sheet) else {
-                    split.push(mb);
-                    continue;
+                let pieces = affected.get(&mb.name).filter(|_| !sheet).and_then(|&had| {
+                    let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
+                    if region_count <= had {
+                        return None;
+                    }
+                    let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
+                    (pieces.len() > had).then_some(pieces)
+                });
+                let mut made = match pieces {
+                    Some(pieces) => named_pieces_of(&mb, pieces, &mut taken, f.id, &f.body_names, &mut extra),
+                    None => vec![mb],
                 };
-                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
-                if region_count <= had {
-                    split.push(mb);
-                    continue;
+                // The body itself, the first piece, stays first.
+                if let Some(removed) = removed {
+                    let at = made.len().min(1);
+                    made.splice(at..at, removed);
                 }
-                let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
-                if pieces.len() <= had {
-                    split.push(mb);
-                    continue;
-                }
-                split.extend(named_pieces_of(&mb, pieces, &mut taken, f.id, &f.body_names, &mut extra));
+                split.extend(made);
+            }
+            for (mb, removed) in kept_whole {
+                let pieces = kept_pieces(&mb, removed, state, &mut taken, f, &mut extra);
+                split.extend(pieces);
             }
             state.bodies = split;
         }
@@ -13889,6 +13954,48 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
 /// apart).
 fn named_pieces(mb: &ModelBody, pieces: Vec<Body>, taken: &mut std::collections::BTreeSet<String>) -> Vec<ModelBody> {
     named_pieces_of(mb, pieces, taken, mb.feature, &[], &mut 0)
+}
+
+/// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
+/// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
+/// name stored for it at `extra`, where one is set and free, else the next `BodyN`; material in
+/// several pieces is a body per piece, the pieces past the first named as a split's are.
+fn kept_pieces(
+    from: &ModelBody,
+    removed: Traced,
+    state: &mut ModelState,
+    taken: &mut std::collections::BTreeSet<String>,
+    feature: &Feature,
+    extra: &mut usize,
+) -> Vec<ModelBody> {
+    let stored = feature.body_names.get(*extra).filter(|n| !n.trim().is_empty() && !taken.contains(*n)).cloned();
+    *extra += 1;
+    let name = stored.unwrap_or_else(|| {
+        loop {
+            state.body_counter += 1;
+            let n = format!("Body{}", state.body_counter);
+            // A name a rename freed is not handed out again (#4957).
+            if !taken.contains(&n) && !state.reserved_body_names.contains(&n) {
+                break n;
+            }
+        }
+    });
+    taken.insert(name.clone());
+    let mut body = ModelBody::traced_new(name, removed, feature.id);
+    body.component = from.component;
+    body.source_transform = from.source_transform.clone();
+    body.support_frame = from.support_frame.clone();
+    body.transferred = true;
+    let pieces = if body.body.is_mesh() { Vec::new() } else { body.body.lumps().unwrap_or_default() };
+    if pieces.len() <= 1 {
+        return vec![body];
+    }
+    // Every piece is new material, none a piece split off a body that was there.
+    let mut pieces = named_pieces_of(&body, pieces, taken, feature.id, &feature.body_names, extra);
+    for piece in &mut pieces {
+        piece.split_from = None;
+    }
+    pieces
 }
 
 /// [`named_pieces`] for a feature that made the pieces past the first: they are `feature`'s, and

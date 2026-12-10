@@ -2486,6 +2486,55 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     assert_eq!(sent(&h).as_deref(), Some("Slab"));
 }
 
+/// #29393: a Cut's window offers Keep Removed Material; ticked, Body Name names the kept body,
+/// and OK keeps the material the cut takes as that body. The 10 mm square, 10 deep, takes
+/// 5 × 5 × 10 = 250 mm³ off the corner of a block at (5, 5). Join sends neither, and the window
+/// reopens with the box ticked.
+#[test]
+fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
+    use crate::dialogs::{Kind, apply_commands};
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.cut_keep_removed");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let sent = |h: &Harness| {
+        let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).ok().and_then(|cmds| cmds.into_iter().next()).unwrap();
+        let params = if cmd == "timeline.redefine" { params["params"].clone() } else { params };
+        (params.get("keep_removed").cloned(), params.get("body_name").and_then(Value::as_str).map(str::to_string))
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [5, 5, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let mut h = make_in(h, json!({"operation": "cut", "targets": ["Block"]}));
+    open(&mut h);
+    assert!(checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Slug"));
+    h.frames(2);
+    assert_eq!(sent(&h), (Some(json!(true)), Some("Slug".into())));
+    // Join neither keeps what it removes nor names a body.
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 1;
+    }
+    h.frames(2);
+    assert!(!checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let state = h.app.session.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Block", "Slug"]);
+    let volume = |name: &str| state.body(name).unwrap().measure().unwrap().volume;
+    assert!((volume("Slug") - 250.0).abs() < 1e-6 && (volume("Block") - 3_750.0).abs() < 1e-6, "{} {}", volume("Slug"), volume("Block"));
+    assert!(h.app.session.doc.find_feature("Depth").unwrap().keep_removed);
+    open(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+}
+
 /// An extrude to a construction plane or point reopens with that reference as its To Object, and
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]
