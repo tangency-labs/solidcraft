@@ -154,6 +154,7 @@ impl OffsetGeometryCreation {
                 Some(original),
                 KeepOld::Decided(false),
                 false,
+                None,
             )?;
         }
         for original in old {
