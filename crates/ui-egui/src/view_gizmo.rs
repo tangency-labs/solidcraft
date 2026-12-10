@@ -796,6 +796,155 @@ mod tests {
         assert!(bytes < 400 * 1024, "{bytes} bytes for {} triangles", big.triangles.len());
     }
 
+    /// Copies of a smooth sphere's mesh, each moved a little along z, until there are at least
+    /// `at_least` triangles (cut to exactly `at_least` when `exactly`).
+    fn replicated_sphere(at_least: usize, exactly: bool) -> Mesh {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.sphere", &json!({"radius": 10})).unwrap();
+        let mesh = s.world_state().unwrap().bodies[0].mesh();
+        let mut big = (*mesh).clone();
+        while big.triangles.len() < at_least {
+            let offset = u32::try_from(big.positions.len()).unwrap();
+            let shift = Vec3::new(0.0, 0.0, 0.001 * big.triangles.len() as f64);
+            big.positions.extend(mesh.positions.iter().map(|p| *p + shift));
+            big.normals.extend(mesh.normals.iter().copied());
+            big.triangles.extend(mesh.triangles.iter().map(|t| t.map(|i| i + offset)));
+            big.tri_face.extend(mesh.tri_face.iter().copied());
+        }
+        if exactly {
+            big.triangles.truncate(at_least);
+            big.tri_face.truncate(at_least);
+        }
+        big
+    }
+
+    /// A 60 x 60 x 30 block drilled with 1.5 mm radius blind holes, 8 mm deep, in rows 4.5 mm
+    /// apart in its top and then its bottom, until its display mesh has more than `want`
+    /// triangles: the plain faces and the holes' rims have far more points than their shapes need,
+    /// as in a body with engraved lettering.
+    fn drilled_block(h: &mut crate::scenario::Harness, want: usize) -> (String, Arc<Mesh>) {
+        h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 30})).unwrap();
+        let mesh = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies[0].mesh();
+        let b = mesh(h).bounds();
+        let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        let mut cuts = 0;
+        'drilling: for z in [b.max.z - 8.0, b.min.z - 12.0] {
+            for i in 0..12 {
+                for j in 0..12 {
+                    let (x, y) = (b.min.x + 4.0 + 4.5 * f64::from(i), b.min.y + 4.0 + 4.5 * f64::from(j));
+                    h.app
+                        .run("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 0, 1], "radius": 1.5, "height": 20, "operation": "cut"}))
+                        .unwrap();
+                    cuts += 1;
+                    if cuts % 12 == 0 && mesh(h).triangles.len() > want {
+                        break 'drilling;
+                    }
+                }
+            }
+        }
+        (name, mesh(h))
+    }
+
+    /// A body over 10,000 triangles whose faces were meshed far finer than they need (a drilled
+    /// block here; a view cube with engraved lettering for the user who found it) is no longer
+    /// refused: its outlines lose their collinear points and its flat faces are triangulated
+    /// again, so it fits. Every face stays with its colour, the outline stays within a thousandth
+    /// of the body's size, and `view.navigator` takes it.
+    #[test]
+    fn a_body_over_the_triangle_limit_is_thinned_to_fit_and_keeps_its_faces_colours_and_outline() {
+        let mut h = crate::scenario::Harness::new();
+        let (name, mesh) = drilled_block(&mut h, 12_000);
+        let before = mesh.triangles.len();
+        assert!(before > 12_000, "{before} triangles in the drilled block");
+        assert!(!fits(&mesh), "over the limit as it is");
+        let faces: std::collections::BTreeSet<u32> = mesh.tri_face.iter().copied().collect();
+        let colours: BTreeMap<u32, [u8; 3]> = faces.iter().take(5).enumerate().map(|(k, f)| (*f, [10 + 40 * k as u8, 20, 200])).collect();
+
+        let started = std::time::Instant::now();
+        let shape = Shape::of("Drilled", &mesh, Some([9, 9, 9]), &colours).expect("a body this redundant is thinned to fit");
+        let took = started.elapsed();
+        eprintln!(
+            "navigator thinning: {before} triangles, {} faces -> {} triangles, {} edges, in {took:?} ({} edge points)",
+            faces.len(),
+            shape.mesh.triangles.len(),
+            shape.mesh.edges.len(),
+            shape.mesh.edges.iter().map(Vec::len).sum::<usize>(),
+        );
+        assert!(shape.mesh.triangles.len() <= MAX_TRIANGLES, "{} triangles", shape.mesh.triangles.len());
+        assert!(shape.mesh.triangles.len() < before);
+
+        // Every face is still there, with its colour; the rest are the body's.
+        let kept: std::collections::BTreeSet<u32> = shape.mesh.tri_face.iter().copied().collect();
+        assert_eq!(kept, faces, "no face is lost");
+        for (face, colour) in &colours {
+            assert_eq!(shape.colour_of(Some(*face)), Some(*colour), "face {face}");
+        }
+        assert_eq!(shape.colour_of(None), Some([9, 9, 9]));
+
+        // The outline is within the largest tolerance (a thousandth of the longest side, which is
+        // 2 once packed) and the packing's rounding of every edge the body has.
+        let b = mesh.bounds();
+        let size = b.max - b.min;
+        let half = size.x.max(size.y).max(size.z) * 0.5;
+        let segments: Vec<(Vec3, Vec3)> = shape.mesh.edges.iter().flat_map(|line| line.windows(2).map(|w| (w[0], w[1]))).collect();
+        assert!(!segments.is_empty());
+        let distance = |p: Vec3| {
+            segments
+                .iter()
+                .map(|(a, b)| {
+                    let d = *b - *a;
+                    let along = d.dot(d);
+                    let t = if along > 0.0 { ((p - *a).dot(d) / along).clamp(0.0, 1.0) } else { 0.0 };
+                    (p - (*a + d * t)).len()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut worst = 0.0_f64;
+        for (i, line) in mesh.edges.iter().enumerate() {
+            if mesh.seams.get(i) == Some(&true) || mesh.smooth_edges.get(i) == Some(&true) {
+                continue;
+            }
+            for p in line {
+                worst = worst.max(distance((*p - b.center()) / half));
+            }
+        }
+        eprintln!("navigator thinning: the outline is at most {worst} from the body's, in a body 2 across");
+        assert!(worst <= 2.0 * 1e-3 + 3e-4, "{worst}");
+
+        // From the design (which knows its planes) and through the command.
+        let exact = Shape::of_body(&h.app.session, &name).expect("the same body from its design");
+        assert!(exact.mesh.triangles.len() <= MAX_TRIANGLES, "{}", exact.mesh.triangles.len());
+        let reply = h.app.run("view.navigator", json!({"body": name})).expect("view.navigator takes a body that thins to fit");
+        assert_eq!(reply["body"], json!(name));
+        let set = h.app.view_gizmo.shape.as_ref().expect("the navigator has its body");
+        assert!(set.mesh.triangles.len() <= MAX_TRIANGLES);
+        assert!(Shape::from_json(&h.app.view_gizmo.stored()).is_some(), "and it is kept and read back");
+    }
+
+    /// A body within the limit is snapshotted exactly as it always was: nothing is thinned.
+    #[test]
+    fn a_body_within_the_limit_is_snapshotted_exactly_as_before() {
+        let colours = BTreeMap::from([(2, [4, 5, 6])]);
+        for mesh in [(*box_mesh()).clone(), replicated_sphere(MAX_TRIANGLES, true)] {
+            let shape = Shape::of("Body", &mesh, Some([1, 2, 3]), &colours).expect("fits");
+            let before = Shape::from_json(&snapshot("Body", &mesh, Some([1, 2, 3]), &colours).unwrap()).unwrap();
+            assert_eq!(shape.to_json(), before.to_json());
+            assert_eq!(shape.mesh.positions, before.mesh.positions);
+            assert_eq!(shape.mesh.triangles.len(), mesh.triangles.len(), "every triangle, none merged");
+            assert_eq!(shape.mesh.tri_face, mesh.tri_face);
+        }
+    }
+
+    /// A body that cannot be brought to the limit (smooth surfaces have no points to take out) is
+    /// refused as before.
+    #[test]
+    fn a_body_that_cannot_be_thinned_to_fit_is_refused_as_before() {
+        let big = replicated_sphere(MAX_TRIANGLES + 1, false);
+        assert!(big.triangles.len() > MAX_TRIANGLES);
+        assert_eq!(refusal(&big), Some("view_gizmo.too_detailed"));
+        assert!(Shape::of("Spheres", &big, None, &BTreeMap::new()).is_none());
+    }
+
     #[test]
     fn a_right_click_anywhere_on_the_navigator_offers_axes_and_custom() {
         use crate::context_menu::{Target, items};
