@@ -172,6 +172,7 @@ pub mod install;
 pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
+pub(crate) mod joint_offsets;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
 pub(crate) mod keyboard_profiles;
