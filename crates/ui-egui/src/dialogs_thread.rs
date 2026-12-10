@@ -443,6 +443,8 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
     // now); while one is being typed, the series chosen last stays.
     if let Some(t) = thread(&evaluated_designation(doc, &opts.thread)) {
         opts.thread_series = t.series;
+    } else if CustomRows::of(&opts.thread).is_some() {
+        opts.thread_series = ThreadItem::Custom;
     }
     let mut series = opts.thread_series;
     if series_row(host, "hole_thread_series", &hole_series(), &mut series) {
@@ -935,45 +937,50 @@ impl CustomRows {
         }
     }
 
-    /// The rows of a custom designation the thread service reads (`Custom Tr20x2.5`), its profile
-    /// and numbers as the service reads them ([`threads::custom_parts`]: the thread's custom
-    /// profile, a V at the angle read), each number to the service's six places ([`six_places`]),
-    /// so that changing one row keeps the others' numbers (`Custom Tr20x1.500001` keeps its pitch
-    /// through a new diameter); none for any other text. A 60° or a 55° V is its own choice, a V
-    /// of another angle a V at an angle.
+    /// The rows of a custom designation the thread service reads (`Custom Tr20x2.5`) or of a
+    /// parametric custom designation expression (`'Custom ' + number(ScrewDiameter / 1 mm, 6) +
+    /// 'x2x60'`), its profile and numbers or parameter expressions, each literal number to the
+    /// service's six places ([`six_places`]), so that changing one row keeps the others' numbers
+    /// or expressions (`Custom Tr20x1.500001` keeps its pitch through a new diameter, and a
+    /// parameter name in Diameter stays a parameter name on reopen); none for any other text. A
+    /// 60° or a 55° V is its own choice, a V of another angle or angle expression a V at an angle.
     fn of(designation: &str) -> Option<CustomRows> {
-        let (profile, diameter, pitch) = threads::custom_parts(designation)?;
-        let listed = |choice: &CustomProfile| match (*choice, profile) {
-            (CustomProfile::V(a), CustomProfile::V(b)) => (a - b).abs() < 1e-9,
-            (a, b) => a == b,
-        };
-        let index = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
-        let angle = match profile {
-            CustomProfile::V(a) if index == V_AT_AN_ANGLE => format!("{} deg", six_places(a)),
-            _ => V_ANGLE.into(),
-        };
-        Some(CustomRows {
-            profile: index,
-            diameter: format!("{} mm", six_places(diameter)),
-            pitch: format!("{} mm", six_places(pitch)),
-            angle,
-            source: designation.to_string(),
-            error: None,
-            refusal: None,
-        })
+        if let Some((profile, diameter, pitch)) = threads::custom_parts(designation) {
+            let listed = |choice: &CustomProfile| match (*choice, profile) {
+                (CustomProfile::V(a), CustomProfile::V(b)) => (a - b).abs() < 1e-9,
+                (a, b) => a == b,
+            };
+            let index = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
+            let angle = match profile {
+                CustomProfile::V(a) if index == V_AT_AN_ANGLE => format!("{} deg", six_places(a)),
+                _ => V_ANGLE.into(),
+            };
+            return Some(CustomRows {
+                profile: index,
+                diameter: format!("{} mm", six_places(diameter)),
+                pitch: format!("{} mm", six_places(pitch)),
+                angle,
+                source: designation.to_string(),
+                error: None,
+                refusal: None,
+            });
+        }
+        parse_custom_expr(designation)
     }
 
     /// Whether the thread the rows made last has a buttress profile, whose teeth have a steep
     /// flank: the kind of profile the thread service reads in its designation.
     fn buttress(&self) -> bool {
-        profile_of(&self.source) == Some(ThreadProfile::Buttress)
+        matches!(CUSTOM_PROFILES.get(self.profile).map(|(_, p)| *p), Some(CustomProfile::MetricButtress | CustomProfile::InchButtress))
+            || profile_of(&self.source) == Some(ThreadProfile::Buttress)
     }
 
-    /// The designation the rows make (`Custom 10x1.5x60`), as the thread service writes it
-    /// ([`threads::custom_designation`]) and, where it reads it, as it spells it, else as made, with
-    /// the service's refusal noted ([`CustomRows::refusal`]); none for a row that is no length or
-    /// angle, or numbers the service writes no designation of, which is noted
-    /// ([`CustomRows::error`]). A bare number is in the design's units, as a feature's length is.
+    /// The designation the rows make (`Custom 10x1.5x60`, or a words expression when a row
+    /// references a parameter, such as `'Custom ' + number(ScrewDiameter / 1 mm, 6) + 'x2x60'`),
+    /// validated through the thread service ([`threads::custom_designation`]) with any service
+    /// refusal noted ([`CustomRows::refusal`]); none for a row that is no length or angle, or
+    /// numbers the service writes no designation of, which is noted ([`CustomRows::error`]). A
+    /// bare number is in the design's units, as a feature's length is.
     fn compose(&mut self, doc: &Document) -> Option<String> {
         match self.made(doc) {
             Err(why) => {
@@ -981,32 +988,380 @@ impl CustomRows {
                 self.refusal = None;
                 None
             }
-            Ok(made) => {
-                let read = thread(&made);
+            Ok((evaluated, authored)) => {
+                let read = thread(&evaluated);
                 self.error = None;
-                self.refusal = if read.is_some() { None } else { threads::read_thread(&made).err() };
-                let made = read.map_or(made, |t| t.designation);
-                self.source.clone_from(&made);
-                Some(made)
+                self.refusal = if read.is_some() { None } else { threads::read_thread(&evaluated).err() };
+                let designation = if authored == evaluated { read.map_or(evaluated, |t| t.designation) } else { authored };
+                self.source.clone_from(&designation);
+                Some(designation)
             }
         }
     }
 
-    /// The designation of the rows' numbers, as the thread service writes it, or why a row is no
-    /// length or angle, or why the service writes none of them.
-    fn made(&self, doc: &Document) -> Result<String, String> {
-        use solidcraft_engine::doc::expr::Kind as Quantity;
-        let value = |row: &str, text: &str, kind: Quantity| {
-            doc.eval(&doc.with_design_unit(text.trim(), kind), kind)
-                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))
+    /// The evaluated literal designation and the authored designation (a words expression when any
+    /// active row references a parameter, else the literal designation) of the rows' values, or
+    /// why a row is no length or angle, or why the service writes none of them.
+    fn made(&self, doc: &Document) -> Result<(String, String), String> {
+        use solidcraft_engine::doc::expr::{self, Kind as Quantity};
+        let vals = doc.param_values().0;
+        let eval_row = |row: &str, text: &str, kind: Quantity| -> Result<(f64, Option<String>), String> {
+            let raw = text.trim();
+            let with_unit = doc.with_design_unit(raw, kind);
+            let value = expr::eval_with(&with_unit, &|n| {
+                vals.get(n).copied().ok_or_else(|| solidcraft_engine::doc::DocError::Expr(format!("unknown parameter `{n}`")))
+            })
+            .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))?;
+            let number = value
+                .to_kind(kind)
+                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))?;
+            if expr::references(&with_unit).is_empty() {
+                return Ok((number, None));
+            }
+            let term = match (kind, value.kind()) {
+                (Quantity::Length, Some(Quantity::Length)) => {
+                    if is_simple_atom(raw) {
+                        format!("number({raw} / 1 mm, 6)")
+                    } else {
+                        format!("number(({raw}) / 1 mm, 6)")
+                    }
+                }
+                _ => format!("number({raw}, 6)"),
+            };
+            Ok((number, Some(term)))
         };
         let chosen = CUSTOM_PROFILES.get(self.profile).map_or(CustomProfile::V(60.0), |(_, profile)| *profile);
-        let profile =
-            if self.profile == V_AT_AN_ANGLE { CustomProfile::V(value("thread.angle", &self.angle, Quantity::Angle)?.to_degrees()) } else { chosen };
-        let diameter = value("thread.diameter", &self.diameter, Quantity::Length)?;
-        let pitch = value("thread.pitch", &self.pitch, Quantity::Length)?;
-        threads::custom_designation(profile, diameter, pitch)
+        let (profile, angle_term) = if self.profile == V_AT_AN_ANGLE {
+            let (rad, term) = eval_row("thread.angle", &self.angle, Quantity::Angle)?;
+            (CustomProfile::V(rad.to_degrees()), term)
+        } else {
+            (chosen, None)
+        };
+        let (diameter, diameter_term) = eval_row("thread.diameter", &self.diameter, Quantity::Length)?;
+        let (pitch, pitch_term) = eval_row("thread.pitch", &self.pitch, Quantity::Length)?;
+        let evaluated = threads::custom_designation(profile, diameter, pitch)?;
+        if diameter_term.is_none() && pitch_term.is_none() && angle_term.is_none() {
+            return Ok((evaluated.clone(), evaluated));
+        }
+        let authored = build_custom_expr(profile, diameter, diameter_term, pitch, pitch_term, angle_term);
+        Ok((evaluated, authored))
     }
+}
+
+/// A piece of a parametric custom thread words expression: a literal text fragment or a
+/// `number(...)` call.
+enum CustomExprPart {
+    Literal(String),
+    Term(String),
+}
+
+/// Whether `s` is a single identifier or a single balanced parenthesised expression, so
+/// `s / 1 mm` needs no extra outer parentheses.
+fn is_simple_atom(s: &str) -> bool {
+    let bare = !s.is_empty() && s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    bare || has_outer_parens(s)
+}
+
+/// Whether `s` begins with `(` and ends with its matching `)`.
+fn has_outer_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Build the words expression for a custom thread when at least one row references a parameter,
+/// merging adjacent literal fragments into single-quoted text terms.
+fn build_custom_expr(
+    profile: CustomProfile,
+    diameter: f64,
+    diameter_term: Option<String>,
+    pitch: f64,
+    pitch_term: Option<String>,
+    angle_term: Option<String>,
+) -> String {
+    let prefix = match profile {
+        CustomProfile::V(_) => "Custom ",
+        CustomProfile::Trapezoidal => "Custom Tr",
+        CustomProfile::Acme => "Custom Acme",
+        CustomProfile::MetricButtress => "Custom S",
+        CustomProfile::InchButtress => "Custom Butt",
+        CustomProfile::Square => "Custom Square",
+    };
+    let mut parts = Vec::new();
+    parts.push(CustomExprPart::Literal(prefix.to_string()));
+    match diameter_term {
+        Some(t) => parts.push(CustomExprPart::Term(t)),
+        None => parts.push(CustomExprPart::Literal(six_places(diameter))),
+    }
+    parts.push(CustomExprPart::Literal("x".to_string()));
+    match pitch_term {
+        Some(t) => parts.push(CustomExprPart::Term(t)),
+        None => parts.push(CustomExprPart::Literal(six_places(pitch))),
+    }
+    if let CustomProfile::V(angle_deg) = profile {
+        parts.push(CustomExprPart::Literal("x".to_string()));
+        match angle_term {
+            Some(t) => parts.push(CustomExprPart::Term(t)),
+            None => parts.push(CustomExprPart::Literal(six_places(angle_deg))),
+        }
+    }
+    let mut terms = Vec::new();
+    let mut literal = String::new();
+    let flush = |literal: &mut String, terms: &mut Vec<String>| {
+        if !literal.is_empty() {
+            terms.push(format!("'{literal}'"));
+            literal.clear();
+        }
+    };
+    for part in parts {
+        match part {
+            CustomExprPart::Literal(s) => literal.push_str(&s),
+            CustomExprPart::Term(t) => {
+                flush(&mut literal, &mut terms);
+                terms.push(t);
+            }
+        }
+    }
+    flush(&mut literal, &mut terms);
+    terms.join(" + ")
+}
+
+/// A parsed `+`-separated term of a parametric custom thread expression.
+enum ParsedCustomTerm {
+    Text(String),
+    Number(String),
+}
+
+/// Split a parametric custom thread words expression into its `+`-separated quoted text and
+/// `number(...)` terms; `None` for any other syntax.
+fn tokenize_custom_expr(s: &str) -> Option<Vec<ParsedCustomTerm>> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let at = |i: usize| cs.get(i).map_or(s.len(), |x| x.0);
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut want_term = true;
+    while let Some(&(_, c)) = cs.get(i) {
+        if c.is_whitespace() {
+            i += 1;
+        } else if !want_term {
+            if c != '+' {
+                return None;
+            }
+            want_term = true;
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match cs.get(i).map(|x| x.1) {
+                    None => return None,
+                    Some(d) if d == c && cs.get(i + 1).is_some_and(|x| x.1 == c) => {
+                        text.push(c);
+                        i += 2;
+                    }
+                    Some(d) if d == c => {
+                        i += 1;
+                        break;
+                    }
+                    Some(d) => {
+                        text.push(d);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(ParsedCustomTerm::Text(text));
+            want_term = false;
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || x.1 == '_') {
+                i += 1;
+            }
+            let word = s.get(at(start)..at(i))?;
+            if word != "number" {
+                return None;
+            }
+            while cs.get(i).is_some_and(|x| x.1.is_whitespace()) {
+                i += 1;
+            }
+            if !cs.get(i).is_some_and(|x| x.1 == '(') {
+                return None;
+            }
+            i += 1;
+            let arg_start = i;
+            let mut depth = 0usize;
+            let mut end = i;
+            while let Some(&(_, ch)) = cs.get(end) {
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => break,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => break,
+                    '\'' | '"' if end > i && cs.get(end - 1).is_some_and(|x| x.1.is_ascii_digit() || x.1 == '.') => {}
+                    '\'' | '"' => return None,
+                    _ => {}
+                }
+                end += 1;
+            }
+            let inner = s.get(at(arg_start)..at(end))?.trim();
+            if inner.is_empty() {
+                return None;
+            }
+            let mut close = end;
+            if cs.get(close).is_some_and(|x| x.1 == ',') {
+                close += 1;
+                while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
+                    close += 1;
+                }
+                let d_start = close;
+                while cs.get(close).is_some_and(|x| x.1.is_ascii_digit()) {
+                    close += 1;
+                }
+                if close == d_start {
+                    return None;
+                }
+                while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
+                    close += 1;
+                }
+            }
+            if !cs.get(close).is_some_and(|x| x.1 == ')') {
+                return None;
+            }
+            out.push(ParsedCustomTerm::Number(inner.to_string()));
+            i = close + 1;
+            want_term = false;
+        } else {
+            return None;
+        }
+    }
+    if want_term || !out.iter().any(|t| matches!(t, ParsedCustomTerm::Number(_))) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Recover the user's length expression from `number(inner, 6)` by stripping the trailing
+/// `/ 1 mm` (and matching outer parentheses added around compound expressions).
+fn unwrap_mm_expr(inner: &str) -> String {
+    let trimmed = inner.trim();
+    let base = trimmed.strip_suffix("/ 1 mm").or_else(|| trimmed.strip_suffix("/ (1 mm)")).map(str::trim).unwrap_or(trimmed);
+    if has_outer_parens(base) { base.get(1..base.len() - 1).unwrap_or(base).trim().to_string() } else { base.to_string() }
+}
+
+/// A parsed diameter, pitch, or angle slot in a parametric custom thread expression.
+enum CustomSlot {
+    Literal(f64),
+    Expr(String),
+}
+
+/// Parse a parametric custom thread words expression (such as `'Custom ' + number(ScrewDiameter /
+/// 1 mm, 6) + 'x2x60'`) back into [`CustomRows`] so reopening the Hole or Thread dialog preserves
+/// the user's parameter expressions.
+fn parse_custom_expr(designation: &str) -> Option<CustomRows> {
+    let terms = tokenize_custom_expr(designation)?;
+    let mut iter = terms.into_iter();
+    let ParsedCustomTerm::Text(head) = iter.next()? else { return None };
+    let trimmed_head = head.trim_start();
+    let prefix = trimmed_head.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("custom") {
+        return None;
+    }
+    let after_custom = trimmed_head.get(6..)?;
+    if !after_custom.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = after_custom.trim_start();
+    let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let (symbol, first_tail) = rest.split_at_checked(letters)?;
+    let named_profile = match symbol.to_ascii_lowercase().as_str() {
+        "" => None,
+        "tr" => Some(2usize),
+        "acme" => Some(3usize),
+        "s" => Some(4usize),
+        "butt" => Some(5usize),
+        "square" => Some(6usize),
+        _ => return None,
+    };
+
+    let mut slots: Vec<CustomSlot> = Vec::new();
+    let mut current_lit = String::new();
+    let push_lit = |buf: &mut String, slots: &mut Vec<CustomSlot>| -> Option<()> {
+        let s = buf.trim();
+        if !s.is_empty() {
+            let n: f64 = s.replace(',', ".").parse().ok()?;
+            if !n.is_finite() || n <= 0.0 {
+                return None;
+            }
+            slots.push(CustomSlot::Literal(n));
+            buf.clear();
+        }
+        Some(())
+    };
+    let feed_text = |text: &str, buf: &mut String, slots: &mut Vec<CustomSlot>| -> Option<()> {
+        for (idx, piece) in text.split(['x', 'X', '×']).enumerate() {
+            if idx > 0 {
+                push_lit(buf, slots)?;
+            }
+            buf.push_str(piece);
+        }
+        Some(())
+    };
+    feed_text(first_tail, &mut current_lit, &mut slots)?;
+    for term in iter {
+        match term {
+            ParsedCustomTerm::Text(t) => feed_text(&t, &mut current_lit, &mut slots)?,
+            ParsedCustomTerm::Number(expr) => {
+                if !current_lit.trim().is_empty() {
+                    return None;
+                }
+                current_lit.clear();
+                slots.push(CustomSlot::Expr(expr));
+            }
+        }
+    }
+    push_lit(&mut current_lit, &mut slots)?;
+
+    let length_slot = |slot: CustomSlot| match slot {
+        CustomSlot::Literal(n) => format!("{} mm", six_places(n)),
+        CustomSlot::Expr(e) => unwrap_mm_expr(&e),
+    };
+    let (profile, diameter, pitch, angle) = match (named_profile, slots.as_slice().len()) {
+        (None, 3) => {
+            let mut s = slots.into_iter();
+            let d = length_slot(s.next()?);
+            let p = length_slot(s.next()?);
+            let (profile, angle) = match s.next()? {
+                CustomSlot::Expr(e) => (V_AT_AN_ANGLE, e),
+                CustomSlot::Literal(a) if (a - 60.0).abs() < 1e-9 => (0, V_ANGLE.into()),
+                CustomSlot::Literal(a) if (a - 55.0).abs() < 1e-9 => (1, V_ANGLE.into()),
+                CustomSlot::Literal(a) => (V_AT_AN_ANGLE, format!("{} deg", six_places(a))),
+            };
+            (profile, d, p, angle)
+        }
+        (Some(idx), 2) => {
+            let mut s = slots.into_iter();
+            let d = length_slot(s.next()?);
+            let p = length_slot(s.next()?);
+            (idx, d, p, V_ANGLE.into())
+        }
+        _ => return None,
+    };
+
+    Some(CustomRows { profile, diameter, pitch, angle, source: designation.to_string(), error: None, refusal: None })
 }
 
 /// A typical size of the series (a hole's, `internal`, as a hole lists them), for the Designation
@@ -1087,10 +1442,12 @@ pub(crate) fn rows(
     let mut reset = false;
     // A designation names its series: a size of another series typed, or one saved, shows it (a
     // text parameter or expression by the size it comes to now).
-    if let Some(t) = thread(&evaluated_designation(doc, designation))
-        && t.series != o.series
-    {
-        o.series = t.series;
+    if let Some(t) = thread(&evaluated_designation(doc, designation)) {
+        if t.series != o.series {
+            o.series = t.series;
+        }
+    } else if CustomRows::of(designation).is_some() {
+        o.series = ThreadItem::Custom;
     }
     let all: Vec<ThreadItem> = catalogue().iter().map(|c| c.item).collect();
     let mut series = o.series;
@@ -1314,7 +1671,11 @@ fn custom_rows(
     face: Option<f64>,
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
-        if let Some(read) = CustomRows::of(designation) {
+        if let Some(mut read) = CustomRows::of(designation) {
+            let evaluated = evaluated_designation(doc, designation);
+            if thread(&evaluated).is_none() {
+                read.refusal = threads::read_thread(&evaluated).err();
+            }
             *rows = Some(Box::new(read));
         } else if rows.is_none() {
             let mut fresh = CustomRows::for_face(face);
@@ -1327,7 +1688,7 @@ fn custom_rows(
                 // A designation the service reads as no custom thread (a saved one its rules
                 // reject) stays as it is, its reason shown, until a row is changed.
                 fresh.source.clone_from(designation);
-                fresh.refusal = threads::read_thread(designation).err();
+                fresh.refusal = threads::read_thread(&evaluated_designation(doc, designation)).err();
             }
             *rows = Some(Box::new(fresh));
         }

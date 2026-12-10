@@ -1646,3 +1646,130 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
         }
     }
 }
+
+/// Regression for #29900: entering a length parameter (`ScrewDiameter`) in the Custom Diameter
+/// field of a custom tapped hole must keep the parameter expression on apply, recompute the
+/// designation, tap drill and modeled thread when `ScrewDiameter` changes, survive parameter
+/// renames and save/reload, and reopen with the parameter expression intact (even when the
+/// parameter is later changed to a value the thread service refuses).
+#[test]
+fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_and_reopen() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"ScrewDiameter","expression":"15 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index: 5, point: Vec3::new(20.0, 20.0, 12.0) }];
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.hole");
+    h.frames(3);
+    choose(&mut h, "Hole Tap Type", "Tapped");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.modeled = true;
+    }
+    h.frames(2);
+
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    type_in(&mut h, "thread.pitch", "2 mm");
+    type_in(&mut h, "thread.diameter", "ScrewDiameter");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let authored = p["thread"].as_str().expect("thread param").to_string();
+    assert!(authored.contains("ScrewDiameter"), "expected parameter reference in thread designation, got `{authored}`");
+    assert_eq!(p["modeled"], json!(true));
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+
+    let check_hole = |h: &Harness, want_desig: &str, want_param: &str| -> f64 {
+        let FeatureKind::Hole { thread: Some(source), modeled: true, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            panic!("expected modeled tapped hole");
+        };
+        assert!(source.contains(want_param), "expected `{want_param}` in `{source}`");
+        let evaluated = h.app.session.doc.eval_thread_designation(source, &h.app.session.doc.param_values().0);
+        let parsed = threads::read_thread(&evaluated).expect("valid custom thread");
+        assert_eq!(parsed.designation, want_desig);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        assert!(world.threads.is_empty(), "modeled tapped hole cuts helical geometry instead of a cosmetic marking");
+        solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume
+    };
+    let vol_15 = check_hole(&h, "Custom 15x2x60", "ScrewDiameter");
+
+    // Changing ScrewDiameter recomputes the custom designation and modeled thread.
+    h.app.run("parameters.change", json!({"name":"ScrewDiameter","expression":"20 mm"})).unwrap();
+    let vol_20 = check_hole(&h, "Custom 20x2x60", "ScrewDiameter");
+    assert!(vol_20 < vol_15 - 1000.0, "larger tapped hole should remove more material: vol_20={vol_20}, vol_15={vol_15}");
+
+    // Reopening the hole preserves the Custom series and the ScrewDiameter expression.
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => (opts.thread_series, opts.custom_rows.clone()),
+        k => panic!("{k:?}"),
+    };
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows on reopen");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!((custom.profile, custom.diameter.as_str(), custom.pitch.as_str()), (0, "ScrewDiameter", "2 mm"));
+
+    // Renaming the parameter rewrites the stored expression and reopens with the new name.
+    h.app.dialog = None;
+    h.app.run("parameters.rename", json!({"name":"ScrewDiameter","new_name":"BoltDiameter"})).unwrap();
+    let _ = check_hole(&h, "Custom 20x2x60", "BoltDiameter");
+    h.app.edit_feature(id);
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after rename");
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+
+    // Even if the parameter changes to a value refused by the thread service, reopening keeps
+    // Series = Custom and the parameter name so the user can see and fix it.
+    h.app.dialog = None;
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"1 mm"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows when parameter is refused");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+    assert!(custom.refusal.is_some(), "expected thread service refusal for 1 mm x 2 mm");
+}
+
+/// Custom thread rows keep parameter expressions in inch designs (evaluating lengths in mm), for
+/// compound expressions in diameter, pitch and V angle, for buttress profiles (keeping Steep Flank
+/// visible), and in the Thread dialog (`solid.thread`).
+#[test]
+fn custom_thread_rows_preserve_expressions_across_units_profiles_and_thread_dialog() {
+    let mut h = shaft();
+    h.app.run("parameters.add", json!({"name":"ShaftD","expression":"8 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"ThreadPitch","expression":"1.25 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"FlankAngle","expression":"45 deg"})).unwrap();
+
+    // Switch design units to inches and verify Custom Diameter still resolves in mm.
+    h.app.session.doc_mut().units = "in".into();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    choose(&mut h, "thread.profile", "thread.profile.v_angle");
+    type_in(&mut h, "thread.diameter", "ShaftD + 0 mm");
+    type_in(&mut h, "thread.pitch", "ThreadPitch");
+    type_in(&mut h, "thread.angle", "FlankAngle");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let desig = p["designation"].as_str().expect("designation").to_string();
+    assert!(desig.contains("ShaftD") && desig.contains("ThreadPitch") && desig.contains("FlankAngle"), "{desig}");
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+    let t = &h.app.session.model.state().threads[0];
+    assert_eq!(t.designation, "Custom 8x1.25x45");
+    assert!((t.major_diameter - 8.0).abs() < 1e-9);
+    assert!((t.pitch - 1.25).abs() < 1e-9);
+
+    // Reopening recovers all three expressions intact.
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let rows = options(&h).custom.expect("custom rows on thread reopen");
+    assert_eq!(
+        (rows.profile, rows.diameter.as_str(), rows.pitch.as_str(), rows.angle.as_str()),
+        (V_AT_AN_ANGLE, "ShaftD + 0 mm", "ThreadPitch", "FlankAngle")
+    );
+
+    // Parametric custom buttress thread still shows the Steep Flank row.
+    choose(&mut h, "thread.profile", "thread.profile.buttress_3_30");
+    assert!(shown("Steep Flank"), "parametric custom buttress must show Steep Flank");
+}
