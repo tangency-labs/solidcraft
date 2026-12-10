@@ -1585,7 +1585,7 @@ impl Body {
                 pseudo: false,
                 polar: false,
             };
-            let mut out: Vec<EdgeBox> = Vec::with_capacity(edges.len());
+            let mut out: Vec<EdgeBox> = Vec::new();
             for e in &edges {
                 let mut found: EdgeBox = None;
                 for tight in [true, false] {

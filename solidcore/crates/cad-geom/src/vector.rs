@@ -399,11 +399,10 @@ impl BoxNode {
             items.select_nth_unstable_by(mid, |a, b| {
                 a.1[axis].total_cmp(&b.1[axis]).then(a.0.cmp(&b.0))
             });
-            let (left, right) = items.split_at_mut(mid);
-            Some((
-                Self::build(left, depth + 1)?,
-                Self::build(right, depth + 1)?,
-            ))
+            // Each half is built in turn, so neither needs the other borrowed.
+            let left = Self::build(items.get_mut(..mid)?, depth + 1)?;
+            let right = Self::build(items.get_mut(mid..)?, depth + 1)?;
+            Some((left, right))
         } else {
             None
         };
