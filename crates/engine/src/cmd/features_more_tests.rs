@@ -2771,6 +2771,25 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// Square to the wire, a triangle section reaches its height (side × √3/2) across the diameter,
+/// so its centre runs round a circle that much narrower (inside) or wider (outside), and the
+/// pitch angle there sets how far its ends reach along the axis: the coil still spans `height`
+/// end to end. A side of 3 at d 20, pitch 9, overall 30.
+#[test]
+fn a_triangle_coils_overall_height_with_square_ends_is_its_height_end_to_end() {
+    for position in ["inside", "outside"] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"diameter": 20, "height": 30, "pitch": 9, "section": "triangle", "section_size": 3, "section_position": position,
+                "end_cut": "square", "height_measure": "overall", "body_name": "Coil"}),
+        );
+        let (lo, hi, _) = z_x(&mut s, "Coil");
+        assert!((hi - lo - 30.0).abs() < 1e-6, "{position}: {}", hi - lo);
+    }
+}
+
 /// A coil's numbers that are not numbers in range, or not expressions, are refused naming them:
 /// not taken as left out, which said "give two of …" for a pitch or built the coil from 0° for a
 /// start angle. Blank text is still left out.
