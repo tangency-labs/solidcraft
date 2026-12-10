@@ -92,6 +92,27 @@ fn a_placed_copy_is_planned_as_its_original_moved() {
     assert_eq!(share.0.plans.lock().unwrap().len(), 1, "planned once for both copies");
 }
 
+/// The mesh made with a body's display plan is the one [`Body::mesh`] plans afresh, to the bit: for
+/// the body (another body made the same way, so that no kept mesh answers), and for a placed copy,
+/// which shows its original's mesh moved whatever plan it is given.
+#[test]
+fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
+    let (planned, afresh) = (plate(), plate());
+    let t = display_tolerance(planned.size());
+    let plan = planned.mesh_plan_shared(&t).unwrap();
+    let mesh = planned.mesh_with_plan(&t, &plan).unwrap();
+    assert!(same_mesh(&mesh, &afresh.mesh(&t).unwrap()));
+    assert!(same_mesh(&mesh, &planned.mesh(&t).unwrap()), "kept by record, as Body::mesh keeps it");
+    let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
+    let (c, s) = (angle.det_cos(), angle.det_sin());
+    let at = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [shift.x, shift.y, shift.z, 1.]];
+    let placed = crate::transform(&afresh, shift, Vec3::ZERO, Vec3::Z, angle).unwrap();
+    let copy = || placed.clone().with_display_share(&DisplayShare::new(afresh.clone()), at);
+    let (a, b) = (copy(), copy());
+    let plan = a.mesh_plan_shared(&t).unwrap();
+    assert!(same_mesh(&a.mesh_with_plan(&t, &plan).unwrap(), &b.mesh(&t).unwrap()));
+}
+
 /// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
 /// clamped), and a mesh body gives its own triangles with nothing to report.
 #[test]
