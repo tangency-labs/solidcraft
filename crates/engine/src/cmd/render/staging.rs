@@ -2,6 +2,7 @@
 use crate::schema::TypedContract;
 use crate::schema::render_stage::{BackdropKind, BackdropParams, ClearParams, GroundParams, StageSaved};
 use crate::{Result, Session, params::bad};
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_render::{
@@ -123,8 +124,8 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
     }
     // Camera back projects toward the camera; the stage depth points away.
     let yaw = setup.camera.yaw;
-    let depth = solidcraft_kernel::api::record::Vec3::new(yaw.sin(), yaw.cos(), 0.);
-    let horizontal = solidcraft_kernel::api::record::Vec3::new(yaw.cos(), -yaw.sin(), 0.);
+    let depth = solidcraft_kernel::api::record::Vec3::new(yaw.det_sin(), yaw.det_cos(), 0.);
+    let horizontal = solidcraft_kernel::api::record::Vec3::new(yaw.det_cos(), -yaw.det_sin(), 0.);
     let extent = extent.max(1.0); // minimum one-mm stage envelope, never scales the subject
     let radius = extent * 0.5;
     let near = -2.5 * extent;
@@ -147,8 +148,8 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         for i in 0..24 {
             let a = f64::from(i) * std::f64::consts::FRAC_PI_2 / 24.;
             let b = f64::from(i + 1) * std::f64::consts::FRAC_PI_2 / 24.;
-            let (da, za) = (start + radius * a.sin(), floor + radius * (1. - a.cos()));
-            let (db, zb) = (start + radius * b.sin(), floor + radius * (1. - b.cos()));
+            let (da, za) = (start + radius * a.det_sin(), floor + radius * (1. - a.det_cos()));
+            let (db, zb) = (start + radius * b.det_sin(), floor + radius * (1. - b.det_cos()));
             panels.push(StagePanel {
                 id: format!("backdrop_cove_{i}"),
                 center_mm: point((da + db) * 0.5, (za + zb) * 0.5),

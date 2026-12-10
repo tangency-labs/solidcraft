@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -40,8 +41,8 @@ fn check_centered(s: &Session, opposed: bool) {
             .unwrap()
             .body;
         assert_eq!(body.classify_point(Vec3::new(0.0, 5.0, 3.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
         let bounds = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().bounds();
         assert!((bounds.min.z + 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
         assert!((bounds.max.z - 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
@@ -49,7 +50,7 @@ fn check_centered(s: &Session, opposed: bool) {
         assert!((inner_x - SQRT_2).abs() < 1e-6, "{bounds:?}");
         let centroid = solidcraft_kernel::measure(body).unwrap().centroid;
         let radial = (2.0 / 3.0) * (64.0 - 8.0) / (16.0 - 4.0);
-        let want_x = radial * (PI / 4.0).sin() / (PI / 4.0);
+        let want_x = radial * (PI / 4.0).det_sin() / (PI / 4.0);
         assert!((centroid.x - sign * want_x).abs() < 0.005, "{centroid:?}");
         assert!((centroid.y - 5.0).abs() < 1e-6);
         assert!(centroid.z.abs() < 1e-6);
@@ -325,14 +326,14 @@ fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
             let arcs: Vec<_> = state.bodies.iter().filter(|mb| mb.name != "Post").collect();
             assert_eq!(arcs.len(), if opposed { 2 } else { 1 });
             for side in if opposed { vec![1.0, -1.0] } else { vec![1.0] } {
-                let probe = Vec3::new(side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5);
+                let probe = Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5);
                 let arc = &arcs.iter().find(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside).unwrap().body;
                 assert_eq!(
-                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 assert_eq!(
-                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).cos(), -6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), -6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 let full = PI * (225.0 - 100.0) * 5.0;
@@ -364,7 +365,9 @@ fn construction_axis_revolve_follows_the_axis() {
     profile(&mut s, false);
     run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
     let turn = s.doc.find_feature("Turn").unwrap();
-    assert!(matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } if name == "Axis1"));
+    assert!(
+        matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } if *feature == s.doc.find_feature("Axis1").unwrap().id)
+    );
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.find_feature("Turn").unwrap().kind, turn.kind);
     let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
@@ -400,6 +403,82 @@ fn construction_axis_moved_behind_its_revolve_and_back() {
     run(&mut s, "timeline.reorder", json!({"feature":"Axis1","position":0}));
     assert_eq!(error(&s), None);
     assert!((solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume - 60.0 * PI).abs() < 0.05);
+}
+
+/// In the active component: a point `P` at `x`, an axis `Axis1` through it along y, and a half
+/// turn about the axis of the rectangle 2 to 4 mm beside it (60π mm³ when it turns about its own
+/// axis). The revolve's id.
+fn turn_about_own_axis(s: &mut Session, x: f64) -> u64 {
+    run(s, "construct.point.vertex", json!({"point":{"point":[x,0,0]},"name":"P"}));
+    run(s, "construct.axis.two_points", json!({"a":{"construct_point":"P"},"b":{"point":[x,30,0]},"name":"Axis1"}));
+    let sketch = run(s, "sketch.create", json!({"name":"Profile","plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.rectangle.two_point", json!({"p0":[x + 2.0,0],"p1":[x + 4.0,10]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.revolve", json!({"sketch":sketch,"axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0]}))["feature"].as_u64().unwrap()
+}
+
+/// The volume of each component's bodies, by component.
+fn volumes(s: &Session) -> std::collections::BTreeMap<u64, f64> {
+    let mut out = std::collections::BTreeMap::new();
+    for b in &s.model.state().bodies {
+        *out.entry(b.component).or_insert(0.0) += solidcraft_kernel::measure(&b.body).unwrap().volume;
+    }
+    out
+}
+
+/// Each component holds a point and an axis of the same name, at different places (#11258).
+/// Each revolve turns about the axis of its own component, built on the point of its own
+/// component: after a rebuild, and after saving and opening.
+#[test]
+fn each_component_turns_about_its_own_axis_of_a_shared_name() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name":"A"}))["component"].as_u64().unwrap();
+    turn_about_own_axis(&mut s, 0.0);
+    // B is a child of A: a component and its parent may hold the same names too.
+    let b = run(&mut s, "component.create", json!({"name":"B","parent":a}))["component"].as_u64().unwrap();
+    turn_about_own_axis(&mut s, 50.0);
+    let check = |s: &Session| {
+        let v = volumes(s);
+        assert_eq!(v.len(), 2, "{v:?}");
+        for c in [a, b] {
+            assert!((v[&c] - 60.0 * PI).abs() < 0.05, "component {c}: {v:?}");
+        }
+    };
+    check(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+/// Renaming one component's axis leaves each revolve on its own component's axis: the revolve
+/// keeps the axis by its id (#11258, #28953).
+#[test]
+fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name":"A"}))["component"].as_u64().unwrap();
+    let turn_a = turn_about_own_axis(&mut s, 0.0);
+    let axis_a = s.doc.features.iter().find(|f| f.component == a && f.name == "Axis1").unwrap().id;
+    let b = run(&mut s, "component.create", json!({"name":"B","parent":0}))["component"].as_u64().unwrap();
+    let turn_b = turn_about_own_axis(&mut s, 50.0);
+    run(&mut s, "timeline.rename", json!({"feature":axis_a,"name":"AxisA"}));
+    let axis_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } => s.doc.feature_label(feature.0),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(axis_of(&s, turn_a), "AxisA");
+    assert_eq!(axis_of(&s, turn_b), "Axis1");
+    let check = |s: &Session| {
+        let v = volumes(s);
+        for c in [a, b] {
+            assert!((v[&c] - 60.0 * PI).abs() < 0.05, "component {c}: {v:?}");
+        }
+    };
+    check(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(axis_of(&reopened, turn_a), "AxisA");
+    check(&reopened);
 }
 
 /// The two vertical sides of one rectangle are different axes. A two-point rectangle numbers
@@ -441,7 +520,7 @@ fn vertical_line(s: &Session, x: f64) -> String {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 #[test]
@@ -624,7 +703,7 @@ fn a_translated_split_half_disc_revolves_to_a_sphere() {
     assert_eq!(result["body_count"], 1, "{result}");
     let b = &result["bodies"][0];
     assert_eq!(b["closed"], true, "{b}");
-    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.powi(3) / 3.0).abs() < 1e-6, "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.det_powi(3) / 3.0).abs() < 1e-6, "{b}");
     assert!((b["area_mm2"].as_f64().unwrap() - 4.0 * PI * 49.0).abs() < 1e-6, "{b}");
     for (i, (lo, hi, c)) in [(-2.0, 12.0, 5.0), (1.0, 15.0, 8.0), (4.0, 18.0, 11.0)].into_iter().enumerate() {
         assert!((b["bbox"]["min"][i].as_f64().unwrap() - lo).abs() < 1e-6, "{b}");

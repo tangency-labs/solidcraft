@@ -7,6 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::TAU;
@@ -964,7 +965,7 @@ fn curvature(s: &Seg2) -> f64 {
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
-            d1.cross(d2) / d1.len().powi(3).max(1e-300)
+            d1.cross(d2) / d1.len().det_powi(3).max(1e-300)
         }
     }
 }
@@ -1648,8 +1649,8 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
             let r = radius.abs();
             let n = parts_for(r * sweep.abs(), cell);
             let step = sweep / n as f64;
-            let sag = r * (1.0 - (step.abs() * 0.5).cos()) + r * 1e-12;
-            let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * r;
+            let sag = r * (1.0 - (step.abs() * 0.5).det_cos()) + r * 1e-12;
+            let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * r;
             for k in 0..n {
                 let (t0, t1) = (start + step * k as f64, start + step * (k + 1) as f64);
                 out.push(hull(&[at(t0), at(t1)]).inflated(sag));
@@ -1754,20 +1755,78 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
 }
 
 /// Island results by fingerprint, shared by every search (live drag frames, evaluation, the
-/// profile pickers). Bounded: it is emptied when it grows past its limits.
+/// profile pickers). Bounded: past its limits, the islands used least recently are dropped one
+/// by one, so the ones every search still asks for (all but the dragged one) stay (#28649).
 mod island_cache {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use super::Island;
 
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_WEIGHT: usize = 250_000;
+    pub(super) const MAX_ENTRIES: usize = 4096;
+    pub(super) const MAX_WEIGHT: usize = 250_000;
+
+    struct Entry {
+        island: Arc<Island>,
+        weight: usize,
+        /// When it was last put or found: its key in [`Cache::order`].
+        used: u64,
+    }
 
     #[derive(Default)]
-    struct Cache {
-        map: HashMap<u128, Arc<Island>>,
+    pub(super) struct Cache {
+        map: HashMap<u128, Entry>,
+        /// The keys by their last use, oldest first.
+        order: BTreeMap<u64, u128>,
+        clock: u64,
         weight: usize,
+    }
+
+    impl Cache {
+        pub(super) fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+            let entry = self.map.get_mut(&key)?;
+            self.order.remove(&entry.used);
+            self.clock += 1;
+            entry.used = self.clock;
+            self.order.insert(self.clock, key);
+            Some(Arc::clone(&entry.island))
+        }
+
+        pub(super) fn put(&mut self, key: u128, island: &Arc<Island>) {
+            let weight = island_weight(island);
+            if weight > MAX_WEIGHT {
+                return;
+            }
+            if let Some(old) = self.map.remove(&key) {
+                self.order.remove(&old.used);
+                self.weight = self.weight.saturating_sub(old.weight);
+            }
+            while self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                let Some((_, oldest)) = self.order.pop_first() else { break };
+                if let Some(old) = self.map.remove(&oldest) {
+                    self.weight = self.weight.saturating_sub(old.weight);
+                }
+            }
+            self.clock += 1;
+            self.order.insert(self.clock, key);
+            self.map.insert(key, Entry { island: Arc::clone(island), weight, used: self.clock });
+            self.weight += weight;
+        }
+
+        /// The number of islands held and their weight, after checking that the order and the
+        /// weight agree with the entries.
+        #[cfg(test)]
+        pub(super) fn len_and_weight(&self) -> (usize, usize) {
+            assert_eq!(self.order.len(), self.map.len());
+            assert!(self.map.iter().all(|(key, e)| self.order.get(&e.used) == Some(key)));
+            assert_eq!(self.map.values().map(|e| e.weight).sum::<usize>(), self.weight);
+            (self.map.len(), self.weight)
+        }
+    }
+
+    /// Rough size of an island, for bounding the cache.
+    pub(super) fn island_weight(island: &Island) -> usize {
+        island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1
     }
 
     fn cache() -> &'static Mutex<Cache> {
@@ -1776,21 +1835,12 @@ mod island_cache {
     }
 
     pub(super) fn get(key: u128) -> Option<Arc<Island>> {
-        cache().lock().ok()?.map.get(&key).cloned()
+        cache().lock().ok()?.get(key)
     }
 
     pub(super) fn put(key: u128, island: &Arc<Island>) {
-        let Ok(mut c) = cache().lock() else { return };
-        let weight: usize = island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1;
-        if weight > MAX_WEIGHT {
-            return;
-        }
-        if c.map.len() >= MAX_ENTRIES || c.weight.saturating_add(weight) > MAX_WEIGHT {
-            c.map.clear();
-            c.weight = 0;
-        }
-        if c.map.insert(key, Arc::clone(island)).is_none() {
-            c.weight += weight;
+        if let Ok(mut c) = cache().lock() {
+            c.put(key, island);
         }
     }
 }
@@ -1816,6 +1866,22 @@ fn island_endpoints(sk: &Sketch, curves: &[usize]) -> Vec<(usize, usize)> {
     out
 }
 
+/// A conic whose apex is within `tol` of the chord through its ends. A positive weight keeps
+/// the curve inside the triangle of those three points, so the whole curve is within `tol` of
+/// the chord: it is that line, not a bow. A bow of a few millionths (the flat cubic beside its
+/// chord) stays a region of its own.
+fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
+    let Some(curve) = sk.curves.get(ci) else { return false };
+    let CurveKind::Conic { a, b, apex, rho } = curve.kind else { return false };
+    if !(rho > 0.0 && rho < 1.0) {
+        return false;
+    }
+    let (Some(a), Some(apex), Some(b)) = (sk.point(a), sk.point(apex), sk.point(b)) else { return false };
+    // The same sideways distance a line already uses. The chord is long enough to be a line,
+    // and the apex sits within `tol` of it.
+    a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let tol = MERGE_TOL * 10.0;
     let mut incomplete = false;
@@ -1823,9 +1889,24 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let curve_endpoints = island_endpoints(sk, curves);
     incomplete |= !merge_nearby_endpoints(sk, &curve_endpoints, &mut endpoint_groups, max_edges);
     let endpoint_groups: Vec<usize> = (0..endpoint_groups.len()).map(|p| find(&mut endpoint_groups, p)).collect();
-    // Lines, arcs and circles (free-form curves take part as sampled pieces).
-    let analytic =
-        |ci: usize| sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }));
+    // A straight conic is the line through its ends. Its sampled chords then share a carrier
+    // with a line drawn on them, as two lines do (#635). Left as free-form chords, the line and
+    // the chords both stay, and the turns at their ends disagree, so the outline beside them
+    // is lost (#28810).
+    let mut straight_conic = vec![false; sk.curves.len()];
+    for &ci in curves {
+        if conic_lies_on_its_chord(sk, ci, MERGE_TOL)
+            && let Some(flag) = straight_conic.get_mut(ci)
+        {
+            *flag = true;
+        }
+    }
+    // Lines, arcs and circles (free-form curves take part as sampled pieces, unless the curve
+    // is a straight conic).
+    let analytic = |ci: usize| {
+        straight_conic.get(ci).copied().unwrap_or(false)
+            || sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+    };
     // Analytic shapes of the profile curves.
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
@@ -1849,7 +1930,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         if c.construction || c.centerline || c.infinite {
             continue;
         }
-        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }) {
+        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. })
+            || straight_conic.get(ci).copied().unwrap_or(false)
+        {
             expected.insert(ci, vec![1]);
         }
         match c.kind {
@@ -1868,6 +1951,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             CurveKind::Arc { .. } => {
                 if let Some(Seg2::Arc { center, radius, start, sweep }) = sk.segs(ci).into_iter().next() {
                     shapes.push((ci, Shape::Round { c: center, r: radius, start, sweep }));
+                }
+            }
+            // A straight conic is one line, the chord. Sampled chords of it would run beside
+            // that line (and beside a side drawn on it) without sharing its nodes, so the
+            // outline there is lost (#28810).
+            CurveKind::Conic { a, b, .. } if straight_conic.get(ci).copied().unwrap_or(false) => {
+                if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
+                    && a.dist(b) > MERGE_TOL
+                {
+                    shapes.push((ci, Shape::Line { a, b }));
                 }
             }
             // Free-form curves take part as polylines of their exact segments; loops that use
@@ -4068,6 +4161,7 @@ mod whole_boundary_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
 
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
@@ -4121,7 +4215,7 @@ mod tests {
         for k in 0..n {
             let at = |k: usize| {
                 let a = std::f64::consts::TAU * k as f64 / n as f64;
-                (100.0 * a.cos(), 100.0 * a.sin())
+                (100.0 * a.det_cos(), 100.0 * a.det_sin())
             };
             unique.push(line(at(k), at(k + 1)));
         }
@@ -4138,7 +4232,7 @@ mod tests {
         let n = 3000;
         let at = |k: usize| {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
-            Vec2::new(100.0 * a.cos(), 100.0 * a.sin())
+            Vec2::new(100.0 * a.det_cos(), 100.0 * a.det_sin())
         };
         for k in 0..n {
             sk.add_line(at(k), at(k + 1), None, None, None).unwrap();
@@ -4236,7 +4330,7 @@ mod tests {
             cubic_lens(&mut sk, false);
             let original = find_profiles(&sk);
             assert_eq!(original.len(), 1);
-            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).powi(2);
+            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).det_powi(2);
             assert!((original[0].area - expected).abs() < 1e-12);
             let first_copy = sk.points.len();
             cubic_lens(&mut sk, reversed);
@@ -4449,7 +4543,7 @@ mod tests {
         let controls = (0..12)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k) / 12.0;
-                sk.add_point(Vec2::new(30.0 * a.cos(), 10.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(30.0 * a.det_cos(), 10.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         let spline = sk
@@ -5117,14 +5211,14 @@ mod tests {
         sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
         sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
         for j in 0..40_u32 {
-            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).det_sin_cos();
             let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
             let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
             for i in 0..4 {
                 sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
             }
         }
-        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).det_asin());
         let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
         let tooth_area = 180.0 - 2.0 * sliver;
         // The areas are sums of exact segment terms, a few hundred roundings of numbers below
@@ -5792,7 +5886,7 @@ mod tests {
 
         fn ring(n: usize, r: f64, wave: f64) -> Vec<Vec2> {
             let at = |k: usize| k as f64 * TAU / n as f64;
-            (0..n).map(|k| Vec2::new(r * at(k).cos(), r * (1.0 + wave * (3.0 * at(k)).cos()) * at(k).sin())).collect()
+            (0..n).map(|k| Vec2::new(r * at(k).det_cos(), r * (1.0 + wave * (3.0 * at(k)).det_cos()) * at(k).det_sin())).collect()
         }
 
         /// The same profiles to the bit, with no more exact parts, on random sketches of fit splines,
@@ -5850,6 +5944,182 @@ mod tests {
             assert_eq!(new, old);
             println!("island course splits: old {old_splits}, new {new_splits}");
             assert!(new_splits > 100 && old_splits >= 3 * new_splits, "old {old_splits}, new {new_splits}");
+        }
+    }
+
+    /// #28649: a full island cache drops the islands used least recently, one by one, instead of
+    /// emptying itself. What it answers does not change, only how often it has the answer.
+    mod island_cache_eviction {
+        use super::*;
+        use crate::profiles::island_cache::{Cache, MAX_ENTRIES, MAX_WEIGHT, island_weight};
+        use std::collections::HashMap;
+
+        /// The cache before #28649, kept as the reference: emptied whole when an island does not fit.
+        #[derive(Default)]
+        struct Emptied {
+            map: HashMap<u128, Arc<Island>>,
+            weight: usize,
+        }
+
+        trait IslandCache {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>>;
+            fn put(&mut self, key: u128, island: &Arc<Island>);
+        }
+
+        impl IslandCache for Emptied {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                self.map.get(&key).cloned()
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>) {
+                let weight = island_weight(island);
+                if weight > MAX_WEIGHT {
+                    return;
+                }
+                if self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                    self.map.clear();
+                    self.weight = 0;
+                }
+                if self.map.insert(key, Arc::clone(island)).is_none() {
+                    self.weight += weight;
+                }
+            }
+        }
+
+        impl IslandCache for Cache {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                Cache::get(self, key)
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>) {
+                Cache::put(self, key, island);
+            }
+        }
+
+        /// [`search`] through `cache`, counting the islands it computes.
+        fn search_through(sk: &Sketch, cache: &mut impl IslandCache, computed: &mut usize) -> Vec<Profile> {
+            let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
+                .iter()
+                .map(|group| {
+                    let key = fingerprint(sk, group, MAX_EDGES);
+                    if let Some(hit) = cache.get(key) {
+                        return hit;
+                    }
+                    *computed += 1;
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES));
+                    cache.put(key, &island);
+                    island
+                })
+                .collect();
+            assemble(sk, &found)
+        }
+
+        /// Whether `cache` has `key`, checking that it answers `island`; puts it when not.
+        fn ask(cache: &mut impl IslandCache, key: u128, island: &Arc<Island>) -> bool {
+            let hit = cache.get(key);
+            if let Some(hit) = &hit {
+                assert!(Arc::ptr_eq(hit, island), "key {key}");
+            } else {
+                cache.put(key, island);
+            }
+            hit.is_some()
+        }
+
+        /// An island of `weight` (even, 8 or more): one polygon of `weight / 2 - 1` corners.
+        fn island_of(weight: usize) -> Arc<Island> {
+            let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
+            let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
+            Arc::new(Island { loops: vec![lp], incomplete: false })
+        }
+
+        /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
+        /// the cache with one frame's moved circles but not with two, so the old cache emptied
+        /// itself on most frames and computed every island again; now a frame computes the moved
+        /// ones only. Both give, on every frame, what a search without the cache finds. The
+        /// circles are far enough apart for each to be an island of its own: [`islands`] boxes a
+        /// circle small against the sketch by its point at angle 0 grown by twice its radius.
+        #[test]
+        fn a_full_island_cache_keeps_the_islands_a_drag_does_not_move() {
+            let mut sk = Sketch::new();
+            let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
+            add(&mut sk, 0);
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES));
+            let moved = 10;
+            let held = MAX_WEIGHT / w - moved - 1;
+            for k in 1..held + moved {
+                add(&mut sk, k);
+            }
+            assert_eq!(islands(&sk, &searched_curves(&sk)).len(), held + moved);
+            let centres: Vec<usize> = sk.curves[held..]
+                .iter()
+                .map(|curve| match curve.kind {
+                    CurveKind::Circle { c, .. } => c,
+                    _ => panic!("a circle"),
+                })
+                .collect();
+            let (mut old, mut new, mut old_count, mut new_count) = (Emptied::default(), Cache::default(), 0, 0);
+            for frame in 0..20 {
+                for &p in &centres {
+                    sk.points[p].pos.y = 5.0 * f64::from(frame);
+                }
+                let fresh = search(&sk, MAX_EDGES, true, false).profiles;
+                assert_same(&search_through(&sk, &mut old, &mut old_count), &fresh);
+                assert_same(&search_through(&sk, &mut new, &mut new_count), &fresh);
+            }
+            assert_eq!(new_count, held + moved + 19 * moved);
+            assert!(old_count >= 5 * new_count, "{old_count} islands computed before, {new_count} now");
+        }
+
+        /// Random gets and puts (fixed seed): a hit is the island put under that key, and the
+        /// cache stays within both limits, its weight that of what it holds. There are more keys
+        /// than `MAX_ENTRIES`, and one in two hundred is heavy: each limit is reached in turn.
+        #[test]
+        fn the_island_cache_stays_within_its_limits_and_answers_what_was_put() {
+            let (light, heavy) = (island_of(8), island_of(10_000));
+            let (mut old, mut new, mut old_hits, mut new_hits) = (Emptied::default(), Cache::default(), 0, 0);
+            let (mut full_of_islands, mut full_of_weight) = (false, false);
+            let mut state = 28_649_u64;
+            for step in 0..20_000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = u128::from(state % 6_000);
+                let island = if key % 200 == 0 { &heavy } else { &light };
+                old_hits += usize::from(ask(&mut old, key, island));
+                new_hits += usize::from(ask(&mut new, key, island));
+                if step % 64 == 63 {
+                    let (len, weight) = new.len_and_weight();
+                    assert!(len <= MAX_ENTRIES && weight <= MAX_WEIGHT, "{len} islands of weight {weight}");
+                    full_of_islands |= len == MAX_ENTRIES;
+                    full_of_weight |= weight > MAX_WEIGHT - 10_000;
+                }
+            }
+            assert!(full_of_islands && full_of_weight);
+            assert!(old_hits > 0 && new_hits > 0, "{old_hits} {new_hits}");
+        }
+
+        /// At the limits: an island heavier than the whole cache is not kept, one exactly as heavy
+        /// is and drops all others; putting a key again does not count it twice; past
+        /// `MAX_ENTRIES` the island used least recently goes, not the one found last.
+        #[test]
+        fn the_island_cache_at_its_limits() {
+            let light = island_of(8);
+            let mut cache = Cache::default();
+            cache.put(1, &light);
+            cache.put(2, &island_of(MAX_WEIGHT + 2));
+            assert!(cache.get(2).is_none());
+            cache.put(1, &light);
+            assert_eq!(cache.len_and_weight(), (1, 8));
+            cache.put(3, &island_of(MAX_WEIGHT));
+            assert_eq!(cache.len_and_weight(), (1, MAX_WEIGHT));
+            assert!(cache.get(1).is_none() && cache.get(3).is_some());
+
+            let mut cache = Cache::default();
+            for key in 0..MAX_ENTRIES as u128 {
+                cache.put(key, &light);
+            }
+            assert!(cache.get(0).is_some());
+            cache.put(u128::MAX, &light);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(0).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
         }
     }
 }

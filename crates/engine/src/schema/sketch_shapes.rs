@@ -238,10 +238,19 @@ impl JsonSchema for PointOrSnap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawId(pub String);
 
-/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named).
-fn id_problem(id: &str) -> Option<String> {
-    (!solidcraft_doc::persistent_name::text_fits_name(id))
-        .then(|| format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"))
+/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named): an
+/// id that cannot be written into a face name whole, and an id a design file cannot keep. A
+/// feature that picks a profile by its curves saves their ids, and the file's reader takes no
+/// id there that holds a control character. An id with a line break was taken here, and a
+/// design that extruded its profile could no longer be saved.
+pub(crate) fn id_problem(id: &str) -> Option<String> {
+    if !solidcraft_doc::persistent_name::text_fits_name(id) {
+        return Some(format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"));
+    }
+    if id.chars().any(char::is_control) {
+        return Some(format!("the id {id:?} holds a control character (a line break or a tab, say), which a design file cannot keep in an id"));
+    }
+    None
 }
 
 impl<'de> Deserialize<'de> for DrawId {
