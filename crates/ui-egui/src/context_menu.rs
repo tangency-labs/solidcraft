@@ -911,14 +911,23 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 item
             })
             .collect(),
-        Target::SelectionMode => crate::navigation_slots::selection_mode_icons()
-            .map(|(mode, icon)| {
-                let label = app.tr_by_id(crate::selection_mode::label_id(mode));
-                let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
-                item.icon = icon.into();
-                item
-            })
-            .collect(),
+        Target::SelectionMode => {
+            let mut v: Vec<Item> = crate::navigation_slots::selection_mode_icons()
+                .map(|(mode, icon)| {
+                    let label = app.tr_by_id(crate::selection_mode::label_id(mode));
+                    let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
+                    item.icon = icon.into();
+                    item
+                })
+                .collect();
+            // What a plain click on a face also does: show the dimensions that made it (#6642).
+            v.push(Item::sep());
+            let on = app.preferences.dimensions_on_face_click;
+            let label = app.tr_by_id("select.dimensions_on_click");
+            let item = cmd(app, "select.dimensions_on_click", label).with(json!({ "on": !on }));
+            v.push(checked_choice(app, item, &json!(on)));
+            v
+        }
         Target::ViewTool => {
             let latched = match app.viewport.nav {
                 Some(crate::viewport::NavMode::Orbit) => "orbit",
@@ -1081,7 +1090,7 @@ fn moved_from(doc: &solidcraft_engine::doc::Document, body: &str, component: u64
 }
 
 /// A feature and its profile sketch, if it has one.
-fn feature_and_sketch(app: &SolveApp, f: Option<u64>) -> (Option<u64>, Option<u64>) {
+pub(crate) fn feature_and_sketch(app: &SolveApp, f: Option<u64>) -> (Option<u64>, Option<u64>) {
     let feature = f.and_then(|f| app.session.doc.feature(f));
     // An edge flange's profile sketch is its `profile`, not a `sketch` field (#3516).
     let sketch = feature.and_then(|f| crate::timeline::TimelineKind::of(&f.kind).profile_sketch().map(|s| s.0)).or_else(|| {
@@ -1115,13 +1124,14 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let one = |item: Item| rule.one(item);
     let profile = act("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({"sketch": sketch.map(|s| s.0)})).on(sketch.is_some());
     let profile = crate::timeline::naming_profile_sketch(app, profile, sketch.map(|s| s.0));
-    let dimensions = act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch.map(|s| s.0)})).on(sketch.is_some());
+    let values = sketch.is_some() || !crate::feature_dims::inputs(app, id).is_empty();
+    let dimensions = act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch.map(|s| s.0), "feature": id})).on(values);
     let mut items = vec![
         one(act("ui.editFeature", "Edit Feature", "edit").with(json!({"feature":id})).on(exists)),
         // Off without a reason for a feature that has no profile sketch: selecting one feature
         // would not turn it on.
         if sketch.is_some() { one(profile) } else { profile },
-        if sketch.is_some() { one(dimensions) } else { dimensions },
+        if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     if is_construction {
@@ -1351,7 +1361,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.editFeature", "Edit Feature", "edit").with(json!({ "feature": feature })).on(feature.is_some()));
         let profile = act("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch })).on(sketch.is_some());
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
-        v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch })).on(sketch.is_some()));
+        let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
+        v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
@@ -4624,8 +4635,10 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::SelectionMode);
         let menu = describe(&h.app);
-        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry"]);
+        let labels: Vec<_> =
+            menu["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str().filter(|l| !l.is_empty()).map(str::to_owned)).collect();
+        // The six modes, then whether a click on a face also shows its dimensions (#6642).
+        assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry", "Show dimensions on click"]);
         let current = |h: &crate::scenario::Harness| {
             items(&h.app, &Target::SelectionMode).iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect::<Vec<_>>()
         };
@@ -4636,6 +4649,12 @@ mod tests {
         h.call("ui.start", json!({"command":"select.mode"}));
         assert_eq!(current(&h), ["Parts"]);
         assert!(!error(&h));
+        // The row switches it, off by default, and is ticked while it is on.
+        assert!(!h.app.preferences.dimensions_on_face_click);
+        h.call("ui.menuPick", json!({"item":"Show dimensions on click"}));
+        assert!(h.app.preferences.dimensions_on_face_click);
+        h.call("ui.start", json!({"command":"select.mode"}));
+        assert_eq!(current(&h), ["Parts", "Show dimensions on click"]);
         assert!(h.app.session.undo.is_empty(), "what a click picks is not a design edit");
     }
 

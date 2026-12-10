@@ -1264,6 +1264,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && pick(app, &proj, p).is_empty()
                         && (crate::render_workspace::active(app)
                             || (crate::dim_view::hit(p).is_none()
+                                && !crate::feature_dims::at(p)
                                 && crate::sketch_tools::glyph_at(p).is_none()
                                 && crate::sketch_group_canvas::glyph_at(p).is_none()))
                 })

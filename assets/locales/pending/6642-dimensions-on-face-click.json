@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.select_dimensions_on_click": "إظهار الأبعاد عند النقر",
+    "select.dimensions_on_click": "إظهار الأبعاد عند النقر"
+  },
+  "en": {
+    "cmd.select_dimensions_on_click": "Show Dimensions on Click",
+    "select.dimensions_on_click": "Show dimensions on click"
+  },
+  "he": {
+    "cmd.select_dimensions_on_click": "הצגת מידות בלחיצה",
+    "select.dimensions_on_click": "הצגת מידות בלחיצה"
+  },
+  "ja": {
+    "cmd.select_dimensions_on_click": "クリックで寸法を表示",
+    "select.dimensions_on_click": "クリックで寸法を表示"
+  },
+  "vi": {
+    "cmd.select_dimensions_on_click": "Hiện kích thước khi nhấp",
+    "select.dimensions_on_click": "Hiện kích thước khi nhấp"
+  },
+  "zh": {
+    "cmd.select_dimensions_on_click": "单击时显示尺寸",
+    "select.dimensions_on_click": "单击时显示尺寸"
+  }
+}

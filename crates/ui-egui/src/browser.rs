@@ -340,7 +340,7 @@ mod model_tests;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
@@ -1382,7 +1382,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
     } else {
         app.tree.picked_components.clear();
         app.tree.picked_joints.clear();
-        let _ = app.run("select.set", json!({ "items": [sel] }));
+        let _ = app.run("select.set", json!({ "items": [sel.clone()] }));
+        // A sketch's or a feature's row shows its dimensions on the model, as a click on it
+        // there does (#6642).
+        if let Sel::Feature { .. } = sel {
+            crate::feature_dims::clicked(app, Some(&sel), None);
+        }
     }
 }
 
@@ -4712,6 +4717,11 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         .filter(|id| app.session.active_sketch != Some(*id))
     {
         let Some(ss) = st.sketch(id) else { continue };
+        // A sketch picked itself (not a feature or its face, whose values show instead), used up
+        // and so hidden: its lines under its dimensions, faint.
+        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+            sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
+        }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
@@ -4719,6 +4729,29 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
     crate::dim_view::set_model_drawn(drawn);
+}
+
+/// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
+/// (#6642): its geometry in the dimension colour, faint like a shadow so the model stays in front,
+/// and its construction, centre and projected lines fainter still, in the construction colour.
+fn sketch_shadow(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &cad_values::Plane,
+) {
+    let tk = Tokens::get();
+    let normal = Stroke::new(1.5, crate::prefs::dimension_colour(&app.preferences, false).gamma_multiply(0.4));
+    let reference = Stroke::new(1.0, tk.sketch_construction.gamma_multiply(0.3));
+    for (index, curve) in sk.curves.iter().enumerate() {
+        let points: Vec<egui::Pos2> = sk.polyline(index).into_iter().filter_map(|p| proj.to_screen(plane.to_world(p))).collect();
+        if points.len() < 2 {
+            continue;
+        }
+        let stroke = if curve.construction || curve.centerline || curve.link.is_some() { reference } else { normal };
+        painter.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
@@ -4784,14 +4817,14 @@ pub(crate) fn sketch_dims(
             crate::dim_view::count_prefix(c.count, asme)
                 + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
                 + tolerance.as_str(),
-            FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
+            crate::dim_view::model_value_font(app),
             col,
         );
-        let size = galley.size() + vec2(6.0, 2.0);
+        let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
         for line in &lay.lines {
-            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(1.0, col)));
+            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -4799,15 +4832,14 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
-            painter.rect_filled(r, tk.radius_sm / 2, back);
+            crate::dim_view::paint_model_value(painter, r, galley, col, fade);
             if basic {
                 painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
             }
-            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
             let turn = egui::emath::Rot2::from_angle(angle);

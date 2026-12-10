@@ -84,7 +84,7 @@ pub fn command_choice_checked(session: &Session, id: &str, params: &Value, curre
         "view.tool" => "tool",
         "view.visual_style" => "style",
         // The row toggles the setting, so its argument is the next value.
-        "view.ribbon_tabs_only" => return current.as_bool(),
+        "view.ribbon_tabs_only" | "select.dimensions_on_click" => return current.as_bool(),
         _ => return None,
     };
     let choice = params.get(key)?;

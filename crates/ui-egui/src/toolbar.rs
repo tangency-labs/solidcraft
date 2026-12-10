@@ -3917,6 +3917,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
                     app.viewport.edit_dimensions = None;
+                    app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
                 }
                 // A single Esc with nothing left to cancel keeps the sketch open (#1804); a quick

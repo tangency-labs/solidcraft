@@ -13,13 +13,13 @@ use solidcraft_kernel::api::record::brep::{Loop, OrientedEdge};
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
-    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
-    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
-    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
-    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
-    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, DimensionsOnClick, DimensionsOnClickParams, FeatureInfo, FeatureInput, Inspected, OmittedField, SelectModeParams,
+    SelectModeResult, SuppressChanged, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult,
+    TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams,
+    TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams,
+    TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams,
+    TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams,
+    TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -320,6 +320,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          the face's whole body, the feature that made it, the innermost placement or the top-level component holding it, or \
          sketch geometry only. A window setting: the design is untouched",
     ),
+    CommandSpec::new("select.dimensions_on_click", "Show Dimensions on Click", crate::checked!("select.dimensions_on_click", dimensions_on_click))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&DIMENSIONS_ON_CLICK_CONTRACT)
+        .output(output_schema_for::<DimensionsOnClick>)
+        .params(
+            "on?: bool (omitted: switch) → on?; a plain click on a face also shows the dimensions that made it, to drag or type \
+             (window setting, off by default)",
+        ),
     CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges))
         .icon("select")
         .noundo()
@@ -361,6 +371,7 @@ const REORDER_CONTRACT: TypedContract<TimelineReorderParams> = TypedContract::ne
 const REORDER_MANY_CONTRACT: TypedContract<TimelineReorderManyParams> = TypedContract::new();
 const REDEFINE_CONTRACT: TypedContract<TimelineRedefineParams> = TypedContract::new();
 const SELECT_MODE_CONTRACT: TypedContract<SelectModeParams> = TypedContract::new();
+const DIMENSIONS_ON_CLICK_CONTRACT: TypedContract<DimensionsOnClickParams> = TypedContract::new();
 const PLAY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::TimelinePlayParams> = crate::schema::TypedContract::new();
 
 fn play(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -3018,6 +3029,19 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
 fn select_mode(_s: &mut Session, p: &Value) -> Result<Value> {
     let mode = pick_mode(p.get("mode").unwrap_or(&Value::Null)).map_err(|e| bad("select.mode", e))?;
     reply("select.mode", SelectModeResult { mode, param_warnings: Vec::new() })
+}
+
+/// `select.dimensions_on_click`: check the request and echo it. The window applies it to its
+/// preference; the session and the design are not changed.
+fn dimensions_on_click(_s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.dimensions_on_click";
+    let p = match p {
+        Value::Null => json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(CMD, "parameters must be an object")),
+    };
+    let request: DimensionsOnClickParams = serde_json::from_value(p).map_err(|e| bad(CMD, e.to_string()))?;
+    reply(CMD, DimensionsOnClick { on: request.on, param_warnings: Vec::new() })
 }
 
 /// `select.mode`'s `mode`, with the handler's message for anything else.

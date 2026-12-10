@@ -37,6 +37,12 @@ macro_rules! sketch_preferences {
             /// Dimension text size). 1 draws it as the theme does; it also applies to Show Dimensions
             /// (#14121). A saved value outside the accepted range (a hand edit) reads as 1.
             dimension_text_scale: f32 = 1.0, PAGE_SKETCH, accept(DIMENSION_TEXT_SCALE);
+            /// A plain click on a face (in a part, or in the active component of an assembly) shows the
+            /// feature's values and its sketch's dimensions there to drag or type (#6642,
+            /// `feature_dims::clicked`; a click on a finished sketch shows its dimensions). Off by default: a click only selects, and Edit Dimensions
+            /// in a face's menu still shows them. The Selection mode menu's
+            /// `select.dimensions_on_click` row switches it.
+            dimensions_on_face_click: bool = false, PAGE_SKETCH;
             /// The Ellipse tool draws the major and minor axes as construction lines with the ellipse, so
             /// its half-axes and axes can be dimensioned. Off: the ellipse alone, and D on it gives its
             /// minor radius, labelled R, as before.

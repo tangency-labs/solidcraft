@@ -20,6 +20,7 @@ pub mod chain;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;
+pub mod dimension;
 pub mod drawing_break;
 pub mod eigen;
 pub mod exact;
