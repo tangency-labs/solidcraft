@@ -1073,6 +1073,11 @@ fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
     if let Some(b) = bodies.iter().find(|b| st.body(b).is_none()) {
         return Err(bad(cmd, format!("no body `{b}`")));
     }
+    // A body named twice is a slip: Stitch would sew it to itself and Thicken make two solids of it.
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(b) = bodies.iter().find(|b| !seen.insert(b.as_str())) {
+        return Err(bad(cmd, format!("body `{b}` was listed more than once")));
+    }
     Ok(bodies)
 }
 
@@ -5633,6 +5638,31 @@ mod tests {
         run(&mut s, "surface.stitch", json!({"bodies": ["SheetA", "SheetB"]}));
         let st = s.world_state().unwrap();
         assert_eq!(st.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["SheetA"]);
+        assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
+    }
+
+    /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
+    /// as it was. Before, Stitch failed inside the kernel ("SMLib failed (status 1001)") and
+    /// Thicken made two identical 10 × 10 × 2 solids of the one sheet.
+    #[test]
+    fn stitch_and_thicken_refuse_a_body_listed_twice() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "SheetA", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "SheetB", [10.0, 0.0], [20.0, 10.0]);
+        let before = s.doc.features.len();
+        for (cmd, p) in [
+            ("surface.stitch", json!({"bodies": ["SheetA", "SheetA"]})),
+            ("surface.stitch", json!({"bodies": ["SheetA", "SheetB", "SheetA"]})),
+            ("surface.thicken", json!({"bodies": ["SheetA", "SheetA"], "thickness": 2})),
+        ] {
+            let e = s.execute(cmd, &p).expect_err(&p.to_string()).to_string();
+            assert!(e.contains("body `SheetA` was listed more than once"), "{cmd} {p}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // Each named once, both still work.
+        run(&mut s, "surface.thicken", json!({"bodies": ["SheetA"], "thickness": 2, "body_name": "Slab"}));
+        assert!((volume(&s, "Slab") - 200.0).abs() < 1e-9);
+        run(&mut s, "surface.stitch", json!({"bodies": ["SheetA", "SheetB"]}));
         assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
     }
 
