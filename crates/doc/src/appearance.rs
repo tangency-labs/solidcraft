@@ -10,6 +10,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::Document;
+use crate::document::BodyCreators;
 
 /// A look: a name (a library entry's, or "Custom"), sRGB colour and opacity (1 = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -319,7 +320,7 @@ impl Document {
         match target {
             AppearanceTarget::Body(name) | AppearanceTarget::Face { body: name, .. } => {
                 let body = state.body(name).ok_or_else(|| crate::DocError::Invalid(format!("no body `{name}`")))?;
-                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body));
+                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body), &BodyCreators::search(self));
                 if let AppearanceTarget::Face { face, .. } = target {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
@@ -347,23 +348,26 @@ impl Document {
                         self.body_components.get(&b.name).copied().or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
                     }
                 };
+                let creators = BodyCreators::indexed(self);
                 let mut materials = state
                     .bodies
                     .iter()
                     .filter(|b| owner(b) == id)
-                    .map(|b| self.resolved_body_material(b.definition_name()).and_then(|m| self.material_look(m)));
+                    .map(|b| self.resolved_body_material_with(b.definition_name(), &creators).and_then(|m| self.material_look(m)));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
         }
     }
 
-    fn body_appearance_chain(&self, name: &str, component: u64) -> AppearanceChain {
+    /// `creators` finds the features that made the body and its seeds, for its material
+    /// ([`BodyCreators::indexed`] when building the chains of many bodies).
+    fn body_appearance_chain<'a>(&'a self, name: &str, component: u64, creators: &BodyCreators<'a>) -> AppearanceChain {
         AppearanceChain {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.resolved_body_material(name).and_then(|material| self.material_look(material)),
+            material: self.resolved_body_material_with(name, creators).and_then(|material| self.material_look(material)),
         }
     }
 
@@ -414,6 +418,7 @@ impl Document {
     pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
         let owners = self.model_body_components(state);
         let overrides = self.face_overrides_by_body();
+        let creators = BodyCreators::indexed(self);
         let mut faces_done = std::collections::HashSet::new();
         let mut body_done = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -436,7 +441,7 @@ impl Document {
                 }
             }
             faces_done.insert(name.to_string());
-            let chain = self.body_appearance_chain(name, owner);
+            let chain = self.body_appearance_chain(name, owner, &creators);
             if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
                 continue;
             }
@@ -452,14 +457,15 @@ impl Document {
         out
     }
 
-    /// Shared definition appearance for a computed occurrence body whose owning component is already known.
-    pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
+    /// Shared definition appearance for a computed occurrence body whose owning component is
+    /// already known, its material found through `creators` (see [`Self::body_appearance_chain`]).
+    pub(crate) fn model_body_look_in<'a>(&'a self, body: &crate::ModelBody, component: u64, creators: &BodyCreators<'a>) -> Option<Look> {
+        self.body_appearance_chain(body.definition_name(), component, creators).resolved().cloned()
     }
 
     /// Shared definition appearance for a computed occurrence body.
     pub fn model_body_look(&self, body: &crate::ModelBody) -> Option<Look> {
-        self.model_body_look_in(body, self.model_body_component(body))
+        self.model_body_look_in(body, self.model_body_component(body), &BodyCreators::search(self))
     }
 
     /// Effective body opacity given an already-resolved [`Self::model_body_look`].
@@ -477,7 +483,7 @@ impl Document {
     /// A body's look (without face appearances): its own, else its component's, else its
     /// material's.
     pub fn body_look(&self, name: &str, feature: u64) -> Option<Look> {
-        self.body_appearance_chain(name, self.body_component(name, feature)).resolved().cloned()
+        self.body_appearance_chain(name, self.body_component(name, feature), &BodyCreators::search(self)).resolved().cloned()
     }
 
     /// Face appearances on a body: (point on the face, look).
