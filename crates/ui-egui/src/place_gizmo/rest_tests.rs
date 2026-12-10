@@ -1,6 +1,7 @@
 //! The Rest handles: the marker drags the pad across the model and snaps to
 //! a sketch point as a click would; the grip turns a rectangular pad, also from Edit Feature.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -73,7 +74,7 @@ fn grip_turns_a_rectangular_rest_from_edit_feature() {
     h.settle();
     let ball = h.at(&json!({"handle": "rest:position"})).unwrap();
     let grip = h.at(&json!({"handle": "rest:rotate"})).unwrap();
-    assert!((grip[0] - ball[0]).hypot(grip[1] - ball[1]) > 20.0, "the grip stands off the ball: {grip:?} {ball:?}");
+    assert!((grip[0] - ball[0]).det_hypot(grip[1] - ball[1]) > 20.0, "the grip stands off the ball: {grip:?} {ball:?}");
     // A quarter turn of the grip about the ball on screen (the top view looks straight down).
     let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
     let to = [ball[0] - dy, ball[1] + dx];

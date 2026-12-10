@@ -1,6 +1,7 @@
 //! Booleans that failed, panicked or hung, replayed from the scripts in
 //! `examples/regressions/` (each script's description says what went wrong).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -67,7 +68,7 @@ fn intersection_never_keeps_material_outside_the_trimming_cylinder() {
         .unwrap()
         .positions
         .iter()
-        .map(|p| p.x.hypot(p.y))
+        .map(|p| p.x.det_hypot(p.y))
         .fold(0.0, f64::max);
     match r {
         Ok(_) => assert!(reach < 16.65 + 1e-2, "kept material out to radius {reach}"),
@@ -344,7 +345,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
-    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    let turn = 12.499_387_360_011_395_f64.det_atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.det_atan2(-9.304_772_414_970_133);
     s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
     s.refresh();
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
@@ -371,7 +372,7 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
     // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
-    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    let turn = 12.499_387_360_011_395_f64.det_atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.det_atan2(-9.304_772_414_970_133);
     s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
     s.refresh();
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [2], "sketch": 1}));
@@ -481,7 +482,7 @@ fn revolve_cut_round_a_box_corner_does_not_panic() {
     std::panic::set_hook(prev);
     assert_eq!(count.load(Ordering::SeqCst), 0, "kernel panics during the cut");
     let removed = before - volume(&s, "Body1");
-    let eighth = std::f64::consts::PI * 4.664761515876241_f64.powi(3) / 6.0;
+    let eighth = std::f64::consts::PI * 4.664761515876241_f64.det_powi(3) / 6.0;
     match result {
         Ok(_) => assert!((removed - eighth).abs() < 0.02 * eighth, "removed {removed}, an eighth of the ball is {eighth}"),
         Err(e) => assert!(removed.abs() < 1e-9, "{e}, yet the box lost {removed}"),
@@ -505,7 +506,7 @@ fn circles_drawn_twice_are_cut_once() {
         for i in -7i32..8 {
             for j in -8i32..9 {
                 let (x, y) = (f64::from(j) * 3.45 + if i % 2 != 0 { 1.725 } else { 0.0 }, f64::from(i) * 3.0);
-                if x.hypot(y) <= 20.7 {
+                if x.det_hypot(y) <= 20.7 {
                     centres.push([x, y]);
                 }
             }
@@ -631,7 +632,8 @@ fn eighteen_tabs_join_the_ribs_of_a_chamfered_base() {
         println!("#2059 volume {got:.6} / {expected:.6} mm³; one valid shell, eighteen tabs");
         for k in 0..6 {
             let angle = k as f64 * std::f64::consts::TAU / 6.0;
-            let p = |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos(), z);
+            let p =
+                |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.det_cos() - y * angle.det_sin(), x * angle.det_sin() + y * angle.det_cos(), z);
             for x in [15.5, 25.5, 35.5] {
                 assert!(mesh.contains(p(x, 0.0, 12.0)), "tab {k} at {x}");
                 assert!(!mesh.contains(p(x, 1.2, 12.0)), "tab {k} grew sideways at {x}");
@@ -1701,7 +1703,7 @@ fn ring_notch() -> f64 {
         let x1 = (18.4f64 * 18.4 - s * s).sqrt();
         let g = |x: f64| {
             let r = (x * x + s * s).sqrt();
-            18.4 * x - 0.5 * (x * r + s * s * (x + r).ln())
+            18.4 * x - 0.5 * (x * r + s * s * (x + r).det_ln())
         };
         g(x1) - g(17.6)
     };
@@ -1763,7 +1765,7 @@ fn raked_wedge(lean: f64) -> Session {
 /// the issue had it and moved by 0.02 mm, as it also tried.
 #[test]
 fn box_intersect_splits_the_end_off_a_raked_wedge_after_its_end_rounds() {
-    for lean in [10f64.to_radians().tan(), 0.0] {
+    for lean in [10f64.to_radians().det_tan(), 0.0] {
         let mut s = raked_wedge(lean);
         let whole = volume(&s, "Wedge");
         for (i, x0) in [55.0, 55.02].into_iter().enumerate() {
@@ -1983,7 +1985,7 @@ fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     let mut centers = Vec::new();
     for i in 0..12 {
         let angle = i as f64 * std::f64::consts::TAU / 12.;
-        let (c, s) = (angle.cos(), angle.sin());
+        let (c, s) = (angle.det_cos(), angle.det_sin());
         let outline: Vec<_> =
             [(-2., -2.), (2., -2.), (2., 2.), (-2., 2.)].into_iter().map(|(x, y)| [10.7 * c + x * c - y * s, 10.7 * s + x * s + y * c]).collect();
         outlines.push(outline);
@@ -2335,8 +2337,8 @@ fn cut_beside_a_sealed_void_keeps_the_body() {
     use std::f64::consts::PI;
     let r: f64 = 24.0;
     // The circle's segment beyond a chord at `d` from the centre, and its integral over `d`.
-    let segment = |d: f64| r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
-    let wedge = |d: f64| r * r * (d * (d / r).acos() - (r * r - d * d).sqrt()) + (r * r - d * d).powf(1.5) / 3.0;
+    let segment = |d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    let wedge = |d: f64| r * r * (d * (d / r).det_acos() - (r * r - d * d).sqrt()) + (r * r - d * d).det_powf(1.5) / 3.0;
     let sphere = 4.0 / 3.0 * PI * 8.0;
     let combine = |z: [f64; 2], tool: &[(&str, Value)], operation: &str| {
         let mut s = crate::session();
@@ -2508,10 +2510,13 @@ fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<
             let result = s.execute(command, &params);
             if x == 20 {
                 let error = result.err().ok_or_else(|| crate::EngineError::Other(format!("{command} accepted an empty intersection")))?;
-                assert!(
-                    error.to_string().contains("the intersection is empty: nothing of `Base` would remain; check that the profile overlaps the body"),
-                    "{error}"
-                );
+                // A Combine and a box have no profile: the hint names their tools.
+                let hint = match command {
+                    "solid.combine" => "check that the tool bodies overlap the body",
+                    "solid.box" => "check that the box overlaps the body",
+                    _ => "check that the profile overlaps the body",
+                };
+                assert!(error.to_string().contains(&format!("the intersection is empty: nothing of `Base` would remain; {hint}")), "{error}");
                 assert_eq!(s.doc.to_json(), before);
                 assert_eq!(s.model.state().bodies.len(), 2);
                 assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6);
@@ -2519,6 +2524,88 @@ fn empty_intersection_is_refused_without_changing_the_design() -> crate::Result<
             } else {
                 result?;
                 assert!((volume(&s, "Base") - 500.0).abs() < 1e-6);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Combine cut, and a box or cylinder cut, whose tool lies clear of the body removes nothing
+/// and says so, naming the tool, as an extrude cut does (#9969). Moved to overlap half the body,
+/// each removes material and warns of nothing. `Base` is a 10 mm cube at the origin.
+#[test]
+fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material() -> crate::Result<()> {
+    for command in ["solid.combine", "solid.box", "solid.cylinder"] {
+        for x in [5.0, 20.0] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            let (params, removed, hint) = match command {
+                "solid.combine" => {
+                    s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"Tool","operation":"new"}))?;
+                    (json!({"target":"Base","tools":["Tool"],"operation":"cut"}), 500.0, "check that the tool bodies overlap `Base`")
+                }
+                "solid.box" => {
+                    (json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"operation":"cut"}), 500.0, "check that the box overlaps a body")
+                }
+                // A disc of radius 2 about (x + 5, 5): at x 5 half of it lies in the cube.
+                _ => (
+                    json!({"base":[x + 5.0,5,0],"radius":2,"height":10,"operation":"cut"}),
+                    20.0 * std::f64::consts::PI,
+                    "check that the cylinder overlaps a body",
+                ),
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if x > 10.0 {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}");
+                assert!(said.contains(&format!("the cut removes no material; {hint}")), "{command}: {said:?}");
+            } else {
+                assert!((volume(&s, "Base") - (1000.0 - removed)).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("removes no material"), "{command}: {said:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Thicken cut and a Boundary Fill cut whose tool lies clear of the body remove nothing and
+/// say so, naming what to move, as a primitive cut does. Over the body each removes material and
+/// warns of nothing. `Base` is a 10 mm cube at the origin.
+#[test]
+fn a_thicken_or_boundary_fill_cut_that_misses_the_body_says_it_removes_no_material() -> crate::Result<()> {
+    for command in ["surface.thicken", "solid.boundary_fill"] {
+        for x in [0.0, 20.0] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            let (params, removed, hint) = if command == "surface.thicken" {
+                // A sheet half across the cube at x + 5, 10 high, made a slab 2 thick about it.
+                s.execute("sketch.create", &json!({"plane":"XY","name":"S"}))?;
+                s.execute("sketch.line", &json!({"points":[[x + 5.0,-5],[x + 5.0,5]],"ids":["l1"]}))?;
+                s.execute("sketch.finish", &json!({}))?;
+                s.execute("surface.extrude", &json!({"sketch":"S","curves":["l1"],"distance":10,"body_name":"Sheet"}))?;
+                (
+                    json!({"bodies":["Sheet"],"thickness":2,"symmetric":true,"operation":"cut"}),
+                    100.0,
+                    "check that the thickened surface overlaps a body",
+                )
+            } else {
+                // The cell two cubes share, x + 5 to x + 10.
+                s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"A","operation":"new"}))?;
+                s.execute("solid.box", &json!({"corner":[x + 5.0,0,0],"length":10,"width":10,"height":10,"body_name":"B","operation":"new"}))?;
+                (
+                    json!({"tools":["A","B"],"cells":[[x + 7.0,5,5]],"remove_tools":true,"operation":"cut"}),
+                    500.0,
+                    "check that the cells overlap a body",
+                )
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if x > 10.0 {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}");
+                assert!(said.contains(&format!("the cut removes no material; {hint}")), "{command}: {said:?}");
+            } else {
+                assert!((volume(&s, "Base") - (1000.0 - removed)).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("removes no material"), "{command}: {said:?}");
             }
         }
     }
@@ -2577,7 +2664,7 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
     let under = |big: f64| {
         let inner = |y: f64| {
             let a2 = big * big - y * y;
-            let f = |z: f64| 0.5 * (z * (a2 - z * z).sqrt() + a2 * (z / a2.sqrt()).asin());
+            let f = |z: f64| 0.5 * (z * (a2 - z * z).sqrt() + a2 * (z / a2.sqrt()).det_asin());
             f(4.0) - f(-4.0)
         };
         let n = 200;
@@ -2586,7 +2673,7 @@ fn spherical_shell_cuts_and_joins_a_block_crossing_its_hollow() {
     };
     // From x = 8 to the inner sphere, and from the outer sphere to x = 50.
     let (hollow, beyond) = (under(r) - 8.0 * 64.0, 50.0 * 64.0 - under(40.0));
-    let shell = 4.0 / 3.0 * std::f64::consts::PI * (40.0f64.powi(3) - r.powi(3));
+    let shell = 4.0 / 3.0 * std::f64::consts::PI * (40.0f64.det_powi(3) - r.det_powi(3));
     for (x0, length, operation, want) in [
         (-4.0, 8.0, "cut", 512.0),
         (8.0, 12.0, "cut", hollow),
@@ -2840,6 +2927,48 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
         .execute("solid.box", &json!({"length": 16, "width": 16, "height": 10, "center": [0, -10, 6], "operation": "cut", "targets": ["Plot"]}))
         .unwrap();
     assert!(!cup["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{cup}");
+
+    // A Mirror or a Pattern of a closed cut beside the middle leaves a second cavity, and says so
+    // as the cut does; a copy that opens on the outside says nothing.
+    let side = |x: f64, height: f64| json!({"base": [x, -2.2, 5], "axis": [0, 1, 0], "radius": 3.1, "height": height, "operation": "cut", "targets": ["Plot"], "name": "Logement"});
+    let copies = [
+        ("solid.mirror", json!({"features": ["Logement"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"features": ["Logement"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 8})),
+    ];
+    for (command, params) in &copies {
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.0)).unwrap();
+        let copy = s.execute(command, params).unwrap();
+        assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{command}");
+        let note = copy["warning"].as_str().unwrap_or_default();
+        assert!(note.contains("closed cavity inside `Plot`") && note.contains("60.38"), "{command}: {copy}");
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.3)).unwrap();
+        let open = s.execute(command, params).unwrap();
+        assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{command}: {open}");
+    }
+
+    // A Combine that cuts with a 4 mm cube lying wholly inside the plot leaves a 64 mm³ cavity and
+    // says so, and so does its Mirror; a cube that pokes out of the top face says nothing.
+    let combine = |top: f64| {
+        let mut s = plot();
+        s.execute(
+            "solid.box",
+            &json!({"corner": [3, -12, top - 4.0], "length": 4, "width": 4, "height": 4, "operation": "new", "body_name": "Magnet"}),
+        )
+        .unwrap();
+        let cut = s.execute("solid.combine", &json!({"target": "Plot", "tools": ["Magnet"], "operation": "cut"})).unwrap();
+        (s, cut)
+    };
+    let (mut s, closed) = combine(7.0);
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(2));
+    let note = closed["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("closed cavity inside `Plot`") && note.contains("64"), "{closed}");
+    let copy = s.execute("solid.mirror", &json!({"features": ["Combine1"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{copy}");
+    assert!(copy["warning"].as_str().unwrap_or_default().contains("closed cavity inside `Plot`"), "{copy}");
+    let (_, open) = combine(12.0);
+    assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{open}");
 }
 
 /// Issue #10: fuzzer seed 73. Extrude an arc-sided profile, fillet two top edges, then join a box.
@@ -3247,8 +3376,8 @@ fn a_fillet_of_a_tangent_chain_ends_at_a_slight_bend() {
     let centre = [63.456_646_255_239_15_f64, 82.214_682_667_011_74];
     let (arc_start, bend) = ([74.971_633_941_353_83_f64, 34.586_906_542_268_86], [35.728_226_336_305_426_f64, 41.814_995_430_607_56]);
     let handle_end = [156.619_250_155_198_76_f64, 54.326_885_432_751_18];
-    let about = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
-    let (sweep, handle) = (about(arc_start) - about(bend), (handle_end[0] - arc_start[0]).hypot(handle_end[1] - arc_start[1]));
+    let about = |p: [f64; 2]| (p[1] - centre[1]).det_atan2(p[0] - centre[0]);
+    let (sweep, handle) = (about(arc_start) - about(bend), (handle_end[0] - arc_start[0]).det_hypot(handle_end[1] - arc_start[1]));
     let r = 2.0_f64;
     let (area, c) = ((1.0 - std::f64::consts::FRAC_PI_4) * r * r, r * (10.0 - 3.0 * std::f64::consts::PI) / (3.0 * (4.0 - std::f64::consts::PI)));
     let want = area * (sweep * (49.0 + c) + handle);
@@ -3438,8 +3567,8 @@ fn crossed_hollow_twisted_vanes_join() {
         ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
         ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "3 mm", "symmetric": true, "body_name": "Vane"})),
         ("solid.move", json!({"bodies": ["Vane"], "angle": "90 deg", "origin": [0, 0, 25], "copy": true})),
-        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F4:inner(F3:side:l1)#1@F5.1", "F4:inner(F3:side:l1)#2@F5.1"], "thickness": "3 mm"})),
-        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)#2", "F4:inner(F3:side:l1)#1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F3:side:l1@F5.1", "F4:inner(F3:side:l1)@F5.1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)", "F3:side:l1"], "thickness": "3 mm"})),
     ] {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
@@ -3708,8 +3837,8 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let pi = std::f64::consts::PI;
     let half_torus = pi * pi * 500.0 * 0.25;
     // The cross cylinder (r 0.1, axis 0.05 above the face) less its segment below the face.
-    let (r, theta) = (0.1, 2.0 * (0.5f64).acos());
-    let cross = (pi * r * r - r * r / 2.0 * (theta - theta.sin())) * 0.8;
+    let (r, theta) = (0.1, 2.0 * (0.5f64).det_acos());
+    let cross = (pi * r * r - r * r / 2.0 * (theta - theta.det_sin())) * 0.8;
     let holes = 3.0 * pi * 0.05 * 0.05 * 0.2;
     let (cx, cy, cr, n) = (500.4999963915984, 0.060099999855567805, 0.06, 2000);
     let cell = 2.0 * cr / n as f64;
@@ -3717,8 +3846,8 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     for i in 0..n {
         for j in 0..n {
             let (x, y) = (cx - cr + (i as f64 + 0.5) * cell, cy - cr + (j as f64 + 0.5) * cell);
-            let h = 0.25 - (x.hypot(y) - 500.0).powi(2);
-            if (x - cx).hypot(y - cy) <= cr && h > 0.0 {
+            let h = 0.25 - (x.det_hypot(y) - 500.0).det_powi(2);
+            if (x - cx).det_hypot(y - cy) <= cr && h > 0.0 {
                 notch += h.sqrt().min(0.25) * cell * cell;
             }
         }
@@ -3813,7 +3942,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     let joined = volume(&s, "Body1");
     s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
     let cradle = volume(&s, "Body1");
-    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let segment = 100.0_f64.det_powi(2) * 0.75_f64.det_acos() - 75.0 * (100.0_f64.det_powi(2) - 75.0_f64.det_powi(2)).sqrt();
     let want = cradle + 50.0 * segment;
     assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
 }
@@ -3837,7 +3966,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
     const MEASURED: f64 = 2e-7;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
     let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
-    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let segment = 100.0_f64.det_powi(2) * 0.75_f64.det_acos() - 75.0 * (100.0_f64.det_powi(2) - 75.0_f64.det_powi(2)).sqrt();
     let boxed = 178.0 * 50.0 * 25.0;
     let filled = boxed - 50.0 * segment;
     let mut results = Vec::new();
@@ -3893,7 +4022,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
     const MEASURED: f64 = 2e-7;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
     let close = |got: f64, want: f64| got.is_finite() && want.is_finite() && (got - want).abs() <= MEASURED * got.abs().max(want.abs());
-    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let segment = 100.0_f64.det_powi(2) * 0.75_f64.det_acos() - 75.0 * (100.0_f64.det_powi(2) - 75.0_f64.det_powi(2)).sqrt();
     let boxed = 178.0 * 50.0 * 25.0;
     for operation in ["join", "cut", "intersect"] {
         let mut s = crate::session();
@@ -4450,7 +4579,7 @@ fn annulus_profile(ri: f64, ro: f64, z0: f64, z1: f64) -> Value {
 fn rib_points(angle_deg: f64, r0: f64, r1: f64, thickness: f64) -> Vec<[f64; 2]> {
     let half = thickness / 2.0;
     let t = angle_deg.to_radians();
-    let (c, s) = (t.cos(), t.sin());
+    let (c, s) = (t.det_cos(), t.det_sin());
     // Six decimals, as a typed sketch point has, so the ribs' sides coincide only to that precision.
     let at = |x: f64, y: f64| [((x * c - y * s) * 1.0e6).round() / 1.0e6, ((x * s + y * c) * 1.0e6).round() / 1.0e6];
     vec![at(r0, -half), at(r1, -half), at(r1, half), at(r0, half)]
@@ -4540,20 +4669,20 @@ fn check_joined_tube(s: &Session, z: f64, tr: f64, fillet: bool) {
 fn rib_root_round_volume(r: f64, z: f64, tr: f64) -> f64 {
     let (bore, side) = (22.0_f64, 1.5_f64);
     let cy = side + r;
-    let cx = ((bore - r).powi(2) - cy * cy).sqrt();
-    let beta = (cy / cx).atan();
+    let cx = ((bore - r).det_powi(2) - cy * cy).sqrt();
+    let beta = (cy / cx).det_atan();
     let corner = ((bore * bore - side * side).sqrt(), side);
-    let contact = (bore * beta.cos(), bore * beta.sin());
+    let contact = (bore * beta.det_cos(), bore * beta.det_sin());
     let quad = [(cx, side), corner, contact, (cx, cy)];
     let twice: f64 = (0..4).map(|i| quad[i].0 * quad[(i + 1) % 4].1 - quad[(i + 1) % 4].0 * quad[i].1).sum();
-    let theta = beta - (side / bore).asin();
-    let segment = bore * bore / 2.0 * (theta - theta.sin());
+    let theta = beta - (side / bore).det_asin();
+    let segment = bore * bore / 2.0 * (theta - theta.det_sin());
     let sector = r * r / 2.0 * (std::f64::consts::FRAC_PI_2 + beta);
     let section = twice.abs() / 2.0 + segment - sector;
     let half = tr / 2.0;
     let covered = if half > side && z - 14.0 > -80.0 {
-        let big = |y: f64| (y * (bore * bore - y * y).sqrt() + bore * bore * (y / bore).asin()) / 2.0;
-        let small = |u: f64| (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).clamp(-1.0, 1.0).asin()) / 2.0;
+        let big = |y: f64| (y * (bore * bore - y * y).sqrt() + bore * bore * (y / bore).det_asin()) / 2.0;
+        let small = |u: f64| (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).clamp(-1.0, 1.0).det_asin()) / 2.0;
         6.0 * (big(half) - big(side) - cx * (half - side) - (small(half - cy) - small(-r)))
     } else {
         0.0
@@ -4588,7 +4717,7 @@ fn rib_root_round_volume(r: f64, z: f64, tr: f64) -> f64 {
 /// Integration tolerance is 0.05 mm³. One missing tube rib changes the volume by hundreds of mm³;
 /// a missing ring rib that a tube rib covers changes it by the least, 0.35 mm³ (`TR = 3`).
 fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
-    let area = |r: f64, xin: f64, half: f64| half * (r * r - half * half).sqrt() + r * r * (half / r).asin() - xin * (2.0 * half);
+    let area = |r: f64, xin: f64, half: f64| half * (r * r - half * half).sqrt() + r * r * (half / r).det_asin() - xin * (2.0 * half);
     let pi = std::f64::consts::PI;
     let a = tr / 2.0;
     let v_ann = pi * (25.0 * 25.0 - 22.0 * 22.0) * 300.0;
@@ -4596,7 +4725,7 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     let v_ring = pi * (19.5 * 19.5 - 5.0 * 5.0) * 20.0;
     let v_rr = 4.0 * 6.0 * (23.5 - 16.5) * tr;
     let ring_in_ring = 4.0 * 6.0 * area(19.5, 16.5, a);
-    let to_circle = a * (22.0 * 22.0 - a * a).sqrt() + 22.0 * 22.0 * (a / 22.0).asin();
+    let to_circle = a * (22.0 * 22.0 - a * a).sqrt() + 22.0 * 22.0 * (a / 22.0).det_asin();
     let ring_in_wall = 4.0 * 6.0 * (23.5 * (2.0 * a) - to_circle);
     let lz = ((z - 14.0).min(0.0) - (z - 20.0).max(-80.0)).max(0.0);
     let bore_overlap = 4.0 * lz * area(22.0, 19.5, 1.5);
@@ -4773,4 +4902,37 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert!(m.centroid.x.abs() < 1e-6, "chamfer={chamfer} Band centroid not symmetric in X: {:?}", m.centroid);
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
     }
+}
+
+/// #19256: two radius-0.18 bosses on a radius-1.5 cylindrical base.
+/// The bosses' centres are 0.35999 mm apart: their walls almost touch.
+#[test]
+fn joining_almost_overlapping_cylindrical_bosses_builds() {
+    let mut s = crate::session();
+    s.execute("solid.cylinder", &json!({"radius": 1.5, "height": 4, "body_name": "Base"})).unwrap();
+    for y in [-0.179995, 0.179995] {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": {"origin": [1.2, y, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 0.18})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 0.36, "operation": "join", "targets": ["Base"]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Base").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    // The base plus two discs, less their lens, extruded through 0.36 mm.
+    // For equal radii r and centre separation d, the lens has area
+    // 2 r² acos(d/(2r)) - d/2 sqrt(4r²-d²).
+    let r: f64 = 0.18;
+    let d: f64 = 0.35999;
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let want = std::f64::consts::PI * 1.5 * 1.5 * 4.0 + (2.0 * std::f64::consts::PI * r * r - lens) * 0.36;
+    let got = volume(&s, "Base");
+    assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }

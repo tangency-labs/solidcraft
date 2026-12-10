@@ -157,8 +157,12 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.holes",
     "inspect.interference",
     "inspect.socket_reach",
+    // Rebuilds the design once per value, 200 at most.
+    "inspect.parameter_sweep",
     "inspect.parameter_variants",
     "inspect.sweep_clearance",
+    // Every face against every other, on each body.
+    "inspect.machinability",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -3113,17 +3117,18 @@ mod tests {
         (h.app.offload_control_into(&h.ctx, req, JobTarget::App), reply)
     }
 
-    /// Undo back to `base` (`undo` steps), at once, and run `request` at once on the window
-    /// thread, as it ran before #25448 (with the preference off it still does): its reply.
-    fn again_at_once(h: &mut crate::scenario::Harness, base: &solidcraft_engine::doc::Document, undo: usize, request: &Value) -> Value {
+    /// A second plate with `holes` holes, made as the first was, that runs `request` at once on
+    /// the window thread, as it ran before #25448 (with the preference off it still does): the
+    /// plate and its reply. It is no undo of the first plate, since a feature made after an undo
+    /// takes a new id (#28014).
+    fn again_at_once(holes: u32, base: &solidcraft_engine::doc::Document, request: &Value) -> (crate::scenario::Harness, Value) {
+        let mut h = plate_with_holes(holes);
         h.app.apply_off_thread = None;
-        while h.app.session.undo.len() > undo {
-            h.app.run("edit.undo", json!({})).unwrap();
-        }
-        assert!(*base == *h.app.session.doc, "back to the design the batch was sent for");
-        let (req, reply) = offload(h, request);
+        assert!(*base == *h.app.session.doc, "the design the batch was sent for");
+        let (req, reply) = offload(&mut h, request);
         h.app.run_control(&h.ctx, req.expect("runs at once"));
-        reply.try_recv().expect("answered at once")
+        let reply = reply.try_recv().expect("answered at once");
+        (h, reply)
     }
 
     /// #25448: a batch that measures first, then changes the design, then exports it. The frame it
@@ -3161,10 +3166,10 @@ mod tests {
         assert!(history > undo);
 
         std::fs::remove_file(&path).unwrap();
-        let here = again_at_once(&mut h, &base, undo, &request);
+        let (twin, here) = again_at_once(12, &base, &request);
         assert_eq!(untimed(&beside), untimed(&here));
-        assert!(*doc == *h.app.session.doc, "the same design");
-        assert_eq!(history, h.app.session.undo.len(), "the same history");
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
         assert!(file == std::fs::read(&path).unwrap(), "the same file, to the byte");
     }
 
@@ -3182,7 +3187,6 @@ mod tests {
             commands.insert(2, json!({"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 2}}));
             request["rollback"] = json!(rollback);
             let base = h.app.session.doc.clone();
-            let undo = h.app.session.undo.len();
             let (left, reply) = offload(&mut h, &request);
             assert!(left.is_none(), "the batch leaves the window thread");
             worker_done(&mut h.app);
@@ -3193,10 +3197,10 @@ mod tests {
             assert_eq!(*base == *h.app.session.doc, rollback, "rollback {rollback}");
             let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
 
-            let here = again_at_once(&mut h, &base, undo, &request);
+            let (twin, here) = again_at_once(4, &base, &request);
             assert_eq!(untimed(&beside), untimed(&here), "rollback {rollback}");
-            assert!(*doc == *h.app.session.doc, "rollback {rollback}: the same design");
-            assert_eq!(history, h.app.session.undo.len(), "rollback {rollback}: the same history");
+            assert!(*doc == *twin.app.session.doc, "rollback {rollback}: the same design");
+            assert_eq!(history, twin.app.session.undo.len(), "rollback {rollback}: the same history");
         }
     }
 
@@ -3213,7 +3217,6 @@ mod tests {
         let measure = json!({"command": "inspect.measure", "params": {}});
         let request = json!({"commands": [cut(20.0), measure.clone(), cut(40.0), measure]});
         let base = h.app.session.doc.clone();
-        let undo = h.app.session.undo.len();
         let (left, reply) = offload(&mut h, &request);
         assert!(left.is_none(), "the batch leaves the window thread");
         worker_done(&mut h.app);
@@ -3238,10 +3241,10 @@ mod tests {
         assert_eq!(beside["result"]["completed"], 4, "{beside}");
         let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
 
-        let here = again_at_once(&mut h, &base, undo, &request);
+        let (twin, here) = again_at_once(4, &base, &request);
         assert_eq!(untimed(&beside), untimed(&here));
-        assert!(*doc == *h.app.session.doc, "the same design");
-        assert_eq!(history, h.app.session.undo.len(), "the same history");
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
     }
 
     /// #25448 and #29189, measured (run with `--include-ignored`; prints one `MEASURE` line): how
