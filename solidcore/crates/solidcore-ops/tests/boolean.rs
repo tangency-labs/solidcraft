@@ -10723,6 +10723,7 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
 /// ring lies tangent to the bore along `z = 0` must succeed regardless of cut order and
 /// match the volume of cutting the torus first and boring second.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let pts = [
@@ -10748,6 +10749,8 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
         let (rec, _) = b.to_record().unwrap();
         Body::from_record(&rec, true).unwrap().0
     };
+    let fractions: Vec<_> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+    let tol = 5e-6;
 
     for (axis_name, axis) in [("negY", [0.0, -1.0, 0.0]), ("posY", [0.0, 1.0, 0.0])] {
         for (s_deg, e_deg) in [(90.0, 90.0), (100.0, 100.0), (120.0, 80.0)] {
@@ -10809,16 +10812,67 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
                     )
                 })
                 .unwrap();
-            for (order, body) in [("bore first", &got_body), ("torus first", &ref_body)] {
+            // Six box faces, one torus and one cylinder. An upward sweep under 90 degrees
+            // ends inside the box and adds its cap in place of the opening on the side.
+            // Besides the box's 12 edges and 8 vertices, there are three rim arcs, two
+            // circular ends, two arch halves and two seams, meeting at six vertices.
+            // The bore-first extrusion uses two semicylinders: one more face, a second
+            // vertical seam and one extra split on each bore rim.
+            let upward = if axis[1] < 0.0 { e_deg } else { s_deg };
+            let cap = usize::from(upward < 90.0);
+            for (order, body, counts) in [
+                ("bore first", &got_body, [9 + cap, 24, 16]),
+                ("torus first", &ref_body, [8 + cap, 21, 14]),
+            ] {
                 assert!(body.is_manifold_solid().unwrap(), "{label} {order}");
                 let chk = body.check(CheckLevel::All).unwrap();
                 assert!(chk.is_valid(), "{label} {order}: {}", chk.text);
-                let record = body.to_record().unwrap().0;
+                assert_eq!(body.counts().unwrap(), counts, "{label} {order}");
+                let (record, topology) = body.to_record().unwrap();
+                let samples = body.edge_samples(&topology, &fractions).unwrap();
+                let mut arch_edges = 0;
+                for (edge, points) in record.edges.iter().zip(samples) {
+                    let [a, b] = edge.uses.as_slice() else {
+                        continue;
+                    };
+                    let surfaces = (
+                        &record.faces[a.face as usize].surface,
+                        &record.faces[b.face as usize].surface,
+                    );
+                    if !matches!(
+                        surfaces,
+                        (Surface::Cylinder { .. }, Surface::Torus { .. })
+                            | (Surface::Torus { .. }, Surface::Cylinder { .. })
+                    ) {
+                        continue;
+                    }
+                    arch_edges += 1;
+                    assert_eq!(
+                        points.len(),
+                        fractions.len(),
+                        "{label} {order}: arch samples"
+                    );
+                    for [x, y, z] in points {
+                        let bore_gap = (det::hypot(x, y) - 20.0).abs();
+                        let ring = det::hypot(x + 40.0, z) - 40.0;
+                        let torus_gap = (det::hypot(ring, y) - 20.0).abs();
+                        assert!(
+                            bore_gap <= tol && torus_gap <= tol,
+                            "{label} {order}: arch at ({x}, {y}, {z}) is {bore_gap} mm from the bore and {torus_gap} mm from the torus"
+                        );
+                        // The rim also lies on both surfaces, but not on the arch factor.
+                        assert!(
+                            z >= -tol && (x + z * z / 160.0).abs() <= tol,
+                            "{label} {order}: ({x}, {y}, {z}) is off the upper arch"
+                        );
+                    }
+                }
+                assert_eq!(arch_edges, 2, "{label} {order}: cylinder-torus arch edges");
                 for y in [-20.0, 20.0] {
                     assert!(
                         record.vertices.iter().any(|v| {
                             let [x, vy, z] = v.point;
-                            x.abs() <= 5e-6 && (vy - y).abs() <= 5e-6 && z.abs() <= 5e-6
+                            x.abs() <= tol && (vy - y).abs() <= tol && z.abs() <= tol
                         }),
                         "{label} {order}: the arch must join the rim at (0, {y}, 0)"
                     );
