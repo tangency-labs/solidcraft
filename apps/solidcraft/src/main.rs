@@ -543,8 +543,11 @@ impl eframe::App for App {
             if self.frames == 2 {
                 mark("start page up (first app frame presented)");
                 // A DMG install has no installer step: put solidcraft-cli on PATH, quietly.
+                // A system out of threads skips it: the next launch tries again (#26214).
                 #[cfg(target_os = "macos")]
-                std::thread::spawn(solidcraft_ui_egui::cli_link::install_on_launch);
+                if let Err(e) = solidcraft_ui_egui::worker::spawn("cli link", solidcraft_ui_egui::cli_link::install_on_launch) {
+                    log::warn!("solidcraft-cli was not linked onto PATH: {e}");
+                }
                 // Automation runs (a control port was asked for) leave the user's AI apps alone.
                 if !self.take_focus_unwanted {
                     solidcraft_ui_egui::ai_connect::begin(&mut self.solve);
@@ -624,15 +627,16 @@ impl eframe::App for App {
             log::warn!("graphics: safe graphics record not saved: {reason}");
         }
         // Start shader-compile wait, picture-capture gate close, and parallel agent-process
-        // shutdown concurrently before flushing saves and recovery snapshots (#25422).
-        let gpu_wait = self.gpu_job.take().map(|job| {
-            std::thread::spawn(move || {
+        // shutdown concurrently before flushing saves and recovery snapshots (#25422). A wait the
+        // system gives no thread is done here, first: the saves below still happen (#26214).
+        let gpu_wait = self.gpu_job.take().and_then(|job| {
+            solidcraft_ui_egui::worker::spawn_or_run("shader compile wait", move || {
                 if !job.wait(std::time::Duration::from_secs(10)) {
                     log::warn!("the viewport's shader compile was still running as the app closed");
                 }
             })
         });
-        let capture_wait = std::thread::spawn(|| {
+        let capture_wait = solidcraft_ui_egui::worker::spawn_or_run("picture capture wait", || {
             // Pictures still being drawn off the window thread (Home cards, file previews) end
             // before the GPU is torn down: one drawn while the process exits can crash the driver.
             if !solidcraft_engine::capture::close(std::time::Duration::from_secs(5)) {
@@ -656,7 +660,9 @@ impl eframe::App for App {
         if let Some(handle) = gpu_wait {
             let _ = handle.join();
         }
-        let _ = capture_wait.join();
+        if let Some(handle) = capture_wait {
+            let _ = handle.join();
+        }
         for handle in agent_waits {
             let _ = handle.join();
         }
