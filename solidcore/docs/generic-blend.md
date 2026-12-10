@@ -868,7 +868,7 @@ that hangs from the face, is built as if the face went on: the face is continued
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a
 flat at the face's height, a shelf. This holds too where the rail leaves the face past an end of the
 chamfered edge, at an end where the face's side edge is concave: a window whose inner corners are
-filled, so that its ceiling stops short of its sides (#27668). The end there is left open and cut by
+filled, so that its ceiling stops short of its sides. The end there is left open and cut by
 the plane of the face that ends the chamfer. A round is refused there, naming the radius at which its
 rail reaches the hanging wall: its face would meet the shelf tangentially. Within about a thousandth
 of a millimetre past that size the shelf is smaller than the tolerance it is sewn to, and the chamfer
