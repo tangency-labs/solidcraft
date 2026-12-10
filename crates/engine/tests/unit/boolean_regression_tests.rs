@@ -3684,10 +3684,9 @@ fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
 
 /// A cube with a 20 mm bore through its middle, cut by a Two Sides revolve, 90° each way, of
 /// the bore's own circle about the cube's bottom edge 40 mm away. The torus meets the bore
-/// tangentially along that circle, and the boolean refuses it ("no radial sector of the edge
-/// takes the new edge use"), as it does at 100°/100°, while 120°/80° works
-/// ([T-73](https://tickets.solidcraft.io/t/73)). The same cuts made the other way round (the
-/// revolve first, then the bore) build, so the volume must match that.
+/// tangentially along that circle. The boolean used to refuse the bore-first order with
+/// "no radial sector of the edge takes the new edge use"
+/// ([T-73](https://tickets.solidcraft.io/t/73)). Both cut orders must give the same volume.
 #[test]
 fn two_sided_revolve_cut_tangent_to_a_bore_matches_the_other_order() {
     let revolve = json!({"sketch": "S", "profiles": [{"curves": ["c1"]}], "axis": "l4", "angle": "90 deg", "angle2": "90 deg", "operation": "cut", "targets": ["Cube"]});

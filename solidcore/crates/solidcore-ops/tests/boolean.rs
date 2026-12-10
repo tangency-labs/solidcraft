@@ -10691,9 +10691,10 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
     };
 
     for (axis_name, axis) in [("negY", [0.0, -1.0, 0.0]), ("posY", [0.0, 1.0, 0.0])] {
-        for (s_deg, e_deg) in [(90.0_f64, 90.0_f64), (100.0, 100.0), (120.0, 80.0)] {
-            let total = (s_deg + e_deg).to_radians();
-            let start = (-s_deg).to_radians();
+        for (s_deg, e_deg) in [(90.0, 90.0), (100.0, 100.0), (120.0, 80.0)] {
+            let total = (s_deg + e_deg) * (PI / 180.0);
+            let start = -s_deg * (PI / 180.0);
+            let label = format!("rt_{axis_name}_1arc_{s_deg}_{e_deg}");
             let rot = solidcore_ops::affine::rotation([-40.0, 0.0, 0.0], axis, start).unwrap();
             let make_tool = || {
                 let profile = vec![Curve::Arc {
@@ -10736,31 +10737,45 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
                 .unwrap();
             let want = volume(&ref_body);
 
-            let label = format!("rt_{axis_name}_1arc_{s_deg}_{e_deg}");
             let bored = roundtrip(
                 extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 80.0)
                     .unwrap(),
             );
             let got_body = boolean(bored, make_tool(), BooleanOp::Subtract)
-                .unwrap()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{label}: {e}: {:?}, {:?}",
+                        session::take_failure_code(),
+                        session::take_failure_detail()
+                    )
+                })
                 .unwrap();
-            assert!(got_body.is_manifold_solid().unwrap(), "{label}");
-            let chk = got_body.check(CheckLevel::All).unwrap();
-            if axis_name == "posY" && (s_deg, e_deg) == (100.0, 100.0) {
-                // `posY` 100/100 emits separate `SmBSplineCurve::Test #13/#14 Bad CurveCusp`
-                // warnings (`offset ~= 5.1e-7`) unrelated to `NoRadialSectorBetween`; verify
-                // no other validity test fails.
-                let failed = chk.failed_tests();
-                assert!(
-                    failed.len() == chk.failures && failed.iter().all(|&t| t == 13 || t == 14),
-                    "{label}: {}",
-                    chk.text
-                );
-            } else {
-                assert!(chk.is_valid(), "{label}: {}", chk.text);
+            for (order, body) in [("bore first", &got_body), ("torus first", &ref_body)] {
+                assert!(body.is_manifold_solid().unwrap(), "{label} {order}");
+                let chk = body.check(CheckLevel::All).unwrap();
+                assert!(chk.is_valid(), "{label} {order}: {}", chk.text);
+                let record = body.to_record().unwrap().0;
+                for y in [-20.0, 20.0] {
+                    assert!(
+                        record.vertices.iter().any(|v| {
+                            let [x, vy, z] = v.point;
+                            x.abs() <= 5e-6 && (vy - y).abs() <= 5e-6 && z.abs() <= 5e-6
+                        }),
+                        "{label} {order}: the arch must join the rim at (0, {y}, 0)"
+                    );
+                }
             }
             let got = volume(&got_body);
             assert!(near(got, want), "{label}: got={got} vs want={want}");
+            if (s_deg, e_deg) == (90.0, 90.0) {
+                // At each y, t = sqrt(20^2 - y^2), a = 40 - t, b = 40 + t.
+                // The torus outside the bore removes the upper half of the section
+                // between radii a and b centred at x = -40, left of x = -t:
+                // (a sqrt(b^2 - a^2) + b^2 asin(a/b))/2 - pi a^2/4.
+                // Integrate over y and subtract that and the bore from 80^3.
+                let expected = 379_446.024_500_385_2;
+                assert!(near(got, expected), "{label}: got={got} vs {expected}");
+            }
         }
     }
 }

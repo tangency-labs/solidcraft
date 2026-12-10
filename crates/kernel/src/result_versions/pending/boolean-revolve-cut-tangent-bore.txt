@@ -1,1 +1,1 @@
-boolean: crossing SSI trace near tangency continues down to stepping tolerance (solidcore#3300)
+boolean: keep cylinder and torus intersections on the crossing arch up to the tangent rim (solidcore#3300, solidcore#3437)

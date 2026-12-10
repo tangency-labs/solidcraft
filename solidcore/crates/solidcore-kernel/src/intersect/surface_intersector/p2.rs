@@ -519,10 +519,8 @@ impl SurfaceIntersector<'_> {
     /// crossing point with normals within 3 degrees of a previous point a nearby
     /// tangency is sought.
     ///
-    /// A crossing point compares against `stepping_parallel_tol_radians`, while a start
-    /// or non-crossing point compares against `start_parallel_tol_radians`. A curve tangent
-    /// shorter than the active parallel tolerance makes a tangent point. `point` keeps what
-    /// was computed before an error.
+    /// A curve tangent shorter than `start_parallel_tol_radians` makes a tangent
+    /// point. `point` keeps what was computed before an error.
     ///
     /// # Errors
     ///
@@ -628,19 +626,6 @@ impl SurfaceIntersector<'_> {
         // init deviation with max distance between CrvPos and SurfacePoints
         point.deviation = point.crv_pos().distance(point.srf_pos(SrfIndex::First));
 
-        // When stepping along an already established Crossing branch, the crossing tangent
-        // `n0 x n1` remains well-conditioned down to `stepping_parallel_tol_radians`; using
-        // the wider `start_parallel_tol_radians` prematurely invokes singularity analysis
-        // away from an actual tangency (where Dupin curvature alignment can pick a
-        // transverse branch and stall the trace), and leaves the post-Step-4 check below
-        // unreachable.
-        let parallel_tol =
-            if previous.is_some_and(|p| p.point_type == IntersectionPointType::Crossing) {
-                self.stepping_parallel_tol_radians
-            } else {
-                self.start_parallel_tol_radians
-            };
-
         // 3. for Points which are NOT already marked SM_IP_SINGULARITY
         if point.point_type != IntersectionPointType::Singularity {
             // assume crossing and compute the curve tangent direction
@@ -689,9 +674,9 @@ impl SurfaceIntersector<'_> {
             }
 
             // 4. a very small tangent plane angle or curve tangent: a surface pole, or
-            //    running into or along a tangent intersection.
-            if point.tangent_plane_angle_rad < parallel_tol
-                || point.crv_deriv().length() < parallel_tol
+            //    running into or along a tangent intersection
+            if point.tangent_plane_angle_rad < self.start_parallel_tol_radians
+                || point.crv_deriv().length() < self.start_parallel_tol_radians
                 || previous.is_some_and(|p| p.point_type == IntersectionPointType::TangentCurve)
             {
                 let at_singularity = match previous {
@@ -739,7 +724,7 @@ impl SurfaceIntersector<'_> {
 
         // if xSectTangent length is still bad, we have a TangentPoint intersection
         let tangent_length = point.crv_deriv().length();
-        if tangent_length < parallel_tol {
+        if tangent_length < self.start_parallel_tol_radians {
             point.point_type = IntersectionPointType::TangentPoint;
             return Ok(());
         }
@@ -2698,101 +2683,5 @@ mod tests {
         // (the bounding planes of a plane go through `SmPlane::CreateIsoParametricCurve`,
         // surface.plane_p1, ported): no pair of boundary planes has opposite normals
         assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Unknown);
-    }
-
-    /// Continuing along a `Crossing` trace toward the second-order singular contact at
-    /// `(0, -20, 0)` between a vertical bore cylinder and a tangent torus (`solidcore#3300`):
-    /// at `z = 0.0528` the normal angle falls below `start_parallel_tol_radians` while still
-    /// far above `stepping_parallel_tol_radians`. With `previous` as `Crossing`,
-    /// `compute_point_values` must keep tracing the `-Z` crossing branch rather than entering
-    /// singularity handling; without `previous`, `start_parallel_tol_radians` still triggers.
-    #[test]
-    fn crossing_step_keeps_crossing_direction_between_stepping_and_start_parallel_tols() {
-        use crate::geom::axis2_placement::Axis2Placement;
-        use crate::surface::cone::Cone;
-        use crate::surface::torus::{Torus, TorusOptions};
-
-        let k = &Kernel::default();
-        let cyl_place = Axis2Placement::new(
-            Point3::ZERO,
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        let cyl = Surface::from(
-            Cone::create_canonical_bounded_cylinder(k, &cyl_place, 20.0, 180.0, 360.0, 80.0)
-                .unwrap(),
-        );
-        let torus_place = Axis2Placement::new(
-            Point3::new(-40.0, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-        );
-        let torus_anal = Extent2d::from_bounds(-100.0, -180.0, 100.0, 180.0);
-        let torus = Surface::from(
-            Torus::create_canonical(
-                k,
-                &torus_place,
-                40.0,
-                20.0,
-                TorusOptions::default(),
-                Some(&torus_anal),
-            )
-            .unwrap(),
-        );
-
-        let d0 = cyl.natural_uv_domain_with_nurb(k).unwrap();
-        let d1 = torus.natural_uv_domain_with_nurb(k).unwrap();
-        let mut si = SurfaceIntersector::new(k, &cyl, &d0, &torus, &d1, false).unwrap();
-        si.advanced = true;
-
-        let arch_uvs = |z: f64| -> [Point2; 2] {
-            let x = -(z * z) / 160.0;
-            let y = -(400.0 - x * x).sqrt();
-            let cyl_theta = crate::math::det::atan2(y, x).to_degrees() + 360.0;
-            let tor_u = crate::math::det::atan2(z, x + 40.0).to_degrees();
-            let tor_v = crate::math::det::atan2(-y, -x).to_degrees();
-            [
-                cyl.convert_uv_from_step_to_nurbs(k, Point2::new(cyl_theta, z))
-                    .unwrap(),
-                torus
-                    .convert_uv_from_step_to_nurbs(k, Point2::new(tor_u, tor_v))
-                    .unwrap(),
-            ]
-        };
-
-        // Start a Crossing point at z = 0.06 (above start_parallel_tol_radians) with real UVs.
-        let mut prev = TsectPnt::new();
-        si.compute_point_values(k, arch_uvs(0.06), &mut prev, None, None)
-            .unwrap();
-        assert_eq!(prev.point_type, IntersectionPointType::Crossing);
-        assert!(prev.crv_deriv().z.abs() > 0.99, "{:?}", prev.crv_deriv());
-        assert!(prev.deviation < 1e-12, "deviation={}", prev.deviation);
-
-        // At z = 0.0528 the normal angle sits strictly between stepping and start tolerances.
-        let mut next = TsectPnt::new();
-        si.compute_point_values(k, arch_uvs(0.0528), &mut next, Some(&prev), None)
-            .unwrap();
-        assert!(
-            next.tangent_plane_angle_rad > si.stepping_parallel_tol_radians
-                && next.tangent_plane_angle_rad < si.start_parallel_tol_radians,
-            "angle={} stepping={} start={}",
-            next.tangent_plane_angle_rad,
-            si.stepping_parallel_tol_radians,
-            si.start_parallel_tol_radians
-        );
-        assert_eq!(next.point_type, IntersectionPointType::Crossing);
-        assert!(
-            next.crv_deriv().dot(prev.crv_deriv()) > 0.99,
-            "next={:?} prev={:?}",
-            next.crv_deriv(),
-            prev.crv_deriv()
-        );
-
-        // Without a previous Crossing point, start_parallel_tol_radians still triggers
-        // singularity handling at the same point.
-        let mut fresh = TsectPnt::new();
-        si.compute_point_values(k, arch_uvs(0.0528), &mut fresh, None, None)
-            .unwrap();
-        assert_ne!(fresh.point_type, IntersectionPointType::Crossing);
     }
 }
