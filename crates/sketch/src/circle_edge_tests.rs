@@ -329,6 +329,9 @@ fn a_click_on_the_half_facing_away_is_the_far_side() {
     assert!(!picked_far_side(&sk, a, b, v(5.0, 0.0)));
     assert!(picked_far_side(&sk, b, a, v(23.0, 0.0)));
     assert!(!picked_far_side(&sk, b, a, v(17.0, 0.0)));
+    // A click on the side, square to the other circle, or a hair past it, keeps the near edge.
+    assert!(!picked_far_side(&sk, a, b, v(0.0, -5.0)));
+    assert!(!picked_far_side(&sk, a, b, v(-0.1, -5.0)));
     // Not for the same circle twice, nor between concentric ones.
     assert!(!picked_far_side(&sk, a, a, v(-5.0, 0.0)));
     let mut sk = Sketch::new();

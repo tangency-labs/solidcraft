@@ -130,8 +130,16 @@ pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
     if !reach.is_finite() || reach <= 1e-9 * (1.0 + centre.len()) {
         return false;
     }
-    toward.dot(at - centre) < 0.0
+    // A click near the side, square to `toward`, stays on the near edge: only one clearly on the
+    // half facing away (more than about 15 degrees past the side) picks the far edge, so a
+    // click that lands on the side, rounded either way, keeps the gap.
+    let off = at - centre;
+    toward.dot(off) < -FAR_SIDE_MARGIN * reach * off.len()
 }
+
+/// The sine of how far past the side, square to the other entity, a click on a circle or arc
+/// must be to pick its far edge: about 15 degrees.
+const FAR_SIDE_MARGIN: f64 = 0.25;
 
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
