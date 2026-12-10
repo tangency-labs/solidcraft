@@ -1035,6 +1035,23 @@ impl BSplineSurface {
         let mut num_cir_ctrl_pts = 0usize;
         let mut knot_type = gen.knot_type;
 
+        // A generator control point on the revolution axis can still carry O(eps * max_radius)
+        // radial rounding (for example a semicircle of radius 10000 has |cos(270 deg)| * R ~=
+        // 1.84e-12 even when its south pole sits at the world origin). Scaling by only
+        // `pnt.max_dimension()` shrinks the on-axis threshold by 10^4 when the pole sits near
+        // the origin, turning the pole into an inverted micro-circle (#30032). Including the
+        // generator's maximum radial extent keeps the on-axis check translation-invariant
+        // without widening thin rods parallel to the axis.
+        let max_radius = crv_ctrl_pts.iter().fold(0.0_f64, |acc, &p| {
+            let v = p - origin;
+            let radial = (v - v.dot(axis_dir) * axis_dir).length();
+            if radial.is_finite() {
+                acc.max(radial)
+            } else {
+                acc
+            }
+        });
+
         // when given an option SweepCurve
         if let Some(sweep) = opt_sweep_curve {
             // use it to specify the sweep curve parameters
@@ -1050,7 +1067,7 @@ impl BSplineSurface {
             // Rotate each control point about the axis to get a circle: find the first
             // non-degenerate one to size the circles' control points and knots
             for &pnt in crv_ctrl_pts {
-                let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+                let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension().max(max_radius));
 
                 // Get sPnt/RotationAxis Distance
                 let mut x_vec = pnt - origin;
@@ -1112,7 +1129,7 @@ impl BSplineSurface {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
         for (j, &pnt) in crv_ctrl_pts.iter().enumerate() {
-            let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+            let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension().max(max_radius));
 
             // Calculate this sweep circles new controlPoint weights
             for ii in 0..num_cir_ctrl_pts {
@@ -2840,5 +2857,80 @@ mod tests {
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// #30032: revolving a large semicircle whose south pole sits at the world origin (radius at
+    /// least 9900 mm) must collapse the south-pole control row cleanly to a zero-derivative pole
+    /// (`su = 0`, matching the same sphere centred at the origin), while a long thin rod
+    /// parallel to the axis (radius `1e-6` mm, length `100000` mm) must NOT be collapsed.
+    #[test]
+    fn revolved_surface_collapses_origin_pole_without_collapsing_thin_rod() {
+        let k = Kernel::default();
+        // Semicircle of radius 10000 centred at (0, 0, 10000) from -90 deg to +90 deg in XZ:
+        // its south pole sits at (~-1.84e-12, 0, 0), within O(eps * R) of the Z axis.
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            10000.0,
+            -90.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let surf = crate::surface::surface::Surface::from(rev);
+        let uv0 = surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.0, 0.0);
+        let sing = surf.is_singularity(&k, uv0, 1e-5, true).unwrap();
+        assert!(
+            sing.singular,
+            "south pole at origin must be singular: {sing:?}"
+        );
+
+        // Negative control: a 100 m tall vertical line at radial distance 1e-6 mm from Z must
+        // keep its cylinder radius (not collapse to the axis).
+        let thin_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1e-6, 0.0, 0.0),
+            Point3::new(1e-6, 0.0, 100_000.0),
+        )
+        .unwrap();
+        let tube = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &thin_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let tube_surf = crate::surface::surface::Surface::from(tube);
+        let uv_mid = tube_surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.25, 0.5);
+        let pt = tube_surf.evaluate_point(&k, uv_mid).unwrap();
+        let radial = (pt.x * pt.x + pt.y * pt.y).sqrt();
+        assert!(
+            (radial - 1e-6).abs() < 1e-11,
+            "thin rod radius must stay 1e-6 mm, got {radial:e}"
+        );
     }
 }
