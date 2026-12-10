@@ -1,6 +1,7 @@
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -87,7 +88,7 @@ fn linked_part(std_file: &Path) -> Session {
 }
 
 fn insert_volume(hole: f64, depth: f64) -> f64 {
-    PI * (hole / 2.0).powi(2) * depth
+    PI * (hole / 2.0).det_powi(2) * depth
 }
 
 #[test]
