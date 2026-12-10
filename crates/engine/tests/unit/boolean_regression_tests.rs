@@ -2927,6 +2927,26 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
         .execute("solid.box", &json!({"length": 16, "width": 16, "height": 10, "center": [0, -10, 6], "operation": "cut", "targets": ["Plot"]}))
         .unwrap();
     assert!(!cup["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{cup}");
+
+    // A Mirror or a Pattern of a closed cut beside the middle leaves a second cavity, and says so
+    // as the cut does; a copy that opens on the outside says nothing.
+    let side = |x: f64, height: f64| json!({"base": [x, -2.2, 5], "axis": [0, 1, 0], "radius": 3.1, "height": height, "operation": "cut", "targets": ["Plot"], "name": "Logement"});
+    let copies = [
+        ("solid.mirror", json!({"features": ["Logement"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"features": ["Logement"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 8})),
+    ];
+    for (command, params) in &copies {
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.0)).unwrap();
+        let copy = s.execute(command, params).unwrap();
+        assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{command}");
+        let note = copy["warning"].as_str().unwrap_or_default();
+        assert!(note.contains("closed cavity inside `Plot`") && note.contains("60.38"), "{command}: {copy}");
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.3)).unwrap();
+        let open = s.execute(command, params).unwrap();
+        assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{command}: {open}");
+    }
 }
 
 /// Issue #10: fuzzer seed 73. Extrude an arc-sided profile, fillet two top edges, then join a box.

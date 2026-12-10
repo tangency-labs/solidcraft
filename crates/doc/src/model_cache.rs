@@ -391,6 +391,8 @@ struct BodyKey {
     transferred: bool,
     kept_removed: bool,
     envelope: bool,
+    sheet: bool,
+    sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
     name: String,
     source_name: Option<String>,
@@ -416,6 +418,8 @@ impl BodyKey {
             transferred: b.transferred,
             kept_removed: b.kept_removed,
             envelope: b.envelope,
+            sheet: b.sheet,
+            sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
@@ -602,6 +606,15 @@ impl Writer {
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // A surface body whose shells close is no solid until Stitch makes it one (#21969).
+        if b.sheet {
+            r["sheet"] = json!(true);
+        }
+        // The frame a sketch on each face is drawn in, where what built the body gives one (a
+        // sheet's panel: the flat pattern's, #7990).
+        if let Some(frames) = b.sketch_frames.as_deref() {
+            r["sketch_frames"] = serde_json::to_value(frames).ok()?;
         }
         // The faces built with Certify Geometry off and not proved: the application's to keep,
         // not the record's ([`kernel::rigor`]).
@@ -1175,6 +1188,16 @@ impl SavedModel {
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep neither: their closed surfaces read as solids and their
+            // panels' sketches as the model's frames, until the design is evaluated again.
+            b.sheet = r.get("sheet").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(frames) = r.get("sketch_frames") {
+                let frames: Vec<Option<Plane>> = serde_json::from_value(frames.clone()).map_err(|_| bad("saved model: sketch frames"))?;
+                if frames.len() > b.body.face_count() {
+                    return Err(bad("saved model: sketch frames"));
+                }
+                b.sketch_frames = Some(Arc::new(frames));
+            }
             if let Some(faces) = r.get("unchecked_faces") {
                 let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
                 if faces.iter().any(|&f| f >= b.body.face_count()) {
