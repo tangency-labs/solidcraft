@@ -1640,7 +1640,13 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
-    Ok(match expr(p, "offset") {
+    // An offset given that is no number or expression is refused, never a plane with no offset.
+    let offset = match p.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
+    };
+    Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
     })
@@ -3131,7 +3137,7 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let paper = s.sheet_sketching();
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
-    let sweep = num(p, "sweep");
+    let sweep = p.get("sweep").filter(|v| !v.is_null()).map(|_| number_or(p, "sweep", 0.0, cmd)).transpose()?;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -3258,7 +3264,22 @@ fn polygon(
 }
 
 fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
+    match p.get("sides") {
+        None | Some(Value::Null) => sides_count(6.0, cmd),
+        // A value that is there but is no number is not a missing one: never six sides instead.
+        Some(_) => sides_count(num(p, "sides").unwrap_or(f64::NAN), cmd),
+    }
+}
+
+/// A number under `key` that may be left out (absent or null): `default` then. A value given
+/// that is no number, or one past 1e9, is refused naming it, never read as left out.
+pub(super) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            num(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a number{}", if v.is_number() { " between -1e9 and 1e9" } else { "" })))
+        }
+    }
 }
 
 /// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
@@ -3285,7 +3306,7 @@ fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let r = radius_arg(p, cmd)?;
     let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
     polygon(s, p, cmd, c, r, a, n, true, None)
 }
 
@@ -3294,7 +3315,7 @@ fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
     polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).det_cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
