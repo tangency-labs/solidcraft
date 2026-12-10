@@ -852,7 +852,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
-        let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
+        let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         return match f.kind {
             FeatureKind::Sketch { .. } => Ok(f.id),
             _ => Err(bad(cmd, format!("`{key}` is not a sketch"))),
@@ -7686,10 +7686,30 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn sketch_id(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<u64> {
     let key = sketch_key(v).ok_or_else(|| bad(cmd, format!("`{what}` must be a sketch id or name")))?;
-    match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => Ok(f.id),
-        _ => Err(bad(cmd, format!("no sketch `{key}`"))),
+    match find_sketch(s, &key, cmd)? {
+        Some(f) => Ok(f.id),
+        None => Err(bad(cmd, format!("no sketch `{key}`"))),
     }
+}
+
+/// The sketch `key` names: a sketch's id first, as sketch lookups always read one, then a name by
+/// the one rule every name lookup follows (#11258, #28953). The active component's own sketch
+/// wins, and a name several sketches share there is refused with their ids, never read as the
+/// first of them. `Ok(None)`: no sketch has that id or name.
+pub(crate) fn find_sketch<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::Sketch { .. });
+    if let Some(f) = key.parse::<u64>().ok().and_then(|id| s.doc.feature(id)).filter(|f| is_sketch(f)) {
+        return Ok(Some(f));
+    }
+    s.doc.find_one_feature_in(key, Some(s.active_component), is_sketch).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several sketches are called `{key}` (ids {ids}): give the sketch's id"))
+    })
+}
+
+/// [`find_sketch`], else the feature `key` names when it is no sketch, so the caller can say so.
+pub(crate) fn sketch_or_feature<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(find_sketch(s, key, cmd)?.or_else(|| s.doc.find_feature(key)))
 }
 
 /// The key [`sketch_id`] and [`feature_sketch`] look a sketch up by: an id (a number) or a name.

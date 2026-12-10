@@ -3054,9 +3054,9 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad(cmd, "`sketch` must be an id or name")),
     };
-    let id = match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => f.id,
-        _ => return Err(bad(cmd, format!("no sketch `{key}`"))),
+    let id = match super::features::find_sketch(s, &key, cmd)? {
+        Some(f) => f.id,
+        None => return Err(bad(cmd, format!("no sketch `{key}`"))),
     };
     if p.get("plane").is_none() {
         return Err(bad(cmd, "`plane` is required"));
