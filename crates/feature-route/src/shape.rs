@@ -849,16 +849,6 @@ impl Problem {
         c
     }
 
-    /// The node's world position: the span's anchor plus its first `node` segments.
-    fn node_at(&self, span: usize, node: usize, st: &State) -> Vec3 {
-        let h = self.lengths[span] / self.n[span] as f64;
-        let mut p = self.anchors[span];
-        for t in st.t[span].iter().take(node) {
-            p += *t * h;
-        }
-        p
-    }
-
     /// The model at `st`, in the unknowns (each free direction's two turns in its tangent
     /// plane): the Lagrangian's Hessian (`nx × nx`, the sphere's own curvature included), the
     /// energy's gradient, and the closures' Jacobian (`m × nx`), row-major.
