@@ -4993,3 +4993,52 @@ fn joining_almost_overlapping_cylindrical_bosses_builds() {
     let got = volume(&s, "Base");
     assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }
+
+/// Joining a bevelled tongue (`y = -5 + 5e-10`) into a spline arc wall across its
+/// planar-to-BSpline seam keeps vertex images within the proto vertex's absorbed ball as one solid
+/// instead of failing in `make_faceuse` when a closed-loop partner edge leaves `vertex_mate`
+/// broken or the second vertex image outside vertex tolerance.
+#[test]
+fn spline_arc_seam_join_tongue_builds_one_solid() {
+    let script = include_str!("../../../../examples/regressions/spline_arc_seam_join_tongue.json");
+    let mut before_val: serde_json::Value = serde_json::from_str(script).unwrap();
+    before_val["commands"].as_array_mut().unwrap().pop();
+    let s_before = replay(&before_val.to_string());
+    assert!(
+        s_before.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s_before.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+    );
+    let v_wall = volume(&s_before, "Wall");
+    let v_tongue = volume(&s_before, "Tongue");
+    // Analytical trapezoidal prism `Tongue`: area = (6.4 + 4.0) / 2 * 1.9 = 9.88 mm², volume = 29.64 mm³.
+    assert!((v_tongue - 29.64).abs() < 1e-4, "unexpected tongue={v_tongue}");
+
+    let s = replay(script);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let wall = &state.body("Wall").unwrap().body;
+    let validity = wall.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+    assert_eq!(wall.shell_count(), 1);
+
+    let v_joined = solidcraft_kernel::measure(wall).unwrap().volume;
+    let s_int = replay(&script.replace("\"operation\": \"join\"", "\"operation\": \"intersect\""));
+    assert!(
+        s_int.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s_int.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+    );
+    let v_int = volume(&s_int, "Wall");
+    assert!(
+        v_joined > v_wall && v_joined < v_wall + v_tongue,
+        "join={v_joined} should exceed wall={v_wall} and be less than wall+tongue={}",
+        v_wall + v_tongue
+    );
+    assert!(
+        (v_joined + v_int - (v_wall + v_tongue)).abs() < 1e-4,
+        "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
+    );
+}
