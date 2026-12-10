@@ -5304,7 +5304,7 @@ fn its_neighbours_are_on_its_sheet_and_turn_with_its_view() {
 #[test]
 fn a_chain_has_no_snaps_and_a_bad_request_is_refused() {
     let (mut s, view) = front_view();
-    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [40, 0, 0], [80, 0, 0]]}}))["dimension"].clone();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}))["dimension"].clone();
     let snaps = snaps_of(&mut s, &chain);
     assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
     for bad in [json!({}), json!({"dimension": "nope"}), json!({"dimension": ids::encode(987_654)}), json!({"dimension": chain, "extra": 1})] {
