@@ -8933,6 +8933,9 @@ fn section_base(s: &Session, d: &Dialog) -> Result<solidcraft_kernel::api::Plane
             .find(|(_, n, _)| n == name)
             .map(|(_, _, pl)| pl)
             .or_else(|| plane_by_name(s, name))
+            // A component's origin plane that was picked cuts even while its Origin folder is
+            // hidden, as it is by default: the Browser lets it be picked there (#30152).
+            .or_else(|| if s.doc.find_feature(name).is_none() { s.origin_plane(name) } else { None })
             .ok_or_else(|| "unknown plane".into()),
         _ => Err("pick a plane or a planar face".into()),
     }
@@ -16327,6 +16330,27 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,
+    /// as it is by default: the cut goes on that plane, at its placement (#30152).
+    #[test]
+    fn section_cuts_on_a_picked_component_origin_plane_while_its_folder_is_hidden() {
+        use solidcraft_engine::origins;
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).unwrap().id;
+        h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,5]})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let key = origins::key(&[occurrence], "XY");
+        assert!(!h.app.session.construction_visible(&key), "a component's origin starts hidden");
+        h.step(&json!({"start":"inspect.section"})).unwrap();
+        h.frames(2);
+        h.app.dialog.as_mut().expect("the section dialog opens").inputs[0].items.push(Sel::Plane { name: key, feature: None });
+        let d = h.app.dialog.as_ref().expect("the section dialog opens");
+        let commands = dialog_commands(&h.app, d).unwrap();
+        let (_, p) = commands.first().unwrap();
+        assert_eq!(p["plane"]["origin"], json!([0.0, 0.0, 5.0]), "the picked plane, at its placement: {p}");
     }
 }
 
