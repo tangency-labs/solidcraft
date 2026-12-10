@@ -1760,6 +1760,10 @@ pub(super) fn sheet_eval(
                 if !(rv.bend_radius >= 0.0 && rv.bend_radius < 1e4) {
                     return Err(DocError::Invalid("the contour flange bend radius must be non-negative".into()));
                 }
+                // Refused as everywhere else a radius is given (see `sheet::KNIFE_EDGE`).
+                if rv.bend_radius == 0.0 {
+                    return Err(DocError::Invalid(crate::sheet::KNIFE_EDGE.into()));
+                }
             }
             let rule = convert_rule(&rv);
             // Where the sketched profile lies across the sheet's thickness, as its depth into the
