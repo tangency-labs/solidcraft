@@ -25,6 +25,7 @@
 //! sequences.
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::services::face_pair::{
@@ -1502,13 +1503,56 @@ fn openings(r: &Region2) -> Vec<Region2> {
 /// Whether `p` lies in `r` and at least `margin` from each of its edges (not on its outline or a
 /// hole's, where a wall's own rim and bores have their edges).
 fn well_inside(r: &Region2, p: Vec2, margin: f64) -> bool {
-    r.contains(p) && r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
+    r.contains(p) && clear_of_edges(r, p, margin)
+}
+
+/// Whether `p` lies at least `margin` from each edge of `r`.
+fn clear_of_edges(r: &Region2, p: Vec2, margin: f64) -> bool {
+    r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
+}
+
+/// The tolerance `Loop2::contains` reads a loop's polyline at.
+const CONTAINS_TOL: f64 = 1e-3;
+
+/// A region with its loops' polylines made once for many points: `Region2::contains` makes them
+/// afresh on each call (`polyline(1e-3)` of the outer loop and of each hole), and these are the
+/// same polylines, so [`Rings::well_inside`] gives [`well_inside`]'s answer.
+struct Rings<'a> {
+    region: &'a Region2,
+    outer: Ring<Vec2>,
+    holes: Vec<Ring<Vec2>>,
+}
+
+impl<'a> Rings<'a> {
+    fn of(region: &'a Region2) -> Self {
+        #[cfg(test)]
+        RING_POLYLINES.with(|n| n.set(n.get() + 1 + region.holes.len()));
+        Rings { region, outer: region.outer.polyline(CONTAINS_TOL), holes: region.holes.iter().map(|h| h.polyline(CONTAINS_TOL)).collect() }
+    }
+
+    /// `Region2::contains`, on the polylines made.
+    fn contains(&self, p: Vec2) -> bool {
+        self.outer.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+    }
+
+    /// [`well_inside`] of the region.
+    fn well_inside(&self, p: Vec2, margin: f64) -> bool {
+        #[cfg(test)]
+        RING_TESTS.with(|n| n.set(n.get() + 1));
+        self.contains(p) && clear_of_edges(self.region, p, margin)
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many times [`HalfWalls`] has asked the kernel's wall test on this thread.
     static HALF_WALL_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many loop polylines [`Rings`] has made on this thread.
+    static RING_POLYLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points [`Rings`] has tested on this thread: each made at least one polyline before.
+    static RING_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: [`HalfWalls::first`] tests each point with [`well_inside`], as before.
+    static RINGS_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The samples (exact points of the body's edges) between the two faces of a flat wall `gap`
@@ -1539,13 +1583,23 @@ impl<'a> HalfWalls<'a> {
     }
 
     /// The first sample, not one of `skip`, that lies strictly between the two faces, more than
-    /// the margin from either, and well inside `shared`. `None` when there is none.
+    /// the margin from either, and well inside `shared`. `None` when there is none. The regions'
+    /// polylines are made once for the search, when a sample first needs them.
     fn first(&mut self, shared: &[Region2], skip: &[[f64; 3]]) -> Option<[f64; 3]> {
         let HalfWalls { samples, frame, halves, margin, seen } = self;
         let (frame, halves, margin) = (&*frame, &halves[..], *margin);
+        #[cfg(test)]
+        if RINGS_AS_BEFORE.get() {
+            return samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
+                let at = *seen.get_or_insert_with(|| in_half(halves, frame, *p));
+                at.filter(|uv| shared.iter().any(|r| well_inside(r, *uv, margin))).map(|_| *p)
+            });
+        }
+        let mut rings: Option<Vec<Rings<'_>>> = None;
         samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
-            let at = *seen.get_or_insert_with(|| in_half(halves, frame, *p));
-            at.filter(|uv| shared.iter().any(|r| well_inside(r, *uv, margin))).map(|_| *p)
+            let uv = (*seen.get_or_insert_with(|| in_half(halves, frame, *p)))?;
+            let rings = rings.get_or_insert_with(|| shared.iter().map(Rings::of).collect());
+            rings.iter().any(|r| r.well_inside(uv, margin)).then_some(*p)
         })
     }
 }
@@ -3628,6 +3682,99 @@ mod tests {
         let points = 9 * plate.edge_count();
         println!("half-wall tests for 16 holes: {asks} for {points} edge points");
         assert!(asks > 0 && asks <= 2 * points, "{asks} tests for {points} points");
+    }
+
+    #[test]
+    fn rings_answer_as_the_regions_themselves_do() {
+        // A plate's outline with two round holes and a triangular one, and a disc: the polylines
+        // made once give `Region2::contains` and `well_inside` at random points (fixed seed), at
+        // each loop's polyline corners and on its segments, at the holes' centres, and at points
+        // that are not finite or huge.
+        let holes = vec![
+            Loop2::circle(Vec2::new(10.0, 10.0), 3.0),
+            Loop2::circle(Vec2::new(25.0, 15.0), 2.5),
+            Loop2::polygon(&[Vec2::new(30.0, 22.0), Vec2::new(36.0, 22.0), Vec2::new(33.0, 27.0)]),
+        ];
+        let regions = [Region2 { outer: rect(40.0, 30.0).outer, holes }, Region2 { outer: Loop2::circle(Vec2::new(5.0, 5.0), 4.0), holes: vec![] }];
+        let mut seed = 29_950_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut points: Vec<Vec2> = (0..400).map(|_| Vec2::new(50.0 * unit() - 5.0, 40.0 * unit() - 5.0)).collect();
+        for r in &regions {
+            for l in r.loops() {
+                points.extend(l.polyline(CONTAINS_TOL).iter().copied());
+                points.extend(l.segs.iter().flat_map(|s| [0.0, 0.25, 0.5].map(|t| s.point_at(t))));
+            }
+        }
+        points.extend([Vec2::new(10.0, 10.0), Vec2::new(25.0, 15.0), Vec2::new(f64::NAN, 1.0), Vec2::new(f64::INFINITY, 1.0), Vec2::new(1e300, 1.0)]);
+        let mut inside = 0;
+        for r in &regions {
+            let rings = Rings::of(r);
+            for p in &points {
+                assert_eq!(rings.contains(*p), r.contains(*p), "{p:?}");
+                for margin in [0.0, 0.1, 1.0] {
+                    assert_eq!(rings.well_inside(*p, margin), well_inside(r, *p, margin), "{p:?} {margin}");
+                }
+                inside += usize::from(r.contains(*p));
+            }
+        }
+        assert!(inside > 50, "{inside}");
+    }
+
+    #[test]
+    fn half_wall_searches_over_regions_with_holes_find_what_they_found_before() {
+        // The wall of the half-wall test above, searched over its face less holes, as a sheet's
+        // region is: up to 30 holes placed at random (fixed seed), some points left out.
+        let a = Flat { plane: Plane::XY, out: Vec3::new(0.0, 0.0, 1.0), region: rect(40.0, 30.0) };
+        let mid = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, 1.0] };
+        let (gap, margin) = (2.0, 0.1);
+        let mut seed = 2_995_001_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let samples: Vec<([f64; 3], usize)> = (0..300).map(|e| ([40.0 * unit(), 30.0 * unit(), 3.0 * unit() - 0.5], e)).collect();
+        let mut walls = HalfWalls::new(&samples, &a, &mid, gap, margin);
+        let mut asks = 0;
+        for k in 0..30_u32 {
+            let holes = (0..=k).map(|_| Loop2::circle(Vec2::new(40.0 * unit(), 30.0 * unit()), 0.5 + 4.0 * unit())).collect();
+            let shared = [Region2 { outer: rect(40.0, 30.0).outer, holes }];
+            let skip: Vec<[f64; 3]> = samples.iter().map(|(p, _)| *p).filter(|_| unit() < 0.3).collect();
+            let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(p, _)| !skip.contains(p)).copied().collect();
+            let old = half_wall_search_as_before(&pool, &a, &mid, gap, &shared, margin, &mut asks);
+            let new = walls.first(&shared, &skip);
+            assert_eq!(old.map(|p| p.map(f64::to_bits)), new.map(|p| p.map(f64::to_bits)), "search {k}");
+        }
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_makes_each_loop_polyline_once_per_search() {
+        // The plate above: 16 mouths searched for an edge between the faces, then the sheet with
+        // its 16 holes. The old test of each point and the new one give the same analysis and
+        // the same sheets.
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        let plate = extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap();
+        let run = |before: bool| {
+            RINGS_AS_BEFORE.with(|s| s.set(before));
+            RING_POLYLINES.with(|n| n.set(0));
+            RING_TESTS.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            RINGS_AS_BEFORE.with(|s| s.set(false));
+            let made = (RING_POLYLINES.with(std::cell::Cell::get), RING_TESTS.with(std::cell::Cell::get));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), made)
+        };
+        let (before, before_sheets, _) = run(true);
+        let (now, now_sheets, (polylines, tests)) = run(false);
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        // Each search makes its regions' polylines once: a mouth's circle, then the sheet's
+        // outline and its 16 holes. Before, each point tested made at least the outline's.
+        println!("loop polylines for 16 holes: {polylines} now, at least {tests} before ({tests} points tested)");
+        assert!(polylines > 0 && polylines <= 16 + 17, "{polylines}");
+        assert!(tests >= 10 * polylines, "{tests} points tested, {polylines} polylines");
     }
 
     #[test]
