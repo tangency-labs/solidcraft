@@ -27,15 +27,21 @@ use crate::params::{self, MAX_STRING_LIST, json_brief};
 pub struct ConfigTableParams {}
 
 /// Switch to a configuration row: its parameter values, suppressions, materials and appearances
-/// are set, and its rules run. A row whose features fail to rebuild is still switched to, with
-/// the failures listed in `errors` and remembered on the row (`failures`), so they can be fixed
-/// in it. Refused, with nothing changed, when it would break assembly joints.
+/// are set, and its rules run. Always switched to, so a row can be opened and fixed whatever
+/// fails in it (#28994): failing features in `errors`, and on the row (`failures`, `warnings`,
+/// `sketches`) also the joints it breaks, the face colours it can't place, and sketches that
+/// keep their last shape. `refuse_failures` refuses such a row instead, changing nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigRowParams {
     /// The row, by name or by id.
     #[serde(deserialize_with = "row")]
     pub row: RowRef,
+    /// Refuse the switch, changing nothing, when a feature or sketch that builds now would fail
+    /// in the row, as switching did before #28994. For a caller that must not leave the design
+    /// on a row that fails, such as finishing an edit in place.
+    #[serde(default)]
+    pub refuse_failures: bool,
 }
 
 /// Take the design's current values into a configuration row: each of its cells becomes what the
@@ -746,7 +752,7 @@ pub struct ConfigTableRow {
 /// the row was built in this session: switched to, previewed or rebuilt with
 /// `config.rebuild_all`, and for the active row while the design matches it. A list empties
 /// once the row builds without that kind of problem; never saved (#28994).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 pub struct RowProblems {
     /// Features and sketches that failed: nothing built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

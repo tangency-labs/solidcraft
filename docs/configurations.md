@@ -159,8 +159,11 @@ body that requires re-export still fails explicitly because that exporter cannot
 certify the source-to-output face mapping.
 
 Activation evaluates all row parameter expressions together, so column order does not create
-temporary dependency cycles. Preview and activation reject new or changed geometry errors
-without changing the design. An identical existing error remains visible. A saved row cannot
+temporary dependency cycles. Preview and activation always go ahead, so a configuration can be
+opened and fixed whatever fails in it: features that fail, sketches that can't be solved or
+would be squeezed (they keep their last shape), joints it breaks and face colours it can't
+place are reported (see below). `refuse_failures: true` refuses such a row instead, without
+changing the design. A saved row cannot
 recreate a deleted parameter: remove its configuration references before deleting it. Deleting
 a feature removes its input and suppression columns and any rules referring to that feature.
 
@@ -178,12 +181,15 @@ current geometry, active row, and undo history unchanged. **Apply** or **Activat
 the validated variant as one undoable action.
 
 A configuration whose features or sketches fail to rebuild can still be activated, so it can
-be opened and fixed: the failing features are marked in the Browser, and a line under the
-configuration's **Activate** button names them (hover it for each error). The line stays,
-after switching to another configuration too, until that configuration rebuilds without
-failures: when it is activated or previewed again, or with **Rebuild All**, which rebuilds
-every configuration without changing the design (`config.rebuild_all`). `config.table` lists
-each row's `failures`; they belong to the session and are not saved.
+be opened and fixed: the failing features are marked in the Browser, and lines under the
+configuration's **Activate** button name them (hover a line for each message): × for features
+that fail, joints it breaks and face colours it can't place, × for features built with a
+warning, ! for sketches that couldn't be solved and kept their last shape. The lines stay, after switching to another configuration too, until
+that configuration rebuilds without problems: when it is activated or previewed again, or with
+**Rebuild All** in the configurations' column heading, which rebuilds every configuration
+without changing the design (`config.rebuild_all`). `config.table` lists each row's
+`failures`, `warnings` and `sketches` (`<name>: <message>` each; a list that is empty is left
+out). They belong to the session and are not saved.
 
 Rules execute in list order. Each condition sees earlier drives; restrictions from matched
 rules all apply to the final values. A range includes its endpoints. Allowed values compare

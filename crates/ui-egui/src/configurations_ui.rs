@@ -25,10 +25,13 @@ pub(super) fn configurations_rows(
     // The table and its cells are made once per design revision: a table of hundreds of rows
     // costs too much to rebuild every frame.
     let revision = app.session.revision;
-    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != revision) {
+    // ... and when what the configurations' last rebuilds left wrong changes, which leaves the
+    // revision as it was: Rebuild All, also when it finishes in the background (#28994).
+    let shown_at = (revision, app.session.config_problems_stamp());
+    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != shown_at) {
         let value = app.session.execute("config.table", &json!({})).unwrap_or(Value::Null);
         let tb = with_units(app, table(&value));
-        rule_editor.table = Some(std::sync::Arc::new((revision, value, tb)));
+        rule_editor.table = Some(std::sync::Arc::new((shown_at, value, tb)));
     }
     let Some(shown) = rule_editor.table.clone() else { return };
     let (_, v, tb) = &*shown;

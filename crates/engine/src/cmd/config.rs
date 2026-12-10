@@ -58,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("activate")
         .contract(&ROW_CONTRACT)
         .output(output_schema_for::<ConfigActivation>)
-        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions"),
+        .params("row: a row's name, or its id from config.table — sets its parameter values and suppressions; a row whose features or sketches fail is switched to and they are listed in errors, unless refuse_failures?: true"),
     CommandSpec::new("config.update_from_design", "Update Configuration from Design", crate::checked!("config.update_from_design", update_from_design))
         .icon("configuration_table")
         .contract(&UPDATE_CONTRACT)
@@ -694,6 +694,8 @@ fn failing_now(s: &Session) -> Vec<String> {
 /// sketch's warning (`sketches`); a feature that built with a warning (`warnings`).
 fn problems_now(s: &Session) -> RowProblems {
     let mut problems = RowProblems::default();
+    // Sketches a switch left in their stored shape rather than refuse it.
+    problems.sketches.extend(s.kept_sketches.iter().cloned());
     for r in s.model.results.iter().filter(|r| !r.skipped && !r.stale) {
         let named = |message: &str| format!("{}: {message}", r.name);
         if let Some(error) = &r.error {
@@ -708,6 +710,15 @@ fn problems_now(s: &Session) -> RowProblems {
         } else if let Some(warning) = &r.warning {
             problems.warnings.push(named(warning));
         }
+    }
+    // Joints the row breaks, and face colours it can't place: failures too.
+    if !s.doc.assembly.joints.is_empty() {
+        let joints = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+        problems.failures.extend(joints.errors.iter().map(|(_, name, why)| format!("{name}: {why}")));
+        problems.failures.extend(joints.conflicts.iter().map(|(_, name, why)| format!("{name}: conflict: {why}")));
+    }
+    if let Err(error) = s.doc.configuration_style_status(&s.model.state()) {
+        problems.failures.push(format!("Face colours: {error}"));
     }
     problems
 }
@@ -745,17 +756,33 @@ fn rebuild_all(s: &mut Session, _p: &Value) -> Result<Value> {
 /// those features marked, as any failing feature is, and the reply's `errors` names them, so the
 /// user can go to the failing feature and fix it in that configuration.
 fn activate(s: &mut Session, p: &Value) -> Result<Value> {
-    to_reply("config.activate", activation(s, p, Failures::Report)?)
+    to_reply("config.activate", activation(s, p, failures_asked(p))?)
+}
+
+/// What a switch's caller asked for features the row makes fail: reported, unless the call says
+/// `refuse_failures`.
+fn failures_asked(p: &Value) -> Failures {
+    if bool_(p, "refuse_failures").unwrap_or(false) { Failures::Refuse } else { Failures::Report }
 }
 
 /// What [`activation`] does with features the row makes fail that didn't fail before.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Failures {
+pub(crate) enum Failures {
     /// Switch anyway; the reply's `errors` lists them. What the user's switch does.
     Report,
     /// Refuse the switch. For checking that a table change (a rule, a row with rules) leaves
     /// every row building.
     Refuse,
+}
+
+impl Failures {
+    /// What the switch's value edit does with a sketch it would leave unsolved or squeezed.
+    fn unsolvable(self) -> crate::Unsolvable {
+        match self {
+            Failures::Report => crate::Unsolvable::Keep,
+            Failures::Refuse => crate::Unsolvable::Refuse,
+        }
+    }
 }
 
 /// Switch to the row `p` names and say what that did, as `config.activate` and
@@ -783,7 +810,7 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     for m in &built {
         trial.model.prime_also(m);
     }
-    let put = put_row(&mut trial, key, cmd);
+    let put = put_row(&mut trial, key, cmd, failures);
     trial.model.unprime_after(offered);
     let put = put?;
     // The row by its name in what follows, however it was given.
@@ -791,14 +818,20 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     if failures == Failures::Refuse && !put.new_errors.is_empty() {
         return Err(bad(cmd, format!("configuration `{r}` would fail to rebuild: {}", put.new_errors.join("; "))));
     }
-    let styles = trial.doc.configuration_style_status(&trial.model.state()).map_err(|error| bad(cmd, format!("configuration `{r}`: {error}")))?;
+    // Face colours the row can't place are refused only when asked; switched to anyway, the
+    // row reports them (`problems_now`).
+    let styles = match trial.doc.configuration_style_status(&trial.model.state()) {
+        Ok(styles) => styles,
+        Err(error) if failures == Failures::Refuse => return Err(bad(cmd, format!("configuration `{r}`: {error}"))),
+        Err(_) => Vec::new(),
+    };
     let solved = s.solved_sketches();
     s.doc = trial.doc;
     let offered = s.model.primed_count();
     for m in &built {
         s.model.prime_also(m);
     }
-    let settled = s.settle_row_values(&solved).map(|_| ());
+    let settled = s.settle_value_edit_as(&solved, failures.unsolvable()).map(|_| ());
     s.model.unprime_after(offered);
     settled?;
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
@@ -831,17 +864,18 @@ pub(crate) struct PutRow {
 /// Puts row `key` of `s`'s configuration table on `s`, as activating it does (#13048): its values set
 /// all or nothing (refused as `cmd` says), its rules run, and the design evaluated with its sketch
 /// patterns' counts rewritten ([`Session::settle_value_edit`]). The one way a row goes on a session:
-/// `config.activate` and `config.preview` switch to a row whose features fail to build and list
-/// them, a check of the table's rules refuses it, and a drawing view draws what it builds, so the
-/// failures are returned, not refused.
-pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<PutRow> {
+/// `config.activate` and `config.preview` switch to a row whatever fails in it and list it, a
+/// check of the table's rules (`Failures::Refuse`) refuses it, and a drawing view draws what it
+/// builds, so the failures are returned, not refused. With `Failures::Refuse`, a row that breaks
+/// joints or leaves a sketch unsolved or squeezed is refused here, the design put back.
+pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Failures) -> Result<PutRow> {
     let failing: BTreeMap<u64, String> =
         s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect();
     let solved_before = s.solved_sketches();
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
     let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
-    let joint_solution = s.settle_row_values(&solved_before)?;
+    let joint_solution = s.settle_value_edit_as(&solved_before, failures.unsolvable())?;
     if let Some(sol) = joint_solution
         && (!sol.errors.is_empty() || !sol.conflicts.is_empty())
     {
@@ -865,7 +899,8 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<Put
                     .map(|(_, name, why)| format!("{name} conflict: {why}")),
             )
             .collect();
-        if !new_joint_problems.is_empty() {
+        // Switched to anyway, the row reports its joints (`problems_now`, #28994).
+        if failures == Failures::Refuse && !new_joint_problems.is_empty() {
             s.doc = before_doc;
             s.refresh();
             let row = s.doc.configs.row(key).map(|r| r.name.as_str()).unwrap_or("");
@@ -949,6 +984,9 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         validate_rows(s, cmd)?;
     }
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
+    // The row is now what the design builds: remembered as that, so a failure it had before
+    // doesn't come back once the design is edited away from it (#28994).
+    remember(s, row.id, problems_now(s));
     to_reply(cmd, ConfigUpdate { table: table(s, cmd)?, row: name, updated, driven_by_rule, not_captured, param_warnings: Vec::new() })
 }
 
@@ -1044,7 +1082,7 @@ fn not_captured(s: &Session) -> Vec<String> {
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.preview";
     let mut trial = s.scratch();
-    let mut out = activation(&mut trial, p, Failures::Report)?;
+    let mut out = activation(&mut trial, p, failures_asked(p))?;
     // The preview built the row: it is remembered as built.
     if let Some(id) = trial.doc.configs.active_row().map(|r| r.id) {
         remember(s, id, problems_now(&trial));
@@ -1733,7 +1771,7 @@ mod tests {
         let curves = |s: &Session| s.model.state().sketch(sketch).map(|k| k.sketch.curves.len());
         let before = s.doc.clone();
         let mut put = s.scratch();
-        let row = super::put_row(&mut put, super::RowKey::Name("Seven"), "test").unwrap();
+        let row = super::put_row(&mut put, super::RowKey::Name("Seven"), "test", super::Failures::Report).unwrap();
         assert!(row.new_errors.is_empty(), "{:?}", row.new_errors);
         assert!(std::sync::Arc::ptr_eq(&s.doc, &before) && curves(&s) == Some(5), "the session copied is untouched");
         run(&mut s, "config.activate", json!({"row": "Seven"}));
@@ -1774,15 +1812,18 @@ mod tests {
         run(&mut s, "config.activate", json!({"row": "Default"}));
         assert!(s.model.result(sphere_id).is_some_and(|r| r.error.is_none()));
         let mut put = s.scratch();
-        let row = super::put_row(&mut put, super::RowKey::Name("Inside out"), "test").unwrap();
+        let row = super::put_row(&mut put, super::RowKey::Name("Inside out"), "test", super::Failures::Report).unwrap();
         assert_eq!(row.new_errors.len(), 1, "{:?}", row.new_errors);
         assert!(row.new_errors[0].starts_with(&format!("{sphere}: ")), "{:?}", row.new_errors);
         assert_eq!(put.doc.configs.active.as_deref(), Some("Inside out"));
         // Failing already, the row adds no failure of its own.
         let mut failing = put.scratch();
-        assert!(super::put_row(&mut failing, super::RowKey::Name("Inside out"), "test").unwrap().new_errors.is_empty());
+        assert!(super::put_row(&mut failing, super::RowKey::Name("Inside out"), "test", super::Failures::Report).unwrap().new_errors.is_empty());
         // A row the table hasn't got is refused as the command names it.
-        let e = super::put_row(&mut s.scratch(), super::RowKey::Id(999_999), "config.activate").err().map(|e| e.to_string()).unwrap_or_default();
+        let e = super::put_row(&mut s.scratch(), super::RowKey::Id(999_999), "config.activate", super::Failures::Report)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(e.contains("config.activate") && e.contains("999999"), "{e}");
     }
 
@@ -1828,6 +1869,9 @@ mod tests {
         assert_eq!(failing(&mut s, "Inside out").len(), 1, "the row still says -1 mm");
         run(&mut s, "config.update_from_design", json!({}));
         assert!(failing(&mut s, "Inside out").is_empty(), "the row now builds");
+        // Edited away from the updated row, its old failure doesn't come back.
+        run(&mut s, "parameters.change", json!({"name": "radius", "expression": "5 mm"}));
+        assert!(failing(&mut s, "Inside out").is_empty(), "updated at 4 mm, the row built");
     }
 
     /// A row whose values make a sketch's constraints conflict is switched to (#28994): the
@@ -2390,7 +2434,7 @@ mod tests {
         assert_eq!(run(&mut s, "config.table", json!({}))["matches"], false);
         // Bad input.
         assert!(s.execute("config.row", &json!({"name": "X", "values": {"nope": 1}})).is_err());
-        assert!(s.execute("config.activate", &json!({"row": "Missing"})).is_err());
+        assert!(s.execute("config.activate", &json!({"row": "Missing", "refuse_failures": true})).is_err());
         assert!(s.execute("config.row", &json!({"name": "Broken", "values": {"length": "1/"}})).is_err());
         run(&mut s, "config.column", json!({"feature": fillet, "delete": true}));
         assert_eq!(run(&mut s, "config.table", json!({}))["columns"].as_array().map(Vec::len), Some(1));
@@ -2464,7 +2508,7 @@ mod tests {
         // A malformed persisted row must fail atomically rather than silently apply its prefix.
         std::sync::Arc::make_mut(s.doc_mut().configs.rows.first_mut().unwrap()).cells.pop();
         let before = s.doc.clone();
-        assert!(s.execute("config.activate", &json!({"row": "Default"})).is_err());
+        assert!(s.execute("config.activate", &json!({"row": "Default", "refuse_failures": true})).is_err());
         assert_eq!(s.doc, before);
     }
 
@@ -2727,11 +2771,11 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Conflicting", "values": {"suppress_joint:ConflictRigid": false}}));
 
         let before = s.doc.clone();
-        let preview_err = s.execute("config.preview", &json!({"row": "Conflicting"})).unwrap_err().to_string();
+        let preview_err = s.execute("config.preview", &json!({"row": "Conflicting", "refuse_failures": true})).unwrap_err().to_string();
         assert!(preview_err.contains("ConflictRigid") && preview_err.contains("conflict"), "{preview_err}");
         assert_eq!(s.doc, before);
 
-        let activate_err = s.execute("config.activate", &json!({"row": "Conflicting"})).unwrap_err().to_string();
+        let activate_err = s.execute("config.activate", &json!({"row": "Conflicting", "refuse_failures": true})).unwrap_err().to_string();
         assert!(activate_err.contains("ConflictRigid") && activate_err.contains("conflict"), "{activate_err}");
         assert_eq!(s.doc, before);
 
@@ -2762,9 +2806,9 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "CleanHidden", "values": {"suppress:Extra": true, "suppress_joint:ExtraRigid": true}}));
 
         let before_missing = s.doc.clone();
-        let missing_err = s.execute("config.preview", &json!({"row": "MissingOrigin"})).unwrap_err().to_string();
+        let missing_err = s.execute("config.preview", &json!({"row": "MissingOrigin", "refuse_failures": true})).unwrap_err().to_string();
         assert!(missing_err.contains("ExtraRigid"), "{missing_err}");
-        assert!(s.execute("config.activate", &json!({"row": "MissingOrigin"})).is_err());
+        assert!(s.execute("config.activate", &json!({"row": "MissingOrigin", "refuse_failures": true})).is_err());
         assert_eq!(s.doc, before_missing);
         run(&mut s, "config.activate", json!({"row": "CleanHidden"}));
         assert!(s.doc.feature(extra).unwrap().suppressed);
@@ -2950,7 +2994,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "EnableConflict", "values": {"Broken": false}}));
         run(&mut s, "config.row", json!({"name": "ToggleExtra", "values": {"Extra": true}}));
 
-        let err = s.execute("config.activate", &json!({"row": "EnableConflict"})).unwrap_err().to_string();
+        let err = s.execute("config.activate", &json!({"row": "EnableConflict", "refuse_failures": true})).unwrap_err().to_string();
         assert!(err.contains("would break assembly joints"), "{err}");
         assert!(err.contains("ConflictJoint"), "{err}");
         assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
@@ -2958,6 +3002,13 @@ mod tests {
         // Existing baseline joint errors do not block switching another folder's row.
         run(&mut s, "config.activate", json!({"row": "ToggleExtra"}));
         assert!(s.doc.find_feature("ExtraBox").unwrap().suppressed);
+
+        // A switch nothing asks to refuse opens the row that breaks a joint, so it can be fixed
+        // there (#28994): the joint is the row's failure.
+        let reply = run(&mut s, "config.activate", json!({"row": "EnableConflict"}));
+        assert_eq!(s.doc.configs.active.as_deref(), Some("EnableConflict"));
+        let row = reply["rows"].as_array().unwrap().iter().find(|r| r["name"] == "EnableConflict").cloned().unwrap();
+        assert!(row["failures"].as_array().is_some_and(|f| f.iter().any(|m| m.as_str().is_some_and(|m| m.contains("ConflictJoint")))), "{row}");
     }
 
     #[test]
