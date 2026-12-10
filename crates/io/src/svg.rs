@@ -697,20 +697,6 @@ fn root_viewport(a: &[(String, String)], px_mm: f64) -> Viewport {
     Viewport { width: px("width"), height: px("height") }
 }
 
-/// The viewport a nested `svg` element establishes for what it holds, in user units: its `viewBox`
-/// when it has one, else its `width` and `height`, a percentage of those being of the viewport the
-/// element itself stands in, and the whole of that viewport where it gives none (SVG 1.1 gives an
-/// unsized one 100% dimensions).
-fn nested_viewport(a: &[(String, String)], px_mm: f64, containing: Viewport) -> Viewport {
-    if let Some(vb) = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4)
-        && vb[2] > 0.0
-        && vb[3] > 0.0
-    {
-        return Viewport { width: Some(vb[2]), height: Some(vb[3]) };
-    }
-    instance_box(a, px_mm, Reference { size: Viewport::default(), containing })
-}
-
 /// The box a referenced element is drawn in, in user units: the size the reference gives, else the
 /// size the element declares, else the whole viewport the reference stands in (SVG 1.1 gives an
 /// unsized instance 100% dimensions).
@@ -944,9 +930,19 @@ impl SvgReader<'_> {
             // gives it, or not drawn at all when that box holds nothing.
             let mut pointed: Option<(Tf, Viewport)> = None;
             let mut nothing = false;
+            let is_root = name == "svg" && depth == 0 && root.is_none();
+            // A nested `svg` is drawn in the box its `x`, `y`, `width` and `height` give it, its
+            // `viewBox` scaled to fit that box, as a reference draws the element it points at.
+            let nested_svg = name == "svg" && !is_root && !referenced;
             if referenced {
                 match reference_tf(&a, self.px_mm, target.unwrap_or_default()) {
                     Ref::Draw(t, inside) => pointed = Some((t, inside)),
+                    Ref::Nothing => nothing = true,
+                }
+            } else if nested_svg {
+                let at = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
+                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing }) {
+                    Ref::Draw(t, inside) => pointed = Some((Tf::translate(at.x("x"), at.y("y")).mul(t), inside)),
                     Ref::Nothing => nothing = true,
                 }
             }
@@ -966,7 +962,6 @@ impl SvgReader<'_> {
                 Some(s) => parent.mul(parse_transform(s)),
                 None => parent,
             };
-            let is_root = name == "svg" && depth == 0 && root.is_none();
             if is_root {
                 let (r, _) = root_transform(&a, self.px_mm);
                 root = Some(r);
@@ -976,9 +971,12 @@ impl SvgReader<'_> {
             }
             if let Some((t, inside)) = pointed {
                 // The element a reference points at is drawn in the box the reference gives it,
-                // and what it holds stands in that box, measured in the element's own units.
+                // and what it holds stands in that box, measured in the element's own units. A
+                // nested `svg` gives its viewport back when it ends (below).
                 tf = tf.mul(t);
-                containing = inside;
+                if !nested_svg {
+                    containing = inside;
+                }
             }
             if !tf.is_finite() {
                 return Err(IoError::Invalid(OUT_OF_RANGE.into()));
@@ -1077,10 +1075,10 @@ impl SvgReader<'_> {
                 }
             }
             if !empty {
-                if name == "svg" && !is_root && !referenced {
+                if nested_svg && let Some((_, inside)) = pointed {
                     // A nested `svg` is a viewport of its own for what it holds.
                     nested.push((stack.len(), containing));
-                    containing = nested_viewport(&a, self.px_mm, containing);
+                    containing = inside;
                 }
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
@@ -1863,6 +1861,40 @@ mod tests {
         let wide = r##"<defs><symbol id="w" viewBox="0 0 10 10"><line x1="0" y1="0" x2="100%" y2="0"/></symbol></defs>"##;
         let g = sized(&format!(r##"{wide}<use href="#w" width="20" height="20"/>"##));
         assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 0.0, 0.0) && near(b, 20.0, 0.0)), "{g:?}");
+    }
+
+    /// SVG 1.1, 7.9 and 14.3.3: a nested `svg` is a viewport placed at its `x` and `y`, `width`
+    /// by `height`, with its `viewBox` scaled to fit and centred in it; one of no size draws nothing.
+    #[test]
+    fn a_nested_svg_is_drawn_in_the_box_it_gives_itself() {
+        // A user unit of the outer drawing is a millimetre; y is flipped.
+        let read = |body: &str| read_svg(&format!(r#"<svg width="200mm" height="100mm" viewBox="0 0 200 100">{body}</svg>"#)).unwrap();
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        let line = |g: &[Geom2]| match g {
+            [Geom2::Line(a, b)] => Some((*a, *b)),
+            _ => None,
+        };
+        // Placed at (10, 20), its 10 units drawn 40 wide: four to the unit.
+        let g = read(r#"<svg x="10" y="20" width="40" height="40" viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="10"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 10.0, -20.0) && near(b, 50.0, -60.0)), "{g:?}");
+        // A box wider than its `viewBox` keeps the shape: two to the unit, centred along x.
+        let g = read(r#"<svg width="40" height="20" viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="0"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 10.0, 0.0) && near(b, 30.0, 0.0)), "{g:?}");
+        // The `viewBox`'s corner is drawn at the box's; `x` in percent is of the outer viewport.
+        let g = read(r#"<svg x="50%" width="10" height="10" viewBox="5 5 10 10"><line x1="5" y1="5" x2="15" y2="5"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 100.0, 0.0) && near(b, 110.0, 0.0)), "{g:?}");
+        // Without a `viewBox` its contents keep their units and are moved to `x` and `y`, and a
+        // nested one inside it is placed from there.
+        let g = read(r#"<svg x="10" y="10"><svg x="5" y="5"><line x1="0" y1="0" x2="1" y2="0"/></svg></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 15.0, -15.0) && near(b, 16.0, -15.0)), "{g:?}");
+        // What follows it is drawn in the outer drawing's units again.
+        let g = read(r#"<svg x="10" y="20" width="40" height="40" viewBox="0 0 10 10"/><line x1="0" y1="0" x2="10" y2="10"/>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 0.0, 0.0) && near(b, 10.0, -10.0)), "{g:?}");
+        // A box of no size, or a `viewBox` of no size, holds nothing.
+        for svg in [r#"<svg width="0" height="40">"#, r#"<svg width="40" height="40" viewBox="0 0 0 10">"#] {
+            let g = read(&format!(r#"{svg}<line x1="0" y1="0" x2="10" y2="10"/></svg>"#));
+            assert!(g.is_empty(), "{svg}: {g:?}");
+        }
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element
