@@ -1565,7 +1565,7 @@ impl Dialog {
                         SelInput::new("To", picks, false),
                     ],
                 );
-                if id == "occurrence.align" && !picked {
+                if components && !picked {
                     d.active = 1;
                 }
                 d
@@ -2205,6 +2205,8 @@ impl Dialog {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
+                // Components are optional in a components Align: the From pick names the part.
+                || (index == 0 && matches!(self.kind, Kind::Align { components: true, .. }))
         };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
