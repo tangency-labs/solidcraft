@@ -322,11 +322,12 @@ pub(crate) fn section(ui: &mut egui::Ui, app: &SolveApp) -> Option<Action> {
         let scroll_now = first != st.scrolled;
         let modifiers = ui.input(|i| i.modifiers);
         let (ctrl, shift) = (modifiers.command || modifiers.ctrl, modifiers.shift);
-        egui::ScrollArea::vertical()
-            .id_salt("sketch_constraint_list")
-            .max_height(Tokens::get().control_height * 10.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+        // Up to ten rows tall wherever the section sits: a nested scroll area otherwise shrinks
+        // to what is left of the palette's options view, hiding rows the palette cannot scroll to.
+        let tall = Tokens::get().control_height * 10.0;
+        egui::ScrollArea::vertical().id_salt("sketch_constraint_list").max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
                 for row in &list {
                     let on = selected.contains(&row.id.as_str());
                     let out = draw_row(ui, app, row, on);
@@ -358,7 +359,8 @@ pub(crate) fn section(ui: &mut egui::Ui, app: &SolveApp) -> Option<Action> {
                         action = Some(Action::Menu { id: row.id.clone(), at });
                     }
                 }
-            });
+            },
+        );
         st.scrolled = first;
     });
     ctx.data_mut(|d| d.insert_temp(key, st));

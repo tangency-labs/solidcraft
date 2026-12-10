@@ -590,12 +590,16 @@ impl Harness {
         Err(format!("widget `{text}` could not be revealed in its page"))
     }
 
-    /// A step's point; a sketch palette handle scrolled out of the palette's options
-    /// area (below the navigator the column is shorter, so its last options sit under the pinned
-    /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
-    /// before clicking it, like a `widget` step does.
+    /// A step's point; a sketch palette handle (the Constraints list's rows are palette options
+    /// too) scrolled out of the palette's options area (below the navigator the column is
+    /// shorter, so its last options sit under the pinned footer) is first scrolled into view with
+    /// wheel input, as a person scrolls to an option before clicking it, like a `widget` step does.
     fn reveal_palette_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
-        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:")) else { return self.at(v) };
+        let Some(name) =
+            v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:") || name.starts_with("sketch_constraint_list:"))
+        else {
+            return self.at(v);
+        };
         if PAGE_CHROME.contains(&name) {
             return self.at(v);
         }
