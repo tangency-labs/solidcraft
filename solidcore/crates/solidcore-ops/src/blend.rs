@@ -3173,6 +3173,17 @@ fn blend_impl_in(
         if let Some(made) = touching_faces_first(body, asked, options)? {
             return Ok(made);
         }
+        // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
+        // a taller wall, the contact line still under the wall past the edge that touches it,
+        // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
+        // kernel's plan). The executives refuse every such round, where the next edge's contact
+        // line runs into the wall's material, so there the round is kept at its radius and
+        // trimmed by the wall carried down, the touch points built with their tangent ends on
+        // local models, and nothing else is tried; on any other edges the plan does not apply
+        // and the blend goes on as before
+        if let Some(made) = wall_carried_down::round_ending_under_a_wall(body, asked, options)? {
+            return Ok(made);
+        }
     }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
@@ -3393,30 +3404,6 @@ fn blend_impl_in(
                 match full_round_in_turns(body, asked, options) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                    Ok(None) | Err(_) => {}
-                }
-            }
-            // (#29160) a round refused as running into the material where its edges run
-            // tangentially into the foot of a taller wall, the contact line still under the wall
-            // past the edge that touches it: kept at its radius and trimmed by the wall carried
-            // down, the touch points built with their tangent ends on local models; where that
-            // does not build, the refusal stands
-            if in_turn == InTurn::No
-                && kind == Blend::Round
-                && corners == Corners::Filled
-                && !any_swept(turn, edge_turns)
-            {
-                let asked = Asked {
-                    order,
-                    edges,
-                    each: &each,
-                    edge_turns,
-                };
-                match wall_carried_down::round_ending_under_a_wall(body, asked, options, &refused) {
-                    Ok(Some(made)) => return Ok(made),
-                    Err(
-                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
-                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }

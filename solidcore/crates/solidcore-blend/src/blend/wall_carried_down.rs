@@ -1,7 +1,7 @@
 //! The plan of a constant round on edges of a flat face that run tangentially into the foot of a
 //! taller wall standing on that face, where the contact line is still under the wall past the
-//! edge that touches it: for an application that builds the round the executives refuse there
-//! as running into the material.
+//! edge that touches it: an event of the geometry, read before the executives run, for an
+//! application that builds that round as this note says.
 //!
 //! Not upstream (solidcore's; tangency-labs/solidcraft#29160). The executives build that end,
 //! the tangent end (`docs/generic-blend.md` §3.1: the end curve built outward from the point
@@ -28,7 +28,7 @@
 //! enough for the contact line to come out from under the wall within one edge: the piece of
 //! that model's round inside the wedge is the piece of the result there.
 //!
-//! [`plan`] decides where the construction applies and lays out its tools:
+//! [`plan`] decides whether the event holds and lays out the construction's tools:
 //! - the face's level and normal, the slabs that cut the body about it and the move that
 //!   carries the walls' foot down;
 //! - each [tangent end](TangentEnd): the local model (below and above the face), its edge to
@@ -42,9 +42,13 @@
 //! faces (planes holding the face's normal, circular cylinders along it), with at least one
 //! tangent end: an end of the chain where the picked edge and the foot edge of an upright wall
 //! leave one vertex in one direction along the same flat face, the wall's side of the face
-//! curving away from the edge's.
+//! curving away from the edge's. The event is that at one such end the round's contact point
+//! is off the face where the chain goes on past the wall or stops short of it: at the far end
+//! of the edge that touches the wall, or at the end of the picks one edge short of the touch
+//! point. Where the contact line comes out from under every wall within the edge that touches
+//! it, the executives build the tangent end themselves.
 //!
-//! Anything else gets no plan, and the refusal stands.
+//! Anything else gets no plan, and the blend goes on as the executives build it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,6 +61,7 @@ use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::point_on_face;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -179,14 +184,20 @@ pub struct WallCarriedDown {
     /// The edges, not picked, the chain is carried on along to a tangent end, each with the
     /// index of the picked edge it goes on from.
     pub carried_on: Vec<(EdgeId, usize)>,
+    /// An estimate of the largest radius whose contact line is on its face at every end where
+    /// this one's is off it: the least width of the face there, square to the edge up to the
+    /// wall's trace; 0 where a trace gives none. Not shown to build.
+    pub fits: f64,
+    /// The middle of the picked edge at the end that estimate is for.
+    pub at: Point3,
 }
 
-/// The plan of the round of radius `size` on `edges` that the executives refused as running
-/// into the material; `None` where the construction does not apply (see the module's note).
+/// The plan of the round of radius `size` on `edges`; `None` where the event does not hold or
+/// the construction does not apply (see the module's note).
 ///
 /// # Errors
-/// The kernel's errors from the topology walks, the evaluations and the bounding box; a
-/// cancellation.
+/// The kernel's errors from the topology walks, the evaluations, the bounding box and the
+/// face classifications; a cancellation.
 pub fn plan(
     k: &Kernel,
     b: &mut Brep,
@@ -194,6 +205,12 @@ pub fn plan(
     size: f64,
 ) -> Result<Option<WallCarriedDown>> {
     if !(size > 0.0 && size.is_finite()) || edges.is_empty() {
+        return Ok(None);
+    }
+    let Some(chain) = chain_of(k, b, edges)? else {
+        return Ok(None);
+    };
+    if chain.ends.is_empty() {
         return Ok(None);
     }
     let extent = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
@@ -205,20 +222,40 @@ pub fn plan(
     let Some(ground) = ground_of(k, b, edges, tol)? else {
         return Ok(None);
     };
-    let Some(chain) = chain_of(k, b, edges)? else {
-        return Ok(None);
+    let contact = Contact {
+        up: ground.up,
+        size,
+        tol,
     };
     let mut ends = Vec::new();
     let mut carried_on = Vec::new();
+    // the event's least width, and where
+    let mut event: Option<(f64, Point3)> = None;
+    let mut under = |width: f64, e: EdgeId, b: &Brep| -> Result<()> {
+        if event.is_none_or(|(least, _)| width < least) {
+            if let Some([_, middle, _]) = marks_of(k, b, e)? {
+                event = Some((width, middle));
+            }
+        }
+        Ok(())
+    };
     for &(v, index) in &chain.ends {
         k.check_cancelled(OP)?;
         let (Some(&e), Some(&(top, side))) = (edges.get(index), ground.sides.get(index)) else {
             return Ok(None);
         };
-        if let Some((end, _)) =
+        if let Some((end, wall)) =
             tangent_end(k, b, &ground, &chain.picked, v, e, top, side, size, tol)?
         {
             ends.push(end);
+            // the contact line still under the wall at the far end of the edge that touches it
+            let Some(far) = far_vertex(b, e, v)? else {
+                return Ok(None);
+            };
+            let far = vertex::point(b, far)?;
+            if let Some(width) = runs_under(k, b, e, top, side, far, &wall, contact)? {
+                under(width, e, b)?;
+            }
             continue;
         }
         // a smooth vertex one edge short of a touch point, the face narrower there than the
@@ -244,14 +281,16 @@ pub fn plan(
         else {
             continue;
         };
-        if wall.off(vertex::point(b, v)?) < size {
+        let at = vertex::point(b, v)?;
+        if let Some(width) = runs_under(k, b, e, top, side, at, &wall, contact)? {
             ends.push(end);
             carried_on.push((next, index));
+            under(width, e, b)?;
         }
     }
-    if ends.is_empty() {
+    let Some((fits, at)) = event else {
         return Ok(None);
-    }
+    };
     let reach = 2.0 * diagonal + 10.0 * size;
     let up = ground.up;
     let Some(u) = square_to(up) else {
@@ -292,7 +331,115 @@ pub fn plan(
         tol,
         ends,
         carried_on,
+        fits,
+        at,
     }))
+}
+
+/// Whether the event of [`plan`] may hold for the round on `edges`, read without changing `b`:
+/// at an end of their chain, or at the far end of the edge it goes on along smoothly past one,
+/// an edge that is not picked leaves the vertex the way the picked edge (or that edge) does.
+/// Only where it does can [`plan`] apply, so a caller asks this before it copies the body.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the evaluations; a cancellation.
+pub fn may_apply(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let Some(chain) = chain_of(k, b, edges)? else {
+        return Ok(false);
+    };
+    for &(v, index) in &chain.ends {
+        k.check_cancelled(OP)?;
+        let Some(&e) = edges.get(index) else {
+            return Ok(false);
+        };
+        if leaves_alongside(k, b, &chain.picked, v, e)? {
+            return Ok(true);
+        }
+        let at = vertex::point(b, v)?;
+        let Some((_, back)) = leaves(k, b, e, at)? else {
+            continue;
+        };
+        for g in vertex::edges(b, v, None)? {
+            if g == e || chain.picked.contains(&g) {
+                continue;
+            }
+            let Some((_, along)) = leaves(k, b, g, at)? else {
+                continue;
+            };
+            if !same_way(along, -back) {
+                continue;
+            }
+            if let Some(far) = far_vertex(b, g, v)? {
+                if leaves_alongside(k, b, &chain.picked, far, g)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an edge of `b` other than `e`, not among `picked`, leaves `e`'s end vertex `v` the
+/// way `e` does.
+fn leaves_alongside(
+    k: &Kernel,
+    b: &Brep,
+    picked: &BTreeSet<EdgeId>,
+    v: VertexId,
+    e: EdgeId,
+) -> Result<bool> {
+    let at = vertex::point(b, v)?;
+    let Some((_, ahead)) = leaves(k, b, e, at)? else {
+        return Ok(false);
+    };
+    for g in vertex::edges(b, v, None)? {
+        if g == e || picked.contains(&g) {
+            continue;
+        }
+        if leaves(k, b, g, at)?.is_some_and(|(_, along)| same_way(along, ahead)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The face's normal, the radius and the distance under which two points are one, as the
+/// plan's tests read them.
+#[derive(Clone, Copy)]
+struct Contact {
+    up: Vec3,
+    size: f64,
+    tol: f64,
+}
+
+/// Whether the round's contact point at the point `at` of picked edge `e` (on face `top`, its
+/// side face `side`) is off `top`: `at` moved `size` along `top`, square to the edge and away
+/// from the side face. Where it is, the width of `top` there in that direction up to the
+/// trace of `wall` (0 where the trace is not met); else `None`.
+fn runs_under(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    top: FaceId,
+    side: FaceId,
+    at: Point3,
+    wall: &Trace,
+    contact: Contact,
+) -> Result<Option<f64>> {
+    let Contact { up, size, tol } = contact;
+    let Some((t, _)) = leaves(k, b, e, at)? else {
+        return Ok(None);
+    };
+    let Some(out) = outward_at(k, b, e, side, t)? else {
+        return Ok(None);
+    };
+    let Ok(inward) = (-(out - up * out.dot(up))).unitize() else {
+        return Ok(None);
+    };
+    if point_on_face(k, b, top, at + inward * size, tol)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(wall.across(at, inward, up).unwrap_or(0.0)))
 }
 
 /// The edge of `b` between the points `ends`, either way round; `None` where there is none.
@@ -518,12 +665,34 @@ impl Trace {
         })
     }
 
-    /// How far `p`, a point of the plane, is from the trace.
-    fn off(&self, p: Point3) -> f64 {
-        match *self {
-            Self::Line { through, along } => (p - through).cross(along).length(),
-            Self::Circle { centre, radius } => ((p - centre).length() - radius).abs(),
-        }
+    /// How far from `p`, a point of the plane, along the unit direction `n` in it the trace is
+    /// first met; `None` where it is not met ahead.
+    fn across(&self, p: Point3, n: Vec3, up: Vec3) -> Option<f64> {
+        let t = match *self {
+            Self::Line { through, along } => {
+                let turn = n.cross(along).dot(up);
+                if turn.abs() <= LEAN {
+                    return None;
+                }
+                (through - p).cross(along).dot(up) / turn
+            }
+            Self::Circle { centre, radius } => {
+                let d = p - centre;
+                let half = d.dot(n);
+                let disc = half * half - (d.dot(d) - radius * radius);
+                if disc < 0.0 {
+                    return None;
+                }
+                let root = disc.sqrt();
+                let near = -half - root;
+                if near > 0.0 {
+                    near
+                } else {
+                    -half + root
+                }
+            }
+        };
+        (t.is_finite() && t > 0.0).then_some(t)
     }
 
     /// The unit normal of the trace at its point `p`, on the side `inward` points to.
@@ -943,6 +1112,14 @@ mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cylinder};
 
+    /// How far `p`, a point of the plane, is from `trace`.
+    fn distance_off(trace: &Trace, p: Point3) -> f64 {
+        match *trace {
+            Trace::Line { through, along } => (p - through).cross(along).length(),
+            Trace::Circle { centre, radius } => ((p - centre).length() - radius).abs(),
+        }
+    }
+
     /// A plain box and a plain cylinder have no wall a picked edge runs tangentially into: no
     /// edge and no pair of their edges gets a plan, and no size that is not a positive number
     /// gets one either.
@@ -964,6 +1141,12 @@ mod tests {
             for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert_eq!(plan(&k, b, &all, size)?, None, "size {size}");
             }
+            // no edge leaves an end of a picked edge alongside it, so the read before the copy
+            // already says no
+            for &e in &all {
+                assert!(!may_apply(&k, b, &[e])?);
+            }
+            assert!(!may_apply(&k, b, &all)?);
             assert_eq!(plan(&k, b, &[], 1.0)?, None);
             // a box is the prism of its section; so is a cylinder along its axis, and neither
             // along another direction than a face's normal
@@ -1009,9 +1192,9 @@ mod tests {
             let Some(trace) = trace else {
                 return Ok(());
             };
-            assert!(trace.off(at) <= 1e-12, "off {off}");
+            assert!(distance_off(&trace, at) <= 1e-12, "off {off}");
             let on = trace.walk(at, up, Vec3::new(0.0, 1.0, 0.0), 2.0);
-            assert!(trace.off(on) <= 1e-12, "off {off}");
+            assert!(distance_off(&trace, on) <= 1e-12, "off {off}");
             let stroke = trace.stroke(at, on, up);
             assert!(
                 matches!(stroke, Some(Stroke::Arc { .. })),
@@ -1055,5 +1238,33 @@ mod tests {
         assert!(!same_way(a, turned(-0.01)));
         assert!(!same_way(a, -a));
         assert!(!same_way(a, turned(std::f64::consts::PI - 1e-5)));
+    }
+
+    /// The width the plan names for a refusal is the distance along a direction to a wall's
+    /// trace: to a line, and to a circle from outside it and from inside it; `None` where the
+    /// trace is behind or missed.
+    #[test]
+    fn a_trace_is_met_ahead_at_its_distance() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let wall = Trace::Line {
+            through: Point3::new(0.0, 2.0, 0.0),
+            along: Vec3::new(1.0, 0.0, 0.0),
+        };
+        let p = Point3::new(5.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let close = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() <= 1e-12);
+        assert!(close(wall.across(p, y, up), 2.0));
+        assert!(wall.across(p, -y, up).is_none());
+        assert!(wall.across(p, Vec3::new(1.0, 0.0, 0.0), up).is_none());
+        let slant = Vec3::new(0.6, 0.8, 0.0);
+        assert!(close(wall.across(p, slant, up), 2.5));
+        let ring = Trace::Circle {
+            centre: Point3::new(0.0, 10.0, 0.0),
+            radius: 3.0,
+        };
+        assert!(close(ring.across(Point3::new(0.0, 0.0, 0.0), y, up), 7.0));
+        assert!(close(ring.across(Point3::new(0.0, 9.0, 0.0), y, up), 4.0));
+        assert!(ring.across(Point3::new(0.0, 0.0, 0.0), -y, up).is_none());
+        assert!(ring.across(Point3::new(5.0, 0.0, 0.0), y, up).is_none());
     }
 }
