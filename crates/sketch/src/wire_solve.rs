@@ -12,6 +12,7 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -168,8 +169,8 @@ impl OriginPlane {
     }
 }
 
-/// A plane of the model a 3D constraint is held to (#10616): an origin or construction plane by
-/// name (`LinkSource::Plane`), or a planar face of a body (`LinkSource::Face`, kept by its face
+/// A plane of the model a 3D constraint is held to (#10616): an origin plane by name
+/// (`LinkSource::Plane`), a construction plane by id (`LinkSource::ConstructionPlane`), or a planar face of a body (`LinkSource::Face`, kept by its face
 /// name like other face references). The document resolves it, exactly, whenever the sketch's
 /// links are refreshed; until then it is unresolved and the constraint does not solve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -492,7 +493,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -1967,7 +1968,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         return bad("a 3D curve fixed in the world cannot be held to a component-space model plane".into());
     }
     if let Some(m) = k.model_plane()
-        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::Face { .. })
+        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::ConstructionPlane { .. } | crate::LinkSource::Face { .. })
     {
         return bad("a 3D constraint is held to an origin or construction plane or a planar model face".into());
     }

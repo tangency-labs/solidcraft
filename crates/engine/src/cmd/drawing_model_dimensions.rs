@@ -8,6 +8,7 @@
 //! dimension it shows, and one a dimension of the drawing already shows is skipped, so each shows
 //! once. Everything added is one undo step; nothing is laid out beyond `add`'s default place.
 
+use cad_geom::det::DetMath;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
@@ -185,17 +186,30 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
 /// The model dimensions `request` asks for, in timeline order, then each sketch's own order, each
 /// with how it becomes a drawing dimension on a view looking along `basis`, or why it doesn't.
 fn candidates(s: &Session, request: &FromModelParams, basis: &Plane) -> Result<Vec<Candidate>> {
-    let find = |named: &Option<String>| -> Result<Option<&Feature>> {
+    // By the one rule every name lookup follows (#11258, #28953): the design's own feature of the
+    // name, since only those come in; a name several features share there is refused with their ids.
+    let find = |named: &Option<String>, keep: fn(&Feature) -> bool| -> Result<Option<&Feature>> {
         let Some(named) = named else { return Ok(None) };
-        s.doc.find_feature(named).map(Some).ok_or_else(|| bad(FROM_MODEL, format!("the design has no feature `{}`", short(named))))
+        let found = match s.doc.find_one_feature_in(named, Some(0), keep) {
+            Ok(None) => s.doc.find_one_feature_in(named, Some(0), |_| true),
+            found => found,
+        };
+        match found {
+            Ok(Some(f)) => Ok(Some(f)),
+            Ok(None) => Err(bad(FROM_MODEL, format!("the design has no feature `{}`", short(named)))),
+            Err(ids) => {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                Err(bad(FROM_MODEL, format!("several features are called `{}` (ids {ids}): give the feature's id", short(named))))
+            }
+        }
     };
-    let sketch = find(&request.sketch)?;
+    let sketch = find(&request.sketch, |f| matches!(f.kind, FeatureKind::Sketch { .. }))?;
     if let Some(f) = sketch
         && !matches!(f.kind, FeatureKind::Sketch { .. })
     {
         return Err(bad(FROM_MODEL, format!("`{}` is not a sketch", short(&f.name))));
     }
-    let feature = find(&request.feature)?;
+    let feature = find(&request.feature, |_| true)?;
     let state = s.model.state();
     let made = match &request.body {
         Some(name) => {
@@ -315,7 +329,7 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
         }
         ConstraintKind::Radius { c: curve, value } | ConstraintKind::Diameter { c: curve, value } => {
             let on = match sketch.curves.get(*curve).map(|c| &c.kind) {
-                Some(CurveKind::Circle { c: centre, r }) => point(*centre)? + Vec2::new(ON_CIRCLE.cos(), ON_CIRCLE.sin()) * *r,
+                Some(CurveKind::Circle { c: centre, r }) => point(*centre)? + Vec2::new(ON_CIRCLE.det_cos(), ON_CIRCLE.det_sin()) * *r,
                 Some(CurveKind::Arc { c: centre, a, b }) => arc_middle(point(*centre)?, point(*a)?, point(*b)?),
                 Some(CurveKind::Ellipse { .. }) => return Err(not_supported()),
                 _ => return Err(lost(format!("the sketch's curve {curve} is not a circle or an arc"))),
@@ -352,9 +366,9 @@ fn along(axis: Vec3, basis: &Plane) -> LinearDirection {
 /// The middle of the counter-clockwise arc round `centre` from `a` to `b`.
 fn arc_middle(centre: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let (ra, rb) = (a - centre, b - centre);
-    let (start, end) = (ra.y.atan2(ra.x), rb.y.atan2(rb.x));
+    let (start, end) = (ra.y.det_atan2(ra.x), rb.y.det_atan2(rb.x));
     let middle = start + (end - start).rem_euclid(2.0 * PI) / 2.0;
-    centre + Vec2::new(middle.cos(), middle.sin()) * ra.len()
+    centre + Vec2::new(middle.det_cos(), middle.det_sin()) * ra.len()
 }
 
 /// Extrude `f`'s distance: between its two caps, the faces it names by where they lie (`start` on

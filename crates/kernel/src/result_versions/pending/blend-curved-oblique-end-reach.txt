@@ -1,1 +1,0 @@
-blend: an oblique end takes extra reach only from a straight side, so the fillet builds on a slot floor in a sphere (tangency-labs/solidcore#3398)

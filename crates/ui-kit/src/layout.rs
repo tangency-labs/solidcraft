@@ -1,5 +1,8 @@
 //! Layout elements for dense cards; see `docs/ui-kit.md` for tokens and usage.
-use super::{metrics::*, text::paint_text};
+use super::{
+    metrics::*,
+    text::{paint_text, paint_text_elided},
+};
 use crate::BackingTooltipExt as _;
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
@@ -513,10 +516,13 @@ fn caption_in(ui: &mut Ui, aligned_to: &str, text: &str, color: egui::Color32) {
     }
     let t = Tokens::get();
     let width = dimension(ui.available_width());
-    let (rect, _) = ui.allocate_exact_size(vec2(width, t.form_icon_size), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.form_icon_size), egui::Sense::hover());
     let left = (rect.left() + label_column(ui, aligned_to, width) + label_gap(ui, width)).min(rect.right());
     let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
-    paint_text(ui, text_rect, text, egui::FontId::proportional(t.font_small), color, false);
+    // A caption cut to the row's width shows all of it on hover (#30209).
+    if paint_text_elided(ui, text_rect, text, egui::FontId::proportional(t.font_small), color, false) {
+        response.backing_on_hover_text(text);
+    }
     solidcraft_ui_registry::publish_rect(&format!("dialog:caption:{aligned_to}"), text_rect);
 }
 

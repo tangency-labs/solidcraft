@@ -131,6 +131,105 @@ fn design_state_from_tool_result(result: &Value) -> Option<DesignState> {
     DesignState::from_revision_reply(&parsed)
 }
 
+/// The `document_id` a tool's first JSON text block names, if it names one (`file.new` in a new
+/// tab, `document.activate`).
+fn document_id_from_tool_result(result: &Value) -> Option<String> {
+    let text = result.get("content")?.as_array()?.first()?.get("text")?.as_str()?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    parsed.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+/// The commands that turn the app to another design tab, or replace the design it shows: a new
+/// design, an opened, imported, recovered or reverted file, a switch, Edit in Place going to the
+/// part's tab and back. (A tab closed on its own keeps its id: a later call that would act on it
+/// is refused.)
+const TAB_TURNING_COMMANDS: &[&str] = &[
+    "file.new",
+    "doc.open",
+    "file.import",
+    "doc.recover",
+    "file.revert_saved",
+    "document.activate",
+    "view.next_tab",
+    "view.previous_tab",
+    "component.edit_in_place",
+    "component.finish_edit",
+];
+
+/// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
+/// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
+fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
+    let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
+        return false;
+    };
+    let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    TAB_TURNING_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(id))
+        || (id.eq_ignore_ascii_case("document.close") && params.and_then(|p| p.get("then_activate")).is_some_and(|t| !t.is_null()))
+}
+
+/// Whether `name`/`args` may turn the app to another design tab (#27584): `new_design`, `open`,
+/// `documents` `new` or `switch`, or one of [`TAB_TURNING_COMMANDS`] through `execute`,
+/// `call_command` or a `batch` step. A batch from a file reaches here with the file's steps as
+/// its `commands`; one still naming its `path` could not be read here, so its steps are unknown.
+fn turns_tab(name: &str, args: &Value) -> bool {
+    match name {
+        "new_design" | "open" => true,
+        "documents" => matches!(args.get("action").and_then(Value::as_str), Some("new" | "switch")),
+        "execute" | "call_command" => {
+            let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
+            turns_tab_command(id, args.get("params"))
+        }
+        // Any `file.new` too, not only one in a new tab: it replaces the design shown, and the
+        // steps after it act on that design, as before.
+        "batch" => {
+            args.get("path").is_some_and(|p| !p.is_null())
+                || args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
+                    steps
+                        .iter()
+                        .filter_map(crate::tools::batch_step_command)
+                        .any(|(id, params)| TAB_TURNING_COMMANDS.contains(&id) || crate::tools::command_turns_tab(id, Some(&params)))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// `args` with `document` set to this client's own tab `own` (#27584), when the tool takes
+/// `document` and the client named none; `None` when nothing is added. A call that may turn to
+/// another tab acts as before: its later steps must follow the tab it turns to. So do pictures:
+/// `screenshot` and `compare_picture` show the window unless a `document` is named.
+fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Value> {
+    let own =
+        own.filter(|_| crate::tools::is_document_targeted_tool(name) && !matches!(name, "screenshot" | "compare_picture") && !turns_tab(name, args))?;
+    let map = args.as_object()?;
+    if map.get("document").is_some_and(|d| !d.is_null()) {
+        return None;
+    }
+    let mut map = map.clone();
+    map.insert("document".into(), json!(own));
+    Some(Value::Object(map))
+}
+
+/// The start of the app's error when no open tab matches a call's `document`.
+const NO_TAB_MATCHES: &str = "no open design matches `document`";
+
+/// Tell a call that named no `document` why it was refused, when `own_args` gave it this client's
+/// own tab and the app found that tab closed.
+fn say_own_tab_gone(result: &mut Value, own_args: Option<&Value>) {
+    let Some(own) = own_args.and_then(|a| a["document"].as_str()) else { return };
+    if result["isError"] != true || !Agent::result_says(result, NO_TAB_MATCHES) {
+        return;
+    }
+    let text = format!(
+        "The design tab this client last created or switched to (document {own}) is no longer open, so the call \
+         did not act on another tab. Name a tab with `document`, switch to one with `documents` (action switch), or \
+         open or create a design."
+    );
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": text}));
+    }
+}
+
 /// What every MCP client is told at `initialize`: how to plan, build and verify a part. It stays
 /// version-neutral (no workaround for a quirk of the current kernel or solver: those belong in
 /// `skills/solidcraft-modeling/reference.md`, which `skill_reference` serves per release), and
@@ -141,8 +240,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -153,13 +261,13 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
-back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
+back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
@@ -178,8 +286,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -190,9 +307,9 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
@@ -236,7 +353,8 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    // Any other id takes its turn and is refused there, as when nothing is in flight.
+    let id = msg.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?.clone();
     if msg["method"] != "tools/call" {
         return None;
     }
@@ -258,13 +376,18 @@ pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     allow.then(|| (id, tool.to_string(), args))
 }
 
-/// A fresh bridge to the app for answering a side call while another call is in progress, with the
-/// options and folder scope tools run with now; `None` when the backend is not bridged to an app.
+/// How a side call reaches the app: a bridge, the options and folder scope tools run with now, and
+/// this client's own tab, which a call that names no `document` acts on (#27584).
 #[cfg(not(target_arch = "wasm32"))]
-fn side_probe(side: &Mutex<Option<(Remote, Options, Option<PathScope>)>>) -> Option<(Remote, Options, Option<PathScope>)> {
+type Side = (Remote, Options, Option<PathScope>, Option<String>);
+
+/// A fresh bridge to the app for answering a side call while another call is in progress, with the
+/// options, folder scope and own tab tools run with now; `None` when the backend is not bridged.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_probe(side: &Mutex<Option<Side>>) -> Option<Side> {
     let side = side.lock().ok()?;
-    let (template, options, scope) = side.as_ref()?;
-    Some((template.side_channel()?, *options, scope.clone()))
+    let (template, options, scope, own) = side.as_ref()?;
+    Some((template.side_channel()?, *options, scope.clone(), own.clone()))
 }
 
 /// Cap queued cancellations tracked ahead of execution so hostile input cannot grow memory.
@@ -396,6 +519,15 @@ struct Agent {
     subscriptions: ResourceSubscriptions,
     /// Last observed active design identity, revision, and optional structural inventory.
     last_design: Option<DesignState>,
+    /// Bridged to the app: the `document_id` of the tab this client last turned to, as the app's
+    /// reply named it (#27584): a new design in a new tab, or `document.activate`. A call that names
+    /// no `document` acts on it, not on whichever tab another client or the person showed since.
+    /// `None` (the client's calls act on the tab shown, as before) until then, and after a turn
+    /// to a tab the reply does not name.
+    own_document: Option<String>,
+    /// Whether this server serves one client, so a tab can be its own. Off while it serves HTTP:
+    /// its clients share this one session, and one client's tab would steer another's calls.
+    own_tabs: bool,
     /// Optional push sink invoked immediately when a server-to-client notification is emitted.
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
@@ -573,16 +705,34 @@ impl Tools for Agent {
     }
 
     fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
-        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
-        if track_changes {
-            self.ensure_design_baseline();
-        }
-        let options = self.listed;
         // The open design's folder counts, and goes on counting for the rest of this run when a
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
         self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
         let scope = self.scope.clone();
+        // Bridged, a call that names no `document` acts on this client's own tab (#27584). A batch
+        // from a file is judged by the file's steps, read once, as the batch reads them: the batch
+        // then runs those same steps, as if given inline.
+        let given = args;
+        let bridged = !self.backend.in_process();
+        let file_args = if name == "batch" && self.own_tabs && bridged {
+            vfs::scoped(scope.clone(), || crate::tools::batch_file_steps(args)).and_then(|steps| {
+                let mut map = args.as_object()?.clone();
+                map.remove("path");
+                map.insert("commands".into(), Value::Array(steps));
+                Some(Value::Object(map))
+            })
+        } else {
+            None
+        };
+        let args = file_args.as_ref().unwrap_or(args);
+        let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
+        let args = own_args.as_ref().unwrap_or(args);
+        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
+        if track_changes {
+            self.ensure_design_baseline();
+        }
+        let options = self.listed;
         let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
@@ -590,6 +740,18 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        // Asked after the call: the first call may be the one that bridged to the app.
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+            // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
+            // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
+            // land behind the tab shown; a switch; a batch), a call still running, or an error
+            // that may come after the tab changed (a batch step, a failed `expect`). Asking the app
+            // which tab it shows would race with other clients, so later calls act on the tab
+            // shown, as before.
+            let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
+            self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        }
+        say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
         if !matches!(name, "find_commands" | "skill_reference" | "running")
             && !Self::result_unavailable(&result)
@@ -603,7 +765,7 @@ impl Tools for Agent {
         // resolves a relative one against its own working folder.
         let dry_run_batch = name == "batch" && args.get("dry_run").and_then(Value::as_bool) == Some(true);
         if result["isError"] != true && !dry_run_batch {
-            for file in design_files(name, args).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
+            for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
                 self.scope = self.scope.take().map(|s| s.with_design_file(file));
             }
         }
@@ -726,6 +888,31 @@ impl Tools for Agent {
     }
 }
 
+/// Tests: set while every thread `serve` asks for is to be refused.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type Refuse = Arc<AtomicBool>;
+/// Outside tests the operating system alone refuses threads.
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+struct Refuse;
+
+/// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
+/// thread limit is reached), where `Scope::spawn` would panic and end the session (#26214).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_thread<'scope, T: Send + 'scope>(
+    refuse: &Refuse,
+    name: &str,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if refuse.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    #[cfg(not(test))]
+    let _ = refuse;
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
+}
+
 /// SolidCraft's MCP server over a [`Backend`].
 pub struct Server {
     inner: solidcraft_mcp_server::Server<Agent>,
@@ -733,6 +920,10 @@ pub struct Server {
     poll_interval: Duration,
     #[cfg(not(target_arch = "wasm32"))]
     last_failed_poll: Option<Instant>,
+    /// Tests: while set, every thread `serve` asks for is refused, as at the operating system's
+    /// thread limit.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) refuse_threads: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -748,6 +939,8 @@ impl Server {
             initialized: false,
             subscriptions: ResourceSubscriptions::new(MAX_RESOURCE_SUBSCRIPTIONS),
             last_design: None,
+            own_document: None,
+            own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
             defer_remote_baseline: false,
@@ -760,6 +953,8 @@ impl Server {
             poll_interval: DEFAULT_POLL_INTERVAL,
             #[cfg(not(target_arch = "wasm32"))]
             last_failed_poll: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            refuse_threads: Arc::new(AtomicBool::new(false)),
         }
     }
     /// Install a thread-safe sink for server-to-client notifications (`notifications/progress`).
@@ -838,7 +1033,7 @@ impl Server {
         // How to reach the app apart from the call in progress, and the options its tools run with:
         // known before the first message, and refreshed as each one is taken (the backend may
         // bridge to an app that started since).
-        let side: Mutex<Option<(Remote, Options, Option<PathScope>)>> = Mutex::new(self.side());
+        let side: Mutex<Option<Side>> = Mutex::new(self.side());
         let (out_tx, out_rx) = mpsc::channel::<String>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
         self.inner.set_notifier(Some(Arc::new(move |msg: Value| {
@@ -847,8 +1042,13 @@ impl Server {
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
+        #[cfg(test)]
+        let refuse: Refuse = Arc::clone(&self.refuse_threads);
+        #[cfg(not(test))]
+        let refuse = Refuse;
         let result = std::thread::scope(|outer| {
-            let writer = outer.spawn(move || -> std::io::Result<()> {
+            // With no thread to write or read on there is no session: an error, not a panic (#26214).
+            let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let mut output = output;
                 for line in out_rx {
                     output.write_all(line.as_bytes())?;
@@ -857,39 +1057,65 @@ impl Server {
                 }
                 Ok(())
             });
+            let writer = match writer {
+                Ok(writer) => writer,
+                Err(e) => {
+                    self.inner.set_notifier(None);
+                    return Err(e);
+                }
+            };
             let read = std::thread::scope(|scope| {
                 let (in_flight, flight, side) = (&in_flight, &flight, &side);
                 let (tx, rx) = mpsc::channel::<ServeEvent>();
                 let reader_out = out_tx.clone();
                 let reader_tx = tx.clone();
-                let reader = scope.spawn(move || -> std::io::Result<()> {
+                let refuse = &refuse;
+                let reader = start_thread(refuse, "mcp stdin reader", scope, move || -> std::io::Result<()> {
                     let _done = ReaderDoneGuard(&reader_tx);
                     let mut input = input;
                     while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
                         if let Incoming::Line(line) = &incoming {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                                if cancel_remote && let Some((mut remote, _, _)) = side_probe(side) {
-                                    scope.spawn(move || {
+                                if cancel_remote && let Some((mut remote, _, _, _)) = side_probe(side) {
+                                    let sent = start_thread(refuse, "mcp cancel", scope, move || {
                                         let _ = remote.cancel_side_channel();
                                     });
+                                    // A cancel with no thread of its own is sent from here: it must
+                                    // reach the app (#26214).
+                                    if sent.is_err()
+                                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                                    {
+                                        let _ = remote.cancel_side_channel();
+                                    }
                                 }
                                 continue;
                             }
+                            // A call whose arguments its tool's schema refuses is not answered here: it
+                            // takes its turn and gets that refusal, as it does when nothing is in
+                            // flight. Answered here it ran with the argument dropped.
                             if in_flight.load(Ordering::SeqCst) > 0
                                 && let Some((id, tool_name, args)) = side_call(line)
-                                && let Some((mut remote, options, scope_paths)) = side_probe(side)
+                                && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
+                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
                             {
                                 let side_out = reader_out.clone();
-                                scope.spawn(move || {
-                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, &args, options));
+                                let own_args = with_own_document(&tool_name, &args, own.as_deref());
+                                // A side call with no thread of its own takes its turn below, as when
+                                // nothing is in flight (#26214).
+                                let answered = start_thread(refuse, "mcp side call", scope, move || {
+                                    let args = own_args.as_ref().unwrap_or(&args);
+                                    let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
+                                    say_own_tab_gone(&mut result, own_args.as_ref());
                                     if options.structured {
                                         structure(&mut result);
                                     }
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
-                                continue;
+                                if answered.is_ok() {
+                                    continue;
+                                }
                             }
                         }
                         let ids = match &incoming {
@@ -905,7 +1131,7 @@ impl Server {
                         }
                     }
                     Ok(())
-                });
+                })?;
                 let mut watch = WatchMode::Idle;
                 let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
@@ -919,6 +1145,11 @@ impl Server {
                         Incoming::Line(line) => self.inner.handle_line(&line),
                         Incoming::Refused(reply) => Some(reply),
                     };
+                    // Before the reply goes out: a read sent after it, while this call still counts
+                    // as in flight, acts on the tab the call turned to (#27584).
+                    if let Ok(mut s) = side.lock() {
+                        *s = self.side();
+                    }
                     self.inner.tools().cancel = None;
                     if let Ok(mut f) = flight.lock() {
                         f.finish();
@@ -1107,14 +1338,15 @@ impl Server {
         true
     }
     /// A fresh bridge to the app for answering `running` or read-only inspection apart from the
-    /// call in progress, with the options and folder scope tools run with now; `None` when the
-    /// backend is not bridged to an app.
+    /// call in progress, with the options, folder scope and own tab tools run with now; `None`
+    /// when the backend is not bridged to an app.
     #[cfg(not(target_arch = "wasm32"))]
-    fn side(&mut self) -> Option<(Remote, Options, Option<PathScope>)> {
+    fn side(&mut self) -> Option<Side> {
         let agent = self.inner.tools();
         let options = agent.listed;
         let scope = agent.scope.clone();
-        agent.backend.side_channel().map(|r| (r, options, scope))
+        let own = agent.own_document.clone();
+        agent.backend.side_channel().map(|r| (r, options, scope, own))
     }
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
@@ -1129,7 +1361,16 @@ impl Server {
     pub fn serve_http(&mut self, addr: std::net::SocketAddr, config: solidcraft_mcp_server::HttpConfig) -> std::io::Result<()> {
         let config =
             if config.session_id_generator.is_none() { config.with_session_id_generator(solidcraft_control::server::new_token) } else { config };
+        self.share_session();
         self.inner.serve_http(addr, config)
+    }
+    /// Several HTTP clients share this session (#27584): none of them has a tab of its own, so
+    /// their calls act on the tab shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn share_session(&mut self) {
+        let agent = self.inner.tools();
+        agent.own_tabs = false;
+        agent.own_document = None;
     }
     /// Serve MCP Streamable HTTP on an already-bound loopback `listener` until `config.shutdown`
     /// is triggered. Multiple local MCP clients share this warm session in strict FIFO order.
@@ -1137,6 +1378,7 @@ impl Server {
     pub fn serve_http_listener(&mut self, listener: std::net::TcpListener, config: solidcraft_mcp_server::HttpConfig) -> std::io::Result<()> {
         let config =
             if config.session_id_generator.is_none() { config.with_session_id_generator(solidcraft_control::server::new_token) } else { config };
+        self.share_session();
         self.inner.serve_http_listener(listener, config)
     }
 }

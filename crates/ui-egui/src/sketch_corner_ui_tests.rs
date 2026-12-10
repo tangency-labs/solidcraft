@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_engine::sketch::CurveKind;
 
 #[test]
@@ -2146,7 +2147,7 @@ fn an_edge_center_rectangle_whose_edge_end_lost_its_curve_to_undo_keeps_its_clic
     let pts = h.app.tool.as_ref().unwrap().pts.clone();
     assert!(pts[0].1.is_none(), "the middle is a free click: {pts:?}");
     let clicked = (pts[1].0 - pts[0].0).normalized().unwrap();
-    let off_axis = clicked.y.atan2(clicked.x).to_degrees().abs();
+    let off_axis = clicked.y.det_atan2(clicked.x).to_degrees().abs();
     assert!((1.0..2.0).contains(&off_axis), "the edge is clicked {off_axis} degrees off the X axis");
     h.step(&json!({"move":{"world":[40, 15, 0]}})).unwrap();
     h.step(&json!({"click":{"world":[40, 15, 0]}})).unwrap();

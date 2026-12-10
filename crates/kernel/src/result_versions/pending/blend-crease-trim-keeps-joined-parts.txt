@@ -1,1 +1,0 @@
-blend: a blend trimmed at its creases that would take off part of the body beyond its sheet is refused instead of removing that part (T-5609)
