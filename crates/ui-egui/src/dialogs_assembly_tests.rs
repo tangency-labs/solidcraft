@@ -5499,3 +5499,197 @@ fn interference_window_copies_its_results() {
     h.settle();
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
 }
+
+/// The Motion Trace dialog's preview, a frame of its rows at a time.
+mod motion_trace_preview {
+    use super::*;
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+    use std::time::{Duration, Instant};
+
+    /// Notes whether the rows asked for another frame.
+    #[derive(Default)]
+    struct Host(std::cell::Cell<bool>);
+
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, _: Vec<Field<'_>>) {}
+        fn request_frame_after(&self, _: Duration) {
+            self.0.set(true);
+        }
+    }
+
+    /// The dialog on the four-bar's crank.
+    struct Opened {
+        app: Box<SolveApp>,
+        f: Box<TraceForm>,
+        inputs: Vec<SelInput>,
+        host: Host,
+    }
+
+    impl Opened {
+        fn new() -> Opened {
+            let mut app = Box::new(four_bar());
+            app.start("motion.trace");
+            let mut d = app.dialog.take().unwrap();
+            d.pick(&app.session, face_sel(&app.session, Vec3::new(1.0, 21.0, -3.0)).unwrap());
+            let Kind::Assembly(Asm::Trace(f)) = d.kind else { panic!("no Motion Trace") };
+            let mut o = Opened { app, f, inputs: d.inputs, host: Host::default() };
+            o.frame();
+            o.assert_shows_its_trace();
+            o
+        }
+
+        fn frame(&mut self) {
+            self.host.0.set(false);
+            trace::rows(&mut self.app, &mut self.host, &mut self.f, &self.inputs);
+        }
+
+        fn to(&mut self, value: &str) {
+            self.f.to = value.into();
+            self.frame();
+        }
+
+        /// Trace off the window thread, each trace held until the sender goes.
+        fn hold(&mut self) -> std::sync::mpsc::Sender<()> {
+            let (release, gate) = std::sync::mpsc::channel();
+            self.app.apply_off_thread = Some(Duration::ZERO);
+            self.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+            release
+        }
+
+        /// Frames until none asks for another. The one a trace comes in asks: the viewport draws
+        /// it in the next.
+        fn settle(&mut self) {
+            let until = Instant::now() + Duration::from_secs(60);
+            while self.host.0.get() {
+                assert!(Instant::now() < until, "the trace never came in");
+                std::thread::yield_now();
+                let shown = self.f.shown.clone();
+                self.frame();
+                assert!(self.f.shown == shown || self.host.0.get());
+            }
+        }
+
+        fn stop(&self) -> solidcraft_engine::kernel::Stop {
+            self.f.tracing.as_ref().unwrap().stop.clone()
+        }
+
+        fn params(&self) -> Value {
+            trace::preview_params(trace::params(&self.app.session, &self.f, &self.inputs).unwrap())
+        }
+
+        fn assert_shows_its_trace(&self) {
+            let direct = self.app.session.scratch().execute("motion.trace", &self.params()).unwrap();
+            assert_eq!(self.f.shown.as_ref().map(|(_, r)| r), Some(&Ok(direct)));
+        }
+
+        fn edit_the_design(&mut self) {
+            self.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
+            self.frame();
+        }
+    }
+
+    #[test]
+    fn selecting_and_hiding_trace_nothing_again() {
+        let mut o = Opened::new();
+        let (shown, runs, revision) = (o.f.shown.clone(), trace::STARTED.get(), o.app.session.revision);
+        let (face, rocker) = (face_sel(&o.app.session, Vec3::new(46.0, 1.0, -3.0)).unwrap(), occ(&o.app, "Rocker"));
+        o.app.run("select.set", json!({ "items": [face] })).unwrap();
+        o.frame();
+        o.app.run("browser.visibility", json!({"visible": false, "paths": [[rocker]]})).unwrap();
+        o.frame();
+        assert!(o.app.session.revision >= revision + 2);
+        assert_eq!((trace::STARTED.get(), &o.f.shown), (runs, &shown));
+        o.edit_the_design();
+        assert_eq!(trace::STARTED.get(), runs + 1, "an edit traces again");
+    }
+
+    /// Typing while a trace is under way: no frame waits, the curve before stays, and only the
+    /// last range is traced next, here the first one again, whose trace the second one stopped.
+    #[test]
+    fn only_the_last_range_typed_is_traced_next() {
+        let mut o = Opened::new();
+        let (before, runs) = (o.f.shown.clone(), trace::STARTED.get());
+        let release = o.hold();
+        for to in ["9 deg", "90 deg", "9 deg"] {
+            o.to(to);
+            assert!(o.f.shown == before && o.host.0.get(), "{to}");
+        }
+        let stop = o.stop();
+        assert!(stop.is_stopped() && trace::STARTED.get() == runs + 1);
+        drop(release);
+        o.settle();
+        assert_eq!(trace::STARTED.get(), runs + 2);
+        o.assert_shows_its_trace();
+        assert!(o.app.session.scratch_until(stop).execute("motion.trace", &o.params()).is_err(), "a stopped trace ends early");
+    }
+
+    /// A trace of a design changed since is dropped, with the curve shown; closing the dialog
+    /// stops the one under way.
+    #[test]
+    fn a_trace_of_another_design_is_dropped() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.to("90 deg");
+        let stop = o.stop();
+        o.edit_the_design();
+        assert!(stop.is_stopped() && o.f.shown.is_none());
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+        let _release = o.hold();
+        o.to("45 deg");
+        let stop = o.stop();
+        drop(o.f);
+        assert!(stop.is_stopped());
+    }
+
+    /// With no joint left to drive, the one under way stops and no curve is shown.
+    #[test]
+    fn the_last_joint_deleted_stops_the_trace() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.to("90 deg");
+        let stop = o.stop();
+        let joints = std::mem::take(&mut std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints);
+        o.frame();
+        assert!(stop.is_stopped() && o.f.shown.is_none());
+        std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints = joints;
+        o.frame();
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+    }
+
+    /// Why a value has no trace is not shown for the value typed next, while that is traced.
+    #[test]
+    fn an_error_goes_once_the_value_is_corrected() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.f.samples = "many".into();
+        o.frame();
+        assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+        o.f.samples = "20".into();
+        o.frame();
+        assert!(o.f.shown.is_none() && o.host.0.get(), "{:?}", o.f.shown);
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+    }
+
+    #[test]
+    fn a_trace_that_panics_is_an_error() {
+        let mut o = Opened::new();
+        let _release = o.hold();
+        let gate = o.app.apply_gate.clone().unwrap();
+        let _ = std::thread::spawn(move || {
+            let _held = gate.lock();
+            panic!("leaves the gate poisoned, and the trace panics on it");
+        })
+        .join();
+        o.to("90 deg");
+        o.settle();
+        assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+    }
+}

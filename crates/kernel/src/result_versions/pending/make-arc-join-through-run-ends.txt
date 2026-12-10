@@ -1,0 +1,1 @@
+make: a run of arcs of nearly one circle joins into an arc through the run's own ends, so the curve after it still starts where it ends (#29629)
