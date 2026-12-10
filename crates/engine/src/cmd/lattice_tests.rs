@@ -309,6 +309,24 @@ fn identity_placement_keeps_the_proof_until_move_or_transfer() {
 }
 
 #[test]
+fn lattice_authored_in_a_translated_component_exports_as_an_ordinary_mesh() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [20, 0, 0], "capture": true, "move_grounded": true}))
+        .unwrap();
+    s.execute("component.activate", &json!({"component": part["component"]})).unwrap();
+    let mut params = one_cell();
+    params["name"] = json!("Translated");
+    let reply = run(&mut s, params);
+    let name = reply["created_bodies"][0].as_str().unwrap();
+
+    let feature = s.doc.find_feature("Translated").unwrap();
+    assert_eq!(feature.component, part["component"].as_u64().unwrap());
+    assert!(s.model.state().body(name).unwrap().lattice_certificate().is_some());
+    assert_ordinary_mesh_exports(&s.world_state().unwrap(), name);
+}
+
+#[test]
 fn identity_transfer_drops_the_lattice_certificate() {
     let mut s = Session::default();
     s.execute("component.create", &json!({"name": "Part"})).unwrap();
