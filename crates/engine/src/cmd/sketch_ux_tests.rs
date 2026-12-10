@@ -2238,6 +2238,29 @@ fn the_first_dimension_scales_a_profile_symmetric_about_the_sketch_axis() {
     }
 }
 
+/// #29994: a value placed in its stored form (`text_offset`, as the Dimension tool's automatic
+/// placement sends it) keeps that form when the first dimension scales the sketch, so it lands
+/// where the scaled preview showed it. The same spot sent only as a sketch point is converted
+/// against the sketch as the command leaves it, scaled ×2, and lands elsewhere: that point was
+/// the spot against the sketch before scaling.
+#[test]
+fn a_first_dimension_that_scales_the_sketch_keeps_its_text_offset() {
+    let stored = |offset: Option<[f64; 2]>| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 20], "p1": [10, 30]}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l1.start", "b": "l1.end", "line": "y"}));
+        let mut p = json!({"entities": ["l1"], "value": "40 mm", "scale_sketch": true, "text_at": [0, 13]});
+        if let Some(o) = offset {
+            p["text_offset"] = json!(o);
+        }
+        let out = run(&mut s, "sketch.dimension", p);
+        assert_eq!(out["scaled"], 2.0, "{out}");
+        sketch(&s).constraints.last().and_then(|c| c.text).unwrap()
+    };
+    assert_eq!(stored(Some([0.0, -7.0])), v(0.0, -7.0), "kept as given");
+    assert!(stored(None).dist(v(0.0, -7.0)) > 1.0, "a sketch point alone is converted against the scaled sketch");
+}
+
 #[test]
 fn the_first_dimension_leaves_another_profile_on_the_same_sketch_axis_alone() {
     let mut s = new_sketch();

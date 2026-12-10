@@ -136,6 +136,12 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_at: Option<Point2>,
+    /// Where the dimension's text goes in the form the dimension stores it, relative to the
+    /// dimension (as the Dimension tool's automatic placement sends it): kept as given, so it
+    /// holds when a first dimension scales the sketch. `text_at` still chooses what is measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point2")]
+    pub text_offset: Option<Point2>,
     /// True to place a driven (reference) dimension: it measures and does not constrain. With
     /// `name`, exposes its measured value as a read-only parameter (#14426). Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +233,7 @@ impl SketchDimensionParams {
         let kind = text(o, "type")?;
         let orientation = text(o, "orientation")?;
         let text_at = typed::<Point2>(o, "text_at")?;
+        let text_offset = typed::<Point2>(o, "text_offset")?;
         let driven = flag(o, "driven", None)?;
         let name = text(o, "name")?;
         let previous_axis = text(o, "previous_axis")?;
@@ -251,6 +258,7 @@ impl SketchDimensionParams {
             orientation,
             value,
             text_at,
+            text_offset,
             driven,
             name,
             scale_sketch,

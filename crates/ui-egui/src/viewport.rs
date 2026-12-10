@@ -12277,7 +12277,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(q) = on_plane(app, *a)
         {
             let on_geometry = matches!(hit, Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-            crate::dim_view::drag_start(app, proj.rect, *a, q, on_geometry);
+            crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), *a, q, on_geometry);
         }
         if sketch_dragging(app) {
             app.viewport.hover = None;
@@ -12481,7 +12481,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let on_geometry =
             matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-        if crate::dim_view::drag_start(app, proj.rect, a, q, on_geometry) {
+        if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
             crate::dim_view::own_value_drag(ui.ctx().viewport_id());
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
@@ -12505,7 +12505,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // step also holds the value, and the drag carries on from the new view; only the view the
         // drag started in takes it)
         if dimension_tool
-            && crate::dim_view::value_drag_in(proj.rect)
+            && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect))
             && primary_nav.is_none()
             && mode.is_none()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
