@@ -17,42 +17,33 @@ use crate::kernel::{Counted, Kernel};
 /// The most threads that work out one call's items: the caller and the pool's workers.
 const MOST_WORKERS: usize = 8;
 
-/// A worker's stack, as the kernel's other workers take (`blend_setback`'s).
+/// A kept worker's stack, as `solidcore_par`'s threads take.
+#[cfg(not(target_arch = "wasm32"))]
 const WORKER_STACK: usize = 16 << 20;
 
-#[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     /// Whether this thread is one of [`work_beside`]'s workers.
     static A_WORKER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// The cores this process may use (`available_parallelism`, 1 where unknown), asked once.
-#[cfg(not(target_arch = "wasm32"))]
+/// The threads a call may share its items over ([`solidcore_par::threads`]: the cores on the
+/// desktop, the worker pool's in the browser build with threads, else 1).
 fn cores() -> usize {
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+    solidcore_par::threads()
 }
 
 /// Whether [`work_beside`] works nothing out beside each other for `k`, whatever the items:
-/// in the browser build; on fewer than 2 cores; for a cancel token whose polls are counted
+/// with fewer than 2 threads (the browser build without its worker pool); for a cancel token whose polls are counted
 /// or observed ([`crate::kernel::CancelToken::counts_polls`]: polls on several threads would
 /// count in another order); or on one of its own workers (their items already beside each
 /// other: a face's trim pieces within the faces). A caller asks first, before listing its
 /// items, so that listing is not done for nothing.
 pub(crate) fn declines(k: &Kernel) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = k;
-        true
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        cores() < 2
-            || A_WORKER.with(core::cell::Cell::get)
-            || k.cancel
-                .as_ref()
-                .is_some_and(crate::kernel::CancelToken::counts_polls)
-    }
+    cores() < 2
+        || A_WORKER.with(core::cell::Cell::get)
+        || k.cancel
+            .as_ref()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
 }
 
 /// The kept workers ([`MOST_WORKERS`] less the caller, fewer on fewer cores), started on
@@ -102,10 +93,8 @@ impl Drop for PoolHeld {
 
 /// The calling thread marked as one of [`work_beside`]'s workers while it takes items, and
 /// put back as it was (`.0`) when dropped, also by a panic.
-#[cfg(not(target_arch = "wasm32"))]
 struct MarkedWorker(bool);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for MarkedWorker {
     fn drop(&mut self) {
         A_WORKER.with(|w| w.set(self.0));
@@ -114,7 +103,6 @@ impl Drop for MarkedWorker {
 
 /// One worker's share of a call: the next item not yet taken, until none is left, each
 /// answer kept with the work it counted on `wk`.
-#[cfg(not(target_arch = "wasm32"))]
 fn take_items<T>(
     wk: &Kernel,
     next: &std::sync::atomic::AtomicUsize,
@@ -149,56 +137,52 @@ pub(crate) fn work_beside<T: Send>(
     n: usize,
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, PoisonError};
+    if declines(k) {
+        return None;
+    }
+    let workers = cores().min(MOST_WORKERS).min(n);
+    if workers < 2 {
+        return None;
+    }
+    let next = AtomicUsize::new(0);
+    let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let (work, next, made) = (&work, &next, &made[..]);
+    // (the browser build shares its items over its worker pool, through solidcore_par)
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (k, n, work);
-        None
-    }
+    let all_done = on_threads_started_now(k, workers, next, made, work);
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::{Mutex, PoisonError};
-        if declines(k) {
-            return None;
-        }
-        let workers = cores().min(MOST_WORKERS).min(n);
-        if workers < 2 {
-            return None;
-        }
-        let next = AtomicUsize::new(0);
-        let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        let (work, next, made) = (&work, &next, &made[..]);
-        let all_done = if rayon::current_thread_index().is_some() {
-            on_threads_started_now(k, workers, next, made, work)
-        } else {
-            let pool = pool()?;
-            // (one call at a time: a call from another thread while the pool is busy works its
-            // items itself, as its calls are already beside each other, rather than wait for
-            // the pool's workers behind the other call's items)
-            let _held = PoolHeld::take()?;
-            let helpers = (workers - 1).min(pool.current_num_threads());
-            let caller = k.metadata_view(&k.context);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pool.in_place_scope(|scope| {
-                    for _ in 0..helpers {
-                        let wk = k.metadata_view(&k.context);
-                        scope.spawn(move |_| take_items(&wk, next, made, work));
-                    }
-                    // (the caller takes items too, as one of the workers: an item it works
-                    // out that asks for items of its own works them out itself)
-                    let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
-                    take_items(&caller, next, made, work);
-                });
-            }))
-            .is_ok()
-        };
-        if !all_done {
-            return None;
-        }
-        made.iter()
-            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
-            .collect()
+    let all_done = if rayon::current_thread_index().is_some() {
+        on_threads_started_now(k, workers, next, made, work)
+    } else {
+        let pool = pool()?;
+        // (one call at a time: a call from another thread while the pool is busy works its
+        // items itself, as its calls are already beside each other, rather than wait for
+        // the pool's workers behind the other call's items)
+        let _held = PoolHeld::take()?;
+        let helpers = (workers - 1).min(pool.current_num_threads());
+        let caller = k.metadata_view(&k.context);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.in_place_scope(|scope| {
+                for _ in 0..helpers {
+                    let wk = k.metadata_view(&k.context);
+                    scope.spawn(move |_| take_items(&wk, next, made, work));
+                }
+                // (the caller takes items too, as one of the workers: an item it works
+                // out that asks for items of its own works them out itself)
+                let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+                take_items(&caller, next, made, work);
+            });
+        }))
+        .is_ok()
+    };
+    if !all_done {
+        return None;
     }
+    made.iter()
+        .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
+        .collect()
 }
 
 /// An answer [`work_out_beside`] worked out on a worker, with the work it counted there.
@@ -262,9 +246,10 @@ pub fn count_apart<R>(k: &Kernel, work: impl FnOnce(&Kernel) -> R) -> Beside<R> 
     Beside { answer, counted }
 }
 
-/// The items on `workers` threads started for this call, joined before it returns: whether
-/// every one started and finished without a panic.
-#[cfg(not(target_arch = "wasm32"))]
+/// The items on `workers` threads started for this call ([`solidcore_par::run`]: std threads
+/// on the desktop, the worker pool in the browser build), all finished before it returns:
+/// whether every one finished without a panic. Each worker's kernel is made here, on the
+/// calling thread, from `k`.
 fn on_threads_started_now<T: Send>(
     k: &Kernel,
     workers: usize,
@@ -272,27 +257,22 @@ fn on_threads_started_now<T: Send>(
     made: &[std::sync::Mutex<Option<(T, Counted)>>],
     work: &(impl Fn(&Kernel, usize) -> T + Sync),
 ) -> bool {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let wk = k.metadata_view(&k.context);
-                std::thread::Builder::new()
-                    .stack_size(WORKER_STACK)
-                    .spawn_scoped(scope, move || {
-                        A_WORKER.with(|w| w.set(true));
-                        take_items(&wk, next, made, work);
-                    })
-            })
-            .collect();
-        let mut all = true;
-        for h in handles {
-            match h {
-                Ok(h) => all &= h.join().is_ok(),
-                Err(_) => all = false,
-            }
+    use std::sync::{Mutex, PoisonError};
+    let kernels: Vec<Mutex<Option<Kernel>>> = (0..workers)
+        .map(|_| Mutex::new(Some(k.metadata_view(&k.context))))
+        .collect();
+    let one = |copy: usize| {
+        let wk = kernels
+            .get(copy)
+            .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if let Some(wk) = wk {
+            let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+            take_items(&wk, next, made, work);
         }
-        all
-    })
+    };
+    solidcore_par::run("solidcore-beside", workers, &one)
+        .into_iter()
+        .all(|done| done)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

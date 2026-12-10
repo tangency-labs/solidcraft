@@ -24,6 +24,8 @@
   <link data-trunk rel="rust" data-bin="solidcraft-web" data-cargo-profile-release="web-release" data-wasm-opt="z" data-weak-refs />
   <!-- The Forms compute worker runs the app's own wasm (src/compute_worker.rs). -->
   <link data-trunk rel="copy-file" href="compute-worker.js" />
+  <!-- The build with threads' web workers (src/threads.rs; `cargo xtask web-threads`). -->
+  <link data-trunk rel="copy-file" href="thread-worker.js" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/OFL.txt" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-sc/CraftUI-SC.otf" data-target-path="fonts" />
@@ -81,10 +83,15 @@
           return response;
         };
       }
-      addEventListener("load", () => {
+      // Once the page has loaded and the app has started: the build that starts is picked by a
+      // script (`cargo xtask web-threads`), so the page can finish loading before the app's wasm
+      // has downloaded, and the worker's own download of it would then race the page's.
+      const started = new Promise((resolve) => addEventListener("TrunkApplicationStarted", resolve, { once: true }));
+      const loaded = new Promise((resolve) => addEventListener("load", resolve, { once: true }));
+      Promise.all([loaded, started]).then(() => {
         window.fetch = fetchFirst;
-        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
-      });
+        return Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js"));
+      }).catch(() => {});
     }
     // Install as an app: the browser's offer can come before the app runs, so it is kept here for
     // the app's File ▸ Install app… item (src/install.rs). Installed, the browser makes no more offers.

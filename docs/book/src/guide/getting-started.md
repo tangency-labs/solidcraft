@@ -203,6 +203,13 @@ launch gets the latest published build (the browser downloads it once when it ch
 when the network doesn't answer within a few seconds, or when a new build can't be downloaded
 whole, the kept copy starts (and the download carries on for the next launch).
 
+The web app shares its heavy modelling work (fillets, meshing) over the computer's cores the way
+the desktop app does, where the browser allows it: the page has to be *cross-origin isolated*.
+The app's offline copy makes it so from the second visit on, so the first visit runs on one
+thread. A server can make it so from the first visit by sending `Cross-Origin-Opener-Policy:
+same-origin` and `Cross-Origin-Embedder-Policy: require-corp` with the app's files (the Docker
+image below does). Without them, and in an embed, the app runs on one thread as before.
+
 Browsers that can install web apps add **Install app…** to the File menu: it installs SolidCraft
 as an app with its own window and launcher icon, working offline like the page. In Chrome, Edge
 and other Chromium browsers it shows the browser's install prompt, and once SolidCraft is
@@ -215,6 +222,9 @@ To build it yourself:
 rustup target add wasm32-unknown-unknown
 cd apps/solidcraft-web && trunk serve --release --no-autoreload
 ```
+
+That is the build without threads. `packaging/web/build.sh` builds the site as released, with
+the build with threads beside it (on a pinned nightly Rust it installs), into `dist/web`.
 
 Offline use needs `--no-autoreload`: Trunk's live reload changes the page as it serves it, so it
 no longer matches the build the browser would keep. Debug builds (`trunk serve`) never keep a copy.

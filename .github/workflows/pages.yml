@@ -62,9 +62,10 @@ jobs:
         env:
           SOLIDCRAFT_GPU: software
         run: cargo xtask book
-      - name: Build the web app
-        working-directory: apps/solidcraft-web
-        run: trunk build --release --public-url ./
+      - name: Build the web app (without and with threads)
+        # The one with threads goes to threads/ in the site, built on the nightly that
+        # packaging/web/build.sh pins (only this build uses it).
+        run: packaging/web/build.sh
       - name: Check the web app's wasm sizes (xtask/web-size-budget.toml)
         id: web-size
         # The release build above, as it ships; seconds, no build of its own. Over budget, the run

@@ -273,10 +273,25 @@ async function asset(event) {
   return fetch(event.request);
 }
 
+/**
+ * `response` with the headers that make the page cross-origin isolated (COOP same-origin, COEP
+ * require-corp), which lets it start the build with threads (`threads/`, src/threads.rs): GitHub
+ * Pages can't send them, so this worker adds them to everything of the app's it answers, the page,
+ * its scripts and its workers' scripts (a worker of an isolated page needs COEP too). The app's own
+ * requests to other sites are CORS requests, which COEP lets through.
+ */
+function isolated(response) {
+  if (!response || response.type === "opaque" || response.type === "opaqueredirect" || response.status === 0) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (RETIRE || request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
   const path = request.url.split(/[?#]/)[0];
   const start = request.mode === "navigate" && (path === url("") || path === url("index.html"));
-  event.respondWith(start ? launchOrKept(event) : asset(event));
+  event.respondWith((start ? launchOrKept(event) : asset(event)).then(isolated));
 });

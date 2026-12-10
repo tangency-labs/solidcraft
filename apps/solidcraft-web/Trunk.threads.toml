@@ -1,0 +1,9 @@
+# The build with threads (`packaging/web/build.sh`): the same app, built with wasm atomics on the
+# pinned nightly (`-Z build-std`, rust-toolchain-web-threads.toml), into its own folder; the script
+# puts it under `threads/` in the site and the page starts it where it is cross-origin isolated.
+# No hooks: the site's `sw.js` is written once both builds are in it.
+[build]
+target = "index.html"
+dist = "../../dist/web-threads"
+public_url = "./"
+filehash = true
