@@ -1576,7 +1576,10 @@ mod tests {
         let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
         assert_eq!(again, first);
         // A check given that is not the part's own is not the record's verdict.
-        let other = CheckFailure { failures: 1, tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }] };
+        let other = CheckFailure {
+            failures: 1,
+            tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
+        };
         let fresh = box_with_a_slow_edge();
         let _ = crate::tolerance_heal::heal_given_check(&fresh, Some(&other));
         assert_eq!(tried(&fresh).tolerance.map(|h| h.on), Some(Some(other.clone())), "kept with the check it decided on");
