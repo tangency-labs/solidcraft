@@ -4300,6 +4300,36 @@ fn a_parameter_change_solves_the_joints_once() {
     assert!(near(place(&s, "Bracket", Vec3::new(110.0, 210.0, 0.0)), Vec3::new(180.0, 50.0, 1.0)));
 }
 
+/// #29937: a solve leaves a placement a rounding step from where the design has it (1e-18 mm in
+/// the report, about 1e-7 mm where a loop solver accepts its residual). The refresh between
+/// solves reads that as no move, so it does not evaluate the model again; a step past the
+/// tolerance the solver leaves is still a move.
+#[test]
+fn a_placement_rounding_is_not_a_joint_solve_move() {
+    let s = two_cubes();
+    let before = &s.doc.occurrences;
+    let mut after = (*s.doc).clone();
+    assert!(!crate::joint_solve_moved(before, &after.occurrences), "the design is its own");
+    let step = |after: &mut solidcraft_doc::Document, move_mm: f64, turn_rad: f64| {
+        let o = after.occurrences.iter_mut().find(|o| o.name.starts_with('B')).expect("B");
+        o.transform[3][0] += move_mm;
+        let (s, c) = turn_rad.det_sin_cos();
+        o.transform[0][0] = c;
+        o.transform[0][1] = -s;
+        o.transform[1][0] = s;
+        o.transform[1][1] = c;
+    };
+    step(&mut after, 1.2e-7, 3e-10);
+    assert!(!crate::joint_solve_moved(before, &after.occurrences), "below 2.5e-5 mm and 2.5e-7 rad");
+    step(&mut after, 1e-3, 1e-6);
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "past the solver's tolerance");
+    after = (*s.doc).clone();
+    after.occurrences.iter_mut().find(|o| o.name.starts_with('B')).expect("B").name.push('2');
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "another field stays a change");
+    after.occurrences.pop();
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "an occurrence gone is a change");
+}
+
 #[test]
 fn driving_one_cylindrical_coordinate_preserves_the_other_expression_and_reports_continuous() {
     let mut s = Session::default();
@@ -5568,6 +5598,70 @@ fn joint_origin_on_sketch_circle_follows_parameter_change() {
         "{:?}",
         s.doc.assembly.joints[0].a.snap
     );
+}
+
+/// A sketch's name belongs to the component that holds it (#11258). Post and Beam each hold a
+/// sketch `Hole`: a joint origin on `Hole` with no occurrence is refused with both ids, instead of
+/// taking Post's, the first; with an occurrence each part's own sketch is taken.
+#[test]
+fn a_joint_origin_on_a_sketch_name_two_parts_share_is_refused() {
+    let mut s = Session::default();
+    let mut holes = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        holes.push(run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}))["sketch"].as_u64().unwrap());
+        run(&mut s, "sketch.circle.center", json!({"center": [x + 10.0, 10], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("joint.origin", &json!({"name": "HoleCenter", "sketch": "Hole", "curve": "c1"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{}, {}", holes[0], holes[1])), "{why}");
+    for (name, part) in [("PostHole", "Post:1"), ("BeamHole", "Beam:1")] {
+        run(&mut s, "joint.origin", json!({"name": name, "occurrence": part, "sketch": "Hole", "curve": "c1"}));
+    }
+}
+
+/// Post and Beam each hold a construction plane `Mid` and an axis `Pin`, Post's made first. A
+/// joint origin on `Mid` or `Pin` on Beam takes Beam's own, not Post's; with no occurrence, or as
+/// a bare side name, from the design root that holds neither, the name is refused with both ids.
+#[test]
+fn a_joint_origin_on_a_plane_or_axis_name_two_parts_share_takes_its_parts_own() {
+    let mut s = Session::default();
+    let mut made = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+        run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Pin"}));
+        let id = |name: &str| s.doc.features.iter().rfind(|f| f.name == name).unwrap().id;
+        made.push((id("Mid"), id("Pin")));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let feature_of = |s: &Session, name: &str| match &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin.snap {
+        solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_ref() {
+            solidcraft_doc::PlaneRef::Construction { feature, .. } => feature.0,
+            other => panic!("{other:?}"),
+        },
+        solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_ref() {
+            solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Construction { feature }) => feature.0,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "joint.origin", json!({"name": "OnMid", "occurrence": "Beam:1", "plane": "Mid"}));
+    assert_eq!(feature_of(&s, "OnMid"), made[1].0, "Beam's own Mid");
+    run(&mut s, "joint.origin", json!({"name": "OnPin", "occurrence": "Beam:1", "axis": "Pin"}));
+    assert_eq!(feature_of(&s, "OnPin"), made[1].1, "Beam's own Pin");
+    for p in [json!({"name": "Any", "plane": "Mid"}), json!({"name": "Any", "axis": "Pin"})] {
+        let why = s.execute("joint.origin", &p).unwrap_err().to_string();
+        assert!(why.contains("several planes or axes"), "{p}: {why}");
+    }
+    let why = s
+        .execute("joint.create", &json!({"type": "rigid", "a": "Mid", "b": {"occurrence": "Beam:1", "face": [50, 10, 20]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains(&format!("features {}, {}", made[0].0, made[1].0)), "{why}");
 }
 
 #[test]
