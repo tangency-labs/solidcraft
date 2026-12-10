@@ -56,15 +56,55 @@ fn compose(input: &[Option<[Option<CornerTailParent>; 3]>], parents: Option<[Opt
 /// Returns `None` if the straight side or its straight successor cannot be
 /// found, or the step cannot meet that successor without reversing it.
 pub fn set_back_past(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, into: Vec2, by: f64) -> Option<Region2> {
-    set_back_past_impl(region, from, m, rise, h, into, by, false).map(|out| out.region)
+    set_back_past_impl(region, from, m, rise, h, into, by, None, false).map(|out| out.region)
+}
+
+/// Like [`set_back_past`], using `past_line` as the continuation line when the corner step
+/// collapsed the adjacent edge.
+pub fn set_back_past_to_line(
+    region: &Region2,
+    from: Vec2,
+    m: Vec2,
+    rise: f64,
+    h: f64,
+    into: Vec2,
+    by: f64,
+    past_line: Option<[Vec2; 2]>,
+) -> Option<Region2> {
+    set_back_past_impl(region, from, m, rise, h, into, by, past_line, false).map(|out| out.region)
 }
 
 /// The same contour edit with complete construction parents for its outer segments.
 pub fn set_back_past_with_history(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, into: Vec2, by: f64) -> Option<CornerTailWithHistory> {
-    set_back_past_impl(region, from, m, rise, h, into, by, true)
+    set_back_past_impl(region, from, m, rise, h, into, by, None, true)
 }
 
-fn set_back_past_impl(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, into: Vec2, by: f64, trace: bool) -> Option<CornerTailWithHistory> {
+/// Like [`set_back_past_with_history`], using `past_line` as the continuation line when the
+/// corner step collapsed the adjacent edge.
+pub fn set_back_past_to_line_with_history(
+    region: &Region2,
+    from: Vec2,
+    m: Vec2,
+    rise: f64,
+    h: f64,
+    into: Vec2,
+    by: f64,
+    past_line: Option<[Vec2; 2]>,
+) -> Option<CornerTailWithHistory> {
+    set_back_past_impl(region, from, m, rise, h, into, by, past_line, true)
+}
+
+fn set_back_past_impl(
+    region: &Region2,
+    from: Vec2,
+    m: Vec2,
+    rise: f64,
+    h: f64,
+    into: Vec2,
+    by: f64,
+    past_line: Option<[Vec2; 2]>,
+    trace: bool,
+) -> Option<CornerTailWithHistory> {
     let segs = &region.outer.segs;
     let n = segs.len();
     let top = from + m * rise;
@@ -75,9 +115,19 @@ fn set_back_past_impl(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, 
         .enumerate()
         .find(|(_, g)| matches!(**g, Seg2::Line { a, b } if (same(a, from) && same(b, top)) || (same(a, top) && same(b, from))))?;
     let up = matches!(*side, Seg2::Line { a, .. } if same(a, from));
-    let past_at = if up { k.checked_add(1).filter(|next| *next < n).unwrap_or(0) } else { previous(k, n).unwrap_or(0) };
-    let Seg2::Line { a: pa, b: pb } = *segs.get(past_at)? else {
-        return None;
+    let past_at = if past_line.is_none() {
+        Some(if up { k.checked_add(1).filter(|next| *next < n).unwrap_or(0) } else { previous(k, n).unwrap_or(0) })
+    } else {
+        None
+    };
+    let (pa, pb) = if let Some([a, b]) = past_line {
+        (a, b)
+    } else {
+        let idx = past_at?;
+        let Seg2::Line { a, b } = *segs.get(idx)? else {
+            return None;
+        };
+        (a, b)
     };
     let (p, q) = (from + m * h, from + m * h + into * by);
     let w = pb - pa;
@@ -96,9 +146,15 @@ fn set_back_past_impl(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, 
         vec![from, p, p + into * ((pa - p).cross(w) / across)]
     };
     let end = *pts.last()?;
-    let kept = if up { pb - end } else { end - pa };
-    if !(kept.dot(w) > 0.0) {
-        return None;
+    if past_at.is_some() {
+        let kept = if up { pb - end } else { end - pa };
+        if !(kept.dot(w) > 0.0) {
+            return None;
+        }
+    } else if end.dist(top) > tol {
+        pts.push(top);
+    } else if let Some(last) = pts.last_mut() {
+        *last = top;
     }
     if !up {
         pts.reverse();
@@ -111,23 +167,28 @@ fn set_back_past_impl(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, 
         })
         .collect();
     let mut parents = if trace { (0..n).map(|segment| Some(identity(segment))).collect::<Vec<_>>() } else { Vec::new() };
-    if let Some(source) = parents.get_mut(past_at) {
-        *source = Some([Some(CornerTailParent { segment: past_at, whole: false }), None, None]);
+    if trace
+        && let Some(idx) = past_at
+        && let Some(source) = parents.get_mut(idx)
+    {
+        *source = Some([Some(CornerTailParent { segment: idx, whole: false }), None, None]);
     }
     let mut side_parents = if trace { vec![None; side.len()] } else { Vec::new() };
     if let Some(first) = side_parents.first_mut() {
         *first = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
     }
-    if pts.len() == 4
-        && let Some(last) = side_parents.last_mut()
+    if ahead > 0.0
+        && let Some(relocated) = side_parents.get_mut(2)
     {
-        *last = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
+        *relocated = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
     }
     if !up {
         side_parents.reverse();
     }
     let mut out = segs.clone();
-    *out.get_mut(past_at)? = if up { Seg2::Line { a: end, b: pb } } else { Seg2::Line { a: pa, b: end } };
+    if let Some(idx) = past_at {
+        *out.get_mut(idx)? = if up { Seg2::Line { a: end, b: pb } } else { Seg2::Line { a: pa, b: end } };
+    }
     out.splice(k..=k, side);
     if trace {
         parents.splice(k..=k, side_parents);
@@ -314,7 +375,8 @@ fn replace_setback(
     if new_cut.abs() <= 1e-12 {
         return Ok(CornerTailWithHistory { region: restored, outer: origins });
     }
-    let mut result = set_back_past_impl(&restored, from, direction, rise, height, into, new_cut, trace).ok_or(CornerTailRefusal::CannotSetBack)?;
+    let mut result =
+        set_back_past_impl(&restored, from, direction, rise, height, into, new_cut, None, trace).ok_or(CornerTailRefusal::CannotSetBack)?;
     if trace {
         result.outer = result.outer.into_iter().map(|p| compose(&origins, p)).collect();
     }
@@ -429,6 +491,36 @@ mod tests {
                 original_side == Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::new(0.0, 0.0) }
                     || original_side == Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 4.0) }
             );
+        }
+    }
+
+    #[test]
+    fn set_back_past_to_line_uses_collapsed_continuation_line_for_both_orientations() {
+        let input = region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0]]);
+        let past_line = Some([Vec2::new(1.0, 6.0), Vec2::new(0.0, 6.0)]);
+        let child = |segment| Some([Some(CornerTailParent { segment, whole: false }), None, None]);
+        for reverse in [false, true] {
+            let source = if reverse { Region2 { outer: input.outer.reversed(), holes: Vec::new() } } else { input.clone() };
+            let out =
+                set_back_past_to_line_with_history(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0, past_line)
+                    .unwrap();
+            let plain =
+                set_back_past_to_line(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0, past_line).unwrap();
+            assert_eq!(out.region, plain);
+            assert!(set_back_past(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0).is_none());
+            if reverse {
+                assert_eq!(
+                    out.outer,
+                    vec![child(0), None, child(0), None, Some(identity(1)), Some(identity(2)), Some(identity(3)), Some(identity(4))]
+                );
+                assert_eq!(out.region, region(&[[0.0, 0.0], [0.0, 4.0], [1.0, 4.0], [1.0, 6.0], [0.0, 6.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]));
+            } else {
+                assert_eq!(
+                    out.outer,
+                    vec![Some(identity(0)), Some(identity(1)), Some(identity(2)), Some(identity(3)), None, child(4), None, child(4)]
+                );
+                assert_eq!(out.region, region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0], [1.0, 6.0], [1.0, 4.0], [0.0, 4.0]]));
+            }
         }
     }
 }
