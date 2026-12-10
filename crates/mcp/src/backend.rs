@@ -46,6 +46,30 @@ pub enum BatchCallError {
     Transport(String),
 }
 
+/// External design-change event pushed by a backend subscription (`control.subscribe`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ChangeEvent {
+    /// The active design moved to `(document_id, revision)`.
+    Changed(DesignState),
+    /// Events were dropped on the wire; the caller should query `design_state()` once to resync.
+    Resync,
+    /// The subscription stream closed (for example because the desktop app quit or restarted).
+    Closed,
+}
+
+/// Result of attempting to open a push subscription for external design changes.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum SubscribeOutcome {
+    /// Push subscription is active; `initial` holds the baseline reported by the handshake, and
+    /// dropping `guard` closes the stream cleanly.
+    Subscribed { initial: Option<DesignState>, guard: Box<dyn Send> },
+    /// The backend does not support push subscriptions; fall back to `design_state()` polling.
+    Unsupported,
+    /// The backend endpoint is temporarily unreachable or busy; back off before retrying.
+    Unavailable,
+}
+
 /// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
 /// `document.inspect`, `ui.help` (build metadata), `ui.view`, `ui.render`, `ui.screenshot`, `control.running`, and
 /// `control.pending` (the result of a request that was still running when its call returned:
@@ -132,6 +156,12 @@ pub trait Backend {
     /// the delta reads it through the control channel instead.
     fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
         None
+    }
+    /// Open a push subscription stream that delivers [`ChangeEvent`]s to `on_event` whenever the
+    /// active design changes externally, avoiding periodic `document.revision` polling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        SubscribeOutcome::Unsupported
     }
 }
 

@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
-use solidcore_record::brep::{Brep, Curve, Loop, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop, Surface};
 
 use super::*;
 use crate::RefusedKind;
@@ -117,7 +117,7 @@ fn a_pockets_four_corners_get_blind_reliefs_from_the_floor_up() {
     let r = record(&body);
     let edges = vertical_edges(&r, &POCKET);
     assert_eq!(edges.len(), 4);
-    let plan = plan(&r, &edges, &[], &options(Style::Normal)).unwrap();
+    let plan = plan(&body, &edges, &[], &options(Style::Normal)).unwrap();
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
     assert_eq!(plan.tools.len(), 4);
     let d = R * FRAC_1_SQRT_2;
@@ -145,8 +145,8 @@ fn a_picked_floor_relieves_the_pockets_corners() {
     let r = record(&body);
     let floor = flat_face(&r, 4.0, [10.0, 8.0], [30.0, 22.0]);
     let corners = vertical_edges(&r, &POCKET);
-    let by_face = plan(&r, &[], &[floor], &options(Style::Normal)).unwrap();
-    let by_edges = plan(&r, &corners, &[], &options(Style::Normal)).unwrap();
+    let by_face = plan(&body, &[], &[floor], &options(Style::Normal)).unwrap();
+    let by_edges = plan(&body, &corners, &[], &options(Style::Normal)).unwrap();
     assert!(by_face.skipped.is_empty(), "{:?}", by_face.skipped);
     // The same four reliefs, whatever the order.
     assert_eq!(by_face.tools.len(), 4);
@@ -154,7 +154,7 @@ fn a_picked_floor_relieves_the_pockets_corners() {
     assert!(by_face.tools.iter().all(|t| by_edges.tools.contains(t)), "{by_face:?} vs {by_edges:?}");
     // The same edge picked twice, and by its face too: one relief.
     let e = corners[0];
-    let again = plan(&r, &[e, e], &[floor], &options(Style::Normal)).unwrap();
+    let again = plan(&body, &[e, e], &[floor], &options(Style::Normal)).unwrap();
     assert_eq!(again.tools.len(), 4);
 }
 
@@ -167,14 +167,14 @@ fn a_picked_edge_off_the_axis_is_still_a_corner_of_a_picked_face() {
     let mut sideways = options(Style::Normal);
     sideways.along = Some([1.0, 0.0, 0.0]);
     // Alone, the corner edge is off the axis.
-    let alone = plan(&r, &[e, e], &[], &sideways).unwrap();
+    let alone = plan(&body, &[e, e], &[], &sideways).unwrap();
     assert!(alone.tools.is_empty());
     assert_eq!(alone.skipped.len(), 1, "{:?}", alone.skipped);
     assert_eq!((alone.skipped[0].edge, alone.skipped[0].why), (Some(e), Why::NotAlong));
     // With the floor picked too, the floor takes it along its normal: the same plan as the
     // floor alone, with no skip.
-    let by_face = plan(&r, &[], &[floor], &sideways).unwrap();
-    let both = plan(&r, &[e], &[floor], &sideways).unwrap();
+    let by_face = plan(&body, &[], &[floor], &sideways).unwrap();
+    let both = plan(&body, &[e], &[floor], &sideways).unwrap();
     assert_eq!(by_face.tools.len(), 4);
     assert!(by_face.skipped.is_empty(), "{:?}", by_face.skipped);
     assert_eq!(both, by_face);
@@ -185,7 +185,7 @@ fn a_slot_through_the_plate_is_relieved_past_both_faces() {
     let body = slotted();
     let r = record(&body);
     let top = flat_face(&r, 10.0, [0.0, 0.0], [40.0, 30.0]);
-    let plan = plan(&r, &[], &[top], &options(Style::Normal)).unwrap();
+    let plan = plan(&body, &[], &[top], &options(Style::Normal)).unwrap();
     // The slot's four corners; the plate's four outside edges are convex.
     assert_eq!(plan.tools.len(), 4);
     assert_eq!(plan.skipped.len(), 4);
@@ -212,7 +212,7 @@ fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
     let corners = [[10.0, 6.0], [30.0, 6.0], [30.0, 12.0], [16.0, 12.0], [16.0, 22.0], [10.0, 22.0]];
     let edges = vertical_edges(&r, &corners);
     assert_eq!(edges.len(), 6);
-    let plan = plan(&r, &edges, &[], &options(Style::Normal)).unwrap();
+    let plan = plan(&body, &edges, &[], &options(Style::Normal)).unwrap();
     assert_eq!(plan.tools.len(), 5, "{plan:?}");
     assert_eq!(plan.skipped.len(), 1);
     let s = plan.skipped[0];
@@ -227,10 +227,11 @@ fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
 
 #[test]
 fn styles_place_the_relief_as_the_kernel_says() {
-    let r = record(&pocketed());
+    let body = pocketed();
+    let r = record(&body);
     let edges = vertical_edges(&r, &[[10.0, 8.0]]);
     let centre = |style| {
-        let p = plan(&r, &edges, &[], &options(style)).unwrap();
+        let p = plan(&body, &edges, &[], &options(style)).unwrap();
         let c = p.tools[0].cylinder.base;
         [c[0] - 10.0, c[1] - 8.0]
     };
@@ -250,10 +251,11 @@ fn styles_place_the_relief_as_the_kernel_says() {
 
 #[test]
 fn edges_that_are_no_inside_corner_are_skipped_with_the_reason() {
-    let r = record(&pocketed());
+    let body = pocketed();
+    let r = record(&body);
     // A plate's outside vertical edge: convex.
     let outside = vertical_edges(&r, &[[0.0, 0.0]]);
-    let p = plan(&r, &outside, &[], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &outside, &[], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools, []);
     assert_eq!(p.skipped[0].why, Why::Corner(Skip::Convex));
     assert!(near(p.skipped[0].at, [0.0, 0.0, 5.0]));
@@ -267,16 +269,16 @@ fn edges_that_are_no_inside_corner_are_skipped_with_the_reason() {
         .unwrap();
     let mut o = options(Style::Normal);
     o.along = Some([0.0, 0.0, 1.0]);
-    let p = plan(&r, &[floor_edge], &[], &o).unwrap();
+    let p = plan(&body, &[floor_edge], &[], &o).unwrap();
     assert_eq!(p.skipped[0].why, Why::NotAlong);
     // Without an axis, the floor edge is an inside corner (90°) and is relieved along x.
-    let p = plan(&r, &[floor_edge], &[], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &[floor_edge], &[], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools.len(), 1);
     assert!(p.tools[0].cylinder.axis[0].abs() > 1.0 - 1e-12);
     // A corner more open than the largest angle.
     let mut narrow = options(Style::Normal);
     narrow.relief.max_angle = 1.0;
-    let p = plan(&r, &vertical_edges(&r, &POCKET), &[], &narrow).unwrap();
+    let p = plan(&body, &vertical_edges(&r, &POCKET), &[], &narrow).unwrap();
     assert_eq!(p.tools, []);
     assert!(p.skipped.iter().all(|s| s.why == Why::Corner(Skip::TooOpen)));
 }
@@ -288,16 +290,16 @@ fn a_curved_face_or_edge_is_skipped() {
     let r = record(&body);
     let rims: Vec<usize> = (0..r.edges.len()).filter(|&i| !matches!(r.edges[i].curve, Curve::Line { .. })).collect();
     assert_ne!(rims.len(), 0);
-    let p = plan(&r, &rims, &[], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &rims, &[], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools, []);
     assert!(p.skipped.iter().all(|s| s.why == Why::NotStraight), "{:?}", p.skipped);
     let wall = (0..r.faces.len()).find(|&f| !matches!(r.faces[f].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })).unwrap();
-    let p = plan(&r, &[], &[wall], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &[], &[wall], &options(Style::Normal)).unwrap();
     assert_eq!(p.skipped.len(), 1);
     assert_eq!((p.skipped[0].face, p.skipped[0].why), (Some(wall), Why::NotPlanar));
     // The plate's top: its four outside corners are convex, the hole has none.
     let top = flat_face(&r, 10.0, [0.0, 0.0], [40.0, 30.0]);
-    let p = plan(&r, &[], &[top], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &[], &[top], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools, []);
     assert_eq!(p.skipped.iter().filter(|s| s.why == Why::Corner(Skip::Convex)).count(), 4, "{:?}", p.skipped);
 }
@@ -318,7 +320,8 @@ fn a_picked_face_with_no_corner_is_skipped() {
     // The sloped top: planar, but each straight edge at its corners runs up the block's sides,
     // 36.87 degrees off its normal, so none is a corner of it. (A round post's top would not do:
     // its side's seam is a straight edge along the axis at the rim's vertex.)
-    let r = record(&sloped());
+    let body = sloped();
+    let r = record(&body);
     let top = (0..r.faces.len())
         .find(|&f| {
             matches!(r.faces[f].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })
@@ -331,7 +334,7 @@ fn a_picked_face_with_no_corner_is_skipped() {
                 })
         })
         .unwrap();
-    let p = plan(&r, &[], &[top], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &[], &[top], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools, []);
     assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
     assert_eq!((p.skipped[0].face, p.skipped[0].why), (Some(top), Why::NoCorners));
@@ -353,7 +356,7 @@ fn an_edge_between_two_faces_of_one_plane_is_smooth() {
         })
         .collect();
     assert_eq!(across.len(), 4);
-    let p = plan(&r, &across, &[], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &across, &[], &options(Style::Normal)).unwrap();
     assert_eq!(p.tools, []);
     assert_eq!(p.skipped.len(), 4);
     assert!(p.skipped.iter().all(|s| s.why == Why::Smooth && s.edge.is_some()), "{:?}", p.skipped);
@@ -362,11 +365,12 @@ fn an_edge_between_two_faces_of_one_plane_is_smooth() {
 #[test]
 fn an_edge_not_between_two_faces_is_skipped() {
     // A pocket corner, relieved as the record is; then its uses altered.
-    let r = record(&pocketed());
+    let body = pocketed();
+    let r = record(&body);
     let e = vertical_edges(&r, &[[10.0, 8.0]])[0];
-    assert_eq!(plan(&r, &[e], &[], &options(Style::Normal)).unwrap().tools.len(), 1);
+    assert_eq!(plan(&body, &[e], &[], &options(Style::Normal)).unwrap().tools.len(), 1);
     let why = |b: &Brep| {
-        let p = plan(b, &[e], &[], &options(Style::Normal)).unwrap();
+        let p = plan_read(&Read::of_record(b), &[e], &[], &options(Style::Normal)).unwrap();
         assert_eq!(p.tools, []);
         assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
         (p.skipped[0].edge, p.skipped[0].why)
@@ -396,7 +400,7 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
     let r = record(&body);
     let edges = vertical_edges(&r, &SQUARE);
     assert_eq!(edges.len(), 4);
-    let p = plan(&r, &edges, &[], &options(Style::TBone { side: Side::Longer })).unwrap();
+    let p = plan(&body, &edges, &[], &options(Style::TBone { side: Side::Longer })).unwrap();
     assert!(p.skipped.is_empty(), "{:?}", p.skipped);
     assert_eq!(p.tools.len(), 4);
     // Each relief's centre from its corner: R along one of the walls.
@@ -420,7 +424,8 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
 
 #[test]
 fn an_edge_is_relieved_alike_either_way_round() {
-    let r = record(&pocketed());
+    let body = pocketed();
+    let r = record(&body);
     let e = vertical_edges(&r, &[[10.0, 8.0]])[0];
     // The same record with edge `e` running the other way: its ends swapped, each loop using it
     // the other way along it.
@@ -439,8 +444,8 @@ fn an_edge_is_relieved_alike_either_way_round() {
         if c.axis[2] > 0.0 { (c.base[2], c.base[2] + c.height) } else { (c.base[2] - c.height, c.base[2]) }
     };
     for style in [Style::Normal, Style::Minimal { gap: 0.25 }, Style::TBone { side: Side::Longer }, Style::TBone { side: Side::Shorter }] {
-        let a = plan(&r, &[e], &[], &options(style)).unwrap();
-        let b = plan(&flipped, &[e], &[], &options(style)).unwrap();
+        let a = plan(&body, &[e], &[], &options(style)).unwrap();
+        let b = plan_read(&Read::of_record(&flipped), &[e], &[], &options(style)).unwrap();
         assert_eq!((a.tools.len(), b.tools.len()), (1, 1), "{a:?} {b:?}");
         let (ca, cb) = (a.tools[0].cylinder, b.tools[0].cylinder);
         assert!(near([ca.base[0], ca.base[1], 0.0], [cb.base[0], cb.base[1], 0.0]), "{ca:?} {cb:?}");
@@ -468,7 +473,7 @@ fn a_relief_runs_past_a_sloped_open_end_by_more_than_the_radius() {
         })
         .collect();
     assert_eq!(edges.len(), 4, "{pieces:?}");
-    let p = plan(&r, &edges, &[], &options(Style::Normal)).unwrap();
+    let p = plan(&body, &edges, &[], &options(Style::Normal)).unwrap();
     assert!(p.skipped.is_empty(), "{:?} {pieces:?}", p.skipped);
     assert_eq!(p.tools.len(), edges.len(), "{pieces:?}");
     for c in corners {
@@ -495,23 +500,24 @@ fn a_relief_runs_past_a_sloped_open_end_by_more_than_the_radius() {
 
 #[test]
 fn hostile_plans_are_refused() {
-    let r = record(&pocketed());
-    assert_eq!(plan(&r, &[r.edges.len()], &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
-    assert_eq!(plan(&r, &[], &[r.faces.len()], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
+    let body = pocketed();
+    let r = record(&body);
+    assert_eq!(plan(&body, &[r.edges.len()], &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
+    assert_eq!(plan(&body, &[], &[r.faces.len()], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
     for radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         let mut o = options(Style::Normal);
         o.relief.radius = radius;
-        assert_eq!(plan(&r, &[0], &[], &o).map_err(|e| e.kind), Err(RefusedKind::Argument));
+        assert_eq!(plan(&body, &[0], &[], &o).map_err(|e| e.kind), Err(RefusedKind::Argument));
     }
     let mut o = options(Style::Normal);
     o.along = Some([f64::NAN, 0.0, 0.0]);
-    assert!(plan(&r, &vertical_edges(&r, &POCKET), &[], &o).is_err());
+    assert!(plan(&body, &vertical_edges(&r, &POCKET), &[], &o).is_err());
     o.along = Some([0.0; 3]);
-    assert!(plan(&r, &vertical_edges(&r, &POCKET), &[], &o).is_err());
+    assert!(plan(&body, &vertical_edges(&r, &POCKET), &[], &o).is_err());
     let many = vec![0usize; MAX_PICKS + 1];
-    assert_eq!(plan(&r, &many, &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
+    assert_eq!(plan(&body, &many, &[], &options(Style::Normal)).map_err(|e| e.kind), Err(RefusedKind::Argument));
     // Nothing picked: nothing to do.
-    assert_eq!(plan(&r, &[], &[], &options(Style::Normal)).unwrap(), Plan::default());
+    assert_eq!(plan(&body, &[], &[], &options(Style::Normal)).unwrap(), Plan::default());
 }
 
 /// The face of `r` on a cylinder.

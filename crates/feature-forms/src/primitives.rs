@@ -56,6 +56,7 @@ impl Parameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn network_pipe_junctions_share_quad_rims_for_three_to_six_branches_and_overrides() {
         use super::super::pipe_network::{Network, PathEdge, PipeSettings, SegmentOverride};
@@ -130,7 +131,7 @@ mod tests {
         let circle = (0..=16)
             .map(|i| {
                 let a = TAU * i as f64 / 16.0;
-                Vec3::new(a.cos(), a.sin(), 0.0)
+                Vec3::new(a.det_cos(), a.det_sin(), 0.0)
             })
             .collect();
         let closed = Network::new(vec![PathEdge { key: "circle".into(), points: circle }]).unwrap();
@@ -166,7 +167,7 @@ mod tests {
         let mut loop_points: Vec<_> = (0..32)
             .map(|i| {
                 let a = TAU * i as f64 / 32.0;
-                Vec3::new(8.0 * a.cos(), 8.0 * a.sin(), (2.0 * a).sin())
+                Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), (2.0 * a).det_sin())
             })
             .collect();
         loop_points.push(loop_points[0]);
@@ -184,12 +185,12 @@ mod tests {
         for sides in [1, 2, 4, 8] {
             let c =
                 Parameters { kind: "cylinder".into(), dimensions: [6.0, 6.0, 5.0], segments: [sides, 3, 1], ..Default::default() }.build().unwrap();
-            assert!(c.points.iter().all(|p| p.x.hypot(p.y) <= 3.0 + 1e-10));
+            assert!(c.points.iter().all(|p| p.x.det_hypot(p.y) <= 3.0 + 1e-10));
             let mut angles: Vec<_> = c
                 .points
                 .iter()
-                .filter(|p| (p.z - 2.5).abs() < 1e-10 && (p.x.hypot(p.y) - 3.0).abs() < 1e-10)
-                .map(|p| p.y.atan2(p.x).rem_euclid(TAU))
+                .filter(|p| (p.z - 2.5).abs() < 1e-10 && (p.x.det_hypot(p.y) - 3.0).abs() < 1e-10)
+                .map(|p| p.y.det_atan2(p.x).rem_euclid(TAU))
                 .collect();
             angles.sort_by(f64::total_cmp);
             assert_eq!(angles.len(), 8 * sides);

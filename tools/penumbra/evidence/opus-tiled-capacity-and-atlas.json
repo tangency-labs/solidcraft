@@ -1,0 +1,35 @@
+{
+  "scope": "synthetic native tiled scene with independent mesh and atlas coverage; original Opus used only for saved preflight",
+  "synthetic_bodies": 511,
+  "synthetic_triangles": 729874,
+  "synthetic_map_bindings": 104,
+  "synthetic_distinct_maps": 74,
+  "native_geometry_limit": 750000,
+  "original_opus_rendered": false,
+  "original_asset_modified": false,
+  "backends": {
+    "radeon": {
+      "distinct_regions_with_expected_body_center": 511,
+      "disconnected_edge_coverage_pixels": 8,
+      "all_expected_centers_covered": true,
+      "mapped_coverage_unchanged": true,
+      "atlas_linear_color_max_abs_error": 1.390539208223629e-07,
+      "unmapped_centers_unchanged": 407,
+      "older_png_exr_unchanged": 9,
+      "real_master_geometry_only_next_gate": "InvalidRequest: Penumbra planar map pilot accepts at most sixteen body bindings",
+      "real_master_geometry_plus_atlas_next_gate": "InvalidScene: Penumbra admits at most four certified optical bodies"
+    },
+    "software": {
+      "distinct_regions_with_expected_body_center": 511,
+      "disconnected_edge_coverage_pixels": 8,
+      "all_expected_centers_covered": true,
+      "mapped_coverage_unchanged": true,
+      "atlas_linear_color_max_abs_error": 2.2659379927958412e-07,
+      "unmapped_centers_unchanged": 407,
+      "older_png_exr_unchanged": 7,
+      "real_master_geometry_only_next_gate": "InvalidRequest: Penumbra planar map pilot accepts at most sixteen body bindings",
+      "real_master_geometry_plus_atlas_next_gate": "InvalidScene: Penumbra admits at most four certified optical bodies"
+    }
+  },
+  "gallery_sha256": "da58645760242292dd335d630c5ca4bf7aab582469cda0fc5f024b389fd666c2"
+}

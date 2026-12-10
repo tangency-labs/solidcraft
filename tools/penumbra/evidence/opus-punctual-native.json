@@ -1,0 +1,46 @@
+{
+  "native_fixture": {
+    "radeon": {
+      "center_oracle_max_relative": 0.004526123088716916,
+      "inverse_square_ratio": 3.9864244206693717,
+      "spot_feather_max_error": 0.003139667676564817,
+      "near_exclusion_exact_black": true,
+      "outside_cone_exact_black": true,
+      "authored_lights": 11,
+      "mixed_split_relative_l1": 0.07718418824323481,
+      "mixed_split_total_ratio": 1.0001541287119118,
+      "full_opus_geometry_rendered": false
+    },
+    "software": {
+      "center_oracle_max_relative": 0.0045260835899287866,
+      "inverse_square_ratio": 3.986424444559981,
+      "spot_feather_max_error": 0.0031396108924276467,
+      "near_exclusion_exact_black": true,
+      "outside_cone_exact_black": true,
+      "authored_lights": 11,
+      "mixed_split_relative_l1": 0.18964807494584074,
+      "mixed_split_total_ratio": 1.0028656896977344,
+      "full_opus_geometry_rendered": false
+    }
+  },
+  "unchanged_original_preflight": {
+    "master_4k": {
+      "actual_first_refusal": "invalid parameters for `render.preflight`: render width exceeds limit: 3840 > 1024",
+      "admitted": false,
+      "authored_scene_bodies": 511,
+      "authored_scene_triangles": 729874,
+      "authored_setup": "OPUS Master",
+      "render_launched": false,
+      "untouched_input": true
+    },
+    "pilot_8_spp": {
+      "actual_first_refusal": "InvalidRequest: this executor cannot evaluate ordered surface aging",
+      "admitted": false,
+      "authored_scene_bodies": 511,
+      "authored_scene_triangles": 729874,
+      "authored_setup": "OPUS IV Audit Pilot 8 spp",
+      "render_launched": false,
+      "untouched_input": true
+    }
+  }
+}
