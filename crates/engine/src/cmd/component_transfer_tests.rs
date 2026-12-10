@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -313,7 +314,7 @@ fn assert_transferred_bores(s: &Session, component: u64, centers_y: &[f64]) {
         let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(&plate.body, face) else { continue };
         assert!((radius - 2.0).abs() < 1e-6, "bore radius {radius}");
         assert!((axis.z.abs() - 1.0).abs() < 1e-9, "bore axis {axis:?}");
-        let at = centers_y.iter().position(|y| (origin.x - 9.0).hypot(origin.y - y) < 1e-6);
+        let at = centers_y.iter().position(|y| (origin.x - 9.0).det_hypot(origin.y - y) < 1e-6);
         found[at.unwrap_or_else(|| panic!("unexpected world bore axis at {origin:?}, expected y = {centers_y:?}"))] = true;
     }
     assert!(found.iter().all(|&present| present), "missing a world bore axis at y = {centers_y:?}: {found:?}");
@@ -648,6 +649,27 @@ fn move_features_re_expresses_a_square_to_line_planes_picks() {
     assert!(after.normal().dist(before.normal()) < 1e-9, "the plane turned: {before:?} -> {after:?}");
 }
 
+/// A Move of bodies moved into a turned component keeps moving them the same way in the world:
+/// its distance turns into the component's axes with it, as its pivot and axis do.
+#[test]
+fn move_features_turns_a_moves_distance_into_a_turned_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [10, 0, 0], "name": "Shift"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    // Part turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    // The 10 mm cube at the origin, moved 10 mm along X.
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]]);
+    run(&mut s, "component.move_features", json!({"features": ["BoxA", "Shift"], "component": part}));
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
@@ -958,7 +980,7 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
     let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
     assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {:?}", feature.kind);
     let bounds = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
-    let span = 10.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let span = 10.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     let (dx, dy, dz) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
     assert!(
         (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
@@ -998,6 +1020,38 @@ fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
     assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
 }
 
+/// Editing a wedge that was moved into a turned component keeps its turn instead of swinging it
+/// back square to the component.
+#[test]
+fn editing_a_moved_wedge_keeps_its_turn() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 20, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}),
+    );
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "30 deg"}));
+    let wedge_id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Wedge { .. })).unwrap().id;
+    let wedge_name = s.doc.feature(wedge_id).unwrap().name.clone();
+    run(&mut s, "component.move_features", json!({"features": [wedge_id], "to": component}));
+    let turn_of = |s: &Session| match &s.doc.feature(wedge_id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Wedge { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "moving the wedge into a turned component records its turn");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": wedge_name, "command": "solid.wedge", "params": {"corner": [0, 0, 0], "length": 30, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 30, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}}),
+    );
+    assert_eq!(turn_of(&s), before, "editing the wedge keeps its turn");
+    let vol = s.world_state().unwrap().body("Ramp").unwrap().measure().unwrap().volume;
+    assert!((vol - 6000.0).abs() < 1e-6, "lengthened wedge volume: {vol}");
+}
+
 /// The step that puts a new feature's world geometry into the active component's frame
 /// (`to_active_frame_geometry`) leaves a box square to the component: its corner moves, its turn
 /// stays as it was (none for a new box). Only a move or paste turns a box.
@@ -1032,7 +1086,7 @@ fn a_box_turn_must_be_a_rotation() {
         _ => None,
     };
     let rot_x = |deg: f64| {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         json!([[1, 0, 0, 0], [0, cos, sin, 0], [0, -sin, cos, 0], [0, 0, 0, 1]])
     };
     let (mut s, component) = moved_bored_plate(Some(30.0), true);
@@ -1097,7 +1151,7 @@ fn a_box_turn_must_be_a_rotation() {
 }
 
 fn rot_x_matrix(deg: f64) -> solidcraft_doc::Mat {
-    let (sin, cos) = deg.to_radians().sin_cos();
+    let (sin, cos) = deg.to_radians().det_sin_cos();
     [[1.0, 0.0, 0.0, 0.0], [0.0, cos, sin, 0.0], [0.0, -sin, cos, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 

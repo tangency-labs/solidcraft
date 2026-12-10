@@ -13,6 +13,7 @@
 //! (2nd ed.), §27.8 (a length scaled by its largest component before squaring, so that it can't
 //! overflow).
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::cell::Projection;
@@ -251,7 +252,7 @@ pub fn auxiliary_side(parent: &Plane, what: FoldFor, side: FoldSide) -> std::res
             let m = scaled_unit3(normal).ok_or(FoldRefusal::Input)?;
             let out = m.dot(n).abs();
             if !(out <= EDGE_ON) {
-                return Err(FoldRefusal::NotEdgeOn { angle: out.min(1.0).asin() });
+                return Err(FoldRefusal::NotEdgeOn { angle: out.min(1.0).det_asin() });
             }
             (scaled_unit(image(m)).ok_or(FoldRefusal::Input)?, point)
         }

@@ -1,6 +1,7 @@
 //! Thin Extrude (#721): walls along sketch curves, their volumes worked out by hand (a wall's
 //! area times its height).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -207,7 +208,7 @@ fn a_ring_and_a_cross_of_walls_are_one_body() {
     run(&mut s, "solid.extrude", json!({"sketch": "Target", "thin": true, "thickness": 1, "distance": 5}));
     assert_eq!(body_count(&mut s), 1);
     // The ring, plus the bars inside it less where they cross and where they run into it.
-    let ring = std::f64::consts::PI * (20.5f64.powi(2) - 19.5f64.powi(2));
+    let ring = std::f64::consts::PI * (20.5f64.det_powi(2) - 19.5f64.det_powi(2));
     let v = volume(&mut s);
     assert!(v > (ring + 2.0 * 38.0 - 1.0) * 5.0 && v < (ring + 2.0 * 40.0) * 5.0, "{v}");
 }
@@ -491,7 +492,7 @@ fn rod_with_slanted_groove(s: &mut Session, rod: f64, depth: f64) {
     let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
     let unit = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let l = dx.hypot(dy);
+        let l = dx.det_hypot(dy);
         [dx / l, dy / l]
     };
     // each corner's arc (a left turn): its centre, start and end
@@ -499,8 +500,8 @@ fn rod_with_slanted_groove(s: &mut Session, rod: f64, depth: f64) {
         .map(|i| {
             let (p, r) = corners[i];
             let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
-            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
-            let t = r * (turn / 2.0).tan();
+            let turn = (dout[1].det_atan2(dout[0]) - din[1].det_atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).det_tan();
             let start = [p[0] - din[0] * t, p[1] - din[1] * t];
             let end = [p[0] + dout[0] * t, p[1] + dout[1] * t];
             ([start[0] - din[1] * r, start[1] + din[0] * r], start, end)
@@ -527,7 +528,7 @@ fn island_floor_loop_length(floor: f64) -> f64 {
     let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
     let unit = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let l = dx.hypot(dy);
+        let l = dx.det_hypot(dy);
         [dx / l, dy / l]
     };
     let speed = |du: f64, dv: f64, v: f64| (du * du + dv * dv * floor * floor / (floor * floor - v * v)).sqrt();
@@ -542,19 +543,19 @@ fn island_floor_loop_length(floor: f64) -> f64 {
         .map(|i| {
             let (p, r) = corners[i];
             let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
-            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
-            let t = r * (turn / 2.0).tan();
+            let turn = (dout[1].det_atan2(dout[0]) - din[1].det_atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).det_tan();
             let start = [p[0] - din[0] * t, p[1] - din[1] * t];
             let centre = [start[0] - din[1] * r, start[1] + din[0] * r];
-            (centre, r - 0.5, (start[1] - centre[1]).atan2(start[0] - centre[0]), turn)
+            (centre, r - 0.5, (start[1] - centre[1]).det_atan2(start[0] - centre[0]), turn)
         })
         .collect();
-    let at = |(c, r, a, _): ([f64; 2], f64, f64, f64), t: f64| [c[0] + r * (a + t).cos(), c[1] + r * (a + t).sin()];
+    let at = |(c, r, a, _): ([f64; 2], f64, f64, f64), t: f64| [c[0] + r * (a + t).det_cos(), c[1] + r * (a + t).det_sin()];
     let mut length = 0.0;
     for i in 0..4 {
         let arc = arcs[i];
         let (c, r, a, turn) = arc;
-        length += simpson(&|t: f64| speed(-r * (a + t).sin(), r * (a + t).cos(), c[1] + r * (a + t).sin()), turn);
+        length += simpson(&|t: f64| speed(-r * (a + t).det_sin(), r * (a + t).det_cos(), c[1] + r * (a + t).det_sin()), turn);
         let (from, to) = (at(arc, turn), at(arcs[(i + 1) % 4], 0.0));
         let (du, dv) = (to[0] - from[0], to[1] - from[1]);
         length += simpson(&|t: f64| speed(du, dv, from[1] + dv * t), 1.0);
@@ -676,7 +677,7 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
         ("outside", 20.0, 5.0),
     ] {
         let at = format!("{side} at {taper} deg");
-        let t = taper.to_radians().tan();
+        let t = taper.to_radians().det_tan();
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
@@ -753,7 +754,7 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
     // and 10 tall at 5 degrees. The section lies between the rectangles 38 + 2 x by 18 + 2 x and
     // 42 + 2 x by 22 + 2 x (the corners stay sharp), of area 240 + 16 x; over the height,
     // 2400 + 800 tan. Its eight sides are planes leaning by the taper.
-    let t = 5.0_f64.to_radians().tan();
+    let t = 5.0_f64.to_radians().det_tan();
     let mut s = Session::default();
     rectangle(&mut s);
     run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "taper": "5 deg"}));
@@ -768,7 +769,7 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
             Some(FaceSurface::Plane { normal, .. }) if normal.z.abs() > 1.0 - 1e-9 => caps += 1,
             Some(FaceSurface::Plane { normal, .. }) => {
                 walls += 1;
-                assert!((normal.z.abs() - 5.0_f64.to_radians().sin()).abs() < 1e-9, "a wall leaning {}", normal.z);
+                assert!((normal.z.abs() - 5.0_f64.to_radians().det_sin()).abs() < 1e-9, "a wall leaning {}", normal.z);
             }
             other => panic!("face {i} is {other:?}"),
         }

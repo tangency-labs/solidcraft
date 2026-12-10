@@ -2,6 +2,7 @@
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,7 +80,7 @@ impl FaceAnchor {
             || self.placement.as_ref().is_some_and(|m| !crate::valid_transfer_matrix(m))
             || self.coordinates.iter().any(|value| !value.is_finite() || value.abs() > 1e9)
             || self.x_axis.iter().any(|value| !value.is_finite())
-            || (self.x_axis[0].hypot(self.x_axis[1]) - 1.).abs() > 1e-6
+            || (self.x_axis[0].det_hypot(self.x_axis[1]) - 1.).abs() > 1e-6
         {
             return Err(DocError::Invalid("invalid exact face attachment".into()));
         }
@@ -1087,7 +1088,7 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
         if values.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9)) {
             return Err(DocError::Invalid("face anchor vector is invalid".into()));
         }
-        if key == "x_axis" && (values[0].as_f64().unwrap_or(0.).hypot(values[1].as_f64().unwrap_or(0.)) - 1.).abs() > 1e-6 {
+        if key == "x_axis" && (values[0].as_f64().unwrap_or(0.).det_hypot(values[1].as_f64().unwrap_or(0.)) - 1.).abs() > 1e-6 {
             return Err(DocError::Invalid("face anchor basis must be normalized".into()));
         }
     }
