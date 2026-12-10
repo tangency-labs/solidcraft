@@ -3357,7 +3357,9 @@ fn blend_impl_in(
             };
             match pinched_wall_in_turns(body, asked, options) {
                 Ok(Some(made)) => return made,
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
                 // a vertex whose plan cannot be read: the kernel's refusal stands
                 Ok(None) | Err(_) => Err(refused),
             }
@@ -3582,7 +3584,7 @@ fn crossing_in_turns(
             caps: None,
             whole: kind == Blend::Chamfer,
         };
-        if let Some((out, made)) = in_turns(body, turned, &sequence)? {
+        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
             return Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
@@ -3885,14 +3887,16 @@ fn touching_faces_first(
 /// in the plan's order, then the other way round: which End builds on the body as it is
 /// depends on the faces there (on a revolved ring's cones only one order does).
 ///
-/// `None`, `body` untouched, where no vertex is planned. `Some(Err)`, `body` untouched, where
-/// one is and the turns build in neither order: the refusal of a side that is too large
-/// alone ([`Error::TooLarge`], else [`Error::NoRoom`]), else [`Error::CornerUnsupported`]
-/// naming the first planned vertex and why.
+/// `body` takes the result only if nothing has opened it to change since the turns' copy was
+/// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where no vertex is planned.
+/// `Some(Err)`, `body` untouched, where one is and the turns build in neither order: the
+/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoom`]),
+/// else [`Error::CornerUnsupported`] naming the first planned vertex and why.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
-/// plan.
+/// plan; [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call
+/// changed `body` while the turns were built.
 fn pinched_wall_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -3936,8 +3940,10 @@ fn pinched_wall_in_turns(
             caps: None,
             whole: false,
         };
-        if let Some((out, made)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             return Ok(Some(Ok(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -4095,7 +4101,7 @@ fn turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made))) => {
+        Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
@@ -4211,7 +4217,7 @@ fn sides_turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, _))) => {
+        Ok(Some((out, ..))) => {
             body.take_from(&out);
             Ok(true)
         }
@@ -4285,10 +4291,12 @@ fn along_place(b: &Brep, e: EdgeId, i: usize) -> solidcore::Result<Option<usize>
 }
 
 /// The turns of [`crossing_in_turns`], [`turned_over_in_turns`] or
-/// [`sides_turned_over_in_turns`] in the order `sequence`, on a copy of `body`: the copy and the
+/// [`sides_turned_over_in_turns`] in the order `sequence`, on a copy of `body`: the copy, the
 /// faces the turns made (by index in its face list; none for [`TurnBuild::Sides`], whose
-/// chamfers do not report them), or `None` where an asked edge (or, for [`TurnBuild::Sides`],
-/// its first face) is not found again or a turn is refused.
+/// chamfers do not report them) and how often `body` had been opened to change when the copy
+/// was taken ([`Body::copy_counted`], for [`Body::take_from_unchanged`]), or `None` where an
+/// asked edge (or, for [`TurnBuild::Sides`], its first face) is not found again or a turn is
+/// refused.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copy; a turn's cancellation.
@@ -4296,7 +4304,7 @@ fn in_turns(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
-) -> Result<Option<(Body, Vec<usize>)>> {
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
         places,
         turn_of,
@@ -4304,7 +4312,7 @@ fn in_turns(
         caps,
         whole,
     } = turned;
-    let out = body.copy()?;
+    let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -4497,7 +4505,7 @@ fn in_turns(
         }
         Ok(Ok::<_, Error>(made))
     })??;
-    Ok(Some((out, made)))
+    Ok(Some((out, made, seen)))
 }
 
 /// The points of `e`'s two vertices; `None` for an edge without both.
@@ -4602,7 +4610,7 @@ fn full_round_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made))) => {
+        Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
