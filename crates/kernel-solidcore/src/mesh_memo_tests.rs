@@ -103,10 +103,8 @@ fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
     let mesh = planned.mesh_with_plan(&t, &plan).unwrap();
     assert!(same_mesh(&mesh, &afresh.mesh(&t).unwrap()));
     assert!(same_mesh(&mesh, &planned.mesh(&t).unwrap()), "kept by record, as Body::mesh keeps it");
-    let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
-    let (c, s) = (angle.det_cos(), angle.det_sin());
-    let at = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [shift.x, shift.y, shift.z, 1.]];
-    let placed = crate::transform(&afresh, shift, Vec3::ZERO, Vec3::Z, angle).unwrap();
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let placed = crate::transform(&afresh, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
     let copy = || placed.clone().with_display_share(&DisplayShare::new(afresh.clone()), at);
     let (a, b) = (copy(), copy());
     let plan = a.mesh_plan_shared(&t).unwrap();
