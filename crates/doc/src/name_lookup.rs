@@ -338,6 +338,8 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
 /// ordinals once assigned by Align (see [`recover_align_projected_edge`]). Other edge references
 /// still require the stored name as picked.
 pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    #[cfg(test)]
+    crate::eval::cost_tests::count(|c| c.edge_lookups += 1);
     locate_projected_edge_from(b, &b.name, name, near)
 }
 
@@ -3014,9 +3016,9 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     if !round {
@@ -3079,9 +3081,9 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         }
     }
     let face = found?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
@@ -3190,6 +3192,7 @@ mod parse_tests;
 mod tests {
     use super::*;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
+    use cad_geom::det::DetMath;
 
     #[test]
     fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {
@@ -3229,7 +3232,7 @@ mod tests {
 
             let edge = "F1:+x|F2:face:4";
             // Intersect x = 375 and z = 260 with the sphere, on the near side of the box.
-            let edge_pick = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2)).sqrt(), 260.);
+            let edge_pick = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2)).sqrt(), 260.);
             let hit = locate_edge(body, edge, edge_pick).unwrap();
             assert_eq!(edge_name_index(body).names[hit.edge], "F1:+x|F2:side");
             assert!(hit.on_point && !hit.verified);
@@ -3240,7 +3243,7 @@ mod tests {
             assert!(locate_projected_edge(body, "F1:-x|F2:face:4~1", shared).is_err());
 
             let vertex = "F1:+x|F1:+z|F2:face:4";
-            let corner = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2) - 140_f64.powi(2)).sqrt(), 400.);
+            let corner = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2) - 140_f64.det_powi(2)).sqrt(), 400.);
             let hit = locate_projected_vertex(body, vertex, corner).unwrap();
             assert_eq!(vertex_name_index(body).names[hit.vertex], "F1:+x|F1:+z|F2:side");
             assert!(hit.on_point && !hit.verified);

@@ -107,6 +107,10 @@ struct CheckCancel {
     /// flash over the view after every edit).
     started: web_time::Instant,
     stop: kernel::Stop,
+    /// The token of the checks started since the last refusal ([`CheckCancel::pass`]), which a
+    /// refusal and the batch's stop both stop. The checks keep it alone, nested under no other,
+    /// so every token over them reaches it directly.
+    pass: Mutex<kernel::Stop>,
     done: AtomicUsize,
     total: AtomicUsize,
 }
@@ -120,6 +124,7 @@ impl CheckCancel {
             serial: NEXT_CHECK_RUN.fetch_add(1, Ordering::Relaxed),
             started: web_time::Instant::now(),
             stop: kernel::Stop::new(),
+            pass: Mutex::new(kernel::Stop::new()),
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
         }
@@ -142,6 +147,23 @@ impl CheckCancel {
 
     fn cancel(&self) {
         self.stop.stop();
+        self.pass.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    }
+
+    /// The token of the checks starting now: stopped by a refusal of a check before them
+    /// ([`CheckCancel::refused`]) and by the batch's stop.
+    fn pass(&self) -> kernel::Stop {
+        self.pass.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A check refused: the checks started since the last refusal are stopped, and those started
+    /// from now on take a new token (stopped at once if the batch already is).
+    fn refused(&self) {
+        let mut pass = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *pass, kernel::Stop::new()).stop();
+        if self.cancelled() {
+            pass.stop();
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -176,6 +198,86 @@ pub(super) struct Checks {
     refused: HashMap<usize, Failure>,
     /// The batch's stop and progress, shared with the window once the evaluation returns.
     cancel: Arc<CheckCancel>,
+    /// The check threads running beside the evaluation, against [`Checks::most`].
+    threads: Threads,
+}
+
+/// The threads a batch's checks run on, counted against the batch's most ([`Checks::most`]).
+/// Each feature check holds one while it runs ([`Checks::start`]). The check of a feature's
+/// several bodies takes more only while some are free ([`super::run_kept`]), and while it holds
+/// any, a feature check starts on a thread of its own only if one is free (it runs in line
+/// otherwise). So whenever extra threads are held, the checks run on at most `most` threads.
+/// Without them, the feature checks alone are bounded by [`Checks::settle`], as before.
+#[derive(Clone)]
+pub(super) struct Threads(Arc<(usize, Mutex<Taken>)>);
+
+/// The threads held, and how many of them the checks of several bodies took.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Taken {
+    all: usize,
+    extra: usize,
+}
+
+/// Threads taken from [`Threads`], given back when dropped (also when a check panics, or its
+/// thread could not start).
+pub(super) struct Held {
+    threads: Threads,
+    count: usize,
+    extra: bool,
+}
+
+impl Threads {
+    pub fn new(most: usize) -> Threads {
+        Threads(Arc::new((most, Mutex::new(Taken::default()))))
+    }
+
+    fn taken(&self) -> std::sync::MutexGuard<'_, Taken> {
+        self.0.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Up to `want` threads beside a check's own, as many as are free (none once `most` are held).
+    pub fn take(&self, want: usize) -> Held {
+        let mut taken = self.taken();
+        let count = want.min(self.0.0.saturating_sub(taken.all));
+        taken.all += count;
+        taken.extra += count;
+        Held { threads: self.clone(), count, extra: true }
+    }
+
+    /// The thread of a feature check: `None` when every thread is held and the checks of several
+    /// bodies hold some of them. While they hold none, the feature checks are bounded by
+    /// [`Checks::settle`] alone, as before.
+    fn hold(&self) -> Option<Held> {
+        let mut taken = self.taken();
+        if taken.all >= self.0.0 && taken.extra > 0 {
+            return None;
+        }
+        taken.all += 1;
+        Some(Held { threads: self.clone(), count: 1, extra: false })
+    }
+
+    /// (threads held, of them taken by the checks of several bodies).
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize) {
+        let taken = self.taken();
+        (taken.all, taken.extra)
+    }
+}
+
+impl Held {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut taken = self.threads.taken();
+        taken.all = taken.all.saturating_sub(self.count);
+        if self.extra {
+            taken.extra = taken.extra.saturating_sub(self.count);
+        }
+    }
 }
 
 /// Most feature checks running beside the evaluation at once. Leaving one slot of SMLib's
@@ -186,14 +288,22 @@ const MAX_OVERLAP_CHECKS: usize = 7;
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let most = cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
-            most: cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS),
+            most,
             running: VecDeque::new(),
             held: Vec::new(),
             refused: HashMap::new(),
             cancel: Arc::new(CheckCancel::new()),
+            threads: Threads::new(most),
         }
+    }
+
+    /// The batch's check threads, for the check of a feature's several bodies to take more from
+    /// ([`super::run_kept`]).
+    pub fn threads(&self) -> Threads {
+        self.threads.clone()
     }
 
     /// The checks run beside the evaluation ([`Checks::detach`] detaches them), not in line.
@@ -204,10 +314,11 @@ impl Checks {
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
-        // The detached checks keep this token, so the window's Cancel stops them too (and the
-        // evaluation's own token still does).
+        // The detached checks keep this token, so the window's Cancel and a refusal of a check
+        // before them stop them too (and the evaluation's own token still does). One token, not
+        // two nested: a token made between them would go with this scope, and with it the link.
         self.on.then(|| {
-            self.cancel.stop.within(|| {
+            self.cancel.pass().within(|| {
                 let prior = super::ShapeIndex::new(&before.bodies);
                 after
                     .bodies
@@ -254,22 +365,32 @@ impl Checks {
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
         self.cancel.check_started();
+        // The thread the check runs on, held until it ends (or given back if it cannot start).
+        // None is free while the checks of several bodies hold the rest: it runs here, as when
+        // its thread cannot start.
+        let Some(hold) = self.threads.hold() else {
+            let _finished = Finished(self.cancel.clone());
+            return self.cancel.stop.within(check);
+        };
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
-        let stop = self.cancel.stop.clone();
+        let (stop, pass) = (self.cancel.stop.clone(), self.cancel.pass());
         let finished = self.cancel.clone();
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
+            let _hold = hold;
             kernel::with_rigor(rigor, || {
-                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                    Some(check) => {
-                        let _finished = Finished(finished.clone());
-                        check()
-                    }
-                    None => Ok(()),
+                stop.within(|| {
+                    pass.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                        Some(check) => {
+                            let _finished = Finished(finished.clone());
+                            check()
+                        }
+                        None => Ok(()),
+                    })
                 })
             })
         });
@@ -331,7 +452,9 @@ impl Checks {
             }
             if let Err(error) = passed {
                 // What came after it was evaluated on bodies the check refuses: none of it stands.
-                // The checks still running are left to end on their own.
+                // The checks still running, all of features after it, are dropped unjoined and
+                // stopped; the checks started from here on take a new token.
+                self.cancel.refused();
                 self.running.clear();
                 self.held.retain(|(i, _)| *i < r.index);
                 return Some(Settlement::Refused(Box::new(Refused {
@@ -559,12 +682,21 @@ mod tests {
             ms: 0.0,
             state: Arc::new(ModelState::default()),
             unchecked: None,
+            results: None,
         };
         CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }
 
     fn checks() -> Checks {
-        Checks { on: true, most: 4, running: VecDeque::new(), held: Vec::new(), refused: HashMap::new(), cancel: Arc::new(CheckCancel::new()) }
+        Checks {
+            on: true,
+            most: 4,
+            running: VecDeque::new(),
+            held: Vec::new(),
+            refused: HashMap::new(),
+            cancel: Arc::new(CheckCancel::new()),
+            threads: Threads::new(4),
+        }
     }
 
     /// Only an exact checked shape is excluded before detaching can copy its native form.
@@ -587,7 +719,7 @@ mod tests {
         assert_eq!(work.reused_checks, 1);
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].0, "Other");
-        assert!(super::super::run_kept(detached, Vec::new()).is_ok(), "the other result still runs its full check");
+        assert!(super::super::run_kept(detached, Vec::new(), &Threads::new(0)).is_ok(), "the other result still runs its full check");
     }
 
     /// Keeping a body's name cannot validate a later output that has another shape record.
@@ -604,7 +736,7 @@ mod tests {
         let work = cost_tests::counted(|| detached = checks().detach(&ModelState::default(), &after));
         assert_eq!(work.detached_checks, 1);
         assert_eq!(work.reused_checks, 0);
-        assert!(super::super::run_kept(detached.unwrap(), Vec::new()).is_ok());
+        assert!(super::super::run_kept(detached.unwrap(), Vec::new(), &Threads::new(0)).is_ok());
     }
 
     /// A check that ends after the evaluation went on, with `r`.
@@ -839,5 +971,281 @@ mod tests {
     fn overlap_checks_are_capped_to_pool_size() {
         let c = Checks::new(kernel::Validation::EachFeature);
         assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
+    }
+
+    /// A refusal stops the checks still running after it, whose results it drops (they used to
+    /// run to their end): one detached before the refusal is stopped, one detached after it runs.
+    /// The refusal and what is stored are as before.
+    #[test]
+    fn a_refusal_stops_the_checks_after_it() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        let mut c = checks();
+        assert!(c.start(0, 100, 10, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
+        // Feature 1's check, detached while feature 0's runs: it runs once the refusal is settled.
+        let detached = c.detach(&ModelState::default(), &after).unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (found, seen) = std::sync::mpsc::channel();
+        let check = move || {
+            let _ = wait.recv();
+            let r = super::super::run_kept(detached, Vec::new(), &Threads::new(0));
+            let _ = found.send(r.clone());
+            r
+        };
+        assert!(c.start(1, 101, 11, saved(), failure(), check).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("refused") else { panic!("refused") };
+        assert_eq!((refused.index, &refused.failure.error), (0, &KernelError::Failed("refused".into())));
+        assert!(!c.running() && cache.lock().unwrap().is_empty());
+        let _ = go.send(());
+        let stopped = seen.recv().unwrap();
+        assert!(stopped.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{stopped:?}");
+        // The checks started after the refusal run to their end.
+        let again = c.detach(&ModelState::default(), &after).unwrap();
+        assert!(c.start(1, 101, 11, saved(), failure(), move || super::super::run_kept(again, Vec::new(), &Threads::new(0))).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        assert!(c.settle(true, &cache, &kept).is_none());
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        assert!(!c.cancel.cancelled(), "a refusal does not cancel the batch");
+    }
+
+    /// A check detached under the evaluation's own token (`progress::watch`) still stops when the
+    /// window cancels the batch after `detach` returned, and when that token stops.
+    #[test]
+    fn a_check_detached_under_the_evaluations_token_stops_with_the_batch() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        for by_batch in [true, false] {
+            let mut c = checks();
+            let evaluation = kernel::Stop::new();
+            let detached = evaluation.within(|| c.detach(&ModelState::default(), &after)).unwrap();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let (found, seen) = std::sync::mpsc::channel();
+            let check = move || {
+                let _ = wait.recv();
+                let r = super::super::run_kept(detached, Vec::new(), &Threads::new(0));
+                let _ = found.send(r.clone());
+                r
+            };
+            assert!(c.start(0, 100, 10, saved(), failure(), check).is_ok());
+            if by_batch {
+                c.cancel.cancel();
+            } else {
+                evaluation.stop();
+            }
+            let _ = go.send(());
+            let r = seen.recv().unwrap();
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "by batch {by_batch}: {r:?}");
+            if by_batch {
+                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Cancelled { from: 0 })));
+            } else {
+                assert!(matches!(c.settle(true, &cache, &kept), Some(Settlement::Refused(_))));
+            }
+        }
+    }
+
+    /// The checks of a feature's bodies run side by side (`run_kept` with spare threads,
+    /// #28622) end as the loop in order did: the same verdict, the same first failing body, the
+    /// same message.
+    mod kept_side_by_side {
+        use super::*;
+        use crate::eval::{KEPT_THREADS, kept_refused_with_faces, run_kept};
+        use cad_values::Vec3;
+        use kernel::Body;
+
+        /// `run_kept` before #28622: the checks in order, the first that fails is the error.
+        fn in_order(checks: Vec<(String, kernel::KeptCheck)>, inputs: &[(ModelBody, bool)]) -> kernel::Result<()> {
+            for (name, check) in checks {
+                check.run().map_err(|e| kept_refused_with_faces(&name, e, inputs))?;
+            }
+            Ok(())
+        }
+
+        fn good(i: usize) -> Body {
+            kernel::box_solid(Vec3::new(3.0 * i as f64, 0.0, 0.0), Vec3::new(1.0 + 0.1 * i as f64, 1.0, 1.0)).unwrap()
+        }
+
+        /// A block SMLib's check refuses.
+        fn bad() -> Body {
+            kernel::step_import(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body
+        }
+
+        fn named(bodies: &[(&str, &Body)]) -> Vec<(String, Body)> {
+            bodies.iter().map(|(name, body)| (name.to_string(), Body::clone(body))).collect()
+        }
+
+        /// A body the feature replaced, as `replaced` gives it: used up or not.
+        fn input(name: &str, body: &Body, used_up: bool) -> (ModelBody, bool) {
+            (ModelBody::new(name.to_string(), body.clone(), 1), used_up)
+        }
+
+        fn detached(bodies: &[(String, Body)]) -> Vec<(String, kernel::KeptCheck)> {
+            bodies.iter().map(|(name, body)| (name.clone(), kernel::detach_kept(body))).collect()
+        }
+
+        /// Both ways on the same bodies, with up to `threads` side by side (this one and the
+        /// others free).
+        fn both(bodies: &[(String, Body)], inputs: &[(ModelBody, bool)], threads: usize) -> (kernel::Result<()>, kernel::Result<()>) {
+            let pool = Threads::new(threads.saturating_sub(1));
+            (in_order(detached(bodies), inputs), run_kept(detached(bodies), inputs.to_vec(), &pool))
+        }
+
+        #[test]
+        fn side_by_side_ends_as_in_order_on_random_bodies() {
+            let bad = bad();
+            let mut seed: u64 = 0x2862_2862;
+            let mut next = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) % n) as usize
+            };
+            let pick = |i: usize, failing: bool| if failing { bad.clone() } else { good(i) };
+            let mut refused = 0;
+            for case in 0..24 {
+                let n = next(10);
+                let bodies: Vec<(String, Body)> = (0..n).map(|i| (format!("Body{}", next(4)), pick(i, next(4) == 0))).collect();
+                // Inputs naming some of the bodies, some used up, some failing the check.
+                let inputs: Vec<(ModelBody, bool)> =
+                    (0..next(4)).map(|i| input(&format!("Body{}", next(5)), &pick(i, next(3) == 0), next(2) == 0)).collect();
+                let threads = [1, 2, 3, 4, 8][next(5)];
+                let (want, got) = both(&bodies, &inputs, threads);
+                refused += usize::from(want.is_err());
+                assert_eq!(got, want, "case {case}: {n} bodies on {threads} threads");
+            }
+            assert!(refused > 0 && refused < 24, "some random cases refuse a body, not all: {refused}");
+        }
+
+        #[test]
+        fn side_by_side_ends_as_in_order_at_the_edges() {
+            let bad = bad();
+            let (a, b, c) = (good(0), good(1), good(2));
+            let cases = [
+                Vec::new(),
+                named(&[("A", &a)]),
+                named(&[("Bad", &bad)]),
+                named(&[("A", &a), ("B", &b), ("C", &c)]),
+                named(&[("Bad", &bad), ("A", &a), ("B", &b)]),
+                named(&[("A", &a), ("B", &b), ("Bad", &bad)]),
+                named(&[("Bad1", &bad), ("Bad2", &bad), ("Bad3", &bad)]),
+                named(&[("A", &a), ("Bad1", &bad), ("B", &b), ("Bad2", &bad)]),
+                // The same body twice, under one name and under two.
+                named(&[("A", &a), ("A", &a), ("Bad", &bad), ("Bad", &bad)]),
+                named(&[("Same", &bad), ("Same", &bad)]),
+            ];
+            let inputs = [input("Bad", &bad, false), input("B", &b, true)];
+            for (k, bodies) in cases.iter().enumerate() {
+                for threads in [0, 1, 2, 3, 100] {
+                    let (want, got) = both(bodies, &inputs, threads);
+                    assert_eq!(got, want, "case {k} on {threads} threads");
+                }
+            }
+            let (want, _) = both(&cases[7], &inputs, 4);
+            let first = want.unwrap_err().to_string();
+            assert!(first.contains("body `Bad1`") && !first.contains("Bad2"), "the first failing body is named: {first}");
+        }
+
+        /// The threads the checks run on are this one and those the batch has free, never more:
+        /// all of them in order when none is free, or when there is one body.
+        #[test]
+        fn side_by_side_takes_only_the_free_threads() {
+            let bodies: Vec<(String, Body)> = (0..16).map(|i| (format!("Body{i}"), good(i))).collect();
+            let threads = |pool: &Threads, bodies: &[(String, Body)]| {
+                assert!(run_kept(detached(bodies), Vec::new(), pool).is_ok());
+                KEPT_THREADS.with(std::cell::Cell::get)
+            };
+            let pool = Threads::new(3);
+            let all_free = threads(&pool, &bodies);
+            let other = pool.take(2);
+            let one_free = threads(&pool, &bodies);
+            let rest = pool.take(5);
+            let none_free = threads(&pool, &bodies);
+            println!("threads for 16 bodies: {all_free} with 3 free, {one_free} with 1 free, {none_free} with none");
+            assert_eq!((all_free, one_free, none_free, rest.count()), (4, 2, 1, 1));
+            assert_eq!(threads(&Threads::new(3), &bodies[..1]), 1, "one body runs in order");
+            drop(other);
+            drop(rest);
+            assert_eq!(pool.take(10).count(), 3, "every thread taken is given back");
+        }
+
+        /// The batch's check threads never pass its most: each feature check holds one while it
+        /// runs (given back when it ends, also by a panic), and the checks of several bodies take
+        /// only what is left.
+        #[test]
+        fn check_threads_never_pass_the_batchs_most() {
+            let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+            let mut c = checks();
+            let pool = c.threads();
+            assert_eq!(pool.take(10).count(), 4);
+            // Two takes at once share the four.
+            let (a, b, z) = (pool.take(3), pool.take(3), pool.take(1));
+            assert_eq!((a.count(), b.count(), z.count()), (3, 1, 0));
+            drop(a);
+            drop(b);
+            drop(z);
+            let mut release = Vec::new();
+            for k in 0..5 {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                release.push(tx);
+                let held = move || -> kernel::Result<()> {
+                    let _ = rx.recv();
+                    Ok(())
+                };
+                assert!(c.start(k, 100 + k as u64, k as u64, saved(), failure(), held).is_ok());
+                assert_eq!(pool.take(10).count(), 3usize.saturating_sub(k), "{} checks running", k + 1);
+            }
+            drop(release);
+            assert!(c.settle(true, &cache, &kept).is_none());
+            assert_eq!(pool.take(10).count(), 4, "the ended checks gave theirs back");
+            let panics = || -> kernel::Result<()> { panic!("a check that panics") };
+            assert!(c.start(5, 105, 5, saved(), failure(), panics).is_ok());
+            assert!(c.settle(true, &cache, &kept).is_some(), "the panic refuses the feature");
+            assert_eq!(pool.take(10).count(), 4, "a check that panicked gave its thread back");
+        }
+
+        /// A check that says on which thread it ran, then ends with `r`.
+        fn sends(tx: &std::sync::mpsc::Sender<std::thread::ThreadId>, r: kernel::Result<()>) -> impl FnOnce() -> kernel::Result<()> + Send + 'static {
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(std::thread::current().id());
+                r
+            }
+        }
+
+        /// A feature check started while the checks of several bodies hold the threads left runs
+        /// here, as one whose thread cannot start: the threads held never pass the batch's most.
+        #[test]
+        fn a_feature_check_runs_here_while_the_body_checks_hold_the_rest() {
+            let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+            let mut c = checks();
+            let pool = c.threads();
+            let here = std::thread::current().id();
+            let (tx, rx) = std::sync::mpsc::channel();
+            // One feature check running, the checks of its several bodies holding the 3 others.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocked = move || -> kernel::Result<()> {
+                let _ = wait.recv();
+                Ok(())
+            };
+            assert!(c.start(0, 100, 0, saved(), failure(), blocked).is_ok());
+            let more = pool.take(10);
+            assert_eq!((more.count(), pool.held()), (3, (4, 3)));
+            // The next features' checks run here, passing or refusing as on a thread of their own.
+            assert!(c.start(1, 101, 1, saved(), failure(), sends(&tx, Ok(()))).is_ok());
+            assert_eq!(rx.recv().unwrap(), here);
+            let refused = c.start(2, 102, 2, saved(), failure(), sends(&tx, Err(KernelError::Failed("refused".into()))));
+            assert_eq!(refused, Err(KernelError::Failed("refused".into())));
+            assert_eq!(rx.recv().unwrap(), here);
+            assert_eq!(pool.held(), (4, 3), "never past the batch's most");
+            // Once they give their threads back, the next check runs on its own thread again.
+            drop(more);
+            assert!(c.start(3, 103, 3, saved(), failure(), sends(&tx, Ok(()))).is_ok());
+            assert_ne!(rx.recv().unwrap(), here);
+            drop(release);
+            assert!(c.settle(true, &cache, &kept).is_none());
+            assert_eq!(pool.held(), (0, 0));
+        }
     }
 }

@@ -3,8 +3,10 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
+use crate::assembly::Assembly;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -47,6 +49,28 @@ pub enum ChamferSide {
     Distance(f64),
     /// The angle the chamfer makes with the first face, in radians.
     Angle(f64),
+}
+
+/// The chamfer of a thread's end, as the thread knows it: the cone through the circle
+/// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
+/// circle `depth` down the crest's wall. Millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndChamfer {
+    /// The crest's circle's centre, on the end's flat face.
+    pub centre: Vec3,
+    /// The end face's outward normal: the way out of the part along the thread's axis.
+    pub axis: Vec3,
+    /// The crest's radius at the end: a shaft's major, a hole's minor.
+    pub radius: f64,
+    /// How far the chamfer's foot on the end face lies in from the crest (out from it in a bore).
+    pub distance: f64,
+    /// How far down the crest's wall the chamfer reaches from the end face.
+    pub depth: f64,
+    /// Whether the thread is a hole's (the material outside the crest), not a shaft's.
+    pub bore: bool,
+    /// How far the crest's wall runs on from the end face, along the axis (`f64::INFINITY` where
+    /// it does not matter): the cone's cut stays within it, short of a shallow hole's bottom.
+    pub wall: f64,
 }
 
 /// A primitive solid, in millimetres.
@@ -346,6 +370,12 @@ pub trait Modelling: Backend {
         whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Self::Form>, Self::Error>;
+    /// Whether the material of the solids `parts`, placed in one frame, is its own mirror image
+    /// in the plane through `origin` square to `normal`, decided on their faces and edges.
+    /// `None` from a kernel that does not decide this.
+    fn mirror_symmetric(&self, _parts: &[&Self::Form], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
@@ -369,6 +399,10 @@ pub trait Modelling: Backend {
     /// An unequal chamfer: `d1` along the first face (the one facing up most, the other with
     /// `flip`), the second side by distance or angle.
     fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Self::Form, Self::Error>;
+    /// A thread's end chamfered ([`EndChamfer`]): the same construction as an equal chamfer of a
+    /// rim a modelled thread's groove crosses, so a thread's chamfered end and a chamfer of its
+    /// rim after it are one result.
+    fn chamfer_end(&self, body: &Self::Form, end: &EndChamfer) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer_sides`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
     fn chamfer_sides_carrying_face(
         &self,
@@ -428,9 +462,15 @@ pub trait Modelling: Backend {
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A loft through regions with matching hole counts: the hole walls share the end caps.
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
-    /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
+    /// A solid from a planar loop to an apex off its plane, following 0 to 16 guide `rails`.
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
+    /// with the history over its one operand when `from` gives it and the provenance of each of
+    /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the
+    /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
+    /// where its two faces meet; with none otherwise.
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
 }

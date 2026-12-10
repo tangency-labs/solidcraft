@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -57,6 +58,7 @@ fn measured() -> (Drawing, [u64; 3]) {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -105,6 +107,24 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+#[test]
+fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
+    use crate::drawing::view::ViewBreaks;
+    use solidcraft_geom::drawing_break::Band;
+
+    let (mut drawing, _) = measured();
+    Arc::make_mut(&mut drawing.views[0]).breaks = Some(ViewBreaks {
+        line_angle: -std::f64::consts::FRAC_PI_2,
+        shortening_axis: [1.0, 0.0],
+        bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
+    });
+    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
+    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
+    assert_eq!(drawing.dimensions.len(), 2);
+    drawing.validate().unwrap();
+    assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
 }
 
 /// A dimension saves what it measures by name, its offset, its text's place and its decimals, and
@@ -591,6 +611,19 @@ fn a_spheres_label_is_sr_or_s_diameter() {
     assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
 }
 
+/// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
+/// that reads zero at its decimals reads 0, never -0: -0, and a hair below zero, in millimetres and
+/// in inches.
+#[test]
+fn a_length_that_reads_zero_has_no_sign() {
+    assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "-20.00");
+    assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "-0.01", "rounds away from zero");
+    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.004, "mm", 2, "0.00"), (-0.4, "mm", 0, "0"), (-1e-6, "in", 2, "0.00")] {
+        assert_eq!(reading_label(LabelKind::Length, value, units, decimals), zero, "{value} {units}");
+    }
+    assert_eq!(reading_label(LabelKind::Length, 0.004, "mm", 2), "0.00");
+}
+
 /// A dimension between two cylinders' silhouettes saves each one's face and side, and its
 /// direction; each face keeps a reference's rules, a side is near or far, and it reads as the view
 /// shows it (no `reading`).
@@ -841,7 +874,7 @@ fn lost_leads_list_the_blend_then_its_edges_then_the_makers_faces() {
 
 /// Quarter arcs of radius `r` round `c` in the plane z = 0, from `from` degrees, as a tessellated edge.
 fn arc_at(c: [f64; 2], r: f64, from: f64) -> (usize, Vec<Vec3>) {
-    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().cos(), c[1] + r * (from + d).to_radians().sin(), 0.0);
+    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().det_cos(), c[1] + r * (from + d).to_radians().det_sin(), 0.0);
     (0, (0..=9).map(|i| at(f64::from(i) * 10.0)).collect())
 }
 

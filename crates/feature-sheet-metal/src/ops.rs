@@ -213,7 +213,7 @@ mod tests {
         // flange's, cut 2 deep into the base.
         let ends = Anchor { panel: 1, origin: Vec2::new(0.0, 0.0), dir: Vec2::new(1.0, 0.0) };
         let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
-        let place = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, 5.0) };
+        let place = Rigid2::shifted(Vec2::new(0.0, 5.0));
         let (from, to) = (Vec2::new(30.0, 0.0), Vec2::new(30.0, 5.0));
         assert_eq!(tear_slit(from, to, 2.0, &ends, 30.0, &outline, &place), Some([Vec2::new(30.0, -2.0), Vec2::new(30.0, 25.0)]));
         assert_eq!(tear_slit(from, from, 2.0, &ends, 30.0, &outline, &place), None);

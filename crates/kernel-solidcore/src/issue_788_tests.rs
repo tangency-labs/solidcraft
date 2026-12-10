@@ -2,6 +2,7 @@
 //! of the crossing meet, which a mesh intersection cannot trace and a boolean cannot take in the
 //! middle of a face.
 use crate::*;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use std::f64::consts::PI;
 
@@ -34,7 +35,7 @@ fn within(got: f64, want: f64, what: &str) {
 /// Block less two perpendicular bores through its middle: each takes `π r² L`, and the Steinmetz
 /// solid they share, 16r³/3, is counted twice.
 fn expected_perpendicular(r: f64) -> f64 {
-    SIDE.powi(3) - 2.0 * PI * r * r * SIDE + 16.0 * r.powi(3) / 3.0
+    SIDE.det_powi(3) - 2.0 * PI * r * r * SIDE + 16.0 * r.det_powi(3) / 3.0
 }
 
 #[test]
@@ -61,12 +62,12 @@ fn equal_bores_crossing_along_every_axis_pair() {
 fn equal_bores_crossing_at_an_angle() {
     // Two infinite cylinders of radius r at angle t share 16r³ / (3 sin t).
     let (r, t) = (5.0f64, PI / 3.0);
-    let axis = Vec3::new(0.0, t.sin(), t.cos());
+    let axis = Vec3::new(0.0, t.det_sin(), t.det_cos());
     let body = crossed(r, Vec3::ZERO, axis).unwrap().unwrap();
     let first = PI * r * r * SIDE;
-    let second = PI * r * r * SIDE / t.sin();
-    let shared = 16.0 * r.powi(3) / (3.0 * t.sin());
-    within(volume(&body), SIDE.powi(3) - first - second + shared, "60 degrees");
+    let second = PI * r * r * SIDE / t.det_sin();
+    let shared = 16.0 * r.det_powi(3) / (3.0 * t.det_sin());
+    within(volume(&body), SIDE.det_powi(3) - first - second + shared, "60 degrees");
 }
 
 #[test]
@@ -77,8 +78,8 @@ fn equal_bores_crossing_off_the_middle_of_the_block() {
     let one = boolean(&block(), &bore(c, Vec3::Z, r, 60.0), BoolOp::Cut).unwrap().unwrap();
     let body = boolean(&one, &bore(c, Vec3::Y, r, 80.0), BoolOp::Cut).unwrap().unwrap();
     // The bores leave the block through its faces; the shared part lies inside it.
-    let removed = PI * r * r * SIDE * 2.0 - 16.0 * r.powi(3) / 3.0;
-    within(volume(&body), SIDE.powi(3) - removed, "off centre");
+    let removed = PI * r * r * SIDE * 2.0 - 16.0 * r.det_powi(3) / 3.0;
+    within(volume(&body), SIDE.det_powi(3) - removed, "off centre");
 }
 
 #[test]
@@ -86,10 +87,10 @@ fn equal_cylinders_joined_and_intersected() {
     let r = 10.0;
     let (z, y) = (bore(Vec3::ZERO, Vec3::Z, r, 60.0), bore(Vec3::ZERO, Vec3::Y, r, 60.0));
     let tee = boolean(&z, &y, BoolOp::Union).unwrap().unwrap();
-    within(volume(&tee), 2.0 * PI * r * r * 60.0 - 16.0 * r.powi(3) / 3.0, "join");
+    within(volume(&tee), 2.0 * PI * r * r * 60.0 - 16.0 * r.det_powi(3) / 3.0, "join");
     assert_eq!(tee.shell_count(), 1);
     let steinmetz = boolean(&z, &y, BoolOp::Intersect).unwrap().unwrap();
-    within(volume(&steinmetz), 16.0 * r.powi(3) / 3.0, "intersect");
+    within(volume(&steinmetz), 16.0 * r.det_powi(3) / 3.0, "intersect");
 }
 
 #[test]

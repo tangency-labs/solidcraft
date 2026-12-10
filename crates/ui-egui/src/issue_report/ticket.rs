@@ -884,6 +884,14 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
     }
 }
 
+/// Retake brings the whole report up to date, not only its picture; what was typed and ticked
+/// stays.
+pub(super) fn refresh_evidence(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) {
+    let Some(mut ticket) = draft.ticket.take() else { return };
+    ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
+    draft.ticket = Some(ticket);
+}
+
 /// Returns whether to retake the screenshot and whether the user closed the form.
 pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -> (bool, bool) {
     let mut ticket = match draft.ticket.take() {
@@ -988,11 +996,6 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                 attach_image(app, &path);
             }
         });
-    }
-    if retake {
-        // Retake brings the whole report up to date, not only its picture; what was typed and
-        // ticked stays.
-        ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
     }
     if github {
         // The public GitHub draft, as before tickets: same answers.
