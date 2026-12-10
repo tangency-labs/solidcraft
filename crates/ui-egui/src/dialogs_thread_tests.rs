@@ -242,7 +242,7 @@ fn the_start_end_and_up_to_picks_reach_the_command() {
     assert!(p.get("up_to").is_none() && p.get("length").is_none());
     let d = h.app.dialog.as_mut().unwrap();
     assert_eq!(d.inputs[d.active].label, UP_TO, "the new pick is the active one");
-    d.inputs[2].items = vec![Sel::Plane { name: "XY".into() }];
+    d.inputs[2].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     assert_eq!(params(&h)["up_to"], "XY");
     let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(0.0, 0.0, 0.0)).expect("the bottom face");
     let Sel::Face { point, .. } = face.clone() else { panic!("{face:?}") };

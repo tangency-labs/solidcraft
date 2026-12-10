@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::{AnalysisParams, OverhangParams, OverhangReportParams};
@@ -24,7 +25,7 @@ fn overhang_contracts_expose_angles_tolerance_and_scope() {
 
 #[test]
 fn overhang_is_a_view_analysis_with_editable_settings() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 12, "width": 10, "height": 8})).unwrap();
     let model_revision = s.model_revision();
     let undo = s.undo.len();
@@ -56,7 +57,7 @@ fn overhang_is_a_view_analysis_with_editable_settings() {
 
 #[test]
 fn overhang_rejects_invalid_settings_without_replacing_the_active_analysis() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("inspect.overhang", &json!({"angle":0})).unwrap();
     let before = s.analysis;
     for params in [
@@ -77,7 +78,7 @@ fn overhang_rejects_invalid_settings_without_replacing_the_active_analysis() {
 
 #[test]
 fn overhang_report_excludes_exact_angle_limits_and_leaves_view_state_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":12,"width":10,"height":8,"body_name":"Seat"})).unwrap();
     s.execute("solid.move", &json!({"bodies":["Seat"],"axis":[1,0,0],"angle":"45 deg","origin":[0,0,0]})).unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"corner":[0,20,-4],"body_name":"Bed","operation":"new"})).unwrap();
@@ -104,8 +105,34 @@ fn overhang_report_excludes_exact_angle_limits_and_leaves_view_state_alone() {
 }
 
 #[test]
+fn overhang_report_checks_a_countersink_at_its_angle_limit() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Plate"})).unwrap();
+    s.execute("solid.hole", &json!({"position":[20,20,0],"direction":[0,0,1],"diameter":4.5,"type":"countersink","cs_diameter":9,"cs_angle":90}))
+        .unwrap();
+
+    for (z, angle) in [(1, 45), (-1, 45), (-1, 44)] {
+        let report = s.execute("inspect.overhang.report", &json!({"body":"Plate","direction":[0,0,z],"angle":angle})).unwrap();
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(report["unchecked"], json!([]), "{report}");
+        assert_eq!(report["face_count"], 0, "{report}");
+        assert_eq!(report["total_area_mm2"], 0.0, "{report}");
+    }
+
+    let report = s.execute("inspect.overhang.report", &json!({"body":"Plate","direction":[0,0,1],"angle":44})).unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["unchecked"], json!([]), "{report}");
+    assert_eq!(report["face_count"], 1, "{report}");
+    // Area of the 45° frustum with mouth radius 4.5 mm and throat radius 2.25 mm,
+    // less the 0.0001 mm build-plate band at its mouth.
+    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.det_powi(2) - 2.25_f64.det_powi(2));
+    assert!((report["total_area_mm2"].as_f64().unwrap() - expected).abs() < 0.02, "{report}");
+    assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
+}
+
+#[test]
 fn overhang_report_reads_the_curved_part_of_a_cylinder_and_its_extrema() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.cylinder", &json!({"radius":2,"height":8,"axis":"X","base":[0,0,6],"body_name":"Duct"})).unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":1,"corner":[0,10,2],"body_name":"Bed","operation":"new"})).unwrap();
     let report = s.execute("inspect.overhang.report", &json!({})).unwrap();
@@ -125,7 +152,7 @@ fn overhang_report_reads_the_curved_part_of_a_cylinder_and_its_extrema() {
 
 #[test]
 fn overhang_report_excludes_the_plate_and_keeps_small_raised_faces_separate() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":5,"body_name":"Base"})).unwrap();
     s.execute("solid.box", &json!({"length":0.2,"width":10,"height":1,"corner":[0,10,6],"body_name":"Lip","operation":"new"})).unwrap();
     let report = s.execute("inspect.overhang.report", &json!({})).unwrap();
@@ -144,7 +171,7 @@ fn overhang_report_excludes_the_plate_and_keeps_small_raised_faces_separate() {
 
 #[test]
 fn overhang_report_refuses_invalid_inputs() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for params in
         [json!({"body":"missing"}), json!({"body":1}), json!({"direction":[0,0,0]}), json!({"angle":-1}), json!({"angle_tolerance_deg":-0.05})]
     {
@@ -164,7 +191,7 @@ fn overhang_report_marks_a_mesh_as_unchecked() {
         fan_diagonals: Default::default(),
     };
     doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "triangle.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     let report = s.execute("inspect.overhang.report", &json!({})).unwrap();
     assert_eq!(report["complete"], false, "{report}");
     assert_eq!(report["faces"], json!([]), "{report}");
@@ -176,7 +203,7 @@ fn overhang_report_marks_a_mesh_as_unchecked() {
 /// `inspect.analysis` names the one on and turns it off.
 #[test]
 fn one_view_analysis_is_on_at_a_time() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
     let active = |s: &mut Session| s.execute("inspect.analysis", &json!({})).unwrap()["active"].clone();
     assert_eq!(active(&mut s), json!(null));

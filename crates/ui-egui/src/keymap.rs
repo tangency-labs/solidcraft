@@ -2063,6 +2063,26 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
     }
 
+    /// New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma. A Shift chord on those keys
+    /// that the user bound runs its command, as a bound Ctrl+Shift+W does; unbound, it acts as before.
+    #[test]
+    fn a_bound_ctrl_shift_chord_on_new_open_or_preferences_runs_its_command() {
+        for key in ["N", "O", "Comma"] {
+            let mut h = box_harness();
+            bind(&mut h.app, "edit.undo", &format!("Ctrl+Shift+{key}"), true).unwrap();
+            let done = h.app.session.undo.len();
+            h.step(&json!({"key": key, "cmd": true, "shift": true})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Shift+{key} runs the command bound to it");
+            assert_eq!(h.app.docs.count(), 1, "Ctrl+Shift+{key} makes no new design");
+            assert!(!h.app.prefs_window.shell.open, "Ctrl+Shift+{key} doesn't open Preferences");
+        }
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
+    }
+
     /// A key press, the text the layout typed with it, and its release, in one frame's order as
     /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
     fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
@@ -2290,7 +2310,7 @@ mod tests {
         assert_eq!(conflict, Some(("sketch.constraint.fix", "P")), "{:?}", h.app.keymap.message);
         // The search shows why, and the choice, above the shortcuts it found.
         let message = h.app.keymap.message.clone().unwrap_or_default();
-        let label = |id: &str| solidcraft_engine::find_command(id).map(|c| c.label).unwrap_or_default();
+        let label = |id: &str| solidcraft_engine_app::find_command(id).map(|c| c.label).unwrap_or_default();
         let holders: Vec<&str> = commands_for(&h.app, "P").into_iter().filter(|o| clash(o, "sketch.constraint.fix")).map(label).collect();
         let button = format!("Move P from {} to {}", holders.join(", "), label("sketch.constraint.fix"));
         assert!(h.widget(&message).is_some() && h.widget(&button).is_some(), "{message} / {button}");
@@ -2893,13 +2913,14 @@ mod tests {
 
     #[test]
     fn every_keyboard_profile_reads_names_real_commands_and_shares_no_key() {
+        solidcraft_engine_app::install();
         use crate::keyboard_profiles::{self, BUILTIN};
         assert_eq!(keyboard_profiles::all().len(), BUILTIN.len(), "every shipped profile reads");
         for (id, text) in BUILTIN {
             let file: Value = serde_json::from_str(text).unwrap();
             let profile = keyboard_profiles::find(id).unwrap();
             for (command, keys) in file["keys"].as_object().unwrap() {
-                assert!(solidcraft_engine::find_command(command).is_some(), "{id}: `{command}` is a command");
+                assert!(solidcraft_engine_app::find_command(command).is_some(), "{id}: `{command}` is a command");
                 let names: Vec<&str> =
                     keys.as_str().map(|k| vec![k]).unwrap_or_else(|| keys.as_array().unwrap().iter().filter_map(Value::as_str).collect());
                 for name in names {
@@ -2921,7 +2942,7 @@ mod tests {
                 }
                 if let Some(first) = keys.first() {
                     assert_eq!(
-                        keys_for_spec(&a, solidcraft_engine::find_command(command).unwrap()).first(),
+                        keys_for_spec(&a, solidcraft_engine_app::find_command(command).unwrap()).first(),
                         Some(&first.as_str()),
                         "{id}: {command}"
                     );
@@ -3065,6 +3086,7 @@ mod tests {
 
     #[test]
     fn a_hostile_profile_file_never_applies_a_reserved_or_unknown_key() {
+        solidcraft_engine_app::install();
         let many: Vec<&str> = vec!["X"; 20];
         let file = json!({"label": " Test ", "provenance": "test", "keys": {
             "view.fit": ["Ctrl+S", "Escape", "Shift+F9", "Shift+F9", "Hyper+Q", ""],
@@ -3571,7 +3593,7 @@ mod card_tests {
         h.call("ui.prefs", json!({"open":"Shortcuts"}));
         let requested = crate::icon_svg::audit::take();
         crate::icon_svg::audit::stop();
-        let command = solidcraft_engine::find_command("solid.extrude").unwrap();
+        let command = solidcraft_engine_app::find_command("solid.extrude").unwrap();
         let icon = command.info(&h.app.session).icon;
         assert!(!icon.is_empty());
         assert!(requested.iter().any(|r| r.name == icon && !r.placeholder));

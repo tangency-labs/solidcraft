@@ -44,7 +44,7 @@ fn entities(s: &Session) -> (Vec<String>, Vec<String>, Vec<String>) {
 fn random_sketch_editing_never_breaks() {
     for seed in 1..=2u64 {
         let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
-        let mut s = Session::default();
+        let mut s = crate::session();
         let _ = s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10}));
         let _ = s.execute("sketch.create", &json!({"plane": {"face": [15, 10, 10]}}));
         for step in 0..120 {

@@ -1048,6 +1048,36 @@ impl Extent3d {
             || p.z > self.max.z + tol)
     }
 
+    /// (not upstream) Whether `p` may lie within `reach` of a point this box holds up to the
+    /// rounding of working that point out: `false` only when, on some axis, `p` lies farther from
+    /// the box than `reach` and a margin for that rounding, `1e-6` of the largest coordinate and
+    /// `1e-9` against underflow ([`Extent3d::contains_point`] with that tolerance). A distance
+    /// measured from `p` to a segment between two such points is then above `reach` too, as each
+    /// of its roundings is a few units in the last place of that coordinate.
+    ///
+    /// Conservative (`true`) for an empty box, a number that is not finite, a negative `reach`,
+    /// and coordinates past `1e100` (squares and sums of three stay far from overflow).
+    #[must_use]
+    pub fn may_reach_point(&self, p: Point3, reach: f64) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if !finite(self.min)
+            || !finite(self.max)
+            || !finite(p)
+            || !reach.is_finite()
+            || reach < 0.0
+            || self.has_negative_volume()
+        {
+            return true;
+        }
+        let scale = [self.min, self.max, p].iter().fold(0.0_f64, |m, v| {
+            m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs())
+        });
+        if scale > 1e100 {
+            return true;
+        }
+        self.contains_point(p, reach + scale * 1e-6 + 1e-9)
+    }
+
     /// Upstream `ContainsLineSeg3d`: true when **either** end point is in the box
     /// grown by `tol` (upstream ORs the two point tests although its comment says
     /// both; kept for fidelity).
@@ -1901,5 +1931,32 @@ mod tests {
             nan_box.ray_entry(p(5.0, 5.0, 50.0), p(0.0, 0.0, -1.0), 1e-6),
             Some(0.0)
         );
+    }
+
+    /// (#29324) A point is ruled out only past `reach` and the rounding margin on some axis; an
+    /// empty box, numbers that are not finite and huge coordinates keep it.
+    #[test]
+    fn may_reach_point_rules_out_only_points_past_reach() {
+        let b = Extent3d::from_bounds(0.0, 0.0, 0.0, 10.0, 10.0, 10.0);
+        assert!(b.may_reach_point(p(5.0, 5.0, 5.0), 0.0));
+        assert!(b.may_reach_point(p(11.0, 5.0, 5.0), 1.0));
+        assert!(b.may_reach_point(p(11.0 + 1e-6, 5.0, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(11.1, 5.0, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(5.0, -1.1, 5.0), 1.0));
+        assert!(!b.may_reach_point(p(5.0, 5.0, 12.0), 1.0));
+        // Diagonally off a corner by more than `reach` but within it on each axis: kept.
+        assert!(b.may_reach_point(p(10.9, 10.9, 10.9), 1.0));
+        let inside_out = Extent3d::from_bounds(1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+        assert!(inside_out.may_reach_point(p(50.0, 0.0, 0.0), 1.0));
+        assert!(Extent3d::new().may_reach_point(p(50.0, 0.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(f64::NAN, 50.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(f64::INFINITY, 0.0, 0.0), 1.0));
+        assert!(b.may_reach_point(p(50.0, 0.0, 0.0), f64::NAN));
+        assert!(b.may_reach_point(p(50.0, 0.0, 0.0), -1.0));
+        assert!(b.may_reach_point(p(1e101, 0.0, 0.0), 1.0));
+        // The margin grows with the coordinates: 1e-6 of 1e6 is 1.
+        let far = Extent3d::from_bounds(1e6, 0.0, 0.0, 1e6, 0.0, 0.0);
+        assert!(far.may_reach_point(p(1e6 + 1.5, 0.0, 0.0), 0.5));
+        assert!(!far.may_reach_point(p(1e6 + 1.6, 0.0, 0.0), 0.5));
     }
 }
