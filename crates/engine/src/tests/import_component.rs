@@ -414,7 +414,7 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     let mut s = Session::default();
     let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
-    assert!(plain["bodies"].to_string().contains("translator"), "nested, the reader's name stays: {plain}");
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
     assert_eq!(body_names(&s), ["U1", "U1 (2)"]);
