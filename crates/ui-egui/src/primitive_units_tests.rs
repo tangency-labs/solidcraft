@@ -1417,6 +1417,32 @@ fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_e
 }
 
 #[test]
+fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
+    // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
+    // the selected sketch point is kept to place the started primitive.
+    use solidcraft_engine::Sel;
+    for (cmd, key, want) in [
+        ("solid.sphere", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.torus", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.box", "corner", json!([2.0, -3.0, 10.0])),
+        ("solid.wedge", "corner", json!([2.0, -3.0, 10.0])),
+    ] {
+        let mut h = design("mm");
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point": [12, 7], "id": "m"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
+        h.app.edit_sketch(sketch);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.session.selection = vec![Sel::SketchPoint { id: "m".into() }];
+        h.app.start(cmd);
+        h.frames(3);
+        assert!(h.app.session.active_sketch.is_none(), "{cmd} ends the reopened sketch");
+        assert_eq!(sent(&h)[key], want, "{cmd}");
+    }
+}
+
+#[test]
 fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
     // #11230: the Point input wakes snap points (a hole's centre, an edge's middle, a face's
     // centre), and a snapped point fills the placement fields.

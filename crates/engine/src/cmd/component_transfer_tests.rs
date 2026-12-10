@@ -999,6 +999,38 @@ fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
     assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
 }
 
+/// Editing a wedge that was moved into a turned component keeps its turn instead of swinging it
+/// back square to the component.
+#[test]
+fn editing_a_moved_wedge_keeps_its_turn() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 20, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}),
+    );
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "30 deg"}));
+    let wedge_id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Wedge { .. })).unwrap().id;
+    let wedge_name = s.doc.feature(wedge_id).unwrap().name.clone();
+    run(&mut s, "component.move_features", json!({"features": [wedge_id], "to": component}));
+    let turn_of = |s: &Session| match &s.doc.feature(wedge_id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Wedge { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "moving the wedge into a turned component records its turn");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": wedge_name, "command": "solid.wedge", "params": {"corner": [0, 0, 0], "length": 30, "width": 20, "height": 20, "top_x_min": 0, "top_x_max": 30, "top_z_min": 0, "top_z_max": 0, "body_name": "Ramp"}}),
+    );
+    assert_eq!(turn_of(&s), before, "editing the wedge keeps its turn");
+    let vol = s.world_state().unwrap().body("Ramp").unwrap().measure().unwrap().volume;
+    assert!((vol - 6000.0).abs() < 1e-6, "lengthened wedge volume: {vol}");
+}
+
 /// The step that puts a new feature's world geometry into the active component's frame
 /// (`to_active_frame_geometry`) leaves a box square to the component: its corner moves, its turn
 /// stays as it was (none for a new box). Only a move or paste turns a box.
