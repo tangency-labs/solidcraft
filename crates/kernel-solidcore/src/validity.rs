@@ -4,30 +4,7 @@
 
 use crate::{Body, brep_record};
 
-/// What the validity checks found for one body. `Err` holds why a check failed.
-#[derive(Clone, Debug)]
-pub struct Validity {
-    /// The record: structure, then geometry against topology within tolerances.
-    pub record: Result<(), String>,
-    /// SMLib's `check(All)` of the record.
-    pub smlib: Option<SmlibCheck>,
-}
-
-/// SMLib's verdict on a body.
-#[derive(Clone, Debug)]
-pub enum SmlibCheck {
-    Valid,
-    Invalid(String),
-    /// The record can't be built in SMLib yet (a geometry kind the conversion doesn't take): no
-    /// verdict, and no fault of the body's.
-    NotSupported(String),
-}
-
-impl Validity {
-    pub fn ok(&self) -> bool {
-        self.record.is_ok() && !matches!(self.smlib, Some(SmlibCheck::Invalid(_)))
-    }
-}
+pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {

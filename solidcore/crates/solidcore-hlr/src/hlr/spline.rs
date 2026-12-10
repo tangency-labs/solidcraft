@@ -31,12 +31,7 @@ fn hom(c: &CPoint) -> Hom {
     }
 }
 
-/// The Cartesian point of `h`, where its weight is usable.
-pub(crate) fn project(h: &Hom) -> Option<Vec3> {
-    let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
-    (h[3].abs() > f64::MIN_POSITIVE && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-        .then_some(p)
-}
+pub(crate) use crate::math::project_homogeneous as project;
 
 /// `C(n, k)`.
 pub(crate) fn binomial(n: usize, k: usize) -> f64 {

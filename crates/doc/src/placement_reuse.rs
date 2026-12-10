@@ -539,9 +539,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             join_profile_arcs: _,
             join_profile_curves: _,
             to,
+            to_ref,
         } => {
             no_attachments(f)
                 && to.is_none()
+                && to_ref.is_none()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && local_axis(doc, components, axis, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
@@ -1240,7 +1242,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         section_face_order,
         plate_face_history,
         pattern_names_in_order,
-        inserted,
+        made_component,
         link_faces,
         link_threads,
         profile_frame,
@@ -1267,7 +1269,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
-        && *inserted == b.inserted
+        && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && match (kind, &b.kind) {

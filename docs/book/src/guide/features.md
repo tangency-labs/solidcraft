@@ -6,7 +6,8 @@ For prerequisites, a readable options table and a first example, open the
 Features live on the **timeline** and rebuild incrementally from the first one that changed.
 Each one can be edited (double-click), suppressed, renamed, reordered (if nothing it depends on
 moves after it), rolled back to, and deleted. Deleting asks first when other features depend on
-it.
+it. In the view, double-click a body's face to edit the feature that made it, or a construction
+plane or axis to edit that plane or axis.
 
 ## Step by step
 
@@ -59,7 +60,19 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass |
+| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+
+**Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
+the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
+torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
+it to see where a face became a spline instead of staying a plane, cylinder or other analytic
+surface. Your appearances, materials and component colours are not shown while it is on, and
+nothing in the design changes. A legend names the kinds the model has. Resting the pointer on a
+face shows what the kernel holds for it: its kind and surface data, its loops, edges and vertices,
+the curves its edges lie on, its area, tolerance and parameter domain, and the feature that made
+it with how long that feature took to build (the kernel keeps no time per face). Each view keeps
+its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
+it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
@@ -268,6 +281,14 @@ an axis each use their own sweep direction. Designs saved before format 11 keep 
 angular placement when opened, edited or copied; creating another revolve uses the new behavior.
 To Object follows that same direction for each selected profile, including curved target faces.
 Pick a target away from the axis so its angular position is defined.
+
+Scripts and MCP can turn a revolve to a construction plane or point: `to: {plane: "Stop"}` (or
+just the plane's name) and `to: {construct_point: "P1"}`. The revolve follows the plane or the
+point when a parameter moves it. The plane must hold the axis: the revolve stops at the first
+half of the plane it meets, turning its own way; the half that holds the profile does not stop
+it. A plane that does not hold the axis gives no end, so it is refused. The
+Revolve dialog doesn't offer these picks yet; editing such a revolve in the dialog keeps its
+plane or point unless you pick another target.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a

@@ -2759,9 +2759,9 @@ fn step_insert_delete_removes_assembly_and_undo_restores_it() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"}));
     let kept = s.doc_mut().add_component(Some("Kept"), 0).unwrap();
     let kept_occurrence = s.doc.occurrence_of(kept).unwrap().clone();
-    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "name": "Imported"}));
+    let imported = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "name": "Imported"}))["component"].as_u64().unwrap();
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert!(reopened.find_feature("Imported").unwrap().inserted, "the insert keeps its mark through save");
+    assert_eq!(reopened.find_feature("Imported").unwrap().made_component, Some(imported), "the insert keeps the component it made through save");
     run(&mut s, "solid.mirror", json!({"bodies": ["Part"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}}));
     assert!(s.model.state().body("Part (3)").is_some());
     assert!(!s.doc.assembly.rigid_groups.is_empty());
@@ -3885,6 +3885,36 @@ fn section_folder_hides_and_shows_its_planes() {
     assert_eq!(r["folder"], Value::Null, "{r}");
     let shown = s.execute("inspect.section", &json!({"plane": "YZ", "offset": "0 mm", "add": true})).unwrap_err();
     assert!(shown.to_string().contains("already cuts"), "on show, it does cut: {shown}");
+}
+
+/// `inspect.face_kernel_info` names the label the kernel stores a face on, its surface data, the
+/// curves its edges lie on, its exact area, and the feature that made it with that feature's build
+/// time; a face or body that is not there is refused.
+#[test]
+fn face_kernel_info_names_a_face_s_kind_data_and_the_feature_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "body_name": "Rod"}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Rod"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let index = |kind: &str| faces.iter().find(|f| f["surface_type"] == kind).and_then(|f| f["index"].as_u64()).unwrap();
+    let wall = run(&mut s, "inspect.face_kernel_info", json!({"body": "Rod", "face": index("cylinder")}));
+    assert_eq!(wall["kind"], "cylinder");
+    assert!((wall["cylinder"]["radius"].as_f64().unwrap() - 5.0).abs() < 1e-9, "{wall}");
+    let area = 2.0 * std::f64::consts::PI * 5.0 * 12.0;
+    assert!((wall["area"].as_f64().unwrap() - area).abs() < 1e-6, "{wall}");
+    assert!(wall["edge_curves"].as_array().unwrap().iter().any(|c| c["curve"] == "circle"), "{wall}");
+    assert!(wall["loops"].as_u64().unwrap() >= 1 && wall["edges"].as_u64().unwrap() >= 2, "{wall}");
+    assert!(wall["tolerance"].as_f64().is_some_and(|t| t > 0.0), "{wall}");
+    let made = &wall["made_by"];
+    assert_eq!(made["id"], wall["body_built_by"]["id"], "one feature made the body and the wall: {wall}");
+    assert!(made["name"].as_str().is_some_and(|n| !n.is_empty()) && made["ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{wall}");
+    let cap = run(&mut s, "inspect.face_kernel_info", json!({"body": "Rod", "face": index("plane")}));
+    assert_eq!(cap["kind"], "plane");
+    assert!(cap.get("cylinder").is_none() && cap.get("net").is_none(), "{cap}");
+    assert!((cap["area"].as_f64().unwrap() - std::f64::consts::PI * 25.0).abs() < 1e-6, "{cap}");
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": faces.len()})).is_err());
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Nothing", "face": 0})).is_err());
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": -1})).is_err());
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
@@ -7419,6 +7449,33 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// A cut that splits a body in two keeps a note on the feature, with the pieces' volumes, so
+/// someone who targets the body by name sees which piece kept it (#29302). It is information, not a
+/// warning; a cut that leaves one body says nothing.
+#[test]
+fn a_cut_that_splits_a_body_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+    );
+    assert_eq!(s.model.results.last().and_then(|r| r.warning.clone()), None, "a split is no warning");
+    let said = run(&mut s, "timeline.inspect", json!({"feature": "Slot"}))["note"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("the cut split `Bar` into 2 bodies"), "{said:?}");
+    assert!(said.contains("600 mm³") && said.contains("19000 mm³"), "{said:?}");
+    let mut t = Session::default();
+    run(&mut t, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(
+        &mut t,
+        "solid.box",
+        json!({"corner": [45, -5, -5], "length": 2, "width": 10, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Hole"}),
+    );
+    let said = t.model.results.last().and_then(|r| r.cut_split_note());
+    assert_eq!(said, None, "a cut that leaves one body says nothing");
+}
+
 /// Undo with a sketch open for editing and nothing changed in it closes the editing and leaves the
 /// features alone (#29572): Edit Sketch adds no undo step of its own, so Undo used to go back to
 /// the step before it and take the last feature with it.
@@ -8099,6 +8156,235 @@ fn revolve_two_sides_symmetric_and_to_object() {
     let corner = if b90["max"][1].as_f64().unwrap_or(0.0) > 1.0 { json!([0, 12, 0]) } else { json!([0, -12, 0]) };
     let (v, _) = ring(json!({"to": corner}));
     assert!(rel(v, v90) < 1e-3, "{v} {v90}");
+}
+
+/// A ring section on XZ (x from 10 to 15, z from 0 to 5) to turn about Z, a parameter `A` and a
+/// construction plane `Wall` through Z at `A` from XZ (#8527). Also whether a revolve turns the
+/// section from +X towards +Y, found from a quarter turn.
+fn revolve_reference_ring() -> (Session, bool) {
+    let section = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[10, 0], [15, 0], [15, 5], [10, 5]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut probe = Session::default();
+    section(&mut probe);
+    run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "90 deg"}));
+    let m = run(&mut probe, "inspect.measure", json!({}));
+    let towards_y = m["bodies"][0]["bbox"]["max"][1].as_f64().unwrap_or(0.0) > 1.0;
+    let mut s = Session::default();
+    section(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 deg"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "A", "name": "Wall"}));
+    (s, towards_y)
+}
+
+/// The ring of [`revolve_reference_ring`] turned `degrees`: pi (15² - 10²) 5 degrees / 360.
+fn ring_turned(degrees: f64) -> f64 {
+    PI * (225.0 - 100.0) * 5.0 * degrees / 360.0
+}
+
+/// The turn to a plane through Z at `a` degrees from XZ, its halves at `a` and `a + 180`: the half
+/// met first, `a` turning towards +Y, else `180 - a` (to the half at `a + 180`).
+fn turn_to_wall(towards_y: bool, a: f64) -> f64 {
+    if towards_y { a } else { 180.0 - a }
+}
+
+/// Revolve To Object on a construction plane through the axis keeps the plane, so the revolve
+/// follows it when a parameter turns it, also after a save and reload (#8527). It stops at the
+/// half of the plane it meets first: XZ, whose other half holds the section, stops it half a
+/// turn round, either way.
+#[test]
+fn revolve_to_a_construction_plane_through_its_axis_follows_it() {
+    let (mut s, towards_y) = revolve_reference_ring();
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}}));
+    let want = ring_turned(turn_to_wall(towards_y, 60.0));
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    let want = ring_turned(turn_to_wall(towards_y, 30.0));
+    for current in [&mut s, &mut cold] {
+        run(current, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+        assert!(rel(volume(current), want) < 1e-6, "{} {want}", volume(current));
+    }
+    let (mut s, _) = revolve_reference_ring();
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": "XZ"}));
+    assert!(rel(volume(&mut s), ring_turned(180.0)) < 1e-6, "{}", volume(&mut s));
+}
+
+/// Revolve To Object on a construction point turns to the point, as a picked point does (#8527):
+/// a point at 90° from +X towards +Y, a quarter turn one way or three quarters the other. A plane
+/// that does not hold the axis gives no end: XY, square to it, and one beside it.
+#[test]
+fn revolve_to_a_construction_point_and_a_plane_off_its_axis_is_refused() {
+    let (mut s, towards_y) = revolve_reference_ring();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [0, 12, 3]}, "name": "Stop"}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"construct_point": "Stop"}}));
+    let want = ring_turned(if towards_y { 90.0 } else { 270.0 });
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "20 mm", "name": "Beside"}));
+    for plane in ["XY", "Beside"] {
+        let e =
+            s.execute("solid.revolve", &json!({"sketch": "S", "axis": "Z", "to": {"plane": plane}})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("does not hold the axis"), "{plane}: {e}");
+    }
+}
+
+/// A revolve to a construction plane follows a rename of the plane, and the stored point on it
+/// names no face. A plane moved after the revolve in the timeline is refused, by name (#8527).
+#[test]
+fn a_revolve_reference_follows_a_rename_and_must_come_first() {
+    let (mut s, towards_y) = revolve_reference_ring();
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}, "name": "Turn"}))["feature"].clone();
+    assert!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.is_empty());
+    run(&mut s, "timeline.rename", json!({"feature": "Wall", "name": "Door"}));
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+    let want = ring_turned(turn_to_wall(towards_y, 30.0));
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+    run(&mut s, "timeline.reorder", json!({"feature": "Door", "position": 3, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Door` must come before the feature that uses it"), "{error}");
+}
+
+/// An edit that sends back the point stored with a Revolve's To plane keeps the plane, as the
+/// Revolve dialog reopens it as that point; another point turns the revolve to it (#8527): a
+/// point on the half of the plane at 60° the revolve met, which stays there when `A` turns the
+/// plane to 30°.
+#[test]
+fn a_revolve_edit_that_sends_the_stored_to_point_keeps_the_plane() {
+    for other in [false, true] {
+        let (mut s, towards_y) = revolve_reference_ring();
+        let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}}))["feature"].clone();
+        let solidcraft_doc::FeatureKind::Revolve { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+            panic!("a revolve to an object")
+        };
+        let side = if towards_y { 1.0 } else { -1.0 };
+        let point = if other { [side * 6.0, side * 6.0 * 3f64.sqrt(), 0.0] } else { [stored.0.x, stored.0.y, stored.0.z] };
+        let params = json!({"sketch": "S", "axis": "Z", "to": point});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+        let want = ring_turned(turn_to_wall(towards_y, if other { 60.0 } else { 30.0 }));
+        assert!(rel(volume(&mut s), want) < 1e-6, "{other}: {} {want}", volume(&mut s));
+    }
+}
+
+/// The Revolve dialog sends the point stored with a To plane back on a redefine (#8527). That
+/// point is 1 mm off the axis, here on the side of a Ø2 mm pin round the axis (z from -5 to 5,
+/// 10π mm³). A redefine that sends it back keeps the plane, names no face, and builds the ring
+/// as before; the turn follows `A` from 60° to 30°.
+#[test]
+fn a_revolve_redefined_with_its_stored_to_point_on_a_curved_face_keeps_the_plane() {
+    let (mut s, towards_y) = revolve_reference_ring();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -5], "radius": 1, "height": 10, "body_name": "Pin"}));
+    let pin = PI * 10.0;
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}, "operation": "new"}))["feature"].clone();
+    let want = ring_turned(turn_to_wall(towards_y, 60.0)) + pin;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+    let solidcraft_doc::FeatureKind::Revolve { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+        panic!("a revolve to an object")
+    };
+    assert!(((stored.0.x.det_powi(2) + stored.0.y.det_powi(2)).sqrt() - 1.0).abs() < 1e-9, "{stored:?}");
+    let params = json!({"sketch": "S", "axis": "Z", "to": [stored.0.x, stored.0.y, stored.0.z], "operation": "new"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": params}));
+    let r = s.model.result(id.as_u64().unwrap()).and_then(|r| r.error.clone());
+    assert!(r.is_none(), "{r:?}");
+    let revolve = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&revolve.kind, solidcraft_doc::FeatureKind::Revolve { to_ref: Some(_), .. }));
+    assert!(revolve.face_names.is_empty(), "{:?}", revolve.face_names);
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+    let want = ring_turned(turn_to_wall(towards_y, 30.0)) + pin;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+}
+
+/// A redefine that sends the stored point back keeps the plane even when it also moves the axis
+/// through that point (#8527). The revolve turns the ring about Z to XZ, so it stores a point
+/// 1 mm off Z on XZ's far half. The redefine moves the axis onto that point: XZ still holds the
+/// axis, the ring now lies 11 to 16 mm from it, and the half-turn to XZ's far half gives
+/// π (16² - 11²) 5 / 2 mm³. As a plain point the sent point would lie on the axis.
+#[test]
+fn a_revolve_redefined_about_an_axis_through_its_stored_to_point_keeps_the_plane() {
+    let (mut s, _) = revolve_reference_ring();
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "XZ"}}))["feature"].clone();
+    let solidcraft_doc::FeatureKind::Revolve { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+        panic!("a revolve to an object")
+    };
+    let at = [stored.0.x, stored.0.y, stored.0.z];
+    assert!((at[0] + 1.0).abs() < 1e-9 && at[1].abs() < 1e-9, "{at:?}");
+    let params = json!({"sketch": "S", "axis": {"origin": at, "dir": [0, 0, 1]}, "to": at});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": params}));
+    let revolve = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&revolve.kind, solidcraft_doc::FeatureKind::Revolve { to_ref: Some(_), .. }));
+    let want = PI * (256.0 - 121.0) * 5.0 / 2.0;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+}
+
+/// A revolve To Object on the construction point of another component turns to where that
+/// component puts the point (#8527). The point is stored at (0, 12, 3) in a component moved 12 mm
+/// along X, so it stands at (12, 12, 3): 45° from the ring on XZ, or 315° the other way.
+#[test]
+fn a_revolve_to_the_construction_point_of_another_component_turns_to_where_it_is_placed() {
+    let (mut s, towards_y) = revolve_reference_ring();
+    let c = run(&mut s, "component.create", json!({"name": "Owner", "grounded": false}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [0, 12, 3]}, "name": "Stop"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "translate": [12, 0, 0]}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"construct_point": "Stop"}}));
+    let want = ring_turned(if towards_y { 45.0 } else { 315.0 });
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+}
+
+/// A revolve's To plane is found again after its component turns (#8527), also when the revolve
+/// keeps the plane without a stored point. The ring and its revolve sit in a component; `Wall`
+/// is the root's, at 60° from XZ about Z. Turning the component 15° about Z puts `Wall` at 45° in
+/// the component's frame, so the turn becomes 45° (or 135° the other way).
+#[test]
+fn a_revolve_in_a_component_to_a_root_plane_follows_the_component_turning() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "60 deg", "name": "Wall"}));
+    let mut probe = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    for s in [&mut s, &mut probe] {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[10, 0], [15, 0], [15, 5], [10, 5]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "90 deg"}));
+    let towards_y = run(&mut probe, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][1].as_f64().unwrap_or(0.0) > 1.0;
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}}))["feature"].clone();
+    let solidcraft_doc::FeatureKind::Revolve { to_ref: Some(r), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+        panic!("a revolve to an object")
+    };
+    let reference = serde_json::to_value(r).unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"to": null, "to_ref": reference}}));
+    let revolve = s.doc.feature(id.as_u64().unwrap()).unwrap();
+    assert!(matches!(&revolve.kind, solidcraft_doc::FeatureKind::Revolve { to: None, to_ref: Some(_), .. }), "{:?}", revolve.kind);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(rel(volume(&mut s), ring_turned(turn_to_wall(towards_y, 60.0))) < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "axis": [0, 0, 1], "angle": "15 deg"}));
+    let want = ring_turned(turn_to_wall(towards_y, 45.0));
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+}
+
+/// A revolve To a plane turns as far with a long axis line of its own sketch as with a short one
+/// (#8527), in the legacy convention too, which measures the turn with the axis's vector.
+#[test]
+fn a_revolve_to_a_plane_turns_alike_about_a_long_and_a_short_axis_line() {
+    let turned = |length: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [15, 0], [15, 5], [10, 5]], "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, length]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "45 deg", "name": "Wall"}));
+        let p = json!({"sketch": "S", "axis": "l5", "to": {"plane": "Wall"}, "convention": "legacy_axis_start"});
+        run(&mut s, "solid.revolve", p);
+        volume(&mut s)
+    };
+    let (short, long) = (turned(1.0), turned(10.0));
+    assert!(rel(long, short) < 1e-6, "{long} {short}");
+    assert!([45.0, 135.0].iter().any(|d| rel(short, ring_turned(*d)) < 1e-6), "{short}");
 }
 
 /// A circle revolved two-sided by 130° and 40° builds, as 40° and 130° does: a 170° sector of
@@ -11877,6 +12163,25 @@ fn renaming_a_body_keeps_its_copies_consistent_with_rebuilding() {
     for (a, b) in fresh.model.state().bodies.iter().zip(&s.model.state().bodies) {
         assert_eq!(solidcraft_doc::naming::face_names(a), solidcraft_doc::naming::face_names(b));
     }
+}
+
+/// Renaming a feature that a later feature's warning names gives the warning the new name, as
+/// building the renamed design does: a mirror of a suppressed feature says it is not copied.
+#[test]
+fn renaming_a_feature_a_warning_names_renames_it_in_the_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [25, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Vent"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Bore", "Vent"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Twin"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Bore"], "suppressed": true}));
+    let warning = |s: &Session| s.model.results.iter().find(|r| r.name == "Twin").and_then(|r| r.warning.clone());
+    assert_eq!(warning(&s).as_deref(), Some("`Bore` suppressed and not copied"));
+    run(&mut s, "timeline.rename", json!({"feature": "Bore", "name": "Drill"}));
+    assert_eq!(warning(&s).as_deref(), Some("`Drill` suppressed and not copied"));
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert_eq!(warning(&fresh), warning(&s));
 }
 
 /// #3044: on a design with thousands of bodies the cheap commands stay cheap: showing, hiding,
