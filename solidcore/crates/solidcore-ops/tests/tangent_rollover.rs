@@ -6046,9 +6046,11 @@ fn a_window_chamfer_past_filled_corners_between_the_edge_s_ends_builds() {
 /// would meet the ceiling's continuation, the shelf, tangentially, leaving a crevice of no
 /// angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
 /// Rollover" where its rail leaves the ceiling past the edge's end (m = 0.2), naming no size.
-/// It is refused as running into the material, naming the radius at which its rail reaches
-/// the corner cut, less the fit margin, which builds (as the round whose rail leaves the
-/// ceiling between the edge's ends already was, m = 0).
+/// It is refused as running into the material, naming a radius under the one at which its
+/// rail reaches the corner cut, which builds (as the round whose rail leaves the ceiling
+/// between the edge's ends already was, m = 0): the size next under that bound that a search
+/// for the largest takes (its steps are 0.001 for these rounds), inside the fit margin (0.01)
+/// the kernel's estimate keeps (#27832).
 #[test]
 fn a_window_round_past_its_filled_corners_names_the_radius_that_fits() {
     fixes();
@@ -6056,8 +6058,9 @@ fn a_window_round_past_its_filled_corners_names_the_radius_that_fits() {
         for r in [2.61, 2.8, 2.95] {
             let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Round, r);
             assert_eq!((kind, why), (FitKind::Radius, RoomReason::RunsIntoMaterial));
+            let step = solidcore_ops::fit_step(r);
             assert!(
-                (fit - (CORNER_CUT_AT - 0.01)).abs() < 1e-6,
+                (fit - (CORNER_CUT_AT - step)).abs() < 1e-6,
                 "m {m} r {r}: fit {fit}"
             );
         }
@@ -6180,10 +6183,12 @@ fn a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on() {
 }
 
 /// #27668 on the tube: what is not built names a size that builds. A round past the slivers
-/// (its face would meet the shelf tangentially) names the radius at which its rail reaches
-/// them, less the fit margin; so does the chamfer 2.78, whose rail passes the slivers' ends
-/// by 0.00002, within the solver's tolerance (no shelf that small is made); a chamfer of the
-/// wall's thickness or more names the thickness less the margin. All failed naming no size.
+/// (its face would meet the shelf tangentially) names a radius under the one at which its rail
+/// reaches them: the size next under that bound that a search for the largest takes (its steps
+/// are 0.001 for a round asked at 2.9), inside the fit margin (#27832). The chamfer 2.78, whose
+/// rail passes the slivers' ends by 0.00002, within the solver's tolerance (no shelf that small
+/// is made), names that bound less the fit margin; a chamfer of the wall's thickness or more
+/// names the thickness less the margin. All failed naming no size.
 #[test]
 fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
     fixes();
@@ -6193,7 +6198,8 @@ fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
             2.9,
             FitKind::Radius,
             RoomReason::RunsIntoMaterial,
-            tube_blend_reaches_the_slivers() - 0.01,
+            (tube_blend_reaches_the_slivers() / solidcore_ops::fit_step(2.9)).floor()
+                * solidcore_ops::fit_step(2.9),
         ),
         (
             Blend::Chamfer,
