@@ -17859,6 +17859,31 @@ fn hole_tools_reaching(
     if let (Some(seat), Some(fr)) = (far, far_reach) {
         let exit_at = *position + dir * fr.exit;
         let far_tools = far_seat_tools(vals, &exit_at, dir, r, seat, fr)?;
+        // Each seat is shallower than the hole, and so must both be together: seats that meet cut
+        // the bore away, leaving a hole only as wide as they are.
+        let cone = |rc: f64, half: f64| (rc - r) / half.det_tan();
+        let near = match hole {
+            HoleKind::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
+            HoleKind::Countersink { cs_diameter, cs_angle, head_clearance, .. } => {
+                let hc = head_clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                hc + cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+            }
+            HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
+        };
+        let far_depth = match seat {
+            crate::HoleSeat::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
+            crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
+                cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+            }
+        };
+        if !(near + far_depth < fr.exit) {
+            return Err(DocError::Invalid(format!(
+                "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
+                show_mm(near),
+                show_mm(far_depth),
+                show_mm(fr.exit)
+            )));
+        }
         if let Some(far_plane) = Plane::from_normal(exit_at, dir) {
             tools.extend(leave_out_above(far_tools, &fr.above, false, &far_plane, fr.rise));
         } else {
