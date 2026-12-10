@@ -2,6 +2,7 @@
 //! through SMLib ([`crate::smlib_sweeps`]); a profile face as its schema 4 record
 //! ([`planar_face_record`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -765,7 +766,7 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
                 *dst = *src;
             }
             // The middle weighs the inner points by binomials summing to 2^k − 2.
-            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.powi(k as i32) / (2f64.powi(k as i32) - 2.0));
+            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.det_powi(k as i32) / (2f64.det_powi(k as i32) - 2.0));
             for point in q.iter_mut().take(k).skip(1) {
                 *point += shift;
             }
@@ -1078,7 +1079,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().collect();
+        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().collect();
         let segs = segs.ok_or_else(|| crate::smlib_sweeps::refuse("draft extrusion that starts before its profile where the taper closes a side"))?;
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
@@ -1099,7 +1100,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().flatten().collect();
+        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     // The sections where the walls are farthest moved, the two ends: each hole stays inside the

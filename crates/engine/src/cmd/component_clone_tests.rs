@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -211,7 +212,7 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
         run(&mut s, "solid.fillet", json!({"edges":[[25,15,5]],"radius":1}));
         let check = |session: &mut Session, component: u64, radius: f64| {
             // Revolve the square-minus-quarter-disk fillet section around the R5 boss.
-            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.powi(3) / 6.0);
+            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.det_powi(3) / 6.0);
             near(volume(session, component), 6000.0 + std::f64::consts::PI * 125.0 + added);
         };
         check(&mut s, part, 1.0);
@@ -1366,6 +1367,51 @@ fn paste_new_nested_capture_position_and_external_moves_apply_once() {
     let reopened_grand = occ_world_origin(&reopened_session, &[new_parent_occ, new_child_occ, new_grand_occ]);
     near(reopened_grand[0], 110.0);
     near(reopened_grand[1], 65.0);
+}
+
+/// A copied Capture Position drops the move of a placement outside the copy, and the names of
+/// that move's inputs go with it: the copy keeps one name per input, the names of the move it
+/// keeps (which its other features use), and opens as the design it saved.
+#[test]
+fn paste_new_capture_position_keeps_the_input_names_of_the_moves_it_keeps() {
+    let mut s = Session::default();
+    let ext_comp = component(&mut s, "External");
+    let ext_occ = s.doc.occurrence_of(ext_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"ExtCube"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let parent_comp = component(&mut s, "Parent");
+    let parent_occ = s.doc.occurrence_of(parent_comp).unwrap().id;
+    let child_comp = component(&mut s, "Child");
+    let child_occ = s.doc.occurrence_of(child_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"ChildCube"}));
+    run(&mut s, "component.activate", json!({"component":parent_comp,"occurrence":parent_occ,"path":[parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":ext_occ,"path":[ext_occ],"translate":[0,0,5],"capture":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[10,0,0],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let is_capture = |f: &&solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. });
+    let source = s.doc.features.iter().find(is_capture).unwrap().clone();
+    let moved: Vec<u64> = match &source.kind {
+        solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => moves.iter().map(|m| m.occurrence).collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(moved, [ext_occ, child_occ]);
+    assert_eq!(source.param_names.len(), 6, "{:?}", source.param_names);
+    // A feature of the copied component that uses the kept move's X distance.
+    let child_x = source.param_names[3].clone();
+    run(&mut s, "solid.box", json!({"length":format!("{child_x} / 5"),"width":2,"height":2,"body_name":"Plate"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let copied = run(&mut s, "component.paste_new", json!({"component":parent_comp,"translate":[100,0,0]}));
+    let new_parent = copied["component"].as_u64().unwrap();
+    let copy = s.doc.features.iter().filter(is_capture).find(|f| f.component == new_parent).unwrap().clone();
+    assert_eq!(copy.param_names.len(), copy.kind.inputs().len(), "{:?}", copy.param_names);
+    let plate = s.doc.features.iter().find(|f| f.component == new_parent && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    let length = plate.kind.inputs()[0].1.clone();
+    assert!(length.contains(copy.param_names[0].as_str()), "the plate's length {length} uses the copy's X distance {:?}", copy.param_names);
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    assert_eq!(reopened.feature(copy.id).unwrap().param_names, copy.param_names);
+    assert_eq!(reopened.to_json(), saved, "the pasted design opens as it was saved");
 }
 
 /// #27640: Paste New when the copied hierarchy also has an uncaptured pending move and a

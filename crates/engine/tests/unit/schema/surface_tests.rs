@@ -92,6 +92,7 @@ fn schemas_and_the_key_check_agree() {
             "bodies",
             "body_features",
             "component_name",
+            "keep_removed",
             "new_component",
             "operation",
             "symmetric",
