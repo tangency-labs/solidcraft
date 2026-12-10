@@ -163,6 +163,9 @@ pub struct ModelBody {
     /// For a piece a cut or intersect split off a body (past its first, which keeps the body's
     /// name): that body's name, so the piece can take its material and look.
     pub split_from: Option<String>,
+    /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
+    /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
+    pub kept_removed: bool,
     /// The look it was imported with, carried through later features.
     pub imported: Option<Arc<crate::appearance::ImportedLook>>,
     /// A component's envelope (a Bounding Solid of its contents): a stand-in for checks, never
@@ -468,6 +471,7 @@ impl ModelBody {
             component: 0,
             transferred: false,
             split_from: None,
+            kept_removed: false,
             imported: None,
             envelope: false,
             sheet: false,
@@ -4345,6 +4349,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         link_threads,
         touching,
         keep_removed,
+        kept_names,
         profile_frame,
         plate_face_history,
         kind,
@@ -4378,6 +4383,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *link_threads == b.link_threads
         && *touching == b.touching
         && *keep_removed == b.keep_removed
+        && *kept_names == b.kept_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && file == file_b
@@ -8009,6 +8015,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 .map(|(_, named)| if named { stored.next().cloned() } else { Some(String::new()) })
                 .collect()
         }
+        // A point on a reference names no face (#8527), and reads as an empty name.
+        FeatureKind::Revolve { to_ref: Some(_), .. } => Some(vec![String::new()]),
         FeatureKind::Revolve { to, .. } => f.face_names.get(..usize::from(to.is_some())).map(<[String]>::to_vec),
         _ => Some(Vec::new()),
     };
@@ -9922,6 +9930,12 @@ impl Model {
                         .filter(current)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
+                        // A failed feature's error may name the components it reaches
+                        // (`empty_boolean_targets`): it stands only while they are as they were, as
+                        // a cached, rolled back or primed result does.
+                        .filter(|old| {
+                            old.error.is_none() || self.component_keys.get(&f.id) == Some(&component_digests.reachable_digest(eval_doc, f, &state))
+                        })
                 {
                     let before_reuse = stepper.is_some().then(|| state.clone());
                     if let Some(&k) = self.component_keys.get(&f.id) {
@@ -10566,7 +10580,7 @@ impl Model {
                     }
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     note_join_apart(doc, &state, &next, f, &mut warning);
-                    note_cut_cavity(&state, &next, f, &mut warning);
+                    note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
                 // `absorb_sheet_cuts`); a cached result already holds them.
@@ -12518,9 +12532,10 @@ fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth:
 /// A Cut whose tool never reaches the outside of a body leaves a closed cavity in it: valid, but
 /// rarely meant (a pocket whose tool was shortened until it stopped short of the face, #7317).
 /// Says so, with the volume the cut took, when a feature's Cut leaves a body with more closed
-/// voids than it had.
-fn note_cut_cavity(before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    if feature_operation(f) != Some(Operation::Cut) || before.bodies.is_empty() || after.bodies.is_empty() {
+/// voids than it had, and so does a Mirror or Pattern whose copy of such a cut does.
+fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let cuts = |g: &Feature| feature_operation(g) == Some(Operation::Cut);
+    if !(cuts(f) || copies_one(doc, f, &cuts, 0)) || before.bodies.is_empty() || after.bodies.is_empty() {
         return;
     }
     let after_by_name = after.bodies_by_name();
@@ -12996,6 +13011,8 @@ fn overlap_check(f: &Feature) -> &'static str {
         FeatureKind::Torus { .. } => "check that the torus overlaps",
         FeatureKind::Cone { .. } => "check that the cone overlaps",
         FeatureKind::Wedge { .. } => "check that the wedge overlaps",
+        FeatureKind::Thicken { .. } => "check that the thickened surface overlaps",
+        FeatureKind::BoundaryFill { .. } => "check that the cells overlap",
         _ => "check that the profile overlaps",
     }
 }
@@ -13509,12 +13526,16 @@ fn apply_traced_with(
             // renamed piece keeps its own name through a rebuild instead of landing on a sibling
             // of the body it was cut from.
             let mut extra = 0usize;
+            // The kept bodies take their names from the feature's own list of them, in this order.
+            let mut kept_slot = 0usize;
             let mut split: Vec<ModelBody> = Vec::new();
             for mb in std::mem::take(&mut state.bodies) {
-                // The material kept from this body comes right after it, and takes the first of
-                // this feature's names, ahead of the pieces the cut split the body into: a cut that
-                // leaves the body whole names the kept body with its Body Name.
-                let removed = kept.remove(&mb.name).map(|removed| kept_pieces(&mb, removed, state, &mut taken, f, &mut extra));
+                // The material kept from this body comes right after it, ahead of the pieces the
+                // cut split the body into, and takes the next of the feature's kept names.
+                let removed = kept
+                    .remove(&mb.name)
+                    .map(|removed| kept_pieces(&mb, removed, doc.model_body_offset(&mb), state, &mut taken, f, &mut kept_slot))
+                    .transpose()?;
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
@@ -13538,7 +13559,7 @@ fn apply_traced_with(
                 split.extend(made);
             }
             for (mb, removed) in kept_whole {
-                let pieces = kept_pieces(&mb, removed, state, &mut taken, f, &mut extra);
+                let pieces = kept_pieces(&mb, removed, doc.model_body_offset(&mb), state, &mut taken, f, &mut kept_slot)?;
                 split.extend(pieces);
             }
             state.bodies = split;
@@ -14022,18 +14043,21 @@ fn named_pieces(mb: &ModelBody, pieces: Vec<Body>, taken: &mut std::collections:
 
 /// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
 /// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
-/// name stored for it at `extra`, where one is set and free, else the next `BodyN`; material in
-/// several pieces is a body per piece, the pieces past the first named as a split's are.
+/// name stored for it in the feature's `kept_names` at `kept`, where one is set and free, else the
+/// next `BodyN`; material in several pieces is a body per piece, the pieces past the first named
+/// as a split's are, from the kept names after it. `offset`: `from`'s saved offset
+/// ([`Document::model_body_offset`]), which the material takes into its geometry.
 fn kept_pieces(
     from: &ModelBody,
     removed: Traced,
+    offset: Option<&Mat>,
     state: &mut ModelState,
     taken: &mut std::collections::BTreeSet<String>,
     feature: &Feature,
-    extra: &mut usize,
-) -> Vec<ModelBody> {
-    let stored = feature.body_names.get(*extra).filter(|n| !n.trim().is_empty() && !taken.contains(*n)).cloned();
-    *extra += 1;
+    kept: &mut usize,
+) -> Result<Vec<ModelBody>> {
+    let stored = feature.kept_names.get(*kept).filter(|n| !n.trim().is_empty() && !taken.contains(*n)).cloned();
+    *kept += 1;
     let name = stored.unwrap_or_else(|| {
         loop {
             state.body_counter += 1;
@@ -14045,21 +14069,37 @@ fn kept_pieces(
         }
     });
     taken.insert(name.clone());
+    // The material is in `from`'s frame. A body moved into its component the older way is shown
+    // through an offset saved under its name, which the kept body does not have: the material
+    // takes it into its geometry, as Split Body's pieces do, and is then kept in the component.
+    let offset = offset.filter(|m| !crate::is_identity(m));
+    let (removed, source_transform, support_frame) = match offset {
+        Some(m) => (
+            Traced::step(kernel::transform_matrix(&removed.body, *m)?, &[&removed]),
+            crate::mat_mul(m, &from.source_transform).into(),
+            from.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame))),
+        ),
+        None => (removed, from.source_transform.clone(), from.support_frame.clone()),
+    };
     let mut body = ModelBody::traced_new(name, removed, feature.id);
     body.component = from.component;
-    body.source_transform = from.source_transform.clone();
-    body.support_frame = from.support_frame.clone();
+    body.source_transform = source_transform;
+    body.support_frame = support_frame;
     body.transferred = true;
+    body.kept_removed = true;
     let pieces = if body.body.is_mesh() { Vec::new() } else { body.body.lumps().unwrap_or_default() };
     if pieces.len() <= 1 {
-        return vec![body];
+        return Ok(vec![body]);
     }
-    // Every piece is new material, none a piece split off a body that was there.
-    let mut pieces = named_pieces_of(&body, pieces, taken, feature.id, &feature.body_names, extra);
+    // Every piece is new material, none a piece split off a body that was there, and each stays
+    // in `from`'s component and frame, the first too: a root cut's material from a placed part.
+    let mut pieces = named_pieces_of(&body, pieces, taken, feature.id, &feature.kept_names, kept);
     for piece in &mut pieces {
         piece.split_from = None;
+        piece.transferred = true;
+        piece.kept_removed = true;
     }
-    pieces
+    Ok(pieces)
 }
 
 /// [`named_pieces`] for a feature that made the pieces past the first: they are `feature`'s, and
@@ -18391,6 +18431,80 @@ pub fn revolve_extent_with_convention(
     Ok(extent)
 }
 
+/// A revolve's profile in its own frame, the regions it turns and its axis in the sketch: its
+/// origin and direction.
+fn revolve_profile(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    sketch: crate::SketchId,
+    profiles: &ProfileSel,
+    axis: &AxisRef,
+) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
+    let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+    let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
+    let (o, d) = revolve_axis(
+        Some(doc),
+        f.component,
+        vals,
+        &ss,
+        axis,
+        &*axis_state(doc, st, f.component, axis)?,
+        &|name| construction_axis_in(Some(doc), st, name, f.component),
+        &|owner, curve| {
+            if owner == sketch.0 {
+                return sketch_line_world(&ss, curve);
+            }
+            let solved = require_sketch(doc, st, owner, "sketch")?;
+            sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
+        },
+    )?;
+    Ok((ss, regions, o, d))
+}
+
+/// A revolve's extent To a plane through its axis (#8527), and the point it turns to there: the
+/// half of the plane it meets first turning its own way, the smaller turn to a point on each half
+/// ([`kernel::half_planes_about`]). The half that holds the profile is met only after a full turn,
+/// so the other half stops it.
+fn revolve_extent_to_plane(
+    st: &ModelState,
+    plane: &Plane,
+    regions: &[Region2],
+    (origin, axis): (Vec3, Vec3),
+    target: &Plane,
+    convention: crate::RevolveConvention,
+) -> Result<(RevolveExtent, Vec3)> {
+    let no_end = || DocError::Invalid("the plane does not hold the axis, so it gives no end; pick a plane through the axis".into());
+    // A unit axis: the legacy convention measures the turn with the axis's vector, and a line of
+    // the profile's sketch gives it at the line's length.
+    let axis = kernel::affine::directed_unit(axis.into()).map(Vec3::from).ok_or_else(no_end)?;
+    let halves = kernel::half_planes_about(origin, axis, target).map_err(|_| no_end())?;
+    let [a, b] = halves.map(|half| {
+        revolve_extent_with_convention(st, plane, regions, (origin, axis), (0.0, None), false, Some(half), convention).map(|extent| (extent, half))
+    });
+    let (a, b) = (a?, b?);
+    Ok(if b.0.sweep < a.0.sweep { b } else { a })
+}
+
+/// The point a revolve To a plane through its axis turns to (#8527), in its component's frame:
+/// stored with the reference, so the Revolve window shows where it ends and an edit that sends it
+/// back keeps the plane. The plane's own origin may lie on the axis, where no turn ends. `None`
+/// for a revolve without a plane.
+///
+/// # Errors
+///
+/// Those of finding the plane, the profile and the axis, and a plane that does not hold the axis.
+pub fn revolve_to_plane_point(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
+    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), .. } = &f.kind else { return Ok(None) };
+    let tst = state_in_frame(doc, st, f.component)?;
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let crate::construct::ObjectAt::Plane(target) = crate::construct::object_at(&ctx, r)? else { return Ok(None) };
+    let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+    let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
+    Ok(Some(revolve_extent_to_plane(&tst, &ss.plane, &regions, turn_axis, &target, *convention)?.1))
+}
+
 /// Where the angle handle sits. A sweep of zero, or past a full turn, builds no solid and
 /// [`revolve_extent_with_convention`] refuses it. The boundary is still a point on the circle,
 /// and the grab point stays there so the angle can be dragged back into range.
@@ -20017,62 +20131,63 @@ fn feature_tools_with_constructor(
             }
             Ok(tools)
         }
-        FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, join_profile_curves, to, .. } => {
-            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
-            let (o, d) = revolve_axis(
-                Some(doc),
-                f.component,
-                vals,
-                &ss,
-                axis,
-                &*axis_state(doc, st, f.component, axis)?,
-                &|name| construction_axis_in(Some(doc), st, name, f.component),
-                &|owner, curve| {
-                    if owner == sketch.0 {
-                        return sketch_line_world(&ss, curve);
-                    }
-                    let solved = require_sketch(doc, st, owner, "sketch")?;
-                    sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
-                },
-            )?;
-            // To Object is in this feature's component frame: the model as seen from there.
-            let tst = if to.is_some() { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
-            let angles = if to.is_some() {
+        FeatureKind::Revolve {
+            sketch,
+            profiles,
+            axis,
+            angle,
+            angle2,
+            symmetric,
+            convention,
+            join_profile_arcs,
+            join_profile_curves,
+            to,
+            to_ref,
+            ..
+        } => {
+            let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+            // To Object, on a point or a reference, is in this feature's component frame: the
+            // model as seen from there.
+            let to_object = to.is_some() || to_ref.is_some();
+            let tst = if to_object { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
+            let angles = if to_object {
                 (0.0, None)
             } else {
                 (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?)
             };
-            let extent = revolve_extent_with_convention(
-                &tst,
-                &ss.plane,
-                &regions,
-                (ss.plane.to_world(o), ss.plane.dir_to_world(d)),
-                angles,
-                *symmetric,
-                to.map(Vec3::from),
-                *convention,
-            )?;
+            // To Object on a construction plane or point is found where it is now (#8527).
+            let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+            let to_at = match (to_ref, to) {
+                (Some(r), _) => Some(crate::construct::object_at(&ctx, r)?),
+                (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
+                (None, None) => None,
+            };
+            let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
+            let extent_of = |regions: &[Region2]| match &to_at {
+                Some(crate::construct::ObjectAt::Plane(target)) => {
+                    revolve_extent_to_plane(&tst, &ss.plane, regions, turn_axis, target, *convention).map(|(extent, _)| extent)
+                }
+                at => {
+                    let point = match at {
+                        Some(crate::construct::ObjectAt::Point(p)) => Some(*p),
+                        _ => None,
+                    };
+                    revolve_extent_with_convention(&tst, &ss.plane, regions, turn_axis, angles, *symmetric, point, *convention)
+                }
+            };
+            let extent = extent_of(&regions)?;
             let (start, ang) = (extent.start, extent.sweep);
-            let region_extents = regions
-                .iter()
-                .map(|r| {
-                    if *convention == crate::RevolveConvention::SketchNormal && to.is_some() {
-                        revolve_extent_with_convention(
-                            &tst,
-                            &ss.plane,
-                            std::slice::from_ref(r),
-                            (ss.plane.to_world(o), ss.plane.dir_to_world(d)),
-                            angles,
-                            *symmetric,
-                            to.map(Vec3::from),
-                            *convention,
-                        )
-                    } else {
-                        Ok(extent)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let region_extents =
+                regions
+                    .iter()
+                    .map(|r| {
+                        if *convention == crate::RevolveConvention::SketchNormal && to_object {
+                            extent_of(std::slice::from_ref(r))
+                        } else {
+                            Ok(extent)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
             let (operation, _) = feature_op(f);
             // A side along one ellipse or spline is one face, whatever pieces the profile holds it
             // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
@@ -20098,7 +20213,11 @@ fn feature_tools_with_constructor(
             let origin_w = ss.plane.to_world(o);
             // To a curved face: turn past the whole target body, then cut back to its surface
             // (the piece that starts at the profile).
-            let curved = curved_face(&tst, to.and_then(|p| object_face(&tst, f.face_names.first().map(String::as_str), p.0, None)), None);
+            let curved = curved_face(
+                &tst,
+                to.filter(|_| to_ref.is_none()).and_then(|p| object_face(&tst, f.face_names.first().map(String::as_str), p.0, None)),
+                None,
+            );
             let curved_body = curved.and_then(|bi| tst.bodies.get(bi));
             // Each region's body: its sides named by the sketch curves, its caps start and end.
             let tool = |r: &Region2, body: Body, built: Option<&Body>| crate::lineage::ProfileRoles::swept(Some(&ss), Some(r)).tool(body, built);
@@ -23143,9 +23262,30 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut leftover = std::collections::BTreeSet::new();
         let mut full = Vec::new();
         let mut seen_full = std::collections::HashSet::new();
+        // Where each occurrence is in the design, by id (a design's ids are unique). Until the
+        // leftovers are removed below, placements are only added, at the end, so a placement kept
+        // from before is looked up here: searching the design for each one cost seconds on every
+        // refresh of a design with patterns of many placements. A pattern with nothing to look up
+        // (no placements from before, nothing patterned again) does not gather them.
+        let looks_up = !previous.is_empty()
+            || matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| pattern_all_occurrences.get(&f.0).is_some_and(|o| !o.is_empty())));
+        let mut at = std::collections::HashMap::new();
+        if looks_up {
+            at.reserve(doc.occurrences.len());
+            for (i, o) in doc.occurrences.iter().enumerate() {
+                at.entry(o.id).or_insert(i);
+            }
+        }
         match kind {
             ComponentPatternPlan::Direct { components } => {
-                made.reserve(components.len().saturating_mul(mats.len()));
+                // Each placement past the ones kept from before is a new occurrence, added while the
+                // old ones are still there: past the design's most, the last add is refused for
+                // certain, so it is refused before any is placed.
+                let placements = components.len().saturating_mul(mats.len());
+                if doc.occurrences.len().saturating_add(placements.saturating_sub(previous.len())) > crate::assembly::MAX_OCCURRENCES {
+                    return Err(DocError::Invalid("too many occurrences".into()));
+                }
+                made.reserve(placements);
                 // Occurrences are stored per component, then per matrix. Shrink/grow each
                 // component's block on its own so survivors keep their ids when the count changes.
                 let old_per = match components.len() {
@@ -23170,8 +23310,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = match old.next() {
-                            Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
-                                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                            Some(id) if at.get(&id).and_then(|i| doc.occurrences.get(*i)).is_some_and(|o| o.component == component) => {
+                                if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                     o.parent = src.parent;
                                     o.transform = transform;
                                 }
@@ -23197,7 +23337,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 for src_id in features {
                     if let Some(occs) = pattern_all_occurrences.get(&src_id.0) {
                         for &occ_id in occs {
-                            if seen_sources.insert(occ_id) && doc.occurrences.iter().any(|o| o.id == occ_id) {
+                            if seen_sources.insert(occ_id) && at.contains_key(&occ_id) {
                                 source_occs.push(occ_id);
                             }
                         }
@@ -23208,10 +23348,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 }
                 made.reserve(source_occs.len().saturating_mul(mats.len()));
                 let src_snapshots: Vec<crate::Occurrence> =
-                    source_occs.iter().filter_map(|&id| doc.occurrences.iter().find(|o| o.id == id).cloned()).collect();
+                    source_occs.iter().filter_map(|id| at.get(id).and_then(|i| doc.occurrences.get(*i)).cloned()).collect();
                 let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
                 for id in previous {
-                    if let Some(o) = doc.occurrences.iter().find(|o| o.id == id) {
+                    if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get(*i)) {
                         per_comp_old.entry(o.component).or_default().push_back(id);
                     } else {
                         leftover.insert(id);
@@ -23225,7 +23365,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = if let Some(id) = per_comp_old.get_mut(&src.component).and_then(|q| q.pop_front()) {
-                            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                            if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                 o.parent = src.parent;
                                 o.transform = transform;
                             }
@@ -29535,7 +29675,7 @@ fn eval_feature_kind(
             if *remove_tools {
                 st.bodies.retain(|b| !tools.iter().any(|t| *t == b.name));
             }
-            apply_traced(doc, st, f, made, *operation, &[])
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, made, *operation, &[]))
         }
         FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
             let i = body_at(st, body, &crate::plain(faces))?;

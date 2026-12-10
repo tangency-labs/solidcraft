@@ -405,6 +405,40 @@ mod tests {
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
     }
 
+    /// A boss with ribs rounds its root between the ribs: its fillet was picked at angle 0, where
+    /// the first rib stands, and rounded that rib's foot instead (one more cylinder face, 0.33 mm³).
+    #[test]
+    fn a_boss_with_ribs_rounds_its_root_between_them() {
+        let faces = |s: &Session| {
+            let st = s.model.state();
+            let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
+            (m.merged.face_types.get("cylinder").copied().unwrap_or(0), m.faces)
+        };
+        // The fillet of radius ρ round a post of radius R: section ρ²(1 − π/4), its centre
+        // ρ(10 − 3π)/(12 − 3π) out from the wall.
+        let (r, rho) = (5.0_f64, 0.5_f64);
+        let ring = 2.0 * PI * (r + rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI)) * rho * rho * (1.0 - PI / 4.0);
+        for ribs in [1, 3, 4] {
+            let boss = json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "ribs": ribs, "rib_thickness": 1.5, "rib_length": 6});
+            let mut plain = Session::default();
+            run(&mut plain, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+            run(&mut plain, "plastic.boss", boss.clone());
+            let mut rounded = Session::default();
+            run(&mut rounded, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+            let mut p = boss;
+            p["fillet"] = json!(rho);
+            run(&mut rounded, "plastic.boss", p);
+            // Every piece of the root between ribs is rounded, no rib's straight foot.
+            let ((plain_cylinders, plain_faces), (cylinders, rounded_faces)) = (faces(&plain), faces(&rounded));
+            assert_eq!(cylinders, plain_cylinders, "{ribs} ribs: a straight edge was rounded");
+            assert_eq!(rounded_faces, plain_faces + ribs, "{ribs} ribs: one round per piece of the root");
+            // The ribs cover asin(t/2R) each side of each: the rest of the ring is rounded.
+            let open = 1.0 - ribs as f64 * 2.0 * (0.75_f64 / r).det_asin() / (2.0 * PI);
+            let added = volume(&mut rounded) - volume(&mut plain);
+            assert!(rel(added, ring * open) < 0.1, "{ribs} ribs: {added} vs about {}", ring * open);
+        }
+    }
+
     #[test]
     fn lip_and_groove_on_a_shelled_box() {
         let shelled = || {
