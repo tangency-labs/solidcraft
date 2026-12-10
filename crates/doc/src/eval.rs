@@ -19280,6 +19280,7 @@ fn feature_tools_with_constructor(
                             trim_operand,
                             &mut at_body,
                         )?;
+                        cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
                     let second = side(a, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces

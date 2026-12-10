@@ -2954,6 +2954,57 @@ fn primitives_and_combine() {
     assert!(rel(measure(&st.bodies[0].body).unwrap().volume, 1000.0 - std::f64::consts::PI * 40.0) < 1e-3);
 }
 
+/// A cut To a curved face the profile does not lie over ends where it first meets that face's
+/// body and says why it takes nothing from it (#25529), with or without a taper and a second
+/// side: a tapered cut with a second distance said nothing. A plate, z 0 to 10, carries a dome
+/// of radius 8 about its top's middle; a circle 15 mm from the middle, drawn 30 mm up, lies over
+/// the plate and beside the dome, and is cut down To the dome.
+#[test]
+fn a_cut_to_a_face_beside_its_profile_says_why_with_any_taper_and_sides() {
+    let mut doc = Document::new("domed plate");
+    add_in(
+        &mut doc,
+        0,
+        "Plate",
+        serde_json::json!({"type": "box", "corner": ["-20", "-20", "0"], "length": "40", "width": "40", "height": "10", "operation": "new_body"}),
+    );
+    for f in doc.features.iter_mut().filter(|f| f.name == "Plate") {
+        f.body_names = vec!["Plate".into()];
+    }
+    add_in(&mut doc, 0, "Dome", serde_json::json!({"type": "sphere", "center": ["0", "0", "10"], "radius": "8", "operation": "join"}));
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(15.0, 0.0), 1.0, None, None).unwrap();
+    let above = doc
+        .add_feature(
+            FeatureKind::Sketch {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "30".into() },
+                sketch: sk,
+            },
+            Some("Above"),
+        )
+        .unwrap();
+    for (case, extra) in [
+        ("straight", serde_json::json!({})),
+        ("tapered", serde_json::json!({"taper": "1 deg"})),
+        ("straight, two sides", serde_json::json!({"distance2": "5"})),
+        ("tapered, two sides", serde_json::json!({"taper": "1 deg", "distance2": "5"})),
+    ] {
+        let mut doc = doc.clone();
+        let mut extent = serde_json::json!({"direction": "negative", "distance": "40", "to": [0.0, 0.0, 18.0]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            extent[k] = v.clone();
+        }
+        let cut = serde_json::json!({"type": "extrude", "sketch": above, "profiles": {"type": "all"}, "extent": extent, "operation": "cut"});
+        let id = doc.add_feature(serde_json::from_value(cut).unwrap(), Some("Bore")).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let r = m.result(id).unwrap();
+        assert!(r.error.is_none(), "{case}: {:?}", r.error);
+        let said = r.warning.as_deref().unwrap_or_default();
+        assert!(said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"), "{case}: {said:?}");
+    }
+}
+
 #[test]
 fn hostile_expressions_never_panic() {
     // A deterministic stream of nasty inputs: random tokens, deep nesting, huge numbers.
