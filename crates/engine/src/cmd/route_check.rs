@@ -589,7 +589,7 @@ fn shapes(
                 Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
                 Err(WallError::Free(e)) => PoseSolved::Failed(e),
                 Err(WallError::Unsupported(why)) => PoseSolved::Refused(why),
-                Err(WallError::Unsettled) => PoseSolved::Failed(ShapeError::Unsettled { iterations: 0, residual_mm: 0.0 }),
+                Err(WallError::Unsettled { iterations, residual_mm }) => PoseSolved::Failed(ShapeError::Unsettled { iterations, residual_mm }),
             },
             _ => match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
                 Ok(shape) => PoseSolved::Leaned { shape, contact: None },

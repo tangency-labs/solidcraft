@@ -5112,9 +5112,9 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     // Deeper into the swing the cable would take the wall along a stretch: said so, never
     // passed off as clear.
     assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
-    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("more than one place")), "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("along a stretch")), "{leaned}");
     let unbuilt = leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().unwrap_or_default();
-    assert!(unbuilt.contains("more than one place"), "{leaned}");
+    assert!(unbuilt.contains("along a stretch"), "{leaned}");
 }
 
 /// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
@@ -5150,13 +5150,10 @@ fn a_deep_parallel_dip_is_refused_not_pretended() {
         json!({"route": "Hinge cable", "od": 2, "wall": deep, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
     );
     let wall = checked["shape"]["wall"].as_array().unwrap();
-    assert!(
-        wall.iter().all(|w| w["result"] == "unsupported" && w["reason"].as_str().is_some_and(|r| r.contains("more than one place"))),
-        "{checked}"
-    );
+    assert!(wall.iter().all(|w| w["result"] == "unsupported" && w["reason"].as_str().is_some_and(|r| r.contains("along a stretch"))), "{checked}");
     assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
     let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
-    assert!(unbuilt.contains("more than one place"), "{checked}");
+    assert!(unbuilt.contains("along a stretch"), "{checked}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped

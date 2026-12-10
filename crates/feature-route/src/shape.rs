@@ -421,8 +421,8 @@ pub enum WallError {
     /// more than one place at once, or lean on a span pulled straight, is not solved here —
     /// and never silently reported as clear.
     Unsupported(&'static str),
-    /// The solve leaning on the wall did not settle.
-    Unsettled,
+    /// The solve leaning on the wall did not settle: how far it still missed.
+    Unsettled { iterations: usize, residual_mm: f64 },
 }
 
 /// Solve the cable's shape through `anchors`, holding `lengths` (one a span; across a sliding
@@ -1483,7 +1483,7 @@ mod tests {
         // parallel to the plane — a contact interval, which one held point cannot hold. The
         // solve says so; it never passes the cable off as clear.
         let err = shape_with_wall(&anchors, &lengths, None, &chord_wall(1.0), ShapeOptions::default()).unwrap_err();
-        assert_eq!(err, WallError::Unsupported("the cable would cross the wall at more than one place at once"));
+        assert_eq!(err, WallError::Unsupported("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"));
     }
 
     #[test]
@@ -1880,6 +1880,14 @@ pub fn shape_with_wall(
     options: ShapeOptions,
 ) -> Result<WallShape, WallError> {
     let normal = unit_direction(wall.normal).ok_or(WallError::Unsupported("a wall's normal has no length"))?;
+    // A clamp under the wall is the design's own conflict, not a solve to attempt: the anchor
+    // is not the cable's to move, and the pose would otherwise come back as a confusing
+    // numerical failure — or, a hair under, as a lean that never notices.
+    let under = anchors.iter().position(|a| (a.point - wall.point).dot(normal) < -1e-7 * options_scale(anchors, lengths));
+    if let Some(anchor) = under {
+        let _ = anchor;
+        return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
+    }
     let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
     // The free solve's deepest crossing of the wall, if any: a graze within rounding is no
     // contact.
@@ -1901,7 +1909,8 @@ pub fn shape_with_wall(
         let mut state = problem.start(Some(&free));
         let solved = match problem.solve(&mut state, options.max_iterations) {
             Ok(iterations) => problem.shape(&state, iterations),
-            Err(_) => return Err(WallError::Unsettled),
+            Err(ShapeError::Unsettled { iterations, residual_mm }) => return Err(WallError::Unsettled { iterations, residual_mm }),
+            Err(e) => return Err(WallError::Free(e)),
         };
         // The wall pushes the cable to its own side of the plane: a hold that would drag the
         // cable onto the wall is no lean.
@@ -1916,11 +1925,11 @@ pub fn shape_with_wall(
         };
         let _ = depth;
         if (s, n) == held {
-            return Err(WallError::Unsupported("the cable would cross the wall at more than one place at once"));
+            return Err(WallError::Unsupported("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"));
         }
         held = (s, n);
     }
-    Err(WallError::Unsupported("the cable would cross the wall at more than one place at once"))
+    Err(WallError::Unsupported("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"))
 }
 
 /// The cable's deepest crossing of the plane, as (span, node, depth below it): the least of
