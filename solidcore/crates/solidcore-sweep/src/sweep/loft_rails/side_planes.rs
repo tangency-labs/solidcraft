@@ -668,6 +668,7 @@ mod tests {
     use super::super::{move_rail_station, station_map, turn_map};
     use super::{side_planes, SidePlane, FLAT, ROUNDING};
     use crate::math::{Point3, Vec3};
+    use crate::sweep::loft_sections::runs::SectionCurve;
     use crate::sweep::stations::RailFit;
 
     const SIZE: f64 = 10.0;
@@ -1779,6 +1780,42 @@ mod tests {
                 unreachable!("{planes:?} were taken");
             };
             assert!(format!("{err:?}").contains(words), "{err:?}");
+        }
+    }
+
+    /// A caller's direction within the unit-length check but not a unit vector to the last bit
+    /// (from a review): the kept plane x = 0, a loft's size of 10, the direction
+    /// (0, 1 + 4e-10, 0), both guided points staying on their rails, the origin and
+    /// (0, 1, 2e-5). Read with that direction the chord's part across it is (0, -8e-10, 2e-5),
+    /// 2e-5 long (above the turn's 1e-5), but the chord measures it -2e-5, so the turn refused
+    /// "come together". Taken as its unit vector the direction is y, the chord runs 2e-5 across
+    /// it, and the station is kept in place, as with y itself.
+    #[test]
+    fn a_callers_direction_a_hair_off_unit_length_moves_as_its_unit_vector() {
+        let o = p(0.0, 0.0, 0.0);
+        let x0 = [plane(o, Vec3::X)];
+        let g = p(0.0, 1.0, 2e-5);
+        let pairs = [(o, o), (g, g)];
+        let line = SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 1.0, 2e-5, 1.0], [0.0, 3.0, 1.0, 1.0]],
+        };
+        for dir in [Vec3::Y, Vec3::new(0.0, 1.0 + 4e-10, 0.0)] {
+            for fit in [RailFit::Scale, RailFit::Stretch] {
+                let got =
+                    move_rail_station(std::slice::from_ref(&line), &pairs, o, dir, fit, SIZE, &x0);
+                let Ok(moved) = got else {
+                    unreachable!("{dir:?} {fit:?}: {got:?}");
+                };
+                let [curve] = &moved[..] else {
+                    unreachable!("{dir:?} {fit:?}: {moved:?}");
+                };
+                for (a, b) in curve.points.iter().zip(&line.points) {
+                    let off = p(a[0], a[1], a[2]).distance(p(b[0], b[1], b[2]));
+                    assert!(off <= 1e-12, "{dir:?} {fit:?}: {a:?} for {b:?}");
+                }
+            }
         }
     }
 }

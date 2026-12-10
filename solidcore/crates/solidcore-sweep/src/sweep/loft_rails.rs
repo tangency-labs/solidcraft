@@ -743,10 +743,10 @@ pub fn loft_side_planes(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a value not finite, `dir` not of unit length, a plane's normal not of
-/// unit length, planes in more than two directions, not one or two rails, rails through the
-/// station's middle or meeting (the station would shrink to nothing); those of the curves'
-/// checks.
+/// `InvalidInput` for a value not finite, `dir` not of unit length (within `1e-9`; it is then
+/// taken as its unit vector), a plane's normal not of unit length, planes in more than two
+/// directions, not one or two rails, rails through the station's middle or meeting (the
+/// station would shrink to nothing); those of the curves' checks.
 pub fn move_rail_station(
     station: &[SectionCurve],
     pairs: &[(Point3, Point3)],
@@ -774,6 +774,12 @@ pub fn move_rail_station(
     if !((dir.length() - 1.0).abs() <= 1e-9) {
         return Err(invalid("a loft's direction at a station is a unit vector"));
     }
+    // A direction within 1e-9 of unit length is taken as its unit vector, as [`loft_rails`]
+    // gives its own: the turn reads the chord's part across it, and a direction 4e-10 too long
+    // leaves a short chord nearly along it with a part across that runs back against it.
+    let dir = dir
+        .unitize()
+        .map_err(|_| invalid("a loft's direction at a station is a unit vector"))?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !planes
         .iter()
