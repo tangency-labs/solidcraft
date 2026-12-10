@@ -2833,7 +2833,8 @@ fn corner_with_quadric(
 }
 
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
-/// cylinder `q` and a cone on its axis line), meet at a corner, from the vertex `p`: where
+/// cylinder `q` and a cone on its axis line, or equal-absolute-slope cones), meet at a
+/// corner, from the vertex `p`: where
 /// the line of `a` and their radical plane `radical` meets `q` ([`quadric::Radical`],
 /// [`corner_with_quadric`]). The radical plane is no face,
 /// so a plane a small angle off it still meets it on a line, however far from the vertex
@@ -6302,6 +6303,73 @@ mod tests {
             tan_angle: 0.1,
         };
         assert!(quadric::Radical::of(&bore, &cone).is_none());
+    }
+
+    /// The R5 rounds of a 10 mm S-bend draft to opposite slopes. At height
+    /// z their radii are 5 + t*z and 5 - t*z, so they remain externally
+    /// tangent at (5 + t*z, 0, z). The singular quadric system must instead
+    /// use its radical plane, for both the edge and its cap corners.
+    #[test]
+    fn opposite_slope_tangent_rounds_have_certified_draft_reach() {
+        for t in [0.125, det::tan(crate::math::PI / 180.0)] {
+            let a = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                radius: 5.0,
+                tan_angle: t,
+            };
+            for axis in [Vec3::Z, -Vec3::Z] {
+                let b = Implicit::Cone {
+                    origin: Vec3::new(10.0, 0.0, 0.0),
+                    axis,
+                    radius: 5.0,
+                    tan_angle: if axis == Vec3::Z { -t } else { t },
+                };
+                for (a, b) in [(&a, &b), (&b, &a)] {
+                    let radical = quadric::Radical::of(a, b).unwrap();
+                    let trace = |p: Dv, tangent: Dv| {
+                        let (normal, height) = radical.over(p);
+                        section_trace(p, tangent, normal, height)
+                    };
+                    for z in [0.0, 2.0, 10.0] {
+                        let edge = (Dv::constant(Vec3::new(5.0, 0.0, z)), Dv::constant(Vec3::Z));
+                        let expected = t * z;
+                        match trace_quadric_piece(
+                            edge,
+                            edge,
+                            Ivl::from(0.0),
+                            &trace,
+                            radical.quadric(),
+                            1e-6,
+                        ) {
+                            PieceBound::Value { upper, .. } => assert!(
+                                expected <= upper && upper < expected + 1e-6,
+                                "{upper} versus {expected}"
+                            ),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    let cap = Tangent {
+                        point: Vec3::new(0.0, 0.0, 10.0),
+                        normal: Vec3::Z,
+                        raw: Vec3::Z,
+                    };
+                    let expected = sqrt(100.0 + 100.0 * t * t);
+                    match corner_with_cylinders(
+                        Vec3::new(5.0, 0.0, 0.0),
+                        cap,
+                        &radical,
+                        radical.quadric(),
+                        1e-6,
+                    ) {
+                        CornerMeeting::Within(r) => {
+                            assert!(expected <= r && r < expected + 1e-6, "{r}");
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        }
     }
 
     /// A pin of radius 5 on Z with a ball end of radius 5 at z = 10 (solidcore#3480): the ball

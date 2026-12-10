@@ -1092,3 +1092,34 @@ fn bench_fillet_edge_index_counts() {
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// Two R5 rounds meet halfway along a 10 mm step. Drafting the entire tangent
+/// chain must certify the neighbouring cones, including their cap corners.
+#[test]
+fn opposite_curvature_tangent_rounds_draft_as_one_chain() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":10,"height":10}));
+    run(&mut s, "solid.box", json!({"length":15,"width":10,"height":10,"corner":[15,10,0],"operation":"join"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[15,10,5]],"radius":5}));
+    run(&mut s, "solid.fillet", json!({"edges":[[15,20,5]],"radius":5}));
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces":[[5,10,5],[13.5355,11.4645,5],[16.4645,18.5355,5],[25,20,5]],
+            "angle":"1 deg", "neutral":"XY"
+        }),
+    );
+    let measured = run(&mut s, "inspect.measure", json!({"summary":true}));
+    assert_eq!(measured["body_count"], 1, "{measured}");
+    // Before the draft the body is 4500 mm³: the concave R5 round adds
+    // (1 - π/4)·25·10 and the convex one takes the same away. The drafted chain
+    // is 10 + 2·(π/2)·5 + 10 mm long, and each wall moves z·tan(1°) at height z,
+    // so the draft changes the volume by the chain length times
+    // ∫₀¹⁰ z·tan(1°) dz = 50·tan(1°), to first order. The rounds' second-order
+    // terms, ±(π/4)·tan²(1°)·1000/3 each, stay below 0.08 mm³.
+    let volume = measured["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let chain = 20.0 + 5.0 * std::f64::consts::PI;
+    let first_order = chain * 50.0 * 1f64.to_radians().det_tan();
+    assert!(((volume - 4500.0).abs() - first_order).abs() < 0.2, "volume {volume}, expected 4500 ± {first_order}");
+}
