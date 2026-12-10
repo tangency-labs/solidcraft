@@ -202,6 +202,9 @@ fn fix_for(field: &str) -> String {
     if field.starts_with("runtime.entries.") && field.ends_with(".extensions") {
         return "List 1 to 32 distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
     }
+    if field.starts_with("runtime.entries.") && field.ends_with(".host_ui") {
+        return "An entry with \"host_ui\": false has no menu or ribbon item: remove its \"slots\" or set \"host_ui\" to true.".into();
+    }
     if field.starts_with("runtime.entries.") && field.ends_with(".effect") {
         return "An importer makes a design: give its entry \"effect\": \"edit\" or leave it out.".into();
     }
