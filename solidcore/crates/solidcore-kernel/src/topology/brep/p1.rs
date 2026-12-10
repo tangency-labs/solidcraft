@@ -2877,7 +2877,8 @@ fn pieces_on_edge_within(
                 + (interval.max() - interval.min()) * f64::from(i) / f64::from(PIECE_SAMPLES);
             let w = piece.evaluate_point(k, t)?;
             let image = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            if !(image.distance(curve.evaluate_point(k, t)?) <= tolerance) {
+            let off = image.distance(curve.evaluate_point(k, t)?);
+            if off.is_nan() || off > tolerance {
                 return Ok(false);
             }
         }

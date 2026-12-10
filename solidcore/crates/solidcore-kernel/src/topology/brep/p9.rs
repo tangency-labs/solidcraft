@@ -3394,7 +3394,7 @@ mod tests {
         b.set_editing_enabled(true);
         let edge = b.edge_list()[0];
         let interval = b.edge(edge).unwrap().interval;
-        let slip = slip_tolerances * crate::topology::edge::tolerance(&b, edge).unwrap();
+        let slip = slip_tolerances * edge::tolerance(&b, edge).unwrap();
         let length = {
             let curve = b.edge(edge).unwrap().curve.as_ref().unwrap();
             let end = |t| curve.evaluate_point(&k, t).unwrap();
@@ -3508,7 +3508,7 @@ mod tests {
         }
     }
 
-    /// #29335 (CodeRabbit on #29381): an edge split drops a trim whose image slips from the edge
+    /// #29335 (found in review of #29381): an edge split drops a trim whose image slips from the edge
     /// past the edge's tolerance at equal parameters, though the split point lies on it. Each
     /// kept piece is remapped linearly onto its part of the edge, and a volume enclosure's strips
     /// and a vertex's sectors pair it with the edge at one parameter, so a piece is kept only
