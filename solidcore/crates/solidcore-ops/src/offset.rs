@@ -649,7 +649,16 @@ pub fn shell_with(
                 return Ok(Err(e));
             }
         }
+        // (solidcraft#29727) an inward wall with no face open bounds a cavity of its own, a
+        // region more than the solid had: without one the offset's walls were lost
+        let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
+        let regions = b.regions().iter().count();
         match shell_brep_full(k, b, thickness, &open) {
+            Ok(made) if closed_inset && made.regions().iter().count() <= regions => {
+                Ok(Err(Error::Internal(
+                    "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
+                )))
+            }
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
