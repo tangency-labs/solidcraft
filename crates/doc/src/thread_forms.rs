@@ -815,7 +815,7 @@ mod tests {
         let series = thread_series();
         let items: Vec<(ThreadItem, String)> = kernel_threads::items().into_iter().map(|i| (i.item, i.name)).collect();
         assert_eq!(series, items);
-        assert_eq!(series.len(), 30);
+        assert_eq!(series.len(), 31);
         assert_eq!(series.first().map(|s| s.0), Some(ThreadItem::IsoMetricCoarse));
         assert_eq!(series.last(), Some(&(ThreadItem::Custom, "Custom".to_string())));
         let custom_group: Vec<ThreadItem> = kernel_threads::items().into_iter().filter(|i| i.group == ThreadGroup::Custom).map(|i| i.item).collect();

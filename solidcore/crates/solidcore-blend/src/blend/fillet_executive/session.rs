@@ -10073,15 +10073,13 @@ impl SessionObjects<'_> {
         {
             return self.make_closed_turn_corner_topology(k, id, executive);
         }
-        // The fork's (smlib 41a39ec): SmBlendCorner::MakeCornerTopology builds an End at a
-        // smooth vertex on the plane square to its edge (MakeEndAtSmoothVertex)
+        // The fork's (smlib 41a39ec): SmBlendCorner::MakeCornerTopology builds a capped End
+        // on the plane through its vertex (MakeEndAtSmoothVertex)
         if self
             .corners
             .get(id.0 as usize)
             .and_then(|corner| corner.blend)
-            .is_some_and(|blend| {
-                blend.is_end() && blend.end == crate::blend::blend_corner::BlendEnd::AtSmooth
-            })
+            .is_some_and(crate::blend::blend_corner::BlendCorner::has_end_cap)
         {
             return self.make_end_at_smooth_corner_topology(k, id, executive);
         }
