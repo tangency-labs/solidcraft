@@ -12,21 +12,24 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::linalg::{self, Mat};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
+use crate::sparse::{Normal, Pattern, Slots};
 use crate::union_find::{find, union};
 use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_normal, plane_point};
+use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use dual::{Dual, Num, V};
-use solidcraft_kernel::services::constraint::{self, circle_points, circumcenter, circumradius, size, unit, weight};
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
@@ -166,8 +169,8 @@ impl OriginPlane {
     }
 }
 
-/// A plane of the model a 3D constraint is held to (#10616): an origin or construction plane by
-/// name (`LinkSource::Plane`), or a planar face of a body (`LinkSource::Face`, kept by its face
+/// A plane of the model a 3D constraint is held to (#10616): an origin plane by name
+/// (`LinkSource::Plane`), a construction plane by id (`LinkSource::ConstructionPlane`), or a planar face of a body (`LinkSource::Face`, kept by its face
 /// name like other face references). The document resolves it, exactly, whenever the sketch's
 /// links are refreshed; until then it is unresolved and the constraint does not solve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,7 +180,7 @@ pub struct ModelPlane {
     pub face_name: Option<String>,
     /// Where it is now, in the 3D curves' component coordinates. Not saved.
     #[serde(skip)]
-    pub resolved: Option<solidcore_record::Plane>,
+    pub resolved: Option<cad_values::Plane>,
     /// Face index in the same current body as `resolved`, for duplicate-target checks. Not saved.
     #[serde(skip)]
     pub resolved_face: Option<usize>,
@@ -221,7 +224,7 @@ impl PlaneOf {
     pub fn frame(&self) -> Option<(Vec3, Vec3)> {
         match self {
             PlaneOf::Origin(p) => Some((Vec3::ZERO, p.normal())),
-            PlaneOf::Model(m) => m.resolved.map(|p| (p.origin, constraint::plane_normal(&p))),
+            PlaneOf::Model(m) => m.resolved.map(|p| (p.origin, plane_normal(&p))),
         }
     }
     /// Whether these references currently identify the same origin plane or model target.
@@ -490,7 +493,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -521,7 +524,7 @@ impl WireConstraintKind {
         match self {
             WireConstraintKind::Coincident { .. } => out.extend((p(0) - p(1)).xyz()),
             WireConstraintKind::PointOnLine { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::Fix { at, .. } => out.extend((p(0) - dual::of(*at)).xyz()),
             WireConstraintKind::AlongAxis { axis, .. } => {
@@ -607,7 +610,7 @@ impl WireConstraintKind {
                 out.push(if *reversed { -d } else { d } - T::num(*value));
             }
             WireConstraintKind::PointOnCurve { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::PlaneAngle { plane, reversed, value, .. } => {
                 out.extend(constraint::plane_angle_residual(p(0), p(1), dual::of(plane_frame(plane).1), *reversed, *value));
@@ -688,6 +691,9 @@ pub struct WireConstraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_param: Option<String>,
 }
 
 /// How a 3D solve went: apart from the planar sketch's report, whose freedoms and failures it
@@ -945,7 +951,7 @@ impl Sketch {
         if p.index == 0
             && let Some(q) = ids.points.get(p.wire.as_str()).and_then(|i| self.points.get(*i))
         {
-            return Some(Op::Fixed(constraint::plane_point(&frame, q.pos)));
+            return Some(Op::Fixed(plane_point(&frame, q.pos)));
         }
         // A 2D line's ends, for a line operand.
         match ids.curves.get(p.wire.as_str()).and_then(|i| self.curves.get(*i)).map(|c| &c.kind) {
@@ -957,7 +963,7 @@ impl Sketch {
                 } else {
                     return None;
                 };
-                self.points.get(i).map(|q| Op::Fixed(constraint::plane_point(&frame, q.pos)))
+                self.points.get(i).map(|q| Op::Fixed(plane_point(&frame, q.pos)))
             }
             _ => None,
         }
@@ -975,7 +981,7 @@ impl Sketch {
             };
         }
         if let Some(w) = ids.linked(id) {
-            use solidcore_record::brep::Curve;
+            use solidcraft_kernel::api::record::brep::Curve;
             let v = |q: [f64; 3]| Vec3::new(q[0], q[1], q[2]);
             return match w.exact.as_slice() {
                 [c] => match &c.curve {
@@ -994,16 +1000,14 @@ impl Sketch {
         let frame = self.frame.0?;
         let pos = |i: usize| self.points.get(i).map(|q| q.pos);
         match &self.curves.get(*ids.curves.get(id)?)?.kind {
-            crate::model::CurveKind::Line { a, b } => {
-                Some(vec![Op::Fixed(constraint::plane_point(&frame, pos(*a)?)), Op::Fixed(constraint::plane_point(&frame, pos(*b)?))])
-            }
+            crate::model::CurveKind::Line { a, b } => Some(vec![Op::Fixed(plane_point(&frame, pos(*a)?)), Op::Fixed(plane_point(&frame, pos(*b)?))]),
             crate::model::CurveKind::Circle { c, r } => {
-                let c = constraint::plane_point(&frame, pos(*c)?);
+                let c = plane_point(&frame, pos(*c)?);
                 Some(circle_points(c, frame.x, frame.y, *r, 0.0).into_iter().map(Op::Fixed).collect())
             }
             crate::model::CurveKind::Arc { c, a, .. } => {
                 let (c2, a2) = (pos(*c)?, pos(*a)?);
-                Some(constraint::arc_circle_points([c2.x, c2.y], [a2.x, a2.y], &frame).into_iter().map(Op::Fixed).collect())
+                Some(arc_circle_points([c2.x, c2.y], [a2.x, a2.y], &frame).into_iter().map(Op::Fixed).collect())
             }
             _ => None,
         }
@@ -1087,7 +1091,7 @@ impl Sketch {
         }
         let id = self.fresh("k")?;
         let param = if driven || !kind.is_dimension() { None } else { param };
-        self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven });
+        self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
         Ok(id)
     }
 
@@ -1185,6 +1189,42 @@ impl Sketch {
             .collect()
     }
 
+    /// Read-only parameter names exposed by driven dimensions, planar and 3D (#14426).
+    pub fn driven_dimension_params(&self) -> Vec<&String> {
+        self.constraints
+            .iter()
+            .filter(|c| c.driven)
+            .filter_map(|c| c.driven_param.as_ref())
+            .chain(self.wire_constraints.iter().filter(|c| c.driven).filter_map(|c| c.driven_param.as_ref()))
+            .collect()
+    }
+
+    /// Mutable view of [`Sketch::driven_dimension_params`] (for renaming them).
+    pub fn driven_dimension_params_mut(&mut self) -> Vec<&mut Option<String>> {
+        self.constraints
+            .iter_mut()
+            .filter(|c| c.driven)
+            .map(|c| &mut c.driven_param)
+            .chain(self.wire_constraints.iter_mut().filter(|c| c.driven).map(|c| &mut c.driven_param))
+            .collect()
+    }
+
+    /// Named driven dimensions as `(constraint_id, param_name, measured_value, is_angle)`, planar
+    /// and 3D (#14426).
+    pub fn driven_dimensions(&self) -> Vec<(&str, &str, Option<f64>, bool)> {
+        self.constraints
+            .iter()
+            .filter(|c| c.driven)
+            .filter_map(|c| c.driven_param.as_deref().map(|name| (c.id.as_str(), name, c.kind.value(), c.kind.is_angle())))
+            .chain(
+                self.wire_constraints
+                    .iter()
+                    .filter(|c| c.driven)
+                    .filter_map(|c| c.driven_param.as_deref().map(|name| (c.id.as_str(), name, c.kind.value(), c.kind.is_angle()))),
+            )
+            .collect()
+    }
+
     /// The expressions placing 3D points, each with what it sets.
     pub fn wire_point_exprs(&self) -> Vec<(&'static str, &String)> {
         self.wire_constraints
@@ -1212,21 +1252,34 @@ impl Sketch {
     /// Join drawn 3D curves that meet: each end of the curves `ids` (a 3D point is its own end)
     /// that is at the same place as an end of another drawn curve, in the same space, gets a
     /// Coincident with it, unless the two are joined already. Lines drawn end to end, one call
-    /// or one segment at a time, stay joined when their constraints are solved. Returns the
-    /// constraints added.
+    /// or one segment at a time, stay joined when their constraints are solved. Ink strokes
+    /// do not get automatic joints. Returns the constraints added.
     pub fn join_drawn_ends(&mut self, ids: &[String]) -> Result<Vec<String>> {
-        let ends: Vec<(WirePoint, Vec3, crate::WireSpace)> = self
+        struct End {
+            point: WirePoint,
+            at: Vec3,
+            space: crate::WireSpace,
+            joinable: bool,
+        }
+        let ends: Vec<End> = self
             .wires
             .iter()
             .filter(|w| w.link.is_none() && !w.fit.is_empty())
             .flat_map(|w| {
                 let last = w.fit.len() - 1;
                 let idx: Vec<usize> = if last == 0 { vec![0] } else { vec![0, last] };
-                idx.into_iter().filter_map(move |index| w.fit.get(index).map(|at| (WirePoint { wire: w.id.clone(), index }, *at, w.space)))
+                idx.into_iter().filter_map(move |index| {
+                    w.fit.get(index).map(|&at| End {
+                        point: WirePoint { wire: w.id.clone(), index },
+                        at,
+                        space: w.space,
+                        joinable: w.ink_diameter.is_none(),
+                    })
+                })
             })
             .collect();
-        // The ends already joined, as sets.
-        let slot: HashMap<&WirePoint, usize> = ends.iter().enumerate().map(|(i, e)| (&e.0, i)).collect();
+        // Include explicitly joined ink ends when finding which ends already move together.
+        let slot: HashMap<&WirePoint, usize> = ends.iter().enumerate().map(|(i, e)| (&e.point, i)).collect();
         let mut parent: Vec<usize> = (0..ends.len()).collect();
         for c in &self.wire_constraints {
             if let WireConstraintKind::Coincident { a, b } = &c.kind
@@ -1235,10 +1288,10 @@ impl Sketch {
                 union(&mut parent, *i, *j);
             }
         }
-        // Ends sorted along x, so each looks only at its near neighbours.
-        let mut order: Vec<usize> = (0..ends.len()).collect();
+        // Only ordinary ends can get automatic joints. Sort them along x to search nearby ends.
+        let mut order: Vec<usize> = ends.iter().enumerate().filter_map(|(i, e)| e.joinable.then_some(i)).collect();
         order.sort_by(|a, b| {
-            let (pa, pb) = (ends.get(*a).map_or(0.0, |e| e.1.x), ends.get(*b).map_or(0.0, |e| e.1.x));
+            let (pa, pb) = (ends.get(*a).map_or(0.0, |e| e.at.x), ends.get(*b).map_or(0.0, |e| e.at.x));
             pa.total_cmp(&pb)
         });
         let rank: Vec<usize> = {
@@ -1252,21 +1305,23 @@ impl Sketch {
         };
         let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut pairs = Vec::new();
-        for (i, (p, at, space)) in ends.iter().enumerate() {
-            if !wanted.contains(p.wire.as_str()) {
+        for (i, end) in ends.iter().enumerate() {
+            if !end.joinable || !wanted.contains(end.point.wire.as_str()) {
                 continue;
             }
-            let near = |j: &usize| ends.get(*j).is_some_and(|(q, b, s)| q.wire != p.wire && s == space && at.dist(*b) < MEET);
+            let near = |j: &usize| {
+                ends.get(*j).is_some_and(|other| other.point.wire != end.point.wire && other.space == end.space && end.at.dist(other.at) < MEET)
+            };
             let k = rank.get(i).copied().unwrap_or(0);
-            let below = order.get(..k).unwrap_or(&[]).iter().rev().take_while(|j| ends.get(**j).is_some_and(|e| at.x - e.1.x < MEET));
-            let above = order.get(k + 1..).unwrap_or(&[]).iter().take_while(|j| ends.get(**j).is_some_and(|e| e.1.x - at.x < MEET));
+            let below = order.get(..k).unwrap_or(&[]).iter().rev().take_while(|j| ends.get(**j).is_some_and(|e| end.at.x - e.at.x < MEET));
+            let above = order.get(k + 1..).unwrap_or(&[]).iter().take_while(|j| ends.get(**j).is_some_and(|e| e.at.x - end.at.x < MEET));
             let mut found: Vec<usize> = below.chain(above).copied().filter(near).collect();
             found.sort_unstable();
             for j in found {
                 if find(&mut parent, i) != find(&mut parent, j) {
                     union(&mut parent, i, j);
                     if let (Some(a), Some(b)) = (ends.get(j), ends.get(i)) {
-                        pairs.push((a.0.clone(), b.0.clone()));
+                        pairs.push((a.point.clone(), b.point.clone()));
                     }
                 }
             }
@@ -1293,31 +1348,89 @@ impl Sketch {
         before - self.wire_constraints.len()
     }
 
+    /// How many points of a [`Sketch::wire_point_fixed`] walk rescan the constraints each. Most
+    /// walks end there (a fixed point, one joined to nothing or to a few curve ends), with no
+    /// index to build; a longer walk reads the constraints once and goes on from where it is.
+    const WIRE_WALK_DIRECT: usize = 8;
+
     /// Whether a fit point is fixed, itself or through the points joined to it.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
-        let mut joined = vec![p.clone()];
+        // The points reached, in walk order.
+        let mut joined = vec![p];
+        // The index, built the first time the walk goes past the direct scans, and the points it
+        // has reached (`joined` as a set).
+        let mut index: Option<(_, _, std::collections::HashSet<&WirePoint>)> = None;
         let mut k = 0;
-        while let Some(q) = joined.get(k).cloned() {
+        while let Some(&q) = joined.get(k) {
             k += 1;
             if k > 4096 {
                 break;
             }
-            for c in &self.wire_constraints {
-                match &c.kind {
-                    WireConstraintKind::Fix { p, .. } if *p == q => return true,
-                    // Joined to fixed geometry (an included curve's end, a 2D point).
-                    WireConstraintKind::Coincident { a, b }
-                        if (*a == q && self.drawn_wire(&b.wire).is_none()) || (*b == q && self.drawn_wire(&a.wire).is_none()) =>
-                    {
-                        return true;
+            if k <= Self::WIRE_WALK_DIRECT {
+                for c in &self.wire_constraints {
+                    #[cfg(test)]
+                    point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+                    match &c.kind {
+                        WireConstraintKind::Fix { p, .. } if p == q => return true,
+                        // Joined to fixed geometry (an included curve's end, a 2D point).
+                        WireConstraintKind::Coincident { a, b }
+                            if (a == q && self.drawn_wire(&b.wire).is_none()) || (b == q && self.drawn_wire(&a.wire).is_none()) =>
+                        {
+                            return true;
+                        }
+                        WireConstraintKind::Coincident { a, b } if a == q && !joined.contains(&b) => joined.push(b),
+                        WireConstraintKind::Coincident { a, b } if b == q && !joined.contains(&a) => joined.push(a),
+                        _ => {}
                     }
-                    WireConstraintKind::Coincident { a, b } if *a == q && !joined.contains(b) => joined.push(b.clone()),
-                    WireConstraintKind::Coincident { a, b } if *b == q && !joined.contains(a) => joined.push(a.clone()),
-                    _ => {}
+                }
+                continue;
+            }
+            let (fixed, adj, visited) = index.get_or_insert_with(|| {
+                let (fixed, adj) = self.wire_joins();
+                (fixed, adj, joined.iter().copied().collect())
+            });
+            if fixed.contains(q) {
+                return true;
+            }
+            for &n in adj.get(q).into_iter().flatten() {
+                if visited.insert(n) {
+                    joined.push(n);
                 }
             }
         }
         false
+    }
+
+    /// The 3D constraints read once for a long [`Sketch::wire_point_fixed`] walk: the points
+    /// fixed on their own (a `Fix`, or joined to fixed geometry: an included curve's end, a 2D
+    /// point) and each point's joined points, in constraint order.
+    fn wire_joins(&self) -> (std::collections::HashSet<&WirePoint>, HashMap<&WirePoint, Vec<&WirePoint>>) {
+        #[cfg(test)]
+        point_fixed_tests::INDEXES.with(|n| n.set(n.get() + 1));
+        let drawn: std::collections::HashSet<&str> =
+            self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()).map(|w| w.id.as_str()).collect();
+        let (mut fixed, mut adj) = (std::collections::HashSet::new(), HashMap::<_, Vec<_>>::new());
+        for c in &self.wire_constraints {
+            #[cfg(test)]
+            point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+            match &c.kind {
+                WireConstraintKind::Fix { p, .. } => {
+                    fixed.insert(p);
+                }
+                WireConstraintKind::Coincident { a, b } => {
+                    if !drawn.contains(b.wire.as_str()) {
+                        fixed.insert(a);
+                    }
+                    if !drawn.contains(a.wire.as_str()) {
+                        fixed.insert(b);
+                    }
+                    adj.entry(a).or_default().push(b);
+                    adj.entry(b).or_default().push(a);
+                }
+                _ => {}
+            }
+        }
+        (fixed, adj)
     }
 
     /// The driving 3D constraints that hold as the curves are now (no solve): what a move or an
@@ -1855,7 +1968,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         return bad("a 3D curve fixed in the world cannot be held to a component-space model plane".into());
     }
     if let Some(m) = k.model_plane()
-        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::Face { .. })
+        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::ConstructionPlane { .. } | crate::LinkSource::Face { .. })
     {
         return bad("a 3D constraint is held to an origin or construction plane or a planar model face".into());
     }
@@ -1872,23 +1985,114 @@ enum Lm {
     OutOfTime,
 }
 
+/// Minimum number of unknowns in a connected 3D wire group before solving its damped normal
+/// equations with sparse Cholesky ([`crate::sparse`]) instead of dense Gaussian elimination.
+const SPARSE_MIN_VARS: usize = 64;
+
+/// Sparse normal equations for a large 3D wire group (`n >= SPARSE_MIN_VARS`): fill-reducing
+/// Cholesky structure, sparse `JᵀJ` storage, bound factor slots, diagonal slots, per-block pair
+/// slots, and a reusable diagonal shift buffer.
+struct WireSparse {
+    pattern: Pattern,
+    normal: Normal,
+    slots: Slots,
+    diag: Vec<Option<usize>>,
+    pairs: Vec<Vec<Option<usize>>>,
+    shift: Vec<f64>,
+    solve_ops: f64,
+}
+
+impl WireSparse {
+    fn new(n: usize, block_cols: &[Vec<usize>]) -> WireSparse {
+        let pattern = Pattern::new(n, block_cols);
+        let normal = Normal::new(n, block_cols);
+        let slots = pattern.bind(&normal);
+        let diag = (0..n).map(|c| normal.slot(c, c)).collect();
+        let pairs = block_cols
+            .iter()
+            .map(|cols| cols.iter().flat_map(|&ci| cols.iter().map(move |&cj| (ci, cj))).map(|(ci, cj)| normal.slot(ci, cj)).collect())
+            .collect();
+        let solve_ops = pattern.solve_ops();
+        WireSparse { pattern, normal, slots, diag, pairs, shift: vec![0.0; n], solve_ops }
+    }
+
+    /// Assemble `JᵀJ` into [`Self::normal`] and `−Jᵀr` into `g` (zeroed by the caller), in the
+    /// same row order as the dense normal-equations loop.
+    fn fill(&mut self, blocks: &[Block], block_cols: &[Vec<usize>], x: &[f64], hold: Option<usize>, target: Option<Vec3>, g: &mut [f64]) {
+        self.normal.clear();
+        for ((b, cols), pairs) in blocks.iter().zip(block_cols).zip(&self.pairs) {
+            let m = cols.len();
+            let rows = b.jacobian(x);
+            for row in &rows {
+                for (i, ci) in cols.iter().enumerate() {
+                    let ji = row.d.get(i).copied().unwrap_or(0.0);
+                    if ji == 0.0 {
+                        continue;
+                    }
+                    if let Some(gi) = g.get_mut(*ci) {
+                        *gi -= ji * row.v;
+                    }
+                    let row_pairs = pairs.get(i * m..(i + 1) * m).unwrap_or(&[]);
+                    for (j, &slot) in row_pairs.iter().enumerate() {
+                        let jj = row.d.get(j).copied().unwrap_or(0.0);
+                        if jj != 0.0
+                            && let Some(a) = slot.and_then(|s| self.normal.vals.get_mut(s))
+                        {
+                            *a += ji * jj;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(h) = hold {
+            let t = target.unwrap_or(Vec3::ZERO);
+            let d = Block::at(x, h) - t;
+            for (axis, v) in xyz(d).into_iter().enumerate() {
+                if let Some(a) = self.diag.get(3 * h + axis).copied().flatten().and_then(|s| self.normal.vals.get_mut(s)) {
+                    *a += 1.0;
+                }
+                if let Some(gi) = g.get_mut(3 * h + axis) {
+                    *gi -= v;
+                }
+            }
+        }
+    }
+
+    fn max_diag(&self) -> f64 {
+        self.diag.iter().map(|&s| s.and_then(|idx| self.normal.vals.get(idx)).copied().unwrap_or(0.0)).fold(0.0f64, f64::max)
+    }
+
+    /// Solve `(JᵀJ + damp I) dx = g` via sparse Cholesky, falling back to dense elimination on a
+    /// small pivot so near-singular systems behave identically to the dense path.
+    fn solve(&mut self, damp: f64, g: &[f64], work: &mut f64) -> Option<Vec<f64>> {
+        self.shift.fill(damp);
+        *work += self.solve_ops;
+        self.pattern.solve_bound(&self.normal, &self.slots, &self.shift, g, &|| false).or_else(|| {
+            let mut damped = self.normal.dense();
+            for c in 0..damped.rows {
+                damped.add(c, c, damp);
+            }
+            linalg::solve_counted(damped, g.to_vec(), work)
+        })
+    }
+}
+
+enum NormalSystem {
+    Dense(Mat),
+    Sparse(Box<WireSparse>),
+}
+
 /// Levenberg–Marquardt on one connected group of `n` unknowns from `x0`; with `hold`, that
 /// unknown point is also pulled to where it starts. The damping is the same for every unknown
 /// (so a step moves the points as little as it can) and scales with the largest curvature (so a
 /// group solves alike at any size); no point moves more than [`MAX_STEP`] of the group's size
 /// in one step.
 fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f64) -> Lm {
+    lm_with_threshold(blocks, n, x0, hold, work, SPARSE_MIN_VARS)
+}
+
+fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f64, sparse_min: usize) -> Lm {
     let target = hold.map(|h| Block::at(x0, h));
-    let residuals = |x: &[f64]| -> Vec<f64> {
-        let mut r = Vec::new();
-        for b in blocks {
-            b.residuals(x, &mut r);
-        }
-        if let (Some(h), Some(t)) = (hold, target) {
-            r.extend(xyz(Block::at(x, h) - t));
-        }
-        r
-    };
     let cost = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
     // The group's size: every point its constraints read, fixed ones too.
     let size = {
@@ -1900,8 +2104,34 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
         let (lo, hi) = all.fold((far, far * -1.0), |(lo, hi), p| (lo.min(p), hi.max(p)));
         if lo.x <= hi.x { lo.dist(hi).max(1.0) } else { 1.0 }
     };
+    let block_cols: Vec<Vec<usize>> = blocks.iter().map(|b| b.vars.iter().flat_map(|v| [3 * v, 3 * v + 1, 3 * v + 2]).collect()).collect();
+    let mut system =
+        if n >= sparse_min { NormalSystem::Sparse(Box::new(WireSparse::new(n, &block_cols))) } else { NormalSystem::Dense(Mat::zeros(n, n)) };
+    let mut g = vec![0.0; n];
     let mut x = x0.to_vec();
-    let mut r = residuals(&x);
+    let mut r = Vec::new();
+    let mut mm_ranges: Vec<(usize, usize)> = Vec::new();
+    for b in blocks {
+        let start = r.len();
+        b.residuals(&x, &mut r);
+        if b.kind.in_mm() {
+            mm_ranges.push((start, r.len()));
+        }
+    }
+    if let (Some(h), Some(t)) = (hold, target) {
+        r.extend(xyz(Block::at(&x, h) - t));
+    }
+    let r_cap = r.len();
+    let residuals = |x: &[f64]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(r_cap);
+        for b in blocks {
+            b.residuals(x, &mut out);
+        }
+        if let (Some(h), Some(t)) = (hold, target) {
+            out.extend(xyz(Block::at(x, h) - t));
+        }
+        out
+    };
     let mut costs = vec![cost(&r)];
     let mut lambda = 1e-3;
     let mut nudges = 0;
@@ -1916,59 +2146,70 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
             }
         }
         // (JᵀJ + λI) dx = −Jᵀr, built constraint by constraint over the unknowns each reads.
-        let mut a = Mat::zeros(n, n);
-        let mut g = vec![0.0; n];
-        for b in blocks {
-            let rows = b.jacobian(&x);
-            let cols: Vec<usize> = b.vars.iter().flat_map(|v| [3 * v, 3 * v + 1, 3 * v + 2]).collect();
-            for row in &rows {
-                for (i, ci) in cols.iter().enumerate() {
-                    let ji = row.d.get(i).copied().unwrap_or(0.0);
-                    if ji == 0.0 {
-                        continue;
-                    }
-                    if let Some(gi) = g.get_mut(*ci) {
-                        *gi -= ji * row.v;
-                    }
-                    for (j, cj) in cols.iter().enumerate() {
-                        let jj = row.d.get(j).copied().unwrap_or(0.0);
-                        if jj != 0.0 {
-                            a.add(*ci, *cj, ji * jj);
+        g.fill(0.0);
+        let top = match &mut system {
+            NormalSystem::Sparse(sys) => {
+                sys.fill(blocks, &block_cols, &x, hold, target, &mut g);
+                sys.max_diag()
+            }
+            NormalSystem::Dense(a) => {
+                a.data.fill(0.0);
+                for (b, cols) in blocks.iter().zip(&block_cols) {
+                    let rows = b.jacobian(&x);
+                    for row in &rows {
+                        for (i, ci) in cols.iter().enumerate() {
+                            let ji = row.d.get(i).copied().unwrap_or(0.0);
+                            if ji == 0.0 {
+                                continue;
+                            }
+                            if let Some(gi) = g.get_mut(*ci) {
+                                *gi -= ji * row.v;
+                            }
+                            for (j, cj) in cols.iter().enumerate() {
+                                let jj = row.d.get(j).copied().unwrap_or(0.0);
+                                if jj != 0.0 {
+                                    a.add(*ci, *cj, ji * jj);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        if let Some(h) = hold {
-            let t = target.unwrap_or(Vec3::ZERO);
-            let d = Block::at(&x, h) - t;
-            for (axis, v) in xyz(d).into_iter().enumerate() {
-                a.add(3 * h + axis, 3 * h + axis, 1.0);
-                if let Some(gi) = g.get_mut(3 * h + axis) {
-                    *gi -= v;
+                if let Some(h) = hold {
+                    let t = target.unwrap_or(Vec3::ZERO);
+                    let d = Block::at(&x, h) - t;
+                    for (axis, v) in xyz(d).into_iter().enumerate() {
+                        a.add(3 * h + axis, 3 * h + axis, 1.0);
+                        if let Some(gi) = g.get_mut(3 * h + axis) {
+                            *gi -= v;
+                        }
+                    }
                 }
+                (0..n).map(|c| a.get(c, c)).fold(0.0f64, f64::max)
             }
-        }
-        let top = (0..n).map(|c| a.get(c, c)).fold(0.0f64, f64::max);
+        };
         // How far a point has still to go, from the residuals that are lengths and the held
         // point's distance from where it was put.
         let held_off = hold.zip(target).map_or(0.0, |(h, t)| Block::at(&x, h).dist(t));
-        let off_mm = blocks.iter().filter(|b| b.kind.in_mm()).fold(held_off, |m, b| {
-            let mut v = Vec::new();
-            b.residuals(&x, &mut v);
-            v.iter().fold(m, |m, r| m.max(r.abs()))
-        });
+        let off_mm = mm_ranges.iter().fold(held_off, |m, &(start, end)| r.get(start..end).unwrap_or(&[]).iter().fold(m, |m, v| m.max(v.abs())));
+        let mut cur_cost = cost(&r);
         let mut improved = false;
         for _ in 0..12 {
             if *work > WORK_BUDGET {
                 // Out of work, though perhaps already solved to what is accepted.
                 return if r.iter().all(|v| v.abs() <= ACCEPT) { Lm::Done(x) } else { Lm::OutOfTime };
             }
-            let mut damped = a.clone();
-            for c in 0..n {
-                damped.add(c, c, lambda * (top + 1e-12));
-            }
-            let Some(mut dx) = linalg::solve_counted(damped, g.clone(), work) else {
+            let damp = lambda * (top + 1e-12);
+            let step = match &mut system {
+                NormalSystem::Sparse(sys) => sys.solve(damp, &g, work),
+                NormalSystem::Dense(a) => {
+                    let mut damped = a.clone();
+                    for c in 0..n {
+                        damped.add(c, c, damp);
+                    }
+                    linalg::solve_counted(damped, g.clone(), work)
+                }
+            };
+            let Some(mut dx) = step else {
                 lambda *= 10.0;
                 continue;
             };
@@ -1981,16 +2222,20 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
             }
             let trial: Vec<f64> = x.iter().zip(&dx).map(|(a, b)| a + b).collect();
             let rt = residuals(&trial);
-            if rt.iter().all(|v| v.is_finite()) && cost(&rt) < cost(&r) {
-                x = trial;
-                r = rt;
-                lambda = (lambda / 3.0).max(1e-12);
-                improved = true;
-                break;
+            if rt.iter().all(|v| v.is_finite()) {
+                let trial_cost = cost(&rt);
+                if trial_cost < cur_cost {
+                    x = trial;
+                    r = rt;
+                    cur_cost = trial_cost;
+                    lambda = (lambda / 3.0).max(1e-12);
+                    improved = true;
+                    break;
+                }
             }
             lambda *= 4.0;
         }
-        costs.push(cost(&r));
+        costs.push(cur_cost);
         if !improved {
             // No step lowers the cost: a constraint whose residual does not change to first
             // order where it starts (lines exactly or nearly parallel that must make an angle,
@@ -2074,3 +2319,7 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
 #[cfg(test)]
 #[path = "wire_solve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wire_point_fixed_tests.rs"]
+mod point_fixed_tests;

@@ -1,0 +1,280 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 22.5,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                40.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                25.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                25.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                25.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                12.5,
+                0.0
+              ],
+              "end": 4.71238898038469,
+              "radius": 12.5,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 1.5707963267948966
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.5,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                -5.0,
+                2.5,
+                0.0
+              ],
+              "start": [
+                -12.5,
+                2.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -5.0,
+                12.5,
+                0.0
+              ],
+              "start": [
+                -5.0,
+                2.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -12.5,
+                12.5,
+                0.0
+              ],
+              "start": [
+                -5.0,
+                12.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -12.5,
+                2.5,
+                0.0
+              ],
+              "start": [
+                -12.5,
+                12.5,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "SmApiShellBrepFull",
+        "kind": 6,
+        "operation": "boolean::topology_intersector::p1::relate"
+      },
+      "error": "solidcore: smlib_shell: status 1001",
+      "inputs": [
+        "b10"
+      ],
+      "op": "shell",
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 8
+            }
+          ]
+        },
+        "thickness": -1.0
+      }
+    }
+  ],
+  "case": "25721-shell-d-plate-with-box-at-its-arc-tangent-side",
+  "expected": {
+    "area_mm2": 10818.86224570732,
+    "body_count": 1,
+    "method": "t = 1, R = 12.5, r = R - t = 11.5; G(a, x) = (x sqrt(a^2 - x^2) + a^2 asin(x / a)) / 2. Every wall's inset is extended until it meets the next (SMLib's shell). Outer: D = 40 x 25 + pi R^2 / 2 = 1245.436926062; the box outside the half cylinder Q = 50 - (G(R, -7.5) - G(R, -R)) = 15.055061094 (x -12.5..-7.5, from y = 2.5 up to the circle); V0 = 22.5 D + 12.5 Q = 28210.519100059. Cavity: z 1..11.5 the section L = H + (10 (r + xa) - (G(r, xa) - G(r, -r))) with xa = -sqrt(r^2 - 10^2) = -5.678908346 (where the inset circle meets the open plane y = 2.5) and H = (40 - t)(25 - 2t) + pi r^2 / 2 = 1104.737814219, so L = 1121.626284069; z 11.5..21.5 the section H. V = V0 - 10.5 L - 10 H = 5386.064975150. Area: the outer faces less the opening (bottom D + Q, top D, box top Q, sides (40 + 25 + 40) 22.5, the arc face pi R 22.5 - R atan2(10, 7.5) 12.5, the box side 10 x 12.5); the rim left of the opening 62.5 - 4 x 10.5 = 20.5; the strip of the open plane inside the arc (xa + 7.5) 10.5; the floor L, the roof H and the box's roof L - H; the inner walls 10.5 (2 (40 - t) + (25 - 2t) + r pi / 2 + r asin(-xa / r) + 10) and 10 (2 (40 - t) + (25 - 2t) + pi r): 10818.862245707. Checked at walls the kernel builds today: 0.5 mm gives 2782.417251796 mm3 and 11152.171170177 mm2, the kernel 2782.417251796 and 11152.171170174; 1.01 mm gives 5436.351027885 and 10812.286877417, the kernel 5436.351027885 and 10812.286872052 (5e-10 in area)",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#25721"
+    ],
+    "volume_mm3": 5386.064975149844,
+    "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. SMLib fails with a bare status 1001 (the offset's merge relates an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8); walls of 0.99 and 1.01 mm build and match the derivation below"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "engine_error": "step 7 (solid.shell): SMLib shell: operation: solidcore: smlib_shell: status 1001",
+    "kernel_error": "solidcore: smlib_shell: status 1001",
+    "ran": false
+  },
+  "records": "25721-shell-d-plate-with-box-at-its-arc-tangent-side.bodies.json.gz",
+  "result": [],
+  "rig": {
+    "error": "step 7 (solid.shell): SMLib shell: operation: solidcore: smlib_shell: status 1001",
+    "known_failing": null,
+    "measured": null,
+    "refused_with": null,
+    "status": "fail"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#25721"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a plate of 40 x 25 closed on its left by a half circle (centre (0, 12.5), r 12.5), 22.5 tall, with a 7.5 x 10 x 12.5 box joined at x -12.5..-5, y 2.5..12.5, z 0..12.5 (its left face x = -12.5 touches the half cylinder along the line y = 12.5), shelled 1 mm inward with the box's face y = 2.5 open. SMLib fails with a bare status 1001 (the offset's merge relates an edge near (-11.5, 12.5, 11.5) to two edges that differ by 3e-8); walls of 0.99 and 1.01 mm build and match the derivation below",
+  "why_not": []
+}

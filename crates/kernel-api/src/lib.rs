@@ -13,8 +13,9 @@
 //! [`Backend`], its inputs and its [`OpKind`]s, solidcore's adapter for it in
 //! `crates/kernel/src/backend/<family>.rs`, and the router's entry points in
 //! `crates/kernel/src/route/<family>.rs`.
-//! It computes nothing. Bodies cross it as the record (`solidcore_record::brep::Brep`), the body
-//! format, with the operation's history in the record's indices.
+//! It computes nothing but plain reads of the record every kernel and a stub build make the same
+//! way: its exact NURBS forms ([`forms`]) and the surface a face lies on ([`brep_values`]). Bodies cross it as the record (`solidcore_record::brep::Brep`),
+//! the body format, with the operation's history in the record's indices.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -22,26 +23,113 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
+/// kernel; [`held::HeldBody::display_plan`]).
+pub use cad_mesh::DisplayPlan;
+/// A body's display plan as plain data: what a kernel's display plan hands the application, which
+/// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
+pub use cad_mesh::TessPlan;
+/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
+/// with no kernel crate has them.
+pub use cad_mesh::{Mesh, MeshTolerance};
+/// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
+/// (`docs/design/kernel-layer.md` §3, "The neutral crate").
+pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+/// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
+/// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
+/// dependency of its own on the record's crate.
+pub use solidcore_record as record;
+
 pub mod affine;
-pub mod cell_grid;
+pub mod asked;
+pub mod assembly;
+pub mod axes;
+pub mod body_values;
+pub mod brep_values;
+pub mod continuity;
 pub mod curves;
-pub mod develop;
+pub mod datum;
+pub mod developables;
+pub mod dxf;
+pub mod error;
+pub mod eval;
+pub mod exact;
 pub mod exchange;
-pub mod frames;
+pub mod face_debug;
+pub mod face_sources;
+pub mod face_surface;
+pub mod faces;
+pub mod fit;
+pub mod foot_blend;
+pub mod forms;
+pub mod hatch;
+pub mod held;
+pub mod history;
+pub mod lines;
+pub mod look;
+pub mod measure;
+pub mod mesh_fit;
 pub mod modelling;
+pub mod nets;
+pub mod picks;
+pub mod planar;
 pub mod points;
+pub mod probe;
+pub mod profiles;
 pub mod projection;
 pub mod query;
+pub mod refusals;
+pub mod regions;
+pub mod rigor;
+pub mod route;
+pub mod runtime;
+pub mod sections;
+pub mod sweep;
+pub mod tessellate;
+pub mod threads;
+pub mod topology;
+pub mod validation;
+pub mod watch;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
-pub use cell_grid::{CellGrid, CellGridLimits};
-pub use curves::{CurveRefused, Curves};
-pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten, Exchange};
-pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
-pub use modelling::{Axis2, BoolOp, ChamferSide, FilletTurn, Modelling, Primitive};
-pub use points::{Distance, PointSetSummary, Points, PointsRefused};
+pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
+pub use datum::{DatumRefused, Datums};
+pub use developables::{DevelopRefused, Developables, FlatEdge};
+pub use dxf::Dxf;
+pub use error::KernelError;
+pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
+pub use exchange::{Exchange, StepRefused};
+pub use foot_blend::FootBlends;
+pub use held::{Certainty, Rigor};
+pub use held::{
+    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
+};
+pub use lines::Lines;
+pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
+pub use mesh_fit::{MeshFit, MeshFitError};
+pub use modelling::{
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool,
+    SweptCurve, Taper, TrimKeep,
+};
+pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
+pub use picks::{CylinderFace, EdgeCircle, FacePicks};
+pub use planar::{Planar, PlanarRefused};
+pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
+pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
+pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{OutlineStretch, Queries, QueryRefused};
+pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
+pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
+pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
+pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use tessellate::{PlanarFill, TessRefused, Tessellate};
+pub use threads::Threads;
+pub use topology::{FaceLoop, Topologies, TopologyCounts};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +156,8 @@ pub enum OpKind {
     Sphere,
     /// A torus ([`Primitive::Torus`]).
     Torus,
+    /// A wedge ([`Primitive::Wedge`]).
+    Wedge,
     /// Planar regions extruded along their plane's normal ([`Modelling::extrude`]).
     Extrude,
     /// Planar regions turned about an axis ([`Modelling::revolve`]).
@@ -84,19 +174,27 @@ pub enum OpKind {
     Thicken,
     /// Faces moved along their normals ([`Modelling::offset_faces`]).
     OffsetFaces,
-    /// A cell grid planned over a profile ([`CellGrid`]).
-    CellGrid,
-    /// The exchange helpers: a STEP string, CADIR read and written ([`Exchange`]).
+    /// One face retrimmed on its rigidly moved surface ([`Modelling::transform_face`]).
+    TransformFace,
+    /// Faces tilted about a neutral plane ([`Modelling::draft`]).
+    Draft,
+    /// Faces and bodies split by a tool, and surface bodies trimmed ([`Modelling::split_body`],
+    /// [`Modelling::split_faces`], [`Modelling::trim_keep`]).
+    Split,
+    /// A profile swept along a path or a helix ([`Modelling::sweep`], [`Modelling::sweep_helix`]).
+    Sweep,
+    /// Sections lofted into a solid ([`Modelling::loft`]).
+    Loft,
+    /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
-    /// Sheet development: a sheet metal part laid out flat and folded back
-    /// ([`develop::Develop`]).
-    Develop,
     /// Points and picks: distances, centroids, stored picks, flush contacts ([`Points`]).
     Points,
     /// Exact queries of a body's record ([`Queries`]).
     Query,
-    /// Frame-stock paths, member trims and gusset plates ([`Frames`]).
-    Frames,
+    /// Planar helpers: sketch arcs, path turns, section corners, paper strokes ([`Planar`]).
+    Planar,
+    /// Hatching: line families clipped into marks, pen dots ([`hatch::Hatching`]).
+    Hatch,
     /// Planar projection: sketch curves between planes, edges read in a plane, outlines tidied
     /// ([`Projections`]).
     Projection,
@@ -104,6 +202,36 @@ pub enum OpKind {
     Affine,
     /// Curves queried and splines fitted ([`Curves`]).
     Curves,
+    /// Developable surfaces laid flat, and curves carried into the flat by proved cubic pieces
+    /// ([`Developables`]).
+    Developables,
+    /// Screw threads from the catalogue: its series and sizes, the limits of size of every class,
+    /// and the tap drills ([`Threads`]).
+    Threads,
+    /// DXF geometry: paths converted for a file, bounds, scales, entity checks ([`Dxf`]).
+    Dxf,
+    /// Blend sections: a section's frames from its points, which open sections to turn
+    /// ([`Sections`]).
+    Sections,
+    /// Planar fills: loops and unions of regions filled with triangles ([`Tessellate`]).
+    Tessellate,
+    /// The kernel's runtime: stopping its work, the code of its last failed call ([`Runtime`]).
+    Runtime,
+    /// Bodies from profiles of curves in space: revolved, extruded, planar sheets, balls
+    /// ([`Profiles`]).
+    Profiles,
+    /// A face's control net read for a client to show ([`ControlNets`]).
+    ControlNets,
+    /// A body built face by face from a record taken apart ([`assembly`]).
+    Assemble,
+    /// Datum constructions: planes, axes and points from planes, lines, points, surfaces and
+    /// edges ([`Datums`]).
+    Datum,
+    /// Bodies measured: volume, area, centre, box, topology counts, inertia and reaches
+    /// ([`Measures`]).
+    Measure,
+    /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
+    MeshFit,
 }
 
 impl OpKind {
@@ -113,6 +241,7 @@ impl OpKind {
         OpKind::Cylinder,
         OpKind::Sphere,
         OpKind::Torus,
+        OpKind::Wedge,
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
@@ -121,15 +250,31 @@ impl OpKind {
         OpKind::Shell,
         OpKind::Thicken,
         OpKind::OffsetFaces,
-        OpKind::CellGrid,
+        OpKind::TransformFace,
+        OpKind::Draft,
+        OpKind::Split,
+        OpKind::Sweep,
+        OpKind::Loft,
         OpKind::Exchange,
-        OpKind::Develop,
         OpKind::Points,
         OpKind::Query,
-        OpKind::Frames,
+        OpKind::Planar,
+        OpKind::Hatch,
         OpKind::Projection,
         OpKind::Affine,
         OpKind::Curves,
+        OpKind::Developables,
+        OpKind::Threads,
+        OpKind::Dxf,
+        OpKind::Sections,
+        OpKind::Tessellate,
+        OpKind::Runtime,
+        OpKind::Profiles,
+        OpKind::ControlNets,
+        OpKind::Assemble,
+        OpKind::Datum,
+        OpKind::Measure,
+        OpKind::MeshFit,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -139,6 +284,7 @@ impl OpKind {
             OpKind::Cylinder => "cylinder",
             OpKind::Sphere => "sphere",
             OpKind::Torus => "torus",
+            OpKind::Wedge => "wedge",
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
@@ -147,15 +293,31 @@ impl OpKind {
             OpKind::Shell => "shell",
             OpKind::Thicken => "thicken",
             OpKind::OffsetFaces => "offset_faces",
-            OpKind::CellGrid => "cell_grid",
+            OpKind::TransformFace => "transform_face",
+            OpKind::Draft => "draft",
+            OpKind::Split => "split",
+            OpKind::Sweep => "sweep",
+            OpKind::Loft => "loft",
             OpKind::Exchange => "exchange",
-            OpKind::Develop => "develop",
             OpKind::Points => "points",
             OpKind::Query => "query",
-            OpKind::Frames => "frames",
+            OpKind::Planar => "planar",
+            OpKind::Hatch => "hatch",
             OpKind::Projection => "projection",
             OpKind::Affine => "affine",
             OpKind::Curves => "curves",
+            OpKind::Developables => "developables",
+            OpKind::Threads => "threads",
+            OpKind::Dxf => "dxf",
+            OpKind::Sections => "sections",
+            OpKind::Tessellate => "tessellate",
+            OpKind::Runtime => "runtime",
+            OpKind::Profiles => "profiles",
+            OpKind::ControlNets => "control_nets",
+            OpKind::Assemble => "assemble",
+            OpKind::Datum => "datum",
+            OpKind::Measure => "measure",
+            OpKind::MeshFit => "mesh_fit",
         }
     }
 
@@ -166,6 +328,7 @@ impl OpKind {
             Primitive::Cylinder { .. } => OpKind::Cylinder,
             Primitive::Sphere { .. } => OpKind::Sphere,
             Primitive::Torus { .. } => OpKind::Torus,
+            Primitive::Wedge { .. } => OpKind::Wedge,
         }
     }
 }
@@ -246,7 +409,10 @@ pub enum BackendError {
 /// makes exactly the call it would make without the router.
 ///
 /// A body is the kernel's own form ([`Backend::Form`]); it enters as the record
-/// ([`Backend::import`]) and leaves as the record with its history ([`Backend::export`]).
+/// ([`Backend::import`]) and leaves as the record with its history ([`Backend::export`]). A
+/// kernel that can't write the record's canonical order itself takes and gives bodies in memory
+/// as exact bodies instead ([`Backend::import_exact`], [`Backend::export_exact`]), which solidcore
+/// assembles into the record: no body crosses as a file.
 ///
 /// What a kernel does is in families, one trait over this one for each, in its own module:
 /// [`Modelling`], the body-making operations. A family names its operations in [`OpKind`], so
@@ -270,12 +436,28 @@ pub trait Backend: Send + Sync + 'static {
     fn import(&self, record: &Brep) -> Result<Self::Form, Self::Error>;
     /// The form as a record in canonical order, with the history that made it.
     fn export(&self, form: &Self::Form) -> Result<Exported, Self::Error>;
+
+    /// Whether the router hands this kernel bodies as exact bodies ([`Backend::import_exact`])
+    /// rather than as the record ([`Backend::import`]).
+    fn takes_exact(&self) -> bool {
+        false
+    }
+    /// The exact body as the kernel's form, for a kernel that takes bodies that way
+    /// ([`Backend::takes_exact`]): `None` for one that takes the record.
+    fn import_exact(&self, _body: &ExactBody) -> Option<Result<Self::Form, Self::Error>> {
+        None
+    }
+    /// The form as an exact body with the history that made it, which the router assembles into
+    /// the record: `None` for a kernel that gives the record itself ([`Backend::export`]).
+    fn export_exact(&self, _form: &Self::Form) -> Option<Result<ExactExported, Self::Error>> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn every_operation_has_its_own_name() {
@@ -299,6 +481,7 @@ mod tests {
         assert_eq!(OpKind::of_primitive(&Primitive::Sphere { center: o, radius: 1.0 }), OpKind::Sphere);
         assert_eq!(OpKind::of_primitive(&Primitive::Torus { center: o, major: 2.0, minor: 1.0 }), OpKind::Torus);
         assert_eq!(OpKind::of_primitive(&Primitive::Cylinder { base: o, axis: o, radius: 1.0, height: 1.0 }), OpKind::Cylinder);
+        assert_eq!(OpKind::of_primitive(&Primitive::Wedge { corner: o, size: o, top_x: [0.0; 2], top_z: [0.0, 1.0] }), OpKind::Wedge);
     }
 
     #[test]

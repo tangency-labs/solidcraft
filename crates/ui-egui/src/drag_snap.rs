@@ -7,9 +7,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::SolveApp;
@@ -40,6 +40,9 @@ pub struct Snap {
     pub offset: Vec2,
     pub target: Target,
     pub guides: Vec<(Vec2, Vec2)>,
+    /// Target point ids and axis (`true` = horizontal / same y, `false` = vertical / same x)
+    /// for `Target::Align`, so post-drag verification checks live target positions.
+    pub align_targets: Vec<(String, bool)>,
 }
 
 impl Snap {
@@ -64,6 +67,7 @@ const CURSOR_PX: f64 = 24.0;
 thread_local! {
     static CURRENT: RefCell<Option<Snap>> = const { RefCell::new(None) };
     static SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+    static DRAG_MOVED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether sketch snap is suppressed this frame (set from the viewport via `prefs::suppress_sketch_snap_held`).
@@ -81,6 +85,25 @@ pub fn current() -> Option<Snap> {
 
 pub fn clear() {
     CURRENT.with(|c| *c.borrow_mut() = None);
+}
+
+/// Clears both the active snap and the set of points observed moving during the current drag.
+pub fn reset_drag() {
+    clear();
+    DRAG_MOVED.with(|m| m.borrow_mut().clear());
+}
+
+/// Records any sketch point whose position changed during a drag solve so constraint-coupled
+/// moving points (and curves using them) are excluded as snap targets for the rest of the drag.
+pub fn record_moved(before: &[Vec2], after: &Sketch) {
+    DRAG_MOVED.with(|m| {
+        let mut moved = m.borrow_mut();
+        for (i, &p0) in before.iter().enumerate() {
+            if after.point(i).is_some_and(|p1| p0.dist(p1) > 1e-4) && !moved.contains(&i) {
+                moved.push(i);
+            }
+        }
+    });
 }
 
 fn keep(s: Option<Snap>) -> Option<Snap> {
@@ -228,8 +251,11 @@ fn find_inner(
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
     let targets: Vec<(usize, Vec2)> =
         sk.points.iter().enumerate().filter(|(i, p)| !exclude.contains(i) && visible.takes(p)).map(|(i, p)| (i, p.pos)).collect();
-    let free_curves: Vec<usize> =
-        (0..sk.curves.len()).filter(|&c| sk.curves.get(c).is_some_and(|cu| !exclude.iter().any(|&p| cu.kind.uses(p)))).collect();
+    // A projected curve that pieces were cut from (#8979) is hidden: its pieces are the targets.
+    let cut_sources = sk.cut_sources();
+    let free_curves: Vec<usize> = (0..sk.curves.len())
+        .filter(|&c| !cut_sources.get(c).copied().unwrap_or(false) && sk.curves.get(c).is_some_and(|cu| !exclude.iter().any(|&p| cu.kind.uses(p))))
+        .collect();
     let offer = |best: &mut Option<(f64, Snap)>, d: f64, s: Snap| {
         if best.as_ref().is_none_or(|b| d < b.0) {
             *best = Some((d, s));
@@ -248,7 +274,11 @@ fn find_inner(
                 }
                 let d = p.dist(t);
                 if d < POINT_PX * mm_px {
-                    offer(&mut best, d, Snap { point: id(mi), at: t, offset: t - p, target: Target::Point(id(ti)), guides: Vec::new() });
+                    offer(
+                        &mut best,
+                        d,
+                        Snap { point: id(mi), at: t, offset: t - p, target: Target::Point(id(ti)), guides: Vec::new(), align_targets: Vec::new() },
+                    );
                 }
             }
         }
@@ -267,7 +297,18 @@ fn find_inner(
                     let m = (a + b) * 0.5;
                     let d = p.dist(m);
                     if d < POINT_PX * mm_px {
-                        offer(&mut best, d, Snap { point: id(mi), at: m, offset: m - p, target: Target::Mid(cu.id.clone()), guides: Vec::new() });
+                        offer(
+                            &mut best,
+                            d,
+                            Snap {
+                                point: id(mi),
+                                at: m,
+                                offset: m - p,
+                                target: Target::Mid(cu.id.clone()),
+                                guides: Vec::new(),
+                                align_targets: Vec::new(),
+                            },
+                        );
                     }
                 }
             }
@@ -286,6 +327,7 @@ fn find_inner(
                     offset: hit.offset,
                     target: Target::Tangent { dragged: entity.to_string(), target: hit.target },
                     guides: Vec::new(),
+                    align_targets: Vec::new(),
                 },
             );
         }
@@ -302,7 +344,18 @@ fn find_inner(
                     let d = sh.dist(p);
                     if d < CURVE_PX * mm_px {
                         let q = sh.project(p);
-                        offer(&mut best, d, Snap { point: id(mi), at: q, offset: q - p, target: Target::On(cu.id.clone()), guides: Vec::new() });
+                        offer(
+                            &mut best,
+                            d,
+                            Snap {
+                                point: id(mi),
+                                at: q,
+                                offset: q - p,
+                                target: Target::On(cu.id.clone()),
+                                guides: Vec::new(),
+                                align_targets: Vec::new(),
+                            },
+                        );
                     }
                 }
             }
@@ -316,24 +369,41 @@ fn find_inner(
         return keep(Some(s));
     }
     // Lining up: the nearest horizontal and the nearest vertical alignment, each on its own axis,
-    // preferring points near the cursor and skipping axes already locked by driving constraints so
-    // existing constraints never flicker.
+    // preferring points near the cursor and skipping axes already locked by driving constraints
+    // as well as moving targets (so Align never chases moving geometry and flickers, #23697).
+    let mut align_exclude: Vec<usize> = Vec::new();
+    if cursor.is_some() {
+        DRAG_MOVED.with(|m| align_exclude.extend(m.borrow().iter().copied()));
+    }
+    for c in &sk.constraints {
+        if !c.driven
+            && let ConstraintKind::Midpoint { p, l } = c.kind
+            && !sk.point_locked(p)
+            && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cu| &cu.kind)
+            && moving.iter().any(|&(m, _)| m == *a || m == *b)
+        {
+            align_exclude.push(p);
+        }
+    }
     let tol = ALIGN_PX * mm_px;
-    let align_pass = |filter_near: bool| -> (Option<(f64, usize, Vec2, Vec2)>, Option<(f64, usize, Vec2, Vec2)>) {
+    let align_pass = |filter_near: bool| -> (Option<(f64, usize, usize, Vec2, Vec2)>, Option<(f64, usize, usize, Vec2, Vec2)>) {
         let matches = |pt: Vec2| if filter_near { near_cursor(pt) } else { !near_cursor(pt) };
-        let (mut hx, mut vy): (Option<(f64, usize, Vec2, Vec2)>, Option<(f64, usize, Vec2, Vec2)>) = (None, None);
+        let (mut hx, mut vy): (Option<(f64, usize, usize, Vec2, Vec2)>, Option<(f64, usize, usize, Vec2, Vec2)>) = (None, None);
         for &(mi, p) in moving {
             if !matches(p) {
                 continue;
             }
             let (x_locked, y_locked) = point_axis_constrained(sk, mi, moving, exclude);
             for &(ti, t) in &targets {
+                if align_exclude.contains(&ti) {
+                    continue;
+                }
                 let (dy, dx) = ((p.y - t.y).abs(), (p.x - t.x).abs());
                 if !y_locked && !already_aligned_with(sk, mi, ti, true) && dy < tol && dx > tol && hx.is_none_or(|h| dy < h.0) {
-                    hx = Some((dy, mi, p, t));
+                    hx = Some((dy, mi, ti, p, t));
                 }
                 if !x_locked && !already_aligned_with(sk, mi, ti, false) && dx < tol && dy > tol && vy.is_none_or(|v| dx < v.0) {
-                    vy = Some((dx, mi, p, t));
+                    vy = Some((dx, mi, ti, p, t));
                 }
             }
         }
@@ -345,16 +415,19 @@ fn find_inner(
     }
     let mut offset = Vec2::ZERO;
     let mut guides = Vec::new();
+    let mut align_targets = Vec::new();
     let mut point = None;
-    if let Some((_, mi, p, t)) = hx {
+    if let Some((_, mi, ti, p, t)) = hx {
         offset.y = t.y - p.y;
         point = Some(mi);
         guides.push((t, Vec2::new(p.x, t.y)));
+        align_targets.push((id(ti), true));
     }
-    if let Some((_, mi, p, t)) = vy {
+    if let Some((_, mi, ti, p, t)) = vy {
         offset.x = t.x - p.x;
         point = point.or(Some(mi));
         guides.push((t, Vec2::new(t.x, p.y)));
+        align_targets.push((id(ti), false));
     }
     // The guides end at the snapped point (both alignments may move it).
     let Some(mi) = point else { return keep(None) };
@@ -362,12 +435,13 @@ fn find_inner(
     for g in &mut guides {
         g.1 = if (g.0.y - g.1.y).abs() < 1e-12 { Vec2::new(at.x, g.0.y) } else { Vec2::new(g.0.x, at.y) };
     }
-    keep(Some(Snap { point: id(mi), at, offset, target: Target::Align, guides }))
+    keep(Some(Snap { point: id(mi), at, offset, target: Target::Align, guides, align_targets }))
 }
 
 /// Returns true if the solved sketch `sk` actually satisfied `s` after `sketch.drag`. When an
-/// existing constraint prevents the geometry from reaching `s`, callers fall back to the unsnapped
-/// drag target and clear the snap so the geometry follows the existing constraint without flicker.
+/// existing constraint prevents the geometry from reaching `s` (or the target itself moved away),
+/// callers fall back to the unsnapped drag target and clear the snap so the geometry follows the
+/// existing constraint without flicker.
 pub fn satisfied_after_drag(sk: &Sketch, s: &Snap, mm_px: f64) -> bool {
     let tol = (0.5 * mm_px).max(1e-3);
     match &s.target {
@@ -376,7 +450,15 @@ pub fn satisfied_after_drag(sk: &Sketch, s: &Snap, mm_px: f64) -> bool {
         }
         Target::Align => {
             let Some(p) = sk.point_index(&s.point).and_then(|pi| sk.point(pi)) else { return false };
-            s.guides.iter().all(|(from, to)| if (from.y - to.y).abs() < 1e-9 { (p.y - from.y).abs() <= tol } else { (p.x - from.x).abs() <= tol })
+            if !s.align_targets.is_empty() {
+                s.align_targets.iter().all(|(tid, horizontal)| {
+                    sk.point_index(tid)
+                        .and_then(|ti| sk.point(ti))
+                        .is_some_and(|t| if *horizontal { (p.y - t.y).abs() <= tol } else { (p.x - t.x).abs() <= tol })
+                })
+            } else {
+                s.guides.iter().all(|(from, to)| if (from.y - to.y).abs() < 1e-9 { (p.y - from.y).abs() <= tol } else { (p.x - from.x).abs() <= tol })
+            }
         }
         Target::Tangent { dragged, target } => solidcraft_engine::sketch::curves_tangent_within(sk, dragged, target, tol),
     }
@@ -512,7 +594,7 @@ mod tests {
     /// A centre rectangle 30 × 20 round `center`, as Center Rectangle draws it: the centre `p5`
     /// held at the middle of the diagonal `l5`.
     fn centre_rectangle(center: [f64; 2]) -> Sketch {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let _ = s.execute("sketch.create", &json!({"plane": "XY"}));
         let corner = [center[0] + 15.0, center[1] + 10.0];
         let _ = s.execute("sketch.rectangle.center", &json!({"center": center, "corner": corner}));
@@ -544,6 +626,28 @@ mod tests {
         let snap = find(&s, &moving, &ex, 0.1).expect("a snap");
         assert_eq!((snap.point.as_str(), &snap.target), ("p5", &Target::Align), "{snap:?}");
         assert_eq!(snap.at, Vec2::new(30.0, 0.0));
+    }
+
+    /// #8979: a projected line that a piece was cut from is hidden, so a drag snaps neither to its
+    /// midpoint, its trimmed-away end nor the line itself; the piece is still a target.
+    #[test]
+    fn a_dragged_end_skips_the_hidden_source_of_a_cut_piece() {
+        let mut s = sk();
+        if let Some(l1) = s.curves.first_mut() {
+            l1.link = Some("k1".into());
+            l1.construction = true;
+        }
+        let _ = s.add_line(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), None, None, Some("l3"));
+        if let Some(piece) = s.curves.last_mut() {
+            piece.cut_from = Some("l1".into());
+        }
+        let end = s.resolve_point("l2.start").map(|i| s.points[i].id.clone()).unwrap_or_default();
+        for at in [Vec2::new(10.3, 0.4), Vec2::new(5.2, 0.3), Vec2::new(7.5, 0.3)] {
+            let snap = drag(&s, &end, at);
+            assert!(snap.as_ref().is_none_or(|x| !matches!(&x.target, Target::Point(_) | Target::Mid(_) | Target::On(_))), "{at:?}: {snap:?}");
+        }
+        let mid = drag(&s, &end, Vec2::new(2.1, 0.3)).expect("the piece's midpoint");
+        assert_eq!(mid.target, Target::Mid("l3".into()));
     }
 
     #[test]
@@ -589,18 +693,27 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, rect);
         h.app.viewport.point_drag = Some(("p3".into(), 0, None, Vec2::ZERO, true));
         CURRENT.with(|c| {
-            *c.borrow_mut() =
-                Some(Snap { point: "p3".into(), at: Vec2::new(5.0, 0.0), offset: Vec2::ZERO, target: Target::On("l1".into()), guides: Vec::new() });
+            *c.borrow_mut() = Some(Snap {
+                point: "p3".into(),
+                at: Vec2::new(5.0, 0.0),
+                offset: Vec2::ZERO,
+                target: Target::On("l1".into()),
+                guides: Vec::new(),
+                align_targets: Vec::new(),
+            });
         });
 
         let expected_stroke = Stroke::new(3.5, Tokens::view().sel_edge);
         let run_once = |scale: f32, app: &mut SolveApp| {
             app.preferences.constraint_glyph_scale = scale;
             let ctx = crate::fonts::test_context();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
                 let painter = ui.ctx().layer_painter(egui::LayerId::background());
                 show(app, &painter, &proj);
-            })
+            });
+            // Nothing is painted: drop the frame's texture changes.
+            out.textures_delta.clear();
+            out
         };
 
         let out_1x = run_once(1.0, &mut h.app);
@@ -718,5 +831,78 @@ mod tests {
         let snap_dup = find_for_drag(&s, &p_end_id, Vec2::new(12.0, 0.0), Vec2::ZERO, &[(own[0], Vec2::new(12.0, 0.0))], &ex, 0.1);
         assert!(snap_dup.is_none(), "expected no redundant Coincident snap, got {snap_dup:?}");
         clear();
+    }
+
+    /// #23697: dragging an endpoint of an almost-horizontal slot/line moves its Midpoint point,
+    /// so horizontal/vertical Align must not chase that midpoint, while constraint-creating snaps
+    /// (Point/Mid/On/Tangent) remain active.
+    #[test]
+    fn align_skips_moving_midpoint_but_allows_constraint_snaps() {
+        reset_drag();
+        let mut s = Sketch::new();
+        // Place away from the origin (0, 0) so only `mid` is within Align tolerance.
+        let axis = s.add_line(Vec2::new(5.0, 10.0), Vec2::new(25.0, 10.8), None, None, Some("l1")).unwrap();
+        let mid = s.add_point(Vec2::new(15.0, 10.4), Some("mid")).unwrap();
+        let _ = s.add_constraint(ConstraintKind::Midpoint { p: mid, l: axis }, None);
+        let end = s.resolve_point("l1.end").unwrap();
+        let end_id = s.points[end].id.clone();
+        let (own, ex) = moving_points(&s, [end_id.as_str()]);
+
+        // Near y = mid.y (10.4), far in x: must NOT offer Align against the moving midpoint.
+        let cursor_align = Vec2::new(25.0, 10.5);
+        let align = find_for_drag(&s, &end_id, cursor_align, Vec2::ZERO, &[(own[0], cursor_align)], &ex, 0.1);
+        assert!(align.is_none(), "expected no Align against moving midpoint, got {align:?}");
+
+        // Directly over `mid`: constraint-creating Point snap stays enabled.
+        let cursor_pt = Vec2::new(15.2, 10.4);
+        let pt = find_for_drag(&s, &end_id, cursor_pt, Vec2::ZERO, &[(own[0], cursor_pt)], &ex, 0.1).expect("Point snap to mid");
+        assert_eq!(pt.target, Target::Point("mid".into()));
+        reset_drag();
+    }
+
+    /// #23697: any point observed moving during the active drag is excluded from Align, while
+    /// constraint-creating snaps to it remain active.
+    #[test]
+    fn record_moved_excludes_moving_targets_from_align_only() {
+        reset_drag();
+        let mut s = Sketch::new();
+        let _ = s.add_line(Vec2::new(5.0, 10.0), Vec2::new(15.0, 10.0), None, None, Some("l1")).unwrap();
+        let other = s.add_point(Vec2::new(35.0, 10.0), Some("p_other")).unwrap();
+        let before: Vec<Vec2> = s.points.iter().map(|p| p.pos).collect();
+        s.points[other].pos = Vec2::new(35.0, 10.4);
+        record_moved(&before, &s);
+
+        let end = s.resolve_point("l1.end").unwrap();
+        let end_id = s.points[end].id.clone();
+        let (own, ex) = moving_points(&s, [end_id.as_str()]);
+
+        let cursor_align = Vec2::new(15.0, 10.5);
+        assert!(
+            find_for_drag(&s, &end_id, cursor_align, Vec2::ZERO, &[(own[0], cursor_align)], &ex, 0.1).is_none(),
+            "moved target must be excluded from Align"
+        );
+        let cursor_pt = Vec2::new(35.2, 10.4);
+        let pt = find_for_drag(&s, &end_id, cursor_pt, Vec2::ZERO, &[(own[0], cursor_pt)], &ex, 0.1).expect("Point snap stays active");
+        assert_eq!(pt.target, Target::Point("p_other".into()));
+        reset_drag();
+    }
+
+    #[test]
+    fn satisfied_after_drag_checks_live_align_target() {
+        let mut s = Sketch::new();
+        let p = s.add_point(Vec2::new(20.0, 0.4), Some("p_drag")).unwrap();
+        let t = s.add_point(Vec2::new(10.0, 0.4), Some("p_target")).unwrap();
+        let snap = Snap {
+            point: s.points[p].id.clone(),
+            at: Vec2::new(20.0, 0.4),
+            offset: Vec2::ZERO,
+            target: Target::Align,
+            guides: vec![(Vec2::new(10.0, 0.4), Vec2::new(20.0, 0.4))],
+            align_targets: vec![(s.points[t].id.clone(), true)],
+        };
+        assert!(satisfied_after_drag(&s, &snap, 0.1));
+        // If the target shifted away during the solve, Align is no longer satisfied.
+        s.points[t].pos.y = 0.2;
+        assert!(!satisfied_after_drag(&s, &snap, 0.1));
     }
 }

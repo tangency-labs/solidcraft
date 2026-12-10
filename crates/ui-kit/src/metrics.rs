@@ -46,6 +46,12 @@ pub(super) fn label_width(ui: &Ui, text: &str) -> f32 {
 pub struct ContentWidth;
 
 impl ContentWidth {
+    /// Width of native tabular text (`Text::MonoInline`) in the body font.
+    pub fn monospace(ui: &Ui, text: &str) -> f32 {
+        let t = Tokens::get();
+        ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::monospace(t.font_body), t.form_ink).size().x.ceil()
+    }
+
     pub fn label(ui: &Ui, text: &str) -> f32 {
         label_width(ui, text)
     }
@@ -128,9 +134,34 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
 #[path = "metrics_tests.rs"]
 mod tests;
 
+/// Row density for [`crate::table_custom`] and [`crate::Grid`]: `Regular` leaves `space_8` around
+/// each row's controls ([`table_row_height`]); `Compact` drops that extra height for long lists
+/// ([`compact_table_row_height`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableDensity {
+    #[default]
+    Regular,
+    Compact,
+}
+
+impl TableDensity {
+    /// Row height for this density. Tokens: `control_height`, `space_8`.
+    pub fn row_height(self) -> f32 {
+        match self {
+            TableDensity::Regular => table_row_height(),
+            TableDensity::Compact => compact_table_row_height(),
+        }
+    }
+}
+
 /// Table rows leave four points above/below the shared control. Tokens: control_height, space_8.
 pub fn table_row_height() -> f32 {
     Tokens::get().control_height + Tokens::get().space_8
+}
+
+/// Compact table rows drop the extra `space_8` for dense long lists. Tokens: `control_height`.
+pub fn compact_table_row_height() -> f32 {
+    Tokens::get().control_height
 }
 
 /// Label/control gutter for the same responsive form grid as label_column.

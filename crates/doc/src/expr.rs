@@ -1,12 +1,14 @@
 //! Parameter expressions: `2 * width + 5 mm`, `angle / 2`, `sqrt(a^2 + b^2)`, `atan2(h; w)`.
 //!
-//! Values carry a simple dimension (powers of length and angle). Lengths are millimetres and
-//! angles radians internally. A unit-less number added to a dimensioned value takes that value's
-//! unit: the parameter's own unit when it has one (`width + 5` adds 5 in for an inch
-//! parameter), else millimetres and degrees. A unit-less final result takes the expected unit
-//! (`2` for an inch parameter is 2 in). Trigonometric functions take an angle; a unit-less
-//! argument is read as degrees.
+//! Values carry a simple dimension (powers of length, angle and mass; a volume is a length³ and an
+//! area a length²). Lengths are millimetres, angles radians and masses grams internally. A
+//! unit-less number added to a dimensioned value takes that value's unit: the parameter's own
+//! unit when it has one (`width + 5` adds 5 in for an inch parameter, `load + 1` 1 kg for a
+//! kilogram one), else in its kind's default unit: millimetres, degrees, kilograms, mm³ and mm².
+//! A unit-less final result takes the expected unit (`2` for an inch parameter is 2 in).
+//! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -110,23 +112,53 @@ pub enum Kind {
     Length,
     Angle,
     Unitless,
+    Mass,
+    Volume,
+    Area,
 }
 
 impl Kind {
+    /// Every kind there is.
+    pub const ALL: [Kind; 6] = [Kind::Length, Kind::Angle, Kind::Unitless, Kind::Mass, Kind::Volume, Kind::Area];
+
     pub fn from_unit(u: &str) -> Kind {
         unit_info(u).map(|(k, _)| k).unwrap_or(Kind::Length)
     }
-    /// The unit a new parameter of this kind gets (`mm`, `deg` or none).
+    /// The unit a new parameter of this kind gets (`mm`, `deg`, `kg`, `mm³`, `mm²` or none). A
+    /// mass shows in kilograms, though it is worked out in grams.
     pub fn default_unit(self) -> &'static str {
         match self {
             Kind::Length => "mm",
             Kind::Angle => "deg",
             Kind::Unitless => "",
+            Kind::Mass => "kg",
+            Kind::Volume => "mm³",
+            Kind::Area => "mm²",
         }
+    }
+    /// The powers of length, angle and mass of a value of this kind.
+    fn dims(self) -> Dims {
+        match self {
+            Kind::Length => [1, 0, 0],
+            Kind::Angle => [0, 1, 0],
+            Kind::Unitless => [0, 0, 0],
+            Kind::Mass => [0, 0, 1],
+            Kind::Volume => [3, 0, 0],
+            Kind::Area => [2, 0, 0],
+        }
+    }
+    /// The kind of a value with these powers, if it is of one (a length times an angle is not).
+    fn of_dims(dims: Dims) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.dims() == dims)
     }
 }
 
-/// Units a parameter or an expression may use: name, kind and size (mm or radians).
+/// Units a parameter or an expression may use: name, kind and size (mm, radians, grams, mm³ or
+/// mm²). A unit's name can't be a parameter's, but an older design can have a parameter called a
+/// new unit word: a change that adds words renames those as the design opens, with a format step
+/// of its own that keeps its words (as `mass-volume-and-area-units.rs` does). Left out on purpose:
+/// `l`, `L` and `t` (common names of a length or a thickness), powers in ASCII such as `m3` (an M3
+/// screw; `cm^3` works) and `oz` (a mass or a volume?).
 pub const UNITS: &[(&str, Kind, f64)] = &[
     ("mm", Kind::Length, 1.0),
     ("cm", Kind::Length, 10.0),
@@ -142,6 +174,20 @@ pub const UNITS: &[(&str, Kind, f64)] = &[
     ("nm", Kind::Length, 1e-6),
     ("deg", Kind::Angle, std::f64::consts::PI / 180.0),
     ("rad", Kind::Angle, 1.0),
+    ("g", Kind::Mass, 1.0),
+    ("kg", Kind::Mass, 1000.0),
+    ("lb", Kind::Mass, 453.592_37),
+    ("ml", Kind::Volume, 1000.0),
+    ("mm³", Kind::Volume, 1.0),
+    ("cm³", Kind::Volume, 1000.0),
+    ("m³", Kind::Volume, 1e9),
+    ("in³", Kind::Volume, 16_387.064),
+    ("ft³", Kind::Volume, 28_316_846.592),
+    ("mm²", Kind::Area, 1.0),
+    ("cm²", Kind::Area, 100.0),
+    ("m²", Kind::Area, 1e6),
+    ("in²", Kind::Area, 645.16),
+    ("ft²", Kind::Area, 92_903.04),
 ];
 
 /// Functions an expression may call (name, signature) — for autocomplete and help.
@@ -160,6 +206,13 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("floor", "floor(x)"),
     ("ceil", "ceil(x)"),
     ("round", "round(x)"),
+    ("if", "if(condition, then, else): `then` when the condition is not 0 (both branches are evaluated)"),
+    ("lt", "lt(a, b): 1 when a < b, else 0 (same units)"),
+    ("le", "le(a, b): 1 when a <= b, else 0"),
+    ("gt", "gt(a, b): 1 when a > b, else 0"),
+    ("ge", "ge(a, b): 1 when a >= b, else 0"),
+    ("eq", "eq(a, b): 1 when a equals b (relative tolerance 1e-9), else 0"),
+    ("ne", "ne(a, b): 1 when a differs from b, else 0"),
     ("exp", "exp(x)"),
     ("sinh", "sinh(x)"),
     ("cosh", "cosh(x)"),
@@ -180,7 +233,8 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
 /// Constants an expression may use.
 pub const CONSTANTS: &[&str] = &["pi", "PI"];
 
-/// Kind and size (mm or radians per unit) of a parameter's unit; empty means unit-less.
+/// Kind and size (mm, radians, grams, mm³ or mm² per unit) of a parameter's unit; empty means
+/// unit-less.
 pub fn unit_info(u: &str) -> Option<(Kind, f64)> {
     match u.trim() {
         "" | "none" | "unitless" => Some((Kind::Unitless, 1.0)),
@@ -195,38 +249,75 @@ pub fn unit_info(u: &str) -> Option<(Kind, f64)> {
 /// The spelling `UNITS` lists a unit under. The micro prefix is typed as the micro sign (U+00B5,
 /// what the Option key gives on a Mac) or as the Greek letter mu (U+03BC, what a Greek layout and
 /// most text on the web use): both are a micrometre.
-fn canonical_unit(name: &str) -> &str {
+pub(crate) fn canonical_unit(name: &str) -> &str {
     if name == "\u{3bc}m" { "\u{b5}m" } else { name }
 }
 
-/// How unit-less numbers are read: millimetres / degrees by default.
+/// Why `u` can't be a parameter's unit (None = it is one), naming every unit [`UNITS`] has.
+pub fn unit_problem(u: &str) -> Option<String> {
+    if unit_info(u).is_some() {
+        return None;
+    }
+    let names: Vec<&str> = UNITS.iter().map(|(name, _, _)| *name).collect();
+    Some(format!("unknown unit `{u}` ({} or none)", names.join(", ")))
+}
+
+/// How unit-less numbers are read: by default in each kind's default unit (`Kind::default_unit`:
+/// millimetres, degrees, kilograms, mm³ and mm²), so a bare number means what it shows as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Defaults {
     /// Millimetres per unit-less length number.
     pub len: f64,
     /// Radians per unit-less angle number.
     pub ang: f64,
+    /// Grams per unit-less mass number (1000 by default: kilograms).
+    pub mass: f64,
+    /// Cubic millimetres per unit-less volume number.
+    pub vol: f64,
+    /// Square millimetres per unit-less area number.
+    pub area: f64,
 }
 
 impl Default for Defaults {
     fn default() -> Self {
-        Defaults { len: 1.0, ang: std::f64::consts::PI / 180.0 }
+        Defaults { len: 1.0, ang: std::f64::consts::PI / 180.0, mass: 1000.0, vol: 1.0, area: 1.0 }
     }
 }
 
 impl Defaults {
-    /// Defaults for a parameter with this unit (`in` reads bare numbers as inches); the
-    /// document's length unit covers the other kind.
+    /// Defaults for a parameter with this unit (`in` reads bare numbers as inches, `kg` as
+    /// kilograms); the document's length unit covers lengths for the other kinds.
     pub fn for_unit(unit: &str, doc_len: f64) -> Defaults {
-        let mut d = Defaults { len: doc_len, ..Defaults::default() };
+        // An area or a volume follows the length, as its square or cube.
+        let mut d = Defaults { len: doc_len, area: doc_len * doc_len, vol: doc_len * doc_len * doc_len, ..Defaults::default() };
         match unit_info(unit) {
             Some((Kind::Length, s)) => d.len = s,
             Some((Kind::Angle, s)) => d.ang = s,
+            Some((Kind::Mass, s)) => d.mass = s,
+            Some((Kind::Volume, s)) => d.vol = s,
+            Some((Kind::Area, s)) => d.area = s,
             _ => {}
         }
         d
     }
+    /// The size of a unit-less number read as a value of kind `k`.
+    fn scale(self, k: Kind) -> f64 {
+        match k {
+            Kind::Length => self.len,
+            Kind::Angle => self.ang,
+            Kind::Unitless => 1.0,
+            Kind::Mass => self.mass,
+            Kind::Volume => self.vol,
+            Kind::Area => self.area,
+        }
+    }
 }
+
+/// A value's powers of length, angle and mass, in that order (`[-3, 0, 1]` is a density).
+type Dims = [i8; 3];
+
+/// The names of the powers, in [`Dims`] order.
+const POWERS: [&str; 3] = ["length", "angle", "mass"];
 
 /// A dimensioned value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,56 +325,70 @@ pub struct Value {
     pub v: f64,
     pub len: i8,
     pub ang: i8,
+    pub mass: i8,
 }
 
 impl Value {
+    /// `x` (in mm, radians, grams, mm³ or mm²) as a value of kind `k`.
+    pub fn of_kind(k: Kind, x: f64) -> Value {
+        Value::with_dims(x, k.dims())
+    }
     pub fn num(v: f64) -> Value {
-        Value { v, len: 0, ang: 0 }
+        Value::of_kind(Kind::Unitless, v)
     }
     pub fn length(mm: f64) -> Value {
-        Value { v: mm, len: 1, ang: 0 }
+        Value::of_kind(Kind::Length, mm)
     }
     pub fn angle(rad: f64) -> Value {
-        Value { v: rad, len: 0, ang: 1 }
+        Value::of_kind(Kind::Angle, rad)
+    }
+    pub fn mass(g: f64) -> Value {
+        Value::of_kind(Kind::Mass, g)
+    }
+    /// The value's powers. Units are compared through these alone, so a later power is one more
+    /// field here.
+    fn dims(&self) -> Dims {
+        [self.len, self.ang, self.mass]
+    }
+    fn same_dims(&self, other: &Value) -> bool {
+        self.dims() == other.dims()
+    }
+    /// A number with these powers.
+    fn with_dims(v: f64, [len, ang, mass]: Dims) -> Value {
+        Value { v, len, ang, mass }
     }
     pub fn unitless(&self) -> bool {
-        self.len == 0 && self.ang == 0
+        self.dims() == [0; 3]
     }
-    /// The value's kind, if it is a plain length, angle or number.
+    /// The value's kind, if it is a plain length, angle, mass, volume, area or number (a density
+    /// is none of them).
     pub fn kind(&self) -> Option<Kind> {
-        match (self.len, self.ang) {
-            (0, 0) => Some(Kind::Unitless),
-            (1, 0) => Some(Kind::Length),
-            (0, 1) => Some(Kind::Angle),
-            _ => None,
-        }
+        Kind::of_dims(self.dims())
     }
-    /// Convert to the expected kind (mm or radians); unit-less numbers are mm / degrees.
+    /// Convert to the expected kind (mm, radians, grams, mm³ or mm²); unit-less numbers are read
+    /// in the default units.
     pub fn to_kind(self, k: Kind) -> Result<f64, DocError> {
         self.to_kind_in(k, Defaults::default())
     }
     /// Convert to the expected kind, reading a unit-less result in the given defaults.
     pub fn to_kind_in(self, k: Kind, d: Defaults) -> Result<f64, DocError> {
-        let out = match k {
-            Kind::Length if self.len == 1 && self.ang == 0 => self.v,
-            Kind::Length if self.unitless() => self.v * d.len,
-            Kind::Angle if self.ang == 1 && self.len == 0 => self.v,
-            Kind::Angle if self.unitless() => self.v * d.ang,
-            Kind::Unitless if self.unitless() => self.v,
-            _ => {
-                let hint = if k == Kind::Unitless && self.len == 1 && self.ang == 0 {
-                    " (a count needs a unit-less value: divide by a length, e.g. `floor(L / (210 mm))`)"
-                } else if k == Kind::Length && self.len > 1 && self.ang == 0 {
-                    " (a length needs a 1D value: divide by a length, e.g. `(L * L) / (1 mm)`, or set the parameter's Unit to none in Parameters)"
-                } else {
-                    ""
-                };
-                return Err(DocError::Expr(format!("expected {}, got {}{hint}", kind_word(k), self.describe())));
-            }
+        let out = if self.kind() == Some(k) {
+            self.v
+        } else if self.unitless() {
+            self.v * d.scale(k)
+        } else {
+            let hint = if k == Kind::Unitless && self.dims() == Kind::Length.dims() {
+                " (a count needs a unit-less value: divide by a length, e.g. `floor(L / (210 mm))`)"
+            } else if k == Kind::Length && self.len > 1 && self.ang == 0 && self.mass == 0 {
+                " (a length needs a 1D value: divide by a length, e.g. `(L * L) / (1 mm)`, or set the parameter's Unit to none in Parameters)"
+            } else {
+                ""
+            };
+            return Err(DocError::Expr(format!("expected {}, got {}{hint}", kind_word(k), self.describe())));
         };
         if out.is_finite() { Ok(out) } else { Err(DocError::Expr("result is not a finite number".into())) }
     }
-    /// "a length", "an angle", "length²"…
+    /// "a length", "an angle", "a value in length^-3·mass"…
     pub fn describe(&self) -> String {
         match self.kind() {
             Some(k) => kind_word(k).to_string(),
@@ -293,7 +398,7 @@ impl Value {
                     1 => name.to_string(),
                     _ => format!("{name}^{n}"),
                 };
-                let parts: Vec<String> = [pow("length", self.len), pow("angle", self.ang)].into_iter().filter(|s| !s.is_empty()).collect();
+                let parts: Vec<String> = POWERS.into_iter().zip(self.dims()).map(|(name, n)| pow(name, n)).filter(|s| !s.is_empty()).collect();
                 format!("a value in {}", parts.join("·"))
             }
         }
@@ -305,19 +410,24 @@ fn kind_word(k: Kind) -> &'static str {
         Kind::Length => "a length",
         Kind::Angle => "an angle",
         Kind::Unitless => "a unit-less number",
+        Kind::Mass => "a mass",
+        Kind::Volume => "a volume",
+        Kind::Area => "an area",
     }
 }
 
-/// A number in the given unit (e.g. 50.8 mm in `in` is 2); unknown units leave it as is.
+/// A number in the given unit (e.g. 50.8 mm in `in` is 2, 500 g in `kg` 0.5); a unit of another
+/// kind than the value's, or an unknown one, leaves it as is.
 pub fn value_in_unit(v: Value, unit: &str) -> f64 {
-    match (unit_info(unit), v.kind()) {
-        (Some((Kind::Length, s)), Some(Kind::Length)) | (Some((Kind::Angle, s)), Some(Kind::Angle)) if s != 0.0 => v.v / s,
+    match unit_info(unit) {
+        Some((k, s)) if v.kind() == Some(k) && s != 0.0 => v.v / s,
         _ => v.v,
     }
 }
 
 /// The number a reply reports for a value: millimetres for a length, degrees for an angle,
-/// as-is for a unit-less or compound value. One meaning of `value` in every reply (#10747).
+/// grams for a mass, mm³ for a volume, mm² for an area, as-is for a unit-less or compound
+/// value. One meaning of `value` in every reply (#10747).
 pub fn reported_value(v: Value) -> f64 {
     match v.kind() {
         Some(Kind::Angle) => v.v.to_degrees(),
@@ -340,10 +450,7 @@ pub fn round_reported(v: f64) -> f64 {
 
 fn unit(name: &str) -> Option<Value> {
     let name = canonical_unit(name);
-    UNITS.iter().find(|(n, _, _)| *n == name).map(|(_, k, s)| match k {
-        Kind::Angle => Value::angle(*s),
-        _ => Value::length(*s),
-    })
+    UNITS.iter().find(|(n, _, _)| *n == name).map(|(_, k, s)| Value::of_kind(*k, *s))
 }
 
 const INCH_MM: f64 = 25.4;
@@ -390,7 +497,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     if s.len() > MAX_LEN {
         return Err(DocError::Expr("expression too long".into()));
     }
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    // Each character as the grammar reads it ([`ascii_form`]), at its byte offset in `s`: the
+    // spans still point into the text as typed.
+    let cs: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (b, ascii_form(c))).collect();
     let at = |i: usize| cs.get(i).map(|x| x.0).unwrap_or(s.len());
     let mut i = 0;
     let mut out = Vec::new();
@@ -452,7 +561,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t = s.get(at(st)..at(i)).unwrap_or_default();
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -521,6 +630,19 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     Ok(out)
 }
 
+/// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
+/// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
+/// parentheses, and the ideographic space. Any other character, letters included, stays as it
+/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+fn ascii_form(c: char) -> char {
+    match c {
+        // The full-width block mirrors ASCII 0xFEE0 higher.
+        '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
+}
+
 /// Whether the innermost open parenthesis is a function call's.
 fn in_call(parens: &[bool]) -> bool {
     parens.last() == Some(&true)
@@ -583,10 +705,14 @@ fn lex(s: &str) -> Result<Vec<Tok>, DocError> {
     Ok(lex_spans(s)?.into_iter().map(|(t, _, _)| t).collect())
 }
 
+/// Is the identifier token at `i` a function's name, called (followed by `(`)?
+fn is_call(toks: &[Tok], i: usize) -> bool {
+    matches!(toks.get(i + 1), Some(Tok::Op('(')))
+}
+
 /// Is the identifier token at `i` a reference to a parameter (not a call, unit or constant)?
 fn is_reference(toks: &[Tok], i: usize, id: &str) -> bool {
-    let is_call = matches!(toks.get(i + 1), Some(Tok::Op('(')));
-    !is_call && unit(id).is_none() && !is_constant(id) && !is_member_part(toks, i)
+    !is_call(toks, i) && unit(id).is_none() && !is_constant(id) && !is_member_part(toks, i)
 }
 
 /// Is the identifier token at `i` part of a name with dots (a point's coordinate, `p1.x`)?
@@ -688,6 +814,43 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
+    rename_where(s, old, new, is_reference)
+}
+
+/// Render a diagnostic formula with its parameter names replaced. A definition or point
+/// member has additional user text, and an unknown function name is not safe to share.
+pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
+    if definition(s).is_some() {
+        return None;
+    }
+    let spans = lex_spans(s).ok()?;
+    let tokens: Vec<_> = spans.iter().map(|(token, _, _)| token.clone()).collect();
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    for (index, (token, start, end)) in spans.iter().enumerate() {
+        let Tok::Id(name) = token else { continue };
+        if is_member_part(&tokens, index) || (is_call(&tokens, index) && reserved_kind(name) != Some("function")) {
+            return None;
+        }
+        if is_reference(&tokens, index, name) {
+            result.push_str(s.get(last..*start)?);
+            result.push_str(&replace(name));
+            last = *end;
+        }
+    }
+    result.push_str(s.get(last..)?);
+    Some(result)
+}
+
+/// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
+/// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
+/// design's parameter named after what is now a unit.
+pub fn rename_word(s: &str, old: &str, new: &str) -> String {
+    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+}
+
+/// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
+fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
@@ -695,9 +858,15 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
             && id == old
-            && is_reference(&toks, i, id)
+            && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
+            // Written straight after a number, a name that starts like an exponent would join it:
+            // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
+            let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+                out.push(' ');
+            }
             out.push_str(new);
             last = *b;
         }
@@ -706,8 +875,29 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     out
 }
 
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
+}
+
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
 pub fn is_literal(s: &str) -> bool {
+    #[cfg(test)]
+    crate::eval::cost_tests::count_literal_read();
     // A definition names its value: it is not just a number, whatever it defines (#4071).
     if definition(s).is_some() {
         return false;
@@ -734,7 +924,7 @@ pub fn is_bare_number(s: &str) -> bool {
 
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
-fn is_name_shaped(s: &str) -> bool {
+pub(crate) fn is_name_shaped(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
@@ -753,10 +943,32 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
 }
 
+/// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
+/// The marker is read only at the start, so text that puts an expression inside a larger one
+/// (`-(…)`, `(…) / 2`) puts this in.
+pub fn without_formula_marker(s: &str) -> &str {
+    s.trim_start().strip_prefix('=').unwrap_or(s)
+}
+
 /// The length unit of a design with these units: `mm` unless they name another length unit.
 pub fn length_unit_or_mm(units: &str) -> &str {
     let u = units.trim();
     if unit_info(u).is_some_and(|(k, _)| k == Kind::Length) { u } else { "mm" }
+}
+
+/// The unit a value of kind `k` shows in for a design in `units`: a length in the design's unit
+/// ([`length_unit_or_mm`]), an area or a volume in its square or cube when the table has one
+/// (`in²`, `ft³`), and anything else in its kind's default.
+pub fn unit_for_design(k: Kind, units: &str) -> String {
+    let length = length_unit_or_mm(units);
+    let power = match k {
+        Kind::Length => return length.into(),
+        Kind::Area => "²",
+        Kind::Volume => "³",
+        _ => return k.default_unit().into(),
+    };
+    let unit = format!("{length}{power}");
+    if unit_info(&unit).is_some_and(|(kind, _)| kind == k) { unit } else { k.default_unit().into() }
 }
 
 struct Parser<'a> {
@@ -989,53 +1201,50 @@ impl Parser<'_> {
     }
 }
 
-/// A unit-less number next to a dimensioned value, in that value's default unit.
-fn scale_bare(x: Value, len: i8, ang: i8, d: Defaults) -> f64 {
-    if !x.unitless() {
-        x.v
-    } else if len == 1 && ang == 0 {
-        x.v * d.len
-    } else if ang == 1 && len == 0 {
-        x.v * d.ang
-    } else {
-        x.v
+/// A unit-less number next to a value with these powers, in that value's default unit.
+fn scale_bare(x: Value, dims: Dims, d: Defaults) -> f64 {
+    match Kind::of_dims(dims) {
+        Some(k) if x.unitless() => x.v * d.scale(k),
+        _ => x.v,
     }
 }
 
 fn add(a: Value, b: Value, sub: bool, d: Defaults) -> Result<Value, DocError> {
-    let (len, ang) = if a.unitless() {
-        (b.len, b.ang)
-    } else if b.unitless() || (a.len == b.len && a.ang == b.ang) {
-        (a.len, a.ang)
+    let dims = if a.unitless() {
+        b.dims()
+    } else if b.unitless() || a.same_dims(&b) {
+        a.dims()
     } else {
         return Err(DocError::Expr(format!("cannot {} {} and {}", if sub { "subtract" } else { "add" }, a.describe(), b.describe())));
     };
-    let (x, y) = (scale_bare(a, len, ang, d), scale_bare(b, len, ang, d));
-    Ok(Value { v: if sub { x - y } else { x + y }, len, ang })
+    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    Ok(Value::with_dims(if sub { x - y } else { x + y }, dims))
 }
 
-fn dims(a: i8, b: i8, sub: bool) -> Result<i8, DocError> {
-    let r = if sub { a.checked_sub(b) } else { a.checked_add(b) };
-    r.filter(|x| x.abs() <= 16).ok_or_else(|| DocError::Expr("unit powers too large".into()))
+/// Unit powers combined power by power with `f`, each within ±16 (checked as a range: `abs` of
+/// -128, which 16 × -8 makes, overflows).
+fn combine(a: Dims, b: Dims, f: impl Fn(i8, i8) -> Option<i8>) -> Result<Dims, DocError> {
+    let mut out = [0; 3];
+    for (o, (x, y)) in out.iter_mut().zip(a.into_iter().zip(b)) {
+        *o = f(x, y).filter(|p| (-16..=16).contains(p)).ok_or_else(|| DocError::Expr("unit powers too large".into()))?;
+    }
+    Ok(out)
 }
 
 fn mul(a: Value, b: Value, div: bool) -> Result<Value, DocError> {
-    if div {
-        if b.v == 0.0 {
-            return Err(DocError::Expr("division by zero".into()));
-        }
-        Ok(Value { v: a.v / b.v, len: dims(a.len, b.len, true)?, ang: dims(a.ang, b.ang, true)? })
-    } else {
-        Ok(Value { v: a.v * b.v, len: dims(a.len, b.len, false)?, ang: dims(a.ang, b.ang, false)? })
+    if div && b.v == 0.0 {
+        return Err(DocError::Expr("division by zero".into()));
     }
+    let dims = combine(a.dims(), b.dims(), |x, y| if div { x.checked_sub(y) } else { x.checked_add(y) })?;
+    Ok(Value::with_dims(if div { a.v / b.v } else { a.v * b.v }, dims))
 }
 
 fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
-    let (len, ang) = if a.unitless() { (b.len, b.ang) } else { (a.len, a.ang) };
-    if !(a.unitless() || b.unitless() || (a.len == b.len && a.ang == b.ang)) {
+    let dims = if a.unitless() { b.dims() } else { a.dims() };
+    if !(a.unitless() || b.unitless() || a.same_dims(&b)) {
         return Err(DocError::Expr(format!("cannot take {} modulo {}", a.describe(), b.describe())));
     }
-    let (x, y) = (scale_bare(a, len, ang, d), scale_bare(b, len, ang, d));
+    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
     if y == 0.0 {
         return Err(DocError::Expr("modulo by zero".into()));
     }
@@ -1046,9 +1255,9 @@ fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
     let q = x / y;
     let nearest = q.round();
     if nearest != 0.0 && nearest.abs() < 1e12 && (q - nearest).abs() <= 4.0 * f64::EPSILON * nearest.abs() {
-        return Ok(Value { v: 0.0, len, ang });
+        return Ok(Value::with_dims(0.0, dims));
     }
-    Ok(Value { v: x.rem_euclid(y), len, ang })
+    Ok(Value::with_dims(x.rem_euclid(y), dims))
 }
 
 fn pow(base: Value, e: Value) -> Result<Value, DocError> {
@@ -1057,10 +1266,10 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     }
     let n = e.v;
     let k = if (n - n.round()).abs() < 1e-12 && n.abs() < 16.0 { n.round() as i8 } else { 0 };
-    if !base.unitless() && k == 0 {
+    if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
-    Ok(Value { v: base.v.powf(n), len: dims(0, base.len.saturating_mul(k), false)?, ang: dims(0, base.ang.saturating_mul(k), false)? })
+    Ok(Value::with_dims(base.v.det_powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
 }
 
 /// The whole number of quarter turns an angle in radians is, if it is one up to rounding: `90 deg`
@@ -1082,14 +1291,10 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         [a, b] => Ok((*a, *b)),
         _ => Err(DocError::Expr(format!("`{f}` takes two arguments"))),
     };
-    let rad = |a: Value| {
-        if a.ang == 1 && a.len == 0 {
-            Ok(a.v)
-        } else if a.unitless() {
-            Ok(a.v * d.ang)
-        } else {
-            Err(DocError::Expr(format!("`{f}` needs an angle, not {}", a.describe())))
-        }
+    let rad = |a: Value| match a.kind() {
+        Some(Kind::Angle) => Ok(a.v),
+        Some(Kind::Unitless) => Ok(a.v * d.ang),
+        _ => Err(DocError::Expr(format!("`{f}` needs an angle, not {}", a.describe()))),
     };
     let num = |a: Value| if a.unitless() { Ok(a.v) } else { Err(DocError::Expr(format!("`{f}` needs a unit-less number, not {}", a.describe()))) };
     let same = |a: Value, b: Value| -> Result<(Value, Value), DocError> {
@@ -1104,14 +1309,14 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [0.0, 1.0, 0.0, -1.0][n.rem_euclid(4) as usize],
-                None => a.sin(),
+                None => a.det_sin(),
             })
         }
         "cos" => {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [1.0, 0.0, -1.0, 0.0][n.rem_euclid(4) as usize],
-                None => a.cos(),
+                None => a.det_cos(),
             })
         }
         "tan" => {
@@ -1119,7 +1324,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             // Only a half turn is exact: the tangent of an odd quarter turn is not a number.
             Value::num(match quarter_turns(a) {
                 Some(n) if n % 2 == 0 => 0.0,
-                _ => a.tan(),
+                _ => a.det_tan(),
             })
         }
         "asin" | "acos" => {
@@ -1127,26 +1332,26 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
-            Value::angle(if f == "asin" { x.asin() } else { x.acos() })
+            Value::angle(if f == "asin" { x.det_asin() } else { x.det_acos() })
         }
-        "atan" => Value::angle(num(one()?)?.atan()),
+        "atan" => Value::angle(num(one()?)?.det_atan()),
         "atan2" => {
             let (y, x) = two()?;
             let (y, x) = same(y, x)?;
-            if y.len != x.len || y.ang != x.ang {
+            if !y.same_dims(&x) {
                 return Err(DocError::Expr("`atan2` needs two values with the same units".into()));
             }
-            Value::angle(y.v.atan2(x.v))
+            Value::angle(y.v.det_atan2(x.v))
         }
         "sqrt" => {
             let a = one()?;
-            if a.len % 2 != 0 || a.ang % 2 != 0 {
+            if a.dims().iter().any(|p| p % 2 != 0) {
                 return Err(DocError::Expr("sqrt of an odd power of a unit".into()));
             }
             if a.v < 0.0 {
                 return Err(DocError::Expr("sqrt of a negative number".into()));
             }
-            Value { v: a.v.sqrt(), len: a.len / 2, ang: a.ang / 2 }
+            Value::with_dims(a.v.sqrt(), a.dims().map(|p| p / 2))
         }
         "abs" => {
             let a = one()?;
@@ -1160,7 +1365,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "floor" | "ceil" | "round" | "trunc" => {
             let a = one()?;
             // Round in the value's own default unit (round(2.4 in) = 2 in for an inch parameter).
-            let scale = scale_bare(Value::num(1.0), a.len, a.ang, d);
+            let scale = scale_bare(Value::num(1.0), a.dims(), d);
             let x = if scale != 0.0 { a.v / scale } else { a.v };
             // Unit conversions leave a rounding error of an ulp or two (`3 in / 1 in` is
             // 2.9999999999999996): a value that close to a whole number is that number, so `floor`
@@ -1176,39 +1381,39 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             };
             unit_fn(r * if scale != 0.0 { scale } else { 1.0 }, a)
         }
-        "exp" => Value::num(num(one()?)?.exp()),
-        "sinh" => Value::num(num(one()?)?.sinh()),
-        "cosh" => Value::num(num(one()?)?.cosh()),
-        "tanh" => Value::num(num(one()?)?.tanh()),
-        "asinh" => Value::num(num(one()?)?.asinh()),
+        "exp" => Value::num(num(one()?)?.det_exp()),
+        "sinh" => Value::num(num(one()?)?.det_sinh()),
+        "cosh" => Value::num(num(one()?)?.det_cosh()),
+        "tanh" => Value::num(num(one()?)?.det_tanh()),
+        "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
             let x = num(one()?)?;
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
-            Value::num(x.acosh())
+            Value::num(x.det_acosh())
         }
         "atanh" => {
             let x = num(one()?)?;
             if !(x > -1.0 && x < 1.0) {
                 return Err(DocError::Expr("`atanh` needs a number between -1 and 1, both excluded".into()));
             }
-            Value::num(x.atanh())
+            Value::num(x.det_atanh())
         }
         "ln" | "log" | "log10" => {
             let x = num(one()?)?;
             if x <= 0.0 {
                 return Err(DocError::Expr(format!("`{f}` needs a positive number")));
             }
-            Value::num(if f == "ln" { x.ln() } else { x.log10() })
+            Value::num(if f == "ln" { x.det_ln() } else { x.det_log10() })
         }
         "hypot" => {
             let (a, b) = two()?;
             let (a, b) = same(a, b)?;
-            if a.len != b.len || a.ang != b.ang {
+            if !a.same_dims(&b) {
                 return Err(DocError::Expr("`hypot` needs two values with the same units".into()));
             }
-            unit_fn(a.v.hypot(b.v), a)
+            unit_fn(a.v.det_hypot(b.v), a)
         }
         "pow" => {
             let (a, b) = two()?;
@@ -1218,12 +1423,38 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let (a, b) = two()?;
             modulo(a, b, d)?
         }
+        "if" => {
+            let [c, then, otherwise] = args else { return Err(DocError::Expr("`if` needs three values: if(condition, then, else)".into())) };
+            let condition = num(*c)?;
+            let (x, y) = same(*then, *otherwise)?;
+            if !x.same_dims(&y) {
+                return Err(DocError::Expr("`if` needs `then` and `else` with the same units".into()));
+            }
+            if condition != 0.0 { x } else { y }
+        }
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let (a, b) = two()?;
+            let (a, b) = same(a, b)?;
+            if !a.same_dims(&b) {
+                return Err(DocError::Expr(format!("`{f}` needs two values with the same units")));
+            }
+            let equal = (a.v - b.v).abs() <= 1e-9 * a.v.abs().max(b.v.abs()).max(1.0);
+            let yes = match f {
+                "lt" => a.v < b.v && !equal,
+                "le" => a.v < b.v || equal,
+                "gt" => a.v > b.v && !equal,
+                "ge" => a.v > b.v || equal,
+                "eq" => equal,
+                _ => !equal,
+            };
+            Value::num(if yes { 1.0 } else { 0.0 })
+        }
         "min" | "max" => {
             let Some(first) = args.first().copied() else { return Err(DocError::Expr(format!("`{f}` needs arguments"))) };
             let mut acc = first;
             for a in args.iter().skip(1) {
                 let (x, y) = same(*a, acc)?;
-                if x.len != y.len || x.ang != y.ang {
+                if !x.same_dims(&y) {
                     return Err(DocError::Expr(format!("`{f}` needs values with the same units")));
                 }
                 acc = if (f == "min" && x.v < y.v) || (f == "max" && x.v > y.v) { x } else { y };
@@ -1234,12 +1465,12 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
     })
 }
 
-/// Evaluate a count: a unit-less whole number. A length or angle says how to fix it, and a
+/// Evaluate a count: a unit-less whole number. A value with a unit says how to fix it, and a
 /// fraction is refused rather than rounded to a different number of copies.
 pub fn eval_count(s: &str, vals: &BTreeMap<String, Value>) -> Result<f64, DocError> {
     let e = s.trim();
     let value = eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?;
-    if let Some(kind @ (Kind::Length | Kind::Angle)) = value.kind() {
+    if let Some(kind) = value.kind().filter(|kind| *kind != Kind::Unitless) {
         let subject = if vals.contains_key(e) { format!("`{e}`") } else { "this expression".into() };
         let remedy = if vals.contains_key(e) { "set its Unit to none to use it as a count" } else { "use a unit-less expression as a count" };
         return Err(DocError::Expr(format!("{subject} is {} ({}); {remedy}", value.describe(), kind.default_unit())));
@@ -1252,9 +1483,21 @@ pub fn eval_count(s: &str, vals: &BTreeMap<String, Value>) -> Result<f64, DocErr
     Ok(n.round())
 }
 
-/// Evaluate an expression; `lookup` resolves parameter names. Bare numbers are mm / degrees.
+/// Evaluate an expression; `lookup` resolves parameter names. Bare numbers are in the default
+/// units (mm, degrees, grams…).
 pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
     eval_with_defaults(s, lookup, Defaults::default())
+}
+
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
 }
 
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):
@@ -1305,7 +1548,7 @@ pub struct ParamDef {
     pub unit: String,
 }
 
-/// Evaluate all parameters in dependency order: values (mm / rad / unit-less) and errors by
+/// Evaluate all parameters in dependency order: values (mm, rad, g, unit-less…) and errors by
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
@@ -1319,8 +1562,40 @@ pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value
     let key = doc_len.to_bits();
     let hit = LAST.with(|last| {
         let mut last = last.borrow_mut();
-        let at = last.iter().position(|(defs, len, _)| *len == key && defs.as_slice() == params)?;
-        let entry = last.remove(at);
+        if let Some(at) = last.iter().position(|(defs, len, _)| *len == key && defs.as_slice() == params) {
+            let entry = last.remove(at);
+            let out = entry.2.clone();
+            last.push(entry);
+            return Some(out);
+        }
+        // A design built command by command appends literal feature inputs at the end of an
+        // otherwise unchanged parameter list. When the prefix had no errors, none of its values
+        // can change (no unresolved name could be satisfied by the new inputs), and literal inputs
+        // with fresh names evaluate independently in O(added).
+        let at = last.iter().position(|(defs, len, (_, errs))| {
+            *len == key && errs.is_empty() && !defs.is_empty() && params.len() > defs.len() && params[..defs.len()] == defs[..]
+        })?;
+        let added = &params[last[at].0.len()..];
+        {
+            let done = &last[at].2.0;
+            let mut seen = std::collections::HashSet::with_capacity(added.len());
+            if !added.iter().all(|p| !done.contains_key(&p.name) && seen.insert(p.name.as_str()) && references(&p.expr).is_empty()) {
+                return None;
+            }
+        }
+        let mut entry = last.remove(at);
+        for p in added {
+            match eval_constant(p, doc_len) {
+                Ok(v) => {
+                    entry.2.0.insert(p.name.clone(), v);
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    entry.2.1.insert(p.name.clone(), msg.strip_prefix("expression: ").unwrap_or(&msg).to_string());
+                }
+            }
+        }
+        entry.0.extend_from_slice(added);
         let out = entry.2.clone();
         last.push(entry);
         Some(out)
@@ -1339,75 +1614,184 @@ pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value
     out
 }
 
+/// Evaluate all parameters in dependency order, starting from pre-evaluated read-only `driven`
+/// values (such as solved driven sketch dimensions, #14426) and `unavailable` errors (such as
+/// forward or self-referenced driven dimensions). When both maps are empty, delegates to the
+/// cached [`eval_params`] fast path.
+pub fn eval_params_with_driven(
+    params: &[ParamDef],
+    driven: &BTreeMap<String, Value>,
+    unavailable: &BTreeMap<String, String>,
+    doc_len: f64,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    if driven.is_empty() && unavailable.is_empty() {
+        return eval_params(params, doc_len);
+    }
+    eval_params_uncached_with(params, driven.clone(), unavailable.clone(), doc_len)
+}
+
 /// [`eval_params`], worked out.
 fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
-    let mut done: BTreeMap<String, Value> = BTreeMap::new();
-    let mut errors: BTreeMap<String, String> = BTreeMap::new();
+    eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)
+}
+
+/// The error `e` of a parameter, as the error of a parameter that reads it quotes it
+/// (`` `a` has an error: e ``). `e` may quote the error of what its own parameter reads, and so on
+/// down a chain of parameters. Quoted whole each time, the errors of a chain behind one parameter
+/// with an error grow with the square of its length: 172 MB for 4,000 parameters. So an error
+/// quotes at most [`MAX_QUOTED`] parameters: the nearest ones, `…` for the ones left out, and
+/// the last one with its error, which is the one to fix.
+fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
+    const QUOTE: &str = "` has an error: ";
+    const LEFT_OUT: &str = "… ";
+    // Where each parameter that `e` quotes starts in it, nearest first, and where they end.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while starts.len() <= MAX_QUOTED
+        && let Some(name) = e.get(at..).and_then(|rest| rest.strip_prefix('`'))
+        && let Some(end) = name.find(QUOTE)
+        && !name.get(..end).is_some_and(|name| name.contains('`'))
+    {
+        starts.push(at);
+        at += 1 + end + QUOTE.len();
+    }
+    let rest = e.get(at..).unwrap_or_default();
+    // The nearest ones that stay: one place is the quoting parameter's, one the last one's.
+    let keep = MAX_QUOTED - 2;
+    let nearest = e.get(..starts.get(keep).copied().unwrap_or(at)).unwrap_or_default();
+    if rest.starts_with(LEFT_OUT) && starts.len() > keep {
+        format!("{nearest}{rest}").into()
+    } else if !rest.starts_with(LEFT_OUT) && starts.len() >= MAX_QUOTED {
+        let last = starts.last().and_then(|last| e.get(*last..)).unwrap_or_default();
+        format!("{nearest}{LEFT_OUT}{last}").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
+const MAX_QUOTED: usize = 8;
+
+fn eval_params_uncached_with(
+    params: &[ParamDef],
+    mut done: BTreeMap<String, Value>,
+    mut errors: BTreeMap<String, String>,
+    doc_len: f64,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
-    struct Ctx<'a> {
-        index: BTreeMap<&'a str, &'a ParamDef>,
-        done: BTreeMap<String, Value>,
-        errors: BTreeMap<String, String>,
-        stack: Vec<String>,
-        doc_len: f64,
+    /// A parameter being worked out: the parameters its expression reads that are still to be
+    /// read, the one being read, and the values of the ones read.
+    struct Open<'a> {
+        def: &'a ParamDef,
+        reads: std::vec::IntoIter<String>,
+        reading: String,
+        vals: BTreeMap<String, Value>,
     }
-    fn visit(name: &str, cx: &mut Ctx) -> Result<Value, DocError> {
-        if let Some(v) = cx.done.get(name) {
-            return Ok(*v);
-        }
-        if let Some(e) = cx.errors.get(name) {
-            return Err(DocError::Expr(format!("`{name}` has an error: {e}")));
-        }
-        let Some(p) = cx.index.get(name).copied() else {
-            return Err(DocError::Expr(format!("unknown parameter `{name}`")));
-        };
-        if let Some(at) = cx.stack.iter().position(|s| s == name) {
-            let mut path: Vec<&str> = cx.stack.iter().skip(at).map(String::as_str).collect();
-            path.push(name);
-            return Err(DocError::Expr(format!("circular reference: {}", path.join(" → "))));
-        }
-        if cx.stack.len() > 512 {
-            return Err(DocError::Expr("parameters nested too deeply".into()));
-        }
-        cx.stack.push(name.to_string());
-        let mut vals: BTreeMap<String, Value> = BTreeMap::new();
-        let mut err = None;
-        for d in references(&p.expr) {
-            match visit(&d, cx) {
-                Ok(v) => {
-                    vals.insert(d, v);
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        cx.stack.pop();
-        let r = match err {
-            Some(e) => Err(e),
-            // Most parameters are named feature inputs with a literal value ("10 mm"): those are
-            // worked out once (per thread) rather than parsed again on every evaluation.
-            None if vals.is_empty() => eval_constant(p, cx.doc_len),
-            None => eval_def(p, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), cx.doc_len),
-        };
-        match &r {
-            Ok(v) => {
-                cx.done.insert(name.to_string(), *v);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                cx.errors.insert(name.to_string(), msg.strip_prefix("expression: ").unwrap_or(&msg).to_string());
-            }
-        }
-        r
+    /// What a parameter does about the next one it reads.
+    enum Read<'a> {
+        Known(Result<Value, DocError>),
+        /// It is being worked out itself, at this place of the list: a loop.
+        Loop(usize),
+        Open(&'a ParamDef),
     }
-    let mut cx = Ctx { index, done: std::mem::take(&mut done), errors: std::mem::take(&mut errors), stack: Vec::new(), doc_len };
+    fn start(def: &ParamDef) -> Open<'_> {
+        Open { def, reads: references(&def.expr).into_iter(), reading: String::new(), vals: BTreeMap::new() }
+    }
+    let message = |e: &DocError| {
+        let msg = e.to_string();
+        msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()
+    };
+    // The parameters being worked out, each read by the one before it, and each one's place in
+    // that list by its name. A list rather than calls of a function, so a chain of parameters can
+    // be as long as the design holds whichever end of it is listed first (#23823): the calls
+    // stopped 512 deep with "parameters nested too deeply".
+    let mut open: Vec<Open> = Vec::new();
+    let mut place: BTreeMap<&str, usize> = BTreeMap::new();
     for p in params {
-        cx.stack.clear();
-        let _ = visit(&p.name, &mut cx);
+        if done.contains_key(&p.name) || errors.contains_key(&p.name) {
+            continue;
+        }
+        let Some(first) = index.get(p.name.as_str()).copied() else { continue };
+        place.insert(first.name.as_str(), 0);
+        open.push(start(first));
+        // What the parameter that the last of `open` reads came to, once it is known.
+        let mut read: Option<Result<Value, DocError>> = None;
+        while let Some(top) = open.last_mut() {
+            match read.take() {
+                Some(Ok(v)) => {
+                    top.vals.insert(std::mem::take(&mut top.reading), v);
+                }
+                // What it reads has an error, so it has that error too.
+                Some(Err(e)) => {
+                    errors.insert(top.def.name.clone(), message(&e));
+                    place.remove(top.def.name.as_str());
+                    open.pop();
+                    read = Some(Err(e));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(name) = top.reads.next() else {
+                // Most parameters are named feature inputs with a literal value ("10 mm"): those
+                // are worked out once (per thread) rather than parsed again on every evaluation.
+                let r = if top.vals.is_empty() {
+                    eval_constant(top.def, doc_len)
+                } else {
+                    eval_def(top.def, &|n| top.vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len)
+                };
+                match &r {
+                    Ok(v) => {
+                        done.insert(top.def.name.clone(), *v);
+                    }
+                    Err(e) => {
+                        errors.insert(top.def.name.clone(), message(e));
+                    }
+                }
+                place.remove(top.def.name.as_str());
+                open.pop();
+                read = Some(r);
+                continue;
+            };
+            let next = if let Some(v) = done.get(&name) {
+                Read::Known(Ok(*v))
+            } else if let Some(e) = errors.get(&name) {
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
+            } else if let Some(def) = index.get(name.as_str()).copied() {
+                place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
+            } else {
+                Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
+            };
+            top.reading = name;
+            match next {
+                Read::Known(r) => read = Some(r),
+                Read::Loop(at) => {
+                    let names: Vec<&str> = open.iter().skip(at).map(|o| o.def.name.as_str()).collect();
+                    read = Some(Err(circular(&names)));
+                }
+                Read::Open(def) => {
+                    place.insert(def.name.as_str(), open.len());
+                    open.push(start(def));
+                }
+            }
+        }
     }
-    (cx.done, cx.errors)
+    (done, errors)
+}
+
+/// The error of a loop of parameters: each of `names` reads the next, and the last reads the first.
+fn circular(names: &[&str]) -> DocError {
+    /// Most parameters of a loop that its error names one by one (`a → b → a`): as many as were
+    /// named when the evaluation stopped 512 parameters deep.
+    const MAX_NAMED: usize = 513;
+    let first = names.first().copied().unwrap_or_default();
+    // Every parameter of a loop keeps this message, so a longer loop names only its start: named
+    // whole, the messages of a loop of n parameters would hold n² names.
+    let path = if names.len() > MAX_NAMED {
+        format!("{} → … → {first} ({} parameters)", names.iter().take(3).copied().collect::<Vec<_>>().join(" → "), names.len())
+    } else {
+        names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
+    };
+    DocError::Expr(format!("circular reference: {path}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -1416,31 +1800,32 @@ pub fn eval_def(p: &ParamDef, lookup: &dyn Fn(&str) -> Result<Value, DocError>, 
     let (kind, _) = unit_info(&p.unit).unwrap_or((Kind::Length, 1.0));
     let defaults = Defaults::for_unit(&p.unit, doc_len);
     let x = eval_with_defaults(&p.expr, lookup, defaults)?.to_kind_in(kind, defaults)?;
-    Ok(match kind {
-        Kind::Length => Value::length(x),
-        Kind::Angle => Value::angle(x),
-        Kind::Unitless => Value::num(x),
-    })
+    Ok(Value::of_kind(kind, x))
 }
 
 /// [`eval_def`] of a parameter whose expression names no other parameter, remembered by its
 /// expression, unit and the design's length unit.
 fn eval_constant(p: &ParamDef, doc_len: f64) -> Result<Value, DocError> {
-    type Key = (String, String, u64);
+    type Seen = std::collections::HashMap<u64, std::collections::HashMap<String, std::collections::HashMap<String, Result<Value, DocError>>>>;
     thread_local! {
-        static SEEN: std::cell::RefCell<std::collections::HashMap<Key, Result<Value, DocError>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+        static SEEN: std::cell::RefCell<(Seen, usize)> = std::cell::RefCell::new((std::collections::HashMap::new(), 0));
     }
-    let key = (p.expr.clone(), p.unit.clone(), doc_len.to_bits());
-    if let Some(hit) = SEEN.with(|seen| seen.borrow().get(&key).cloned()) {
+    let len_bits = doc_len.to_bits();
+    if let Some(hit) =
+        SEEN.with(|seen| seen.borrow().0.get(&len_bits).and_then(|u| u.get(p.unit.as_str())).and_then(|e| e.get(p.expr.as_str())).cloned())
+    {
         return hit;
     }
     let out = eval_def(p, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len);
     SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
-        if seen.len() >= 1 << 16 {
-            seen.clear();
+        if seen.1 >= 1 << 16 {
+            seen.0.clear();
+            seen.1 = 0;
         }
-        seen.insert(key, out.clone());
+        if seen.0.entry(len_bits).or_default().entry(p.unit.clone()).or_default().insert(p.expr.clone(), out.clone()).is_none() {
+            seen.1 += 1;
+        }
     });
     out
 }
@@ -1459,6 +1844,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {
@@ -1472,6 +1858,33 @@ mod tests {
 
     fn def(n: &str, e: &str, u: &str) -> ParamDef {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
+    }
+
+    /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
+    /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
+    #[test]
+    fn every_kind_is_listed_once() {
+        let kinds = |k: Kind| match k {
+            Kind::Length | Kind::Angle | Kind::Unitless | Kind::Mass | Kind::Volume | Kind::Area => 6,
+        };
+        assert_eq!(Kind::ALL.len(), kinds(Kind::Length));
+        for k in Kind::ALL {
+            assert_eq!(Kind::ALL.iter().filter(|x| **x == k).count(), 1, "{k:?}");
+            assert_eq!(Kind::of_dims(k.dims()), Some(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn if_picks_a_branch_and_comparisons_give_one_or_zero() {
+        assert_eq!(ev("if(1, 5, 7)", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("if(0, 5, 7)", Kind::Unitless).unwrap(), 7.0);
+        assert_eq!(ev("if(gt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 1.0);
+        assert_eq!(ev("if(lt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 2.0);
+        assert_eq!(ev("lt(1 cm, 11 mm) + ge(10 mm, 1 cm) + eq(0.1 + 0.2, 0.3) + ne(1, 2)", Kind::Unitless).unwrap(), 4.0);
+        assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
+        for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
+            assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1510,6 +1923,27 @@ mod tests {
         // Function arguments are still separated by commas.
         assert_eq!(ev("max(1,5)", Kind::Unitless).unwrap(), 5.0);
         assert_eq!(ev("max(,5; 2)", Kind::Unitless).ok(), None, "inside parentheses a comma is a separator");
+    }
+
+    #[test]
+    fn full_width_digits_and_operators_read_as_ascii() {
+        // #25525: Japanese, Chinese and Korean input methods type full-width digits and symbols.
+        assert_eq!(ev("５", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("１２．５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("１２，５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("（１＋２）＊３", Kind::Unitless).unwrap(), 9.0);
+        assert_eq!(ev("width／２－１", Kind::Length).unwrap(), 19.0);
+        assert_eq!(ev("２＾３ ％ ５", Kind::Unitless).unwrap(), 3.0);
+        assert_eq!(ev("max（１，２）", Kind::Unitless).unwrap(), 2.0);
+        assert_eq!(ev("２　１／８ in", Kind::Length).unwrap(), 2.125 * 25.4);
+        assert!((ev("１e３ mm", Kind::Length).unwrap() - 1000.0).abs() < 1e-9);
+        assert!(is_bare_number("－１２．５"));
+        assert!(is_literal("１２．５ mm"));
+        // Names and units keep their rules: full-width letters are no unit, and a full-width
+        // digit in a name stays the name's, kept as typed when the expression is renamed.
+        assert!(ev("５ ｍｍ", Kind::Length).is_err());
+        assert_eq!(references("w１＋１"), vec!["w１".to_string()]);
+        assert_eq!(rename_reference("width＋１．５", "width", "w"), "w＋１．５");
     }
 
     #[test]
@@ -1580,6 +2014,33 @@ mod tests {
         // Unchanged: a unit alone, and a unit after a parenthesis.
         assert_eq!(ev("width / mm", Kind::Unitless).unwrap(), 40.0);
         assert_eq!(ev("(10 / 2) mm", Kind::Length).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn a_zero_exponent_cancels_every_unit() {
+        let lookup = |n: &str| match n {
+            "width" => Ok(Value::length(40.0)),
+            "count" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        for expression in [
+            "(2 mm)^0",
+            "(2 deg)^0",
+            "(2 kg)^0",
+            "(2 mm^2)^0",
+            "(2 mm^3)^0",
+            "(2 kg / (1 mm)^3)^0",
+            "pow(2 mm, 0)",
+            "pow(2 kg, -0)",
+            "width^(count - 3)",
+            "2 mm^0",
+        ] {
+            let expected = if expression == "2 mm^0" { 2.0 } else { 1.0 };
+            assert_eq!(eval_with(expression, &lookup).unwrap(), Value::num(expected), "{expression}");
+        }
+        for expression in ["width^0.5", "width^1e-13", "width^-1e-13", "width^16", "width^-16", "width^(1/0)"] {
+            assert!(eval_with(expression, &lookup).is_err(), "{expression}");
+        }
     }
 
     #[test]
@@ -1657,7 +2118,7 @@ mod tests {
         for (e, want) in [("floor(3 in / 1 in)", 3.0), ("ceil(3 in / 1 in)", 3.0), ("trunc(3 in / 1 in)", 3.0), ("floor(-3 in / 1 in)", -3.0)] {
             assert_eq!(ev(e, Kind::Unitless).unwrap(), want, "{e}");
         }
-        let d = Defaults { len: 25.4, ang: std::f64::consts::PI / 180.0 };
+        let d = Defaults { len: 25.4, ang: std::f64::consts::PI / 180.0, ..Defaults::default() };
         let look = |_: &str| Err(DocError::Expr("no parameters".into()));
         for e in ["floor(3 in)", "ceil(3 in)", "trunc(3 in)", "round(3 in)"] {
             let got = eval_with_defaults(e, &look, d).unwrap().to_kind_in(Kind::Length, d).unwrap();
@@ -1702,12 +2163,12 @@ mod tests {
     fn a_squared_length_where_a_length_is_expected_says_to_divide_by_a_length() {
         let e = ev("width * width", Kind::Length).unwrap_err().to_string();
         assert!(
-            e.contains("expected a length, got a value in length^2")
+            e.contains("expected a length, got an area")
                 && e.contains("divide by a length, e.g. `(L * L) / (1 mm)`, or set the parameter's Unit to none in Parameters"),
             "{e}"
         );
         let e = ev("width ^ 3", Kind::Length).unwrap_err().to_string();
-        assert!(e.contains("expected a length, got a value in length^3") && e.contains("divide by a length"), "{e}");
+        assert!(e.contains("expected a length, got a volume") && e.contains("divide by a length"), "{e}");
         let e = ev("45 deg", Kind::Length).unwrap_err().to_string();
         assert!(!e.contains("divide"), "{e}");
     }
@@ -1738,13 +2199,282 @@ mod tests {
         assert!(ev(&"+".repeat(500), Kind::Length).is_err());
         assert!(ev(&"width*".repeat(100), Kind::Length).is_err());
         assert!(ev(&("2^".repeat(200) + "2"), Kind::Unitless).is_err());
+        // A power of 16 times -8 is -128, whose `abs` overflows: refused, not a panic.
+        assert!(ev("((1 mm)^15 * 1 mm) ^ -8", Kind::Unitless).is_err());
+        assert!(ev("((1 mm)^15 * 1 mm) ^ 8", Kind::Unitless).is_err());
+    }
+
+    /// A value's mass power (#4811) is carried through arithmetic and checked like the others: a
+    /// mass beside a length is refused wherever two values must have the same units.
+    #[test]
+    fn a_mass_power_is_carried_and_checked() {
+        let look = |n: &str| match n {
+            "mass" => Ok(Value::mass(50.0)),
+            "w" => Ok(Value::length(10.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        // (Bare numbers beside a mass are read in its kind's unit, which the kinds bring.)
+        let ev = |s: &str| eval_with(s, &look);
+        assert_eq!(ev("mass * 2 + mass").unwrap(), Value::mass(150.0));
+        assert_eq!(ev("max(mass, 2 * mass)").unwrap(), Value::mass(100.0));
+        assert_eq!(ev("abs(-mass)").unwrap(), Value::mass(50.0));
+        assert_eq!(ev("(mass + mass / 5) % mass").unwrap(), Value::mass(10.0));
+        assert_eq!(ev("sqrt(mass * mass)").unwrap(), Value::mass(50.0));
+        assert_eq!(ev("mass / mass").unwrap(), Value::num(1.0));
+        assert_eq!(ev("mass / w^3").unwrap(), Value { v: 0.05, len: -3, ang: 0, mass: 1 });
+        assert_eq!(ev("mass / w^3").unwrap().describe(), "a value in length^-3·mass");
+        assert_eq!(ev("mass * w").unwrap().describe(), "a value in length·mass");
+        // Every operation that needs matching units refuses a mass beside a length.
+        for bad in [
+            "mass + w",
+            "w - mass",
+            "mass % w",
+            "mod(w, mass)",
+            "atan2(mass, w)",
+            "hypot(w, mass)",
+            "min(mass, w)",
+            "max(w, mass)",
+            "sin(mass)",
+            "cos(mass)",
+            "tan(mass)",
+            "asin(mass)",
+            "acos(mass)",
+            "atan(mass)",
+            "exp(mass)",
+            "ln(mass)",
+            "log(mass)",
+            "log10(mass)",
+            "sqrt(mass)",
+            "sqrt(mass * w * w)",
+            "mass ^ 0.5",
+            "2 ^ mass",
+            "pow(w, mass)",
+        ] {
+            assert!(ev(bad).is_err(), "{bad}");
+        }
+        for k in [Kind::Length, Kind::Angle, Kind::Unitless] {
+            let e = ev("mass").unwrap().to_kind(k).unwrap_err().to_string();
+            assert!(e.contains(&format!("expected {}", kind_word(k))), "{e}");
+        }
+        // A mass's power stays within ±16, as the others do.
+        assert_eq!(ev("mass ^ 15 / mass ^ 15").unwrap(), Value::num(1.0));
+        assert!(ev("mass ^ 15 * mass * mass").is_err());
+        assert!(ev("1 / mass ^ 15 / mass / mass").is_err());
+    }
+
+    /// Mass, volume and area are kinds (#4811): a length³ is a volume and a length² an area. A
+    /// value converts only to its own kind, and a bare number beside one of them, or as one, is
+    /// read in the parameter's unit for that kind (grams, mm³ and mm² when it has none).
+    #[test]
+    fn mass_volume_and_area_are_kinds() {
+        let look = |n: &str| match n {
+            "mass" => Ok(Value::mass(50.0)),
+            "w" => Ok(Value::length(10.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        let ev = |s: &str, k: Kind| eval_with(s, &look).and_then(|v| v.to_kind(k));
+        assert_eq!(ev("mass", Kind::Mass).unwrap(), 50.0);
+        assert_eq!(ev("w^3", Kind::Volume).unwrap(), 1000.0);
+        assert_eq!(ev("w * w * 2", Kind::Area).unwrap(), 200.0);
+        assert_eq!(ev("w^3 / w", Kind::Area).unwrap(), 100.0);
+        assert_eq!(ev("sqrt(w^2 * 4)", Kind::Length).unwrap(), 20.0);
+        assert_eq!(ev("(2 mm)^3 + 5", Kind::Volume).unwrap(), 13.0, "a bare number beside a volume is mm³");
+        assert_eq!(ev("w^2 + 5", Kind::Area).unwrap(), 105.0);
+        // A bare mass is in kilograms, the unit a mass shows in.
+        assert_eq!(ev("3", Kind::Mass).unwrap(), 3000.0);
+        assert_eq!(ev("mass + 1", Kind::Mass).unwrap(), 1050.0);
+        assert_eq!(ev("mass % 0.03125", Kind::Mass).unwrap(), 18.75);
+        assert_eq!(ev("round(mass * 30)", Kind::Mass).unwrap(), 2000.0, "rounded in kilograms: 1.5 kg to 2 kg");
+        // Each converts only to its own kind, and the error says what it got.
+        for (s, k, got) in [
+            ("mass", Kind::Length, "a mass"),
+            ("w^3", Kind::Length, "a volume"),
+            ("w^2", Kind::Volume, "an area"),
+            ("w", Kind::Area, "a length"),
+            ("w^3", Kind::Unitless, "a volume"),
+            ("mass * w", Kind::Mass, "a value in length·mass"),
+        ] {
+            let e = ev(s, k).unwrap_err().to_string();
+            assert!(e.contains(&format!("expected {}, got {got}", kind_word(k))), "{s}: {e}");
+        }
+        for k in Kind::ALL {
+            assert_eq!(Value::of_kind(k, 1.5).kind(), Some(k), "{k:?}");
+            assert_eq!(Value::of_kind(k, 1.5).to_kind(k).unwrap(), 1.5, "{k:?}");
+        }
+        // In a gram parameter (and cm³, cm²), bare numbers are in its unit.
+        let d = Defaults { mass: 1.0, vol: 1000.0, area: 100.0, ..Defaults::default() };
+        let in_d = |s: &str, k: Kind| eval_with_defaults(s, &look, d).and_then(|v| v.to_kind_in(k, d));
+        assert_eq!(in_d("2", Kind::Mass).unwrap(), 2.0);
+        assert_eq!(in_d("mass + 1", Kind::Mass).unwrap(), 51.0);
+        assert_eq!(in_d("max(mass, 60)", Kind::Mass).unwrap(), 60.0);
+        assert_eq!(in_d("round(mass / 3)", Kind::Mass).unwrap(), 17.0, "rounded in grams");
+        assert_eq!(in_d("w^3 + 2", Kind::Volume).unwrap(), 3000.0);
+        assert_eq!(in_d("w^2 + 2", Kind::Area).unwrap(), 300.0);
+        assert_eq!(in_d("w + 1", Kind::Length).unwrap(), 11.0, "a length keeps its own");
+        // A value is shown in a unit of its own kind only.
+        assert_eq!(value_in_unit(Value::mass(500.0), "deg"), 500.0);
+        assert_eq!(value_in_unit(Value::length(500.0), "cm"), 50.0);
+    }
+
+    /// Mass, volume and area units (#4811), with superscripts for the powers (`cm^3` works too).
+    #[test]
+    fn mass_volume_and_area_units() {
+        let near = |s: &str, k: Kind, want: f64| {
+            let got = ev(s, k).unwrap_or(f64::NAN);
+            assert!((got - want).abs() <= 1e-12 * want.abs().max(1.0), "{s}: {got}, not {want}");
+        };
+        near("50 g", Kind::Mass, 50.0);
+        near("0.5 kg", Kind::Mass, 500.0);
+        near("1 lb", Kind::Mass, 453.592_37);
+        near("1 kg + 500 g", Kind::Mass, 1500.0);
+        near("max(1 kg, 900 g)", Kind::Mass, 1000.0);
+        near("min(1 lb, 500 g)", Kind::Mass, 453.592_37);
+        near("2 * 1,5 kg", Kind::Mass, 3000.0);
+        near("500 ml", Kind::Volume, 500_000.0);
+        near("1 ml - 1 cm³", Kind::Volume, 0.0);
+        near("2 cm³", Kind::Volume, 2000.0);
+        near("2 cm^3", Kind::Volume, 2000.0);
+        near("1 m³", Kind::Volume, 1e9);
+        near("3 mm³ + 2", Kind::Volume, 5.0);
+        near("10 cm * 10 cm * 10 cm", Kind::Volume, 1e6);
+        near("1.5 m²", Kind::Area, 1.5e6);
+        near("3 cm²", Kind::Area, 300.0);
+        near("2mm²", Kind::Area, 2.0);
+        near("1 m² / 1 m", Kind::Length, 1000.0);
+        near("sqrt(4 cm²)", Kind::Length, 20.0);
+        near("1 m³ / 1 m²", Kind::Length, 1000.0);
+        // A density times a volume is a mass: steel, 7.85 g/cm³, in a 10 mm cube.
+        near("7.85 g/cm^3 * (10 mm)^3", Kind::Mass, 7.85);
+        near("7.85 g/cm³ * 1 cm³", Kind::Mass, 7.85);
+        assert_eq!(eval_with("7.85 g/cm³", &|_| Err(DocError::Expr("none".into()))).unwrap().describe(), "a value in length^-3·mass");
+        assert!(is_literal("50 g") && is_literal("-2 m²") && !is_bare_number("50 g"));
+        assert_eq!(references("2 g + kg * lb + g2"), ["g2"]);
+        // Shown in a unit of their kind.
+        assert!((value_in_unit(Value::mass(500.0), "kg") - 0.5).abs() < 1e-12);
+        assert!((value_in_unit(Value::mass(453.592_37), "lb") - 1.0).abs() < 1e-12);
+        assert_eq!(value_in_unit(Value::of_kind(Kind::Volume, 2e9), "m³"), 2.0);
+        assert_eq!(value_in_unit(Value::of_kind(Kind::Area, 300.0), "cm²"), 3.0);
+        assert_eq!(value_in_unit(Value::mass(500.0), "mm³"), 500.0);
+        assert_eq!(unit_info("kg"), Some((Kind::Mass, 1000.0)));
+        assert_eq!(Kind::from_unit("m²"), Kind::Area);
+        assert_eq!((Kind::Mass.default_unit(), Kind::Volume.default_unit(), Kind::Area.default_unit()), ("kg", "mm³", "mm²"));
+        // A kind's default unit is one of its own, and a bare number of that kind is read in it:
+        // what a value shows as and what a bare number means agree (`3` for a mass is 3 kg).
+        for k in Kind::ALL {
+            let (unit_kind, size) = unit_info(k.default_unit()).unwrap_or((Kind::Unitless, f64::NAN));
+            assert_eq!((unit_kind, size), (k, Defaults::default().scale(k)), "{k:?}");
+        }
+        // An unknown unit is refused naming every unit there is.
+        assert_eq!((unit_problem("kg"), unit_problem(""), unit_problem("degrees")), (None, None, None));
+        let why = unit_problem("m3").unwrap_or_default();
+        assert!(why.starts_with("unknown unit `m3` (") && why.ends_with(" or none)"), "{why}");
+        assert!(UNITS.iter().all(|(name, _, _)| why.split(['(', ',', ' ', ')']).any(|word| word == *name)), "{why}");
+    }
+
+    /// A mass, volume or area unit is refused wherever its value would meet a value of another
+    /// kind, operation by operation.
+    #[test]
+    fn mass_volume_and_area_units_refuse_other_kinds() {
+        for bad in [
+            "1 g + 1 mm",
+            "1 g - 1 mm",
+            "1 g % 1 mm",
+            "mod(1 g, 1 mm)",
+            "atan2(1 g, 1 mm)",
+            "hypot(1 g, 1 mm)",
+            "min(1 g, 1 mm)",
+            "max(1 mm, 1 kg)",
+            "1 g + 1 deg",
+            "1 ml + 1 mm²",
+            "1 mm² + 1 mm",
+            "1 m³ + 1 kg",
+            "sin(1 g)",
+            "cos(1 ml)",
+            "tan(1 m²)",
+            "asin(1 g)",
+            "acos(1 g)",
+            "atan(1 g)",
+            "exp(1 g)",
+            "ln(1 kg)",
+            "log(1 lb)",
+            "log10(1 g)",
+            "sqrt(1 g)",
+            "sqrt(1 ml)",
+            "1 g ^ 0.5",
+            "2 ^ (1 g)",
+            "pow(2, 1 ml)",
+            "(1 kg)^9 * (1 kg)^8",
+        ] {
+            assert!(eval_with(bad, &|_| Err(DocError::Expr("none".into()))).is_err(), "{bad}");
+        }
+        for (s, k, got) in [
+            ("1 g", Kind::Length, "a mass"),
+            ("1 g * 1 mm", Kind::Length, "a value in length·mass"),
+            ("1 ml", Kind::Length, "a volume"),
+            ("1 mm²", Kind::Volume, "an area"),
+            ("1 m²", Kind::Length, "an area"),
+            ("1 kg", Kind::Angle, "a mass"),
+            ("1 kg", Kind::Unitless, "a mass"),
+            ("1 mm", Kind::Mass, "a length"),
+        ] {
+            let e = ev(s, k).unwrap_err().to_string();
+            assert!(e.contains(&format!("expected {}, got {got}", kind_word(k))), "{s}: {e}");
+        }
+    }
+
+    /// A count takes none of the new kinds, and says which it was given.
+    #[test]
+    fn a_count_refuses_a_mass_a_volume_and_an_area() {
+        let vals = BTreeMap::from([("weight".to_string(), Value::mass(50.0)), ("copies".to_string(), Value::num(3.0))]);
+        assert_eq!(eval_count("copies * 2", &vals).unwrap(), 6.0);
+        for (s, says) in [
+            ("weight", "`weight` is a mass (kg); set its Unit to none"),
+            ("2 kg", "this expression is a mass (kg)"),
+            ("(2 mm)^3", "this expression is a volume (mm³)"),
+            ("2 mm * 2 mm", "this expression is an area (mm²)"),
+        ] {
+            let e = eval_count(s, &vals).unwrap_err().to_string();
+            assert!(e.contains(says), "{s}: {e}");
+        }
+    }
+
+    /// In a mass, volume or area parameter, bare numbers are in its unit (#4811).
+    #[test]
+    fn parameters_in_mass_volume_and_area_units() {
+        let p = vec![
+            def("mass", "2", "kg"),
+            def("half", "mass / 2 + 1", "kg"),
+            def("r", "round(2.4 kg)", "kg"),
+            def("grams", "mass", "g"),
+            def("v", "5", "cm³"),
+            def("box", "(1 cm)^3 + 1", "cm³"),
+            def("a", "2", "m²"),
+            def("pounds", "1", "lb"),
+            def("bad", "mass + 1 mm", "kg"),
+            def("wrong", "1 kg", "mm"),
+        ];
+        let (v, e) = eval_params(&p, 1.0);
+        assert_eq!(v["mass"], Value::mass(2000.0));
+        assert_eq!(v["half"], Value::mass(2000.0), "1 kg + 1 kg");
+        assert_eq!(v["r"], Value::mass(2000.0), "rounded in kilograms");
+        assert_eq!(v["grams"], Value::mass(2000.0));
+        assert_eq!(v["v"], Value::of_kind(Kind::Volume, 5000.0));
+        assert_eq!(v["box"], Value::of_kind(Kind::Volume, 2000.0));
+        assert_eq!(v["a"], Value::of_kind(Kind::Area, 2e6));
+        assert_eq!(v["pounds"], Value::mass(453.592_37));
+        assert!(e["bad"].contains("cannot add a mass and a length"), "{}", e["bad"]);
+        assert!(e["wrong"].contains("expected a length, got a mass"), "{}", e["wrong"]);
+        assert_eq!(value_in_unit(v["half"], "kg"), 2.0);
     }
 
     /// Hostile input never panics: random strings over the expression alphabet.
     #[test]
     fn fuzz_never_panics() {
-        let alphabet: Vec<char> = "0123456789.eE+-*/^(),;% abcdmnpitrsgxw_°×÷−µ\u{0}\u{7f}é\"'".chars().collect();
-        let words = ["width", "sin(", "atan2(", "mm", "deg", "pi", "1e308", "1e-400", "(", ")", "^", "max(", "in", "count", ","];
+        let alphabet: Vec<char> = "0123456789.eE+-*/^(),;% abcdmnpitrsgxwkl_°×÷−µ²³\u{0}\u{7f}é\"'".chars().collect();
+        let words = [
+            "width", "sin(", "atan2(", "mm", "deg", "pi", "1e308", "1e-400", "(", ")", "^", "max(", "in", "count", ",", "g", "kg", "lb", "ml", "cm³",
+            "m²", "mm³",
+        ];
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -1762,11 +2492,12 @@ mod tests {
                     s.push(alphabet[(rnd() % alphabet.len() as u64) as usize]);
                 }
             }
-            for k in [Kind::Length, Kind::Angle, Kind::Unitless] {
+            for k in Kind::ALL {
                 let _ = ev(&s, k);
             }
             let _ = references(&s);
             let _ = rename_reference(&s, "width", "w2");
+            let _ = rename_word(&s, "mm", "mm_param");
             let _ = is_literal(&s);
         }
     }
@@ -1781,6 +2512,55 @@ mod tests {
         assert_eq!(references("2*width + sin(ang) + 3 mm + pi"), vec!["width".to_string(), "ang".to_string()]);
         let (_, e) = eval_params(&[def("s", "s", "mm")], 1.0);
         assert!(e["s"].contains("s → s"));
+    }
+
+    /// A parameter that reads one with an error quotes that error, and so on down a chain. A long
+    /// chain's errors name the nearest parameters and the last one, not every parameter between:
+    /// quoted whole each time, the errors of these 4,000 parameters took 172 MB.
+    #[test]
+    fn a_long_chain_behind_an_error_names_its_nearest_parameters_and_the_last() {
+        let chain = |n: u32| -> Vec<ParamDef> {
+            (0..n).map(|i| def(&format!("p{i}"), &i.checked_sub(1).map_or("nosuch".to_string(), |d| format!("p{d}")), "mm")).collect()
+        };
+        let cause = "`p0` has an error: unknown parameter `nosuch`";
+        let quoted = |from: u32, to: u32| (to..=from).rev().map(|i| format!("`p{i}` has an error: ")).collect::<String>();
+        let (_, errors) = eval_params(&chain(9), 1.0);
+        assert_eq!(errors["p0"], "unknown parameter `nosuch`");
+        assert_eq!(errors["p3"], format!("{}{cause}", quoted(2, 1)));
+        assert_eq!(errors["p8"], format!("{}{cause}", quoted(7, 1)), "eight parameters are quoted whole");
+        let (values, errors) = eval_params(&chain(4000), 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors["p9"], format!("{}… {cause}", quoted(8, 2)));
+        assert_eq!(errors["p3999"], format!("{}… {cause}", quoted(3998, 3992)));
+        assert!(errors.values().all(|e| e.len() < 250), "{:?}", errors.values().map(String::len).max());
+    }
+
+    /// A chain of parameters comes to the same values whichever end of it is listed first, however
+    /// long it is (#23823): listed from the end that reads the rest, it stopped 512 parameters
+    /// deep with "parameters nested too deeply". A loop that long says so in a short message.
+    #[test]
+    fn a_long_chain_of_parameters_evaluates_whichever_end_is_listed_first() {
+        let n = 20_000_u32;
+        let chain: Vec<ParamDef> =
+            (0..n).map(|i| def(&format!("p{i}"), &if i + 1 < n { format!("p{} + 1 mm", i + 1) } else { "1 mm".to_string() }, "mm")).collect();
+        let (values, errors) = eval_params(&chain, 1.0);
+        assert_eq!(errors.iter().next(), None);
+        assert_eq!(values.get("p0").map(|v| v.v), Some(f64::from(n)));
+        let from_the_other_end: Vec<ParamDef> = chain.iter().rev().cloned().collect();
+        assert_eq!(eval_params(&from_the_other_end, 1.0), (values, errors));
+        let mut looped = chain;
+        if let Some(last) = looped.last_mut() {
+            last.expr = "p0".to_string();
+        }
+        let (values, errors) = eval_params(&looped, 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors.len(), looped.len());
+        assert_eq!(errors["p7"], format!("circular reference: p0 → p1 → p2 → … → p0 ({n} parameters)"));
+        // A loop as long as the old depth still names every parameter of it.
+        let short: Vec<ParamDef> = (0..513).map(|i| def(&format!("q{i}"), &format!("q{}", (i + 1) % 513), "mm")).collect();
+        let (_, errors) = eval_params(&short, 1.0);
+        let path: Vec<String> = (0..=513).map(|i| format!("q{}", i % 513)).collect();
+        assert_eq!(errors["q9"], format!("circular reference: {}", path.join(" → ")));
     }
 
     #[test]
@@ -1811,12 +2591,60 @@ mod tests {
     fn rename_and_literals() {
         assert_eq!(rename_reference("width*2 + widths + width(1) + sin(width)", "width", "w"), "w*2 + widths + width(1) + sin(w)");
         assert_eq!(rename_reference("10 mm", "mm", "x"), "10 mm");
+        // An older build's reading renames a word even where it is now a unit; calls stay.
+        assert_eq!(rename_word("10 mm + mm(1) + mms + sin(mm) + 2mm^2", "mm", "mm_param"), "10 mm_param + mm(1) + mms + sin(mm_param) + 2mm_param^2");
+        assert_eq!(rename_word("width*2 + width(1)", "width", "w"), rename_reference("width*2 + width(1)", "width", "w"));
+        assert_eq!(rename_word("1 $ mm", "mm", "x"), "1 $ mm", "text that doesn't lex is kept");
         assert!(is_literal("20") && is_literal("-1.5 in") && is_literal("3 deg"));
         assert!(!is_literal("d1") && !is_literal("2 * 3") && !is_literal("2 width"));
         assert!(is_bare_number(" -1.5 ") && is_bare_number("+2") && !is_bare_number("20 mm") && !is_bare_number("(2)"));
         // A leading `=` only marks a formula (#4681): `=5` is the bare number `5`, not `==5`.
         assert!(is_bare_number("=5") && is_bare_number(" = -1.5") && !is_bare_number("=5 mm") && !is_bare_number("==5") && !is_bare_number("=d3"));
         assert_eq!((length_unit_or_mm(" in "), length_unit_or_mm("deg"), length_unit_or_mm("")), ("in", "mm", "mm"));
+    }
+
+    /// A rename to a name that starts like an exponent (`e3`) keeps a product written without a
+    /// sign (`2x`) a product: closed up, `2e3` would read as the number 2000.
+    #[test]
+    fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
+        assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
+        assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
+        assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");
+        assert_eq!(rename_word("2x", "x", "e3"), "2 e3");
+        // Nothing would join: a space is there, no number is before it, or the name can't be an exponent.
+        assert_eq!(rename_reference("2 x + (2)x + x", "x", "e3"), "2 e3 + (2)e3 + e3");
+        assert_eq!(rename_reference("2x + 2x*3", "x", "edge"), "2edge + 2edge*3");
+        assert_eq!(rename_reference("2x + 1", "x", "e"), "2e + 1");
+        let worth = |s: &str, name: &str| {
+            let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
+            eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
+        };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
+        let renames = [
+            ("2x", "e3"),
+            ("2x + 1", "E3"),
+            ("2x+1", "e"),
+            ("2x-1", "e"),
+            ("2.x", "e3"),
+            ("1,5x", "e2"),
+            ("2 1/8x", "e3"),
+            ("2 1/8x+1", "e"),
+            ("2x^2", "e2"),
+            ("２x", "e3"),
+        ];
+        for (typed, to) in renames {
+            let renamed = rename_reference(typed, "x", to);
+            assert_eq!(worth(&renamed, to), worth(typed, "x"), "{typed} renamed to {renamed}");
+            assert!(worth(typed, "x").is_ok(), "{typed}");
+        }
     }
 
     /// `name = expression` splits at the first `=` when the left side is shaped like a name; the
@@ -1917,6 +2745,16 @@ mod tests {
         assert_eq!(problem("pi"), "`pi` is a constant, so it cannot be a parameter name");
         assert_eq!(crate::Document::param_name_problem("width"), None);
         assert!(problem("2w").contains("not a valid parameter name"));
+        // Every unit is reserved (#4811), its superscripts too; the words left out on purpose
+        // stay free for parameters.
+        for (u, _, _) in UNITS {
+            assert_eq!(reserved_kind(u), Some("unit"), "{u}");
+        }
+        assert_eq!(problem("g"), "`g` is a unit name, so it cannot be a parameter name");
+        assert_eq!(problem("cm³"), "`cm³` is a unit name, so it cannot be a parameter name");
+        for free in ["l", "L", "t", "m2", "m3", "cm3", "oz", "cl", "mg", "cc", "tonne", "G", "KG", "g_param", "mm³_param"] {
+            assert_eq!(crate::Document::param_name_problem(free), None, "{free}");
+        }
     }
 
     /// The kept answers of `references` and `eval_params` never stand for different input: an
@@ -2018,15 +2856,15 @@ mod tests {
         // Any other angle keeps the library result, including one a hair off a quarter turn and
         // an angle too large for a quarter turn to be told from its neighbours.
         for (e, x) in [
-            ("sin(30 deg)", 30f64.to_radians().sin()),
-            ("cos(60 deg)", 60f64.to_radians().cos()),
-            ("tan(45 deg)", 45f64.to_radians().tan()),
-            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().sin()),
-            ("cos(89.9999 deg)", 89.9999f64.to_radians().cos()),
-            ("sin(1e-20 deg)", 1e-20f64.to_radians().sin()),
-            ("tan(90 deg)", 90f64.to_radians().tan()),
-            ("tan(270 deg)", 270f64.to_radians().tan()),
-            ("sin(1e15 deg)", 1e15f64.to_radians().sin()),
+            ("sin(30 deg)", 30f64.to_radians().det_sin()),
+            ("cos(60 deg)", 60f64.to_radians().det_cos()),
+            ("tan(45 deg)", 45f64.to_radians().det_tan()),
+            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().det_sin()),
+            ("cos(89.9999 deg)", 89.9999f64.to_radians().det_cos()),
+            ("sin(1e-20 deg)", 1e-20f64.to_radians().det_sin()),
+            ("tan(90 deg)", 90f64.to_radians().det_tan()),
+            ("tan(270 deg)", 270f64.to_radians().det_tan()),
+            ("sin(1e15 deg)", 1e15f64.to_radians().det_sin()),
         ] {
             assert_eq!(val(e), x, "{e}");
         }

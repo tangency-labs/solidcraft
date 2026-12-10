@@ -294,6 +294,17 @@ pub fn expr_row_positive(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     })
 }
 
+/// Expression row with a checked field; preserves completion, Enter and label scrubbing.
+/// Its scrubbed value stops at zero, as `expr_row_positive`'s does.
+pub fn checked_expr_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, flagged: bool) -> bool {
+    scrub_row(ui, label, |ui, scrub| {
+        if let Some(scrub) = scrub {
+            super::fields::scrub(ui, scrub, value, true);
+        }
+        super::checked_field(ui, value, hint, flagged).0
+    })
+}
+
 /// Whole-number count row with step arrows; retains completion and accepted Enter. Tokens: `row, count_field`.
 pub fn count_row(ui: &mut Ui, label: &str, value: &mut String, limits: &super::Count<'_>) -> bool {
     row(ui, label, |ui| super::count_field(ui, value, limits))
@@ -457,7 +468,8 @@ fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control:
     // beside the label keeps its own hover and click.
     let scrub_width = if help.is_some() { (label_width - t.space_16 - t.space_4).max(0.0) } else { label_width };
     let scrub_rect = egui::Rect::from_min_size(label_rect.min, vec2(scrub_width, rect.height()));
-    let drag = (scrub && scrub_width > 0.0).then(|| ui.interact(scrub_rect, ui.scope_id().with(("sc_row_scrub", text)), egui::Sense::drag()));
+    // Pointer-only scrub drag; keep labels out of keyboard Tab order.
+    let drag = (scrub && scrub_width > 0.0).then(|| ui.interact(scrub_rect, ui.scope_id().with(("sc_row_scrub", text)), egui::Sense::DRAG));
     let gutter = if label_width > 0.0 { label_gap(ui, width) } else { 0.0 };
     let control_rect = egui::Rect::from_min_max(egui::pos2((label_rect.right() + gutter).min(rect.right()), rect.top()), rect.max);
     let result = ui
@@ -577,14 +589,155 @@ pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], pa
 /// Persisted disclosure with a rule and uppercase title. Tokens: `control_height, space_2, radius_sm, hover, dialog_rule, form_section_icon_size, form_gap_y, font_caption, font_section_tracking, text_dim`.
 /// Static section caption for a group that stays expanded.
 pub fn section_heading(ui: &mut Ui, title: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), Tokens::get().space_16), egui::Sense::hover());
+    paint_section_heading(ui, title, rect);
+}
+
+/// A static section caption with a trailing delete action on the same line.
+pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &str) -> Response {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_16), egui::Sense::hover());
+    let size = t.control_height.min(dimension(ui.available_width()));
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height), egui::Sense::hover());
+    let rtl = solidcraft_ui_text::bidi::has_rtl(solidcraft_ui_text::tr_label(title));
+    let mut caption = rect;
+    let mut action = rect;
+    if rtl {
+        action.max.x = action.left() + size;
+        caption.min.x = (action.right() + t.space_4).min(rect.right());
+    } else {
+        action.min.x = action.right() - size;
+        caption.max.x = (action.left() - t.space_4).max(rect.left());
+    }
+    paint_section_heading(ui, title, caption);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(action).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(action));
+        named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
+    })
+    .inner
+}
+
+fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) {
+    let t = Tokens::get();
     paint_text(ui, rect, &solidcraft_ui_text::tr_label(title).to_uppercase(), crate::type_face::semibold(t.font_caption), t.form_dim, true);
     solidcraft_ui_registry::publish_rect(&format!("dialog:heading:{title}"), rect);
 }
 
 pub fn section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     section_count(ui, id, title, default_open, None::<usize>, add)
+}
+
+/// Bordered disclosure with a palette-colored summary icon when collapsed.
+pub fn card_section<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    summary_icon: Option<&str>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    card_section_with_hover(ui, id, title, default_open, summary_icon, |_| {}, add)
+}
+
+/// A card disclosure whose header hover can drive a preview outside the card.
+pub fn card_section_with_hover<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    summary_icon: Option<&str>,
+    hover: impl FnOnce(bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    card_section_with_trailing(ui, id, title, default_open, (summary_icon, None), hover, add)
+}
+
+/// An independent delete target in a disclosure header.
+pub struct CardDelete<'a> {
+    pub tooltip: &'a str,
+    pub target: &'a str,
+    pub clicked: &'a mut bool,
+}
+
+/// A card disclosure with an optional trailing delete action.
+pub fn card_section_with_trailing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    (summary_icon, delete): (Option<&str>, Option<CardDelete<'_>>),
+    hover: impl FnOnce(bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let tokens = Tokens::get();
+    let id = ui.make_persistent_id(id);
+    let mut open = ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open);
+    let card = egui::Frame::new()
+        .inner_margin(egui::Margin::same(tokens.space_8 as i8))
+        .corner_radius(tokens.control_radius)
+        .stroke(tokens.control_border_stroke(tokens.dialog_rule))
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), tokens.control_height), egui::Sense::hover());
+            let rtl = solidcraft_ui_text::bidi::has_rtl(title) || ui.layout().main_dir() == egui::Direction::RightToLeft;
+            let leading = tokens.form_section_icon_size.min(rect.width());
+            let action_width = tokens.control_height.min((rect.width() - leading).max(0.0));
+            let (mut heading_rect, mut action_rect) = (rect, rect);
+            if delete.is_some() {
+                if rtl {
+                    action_rect.max.x = rect.left() + action_width;
+                    heading_rect.min.x = action_rect.right();
+                } else {
+                    action_rect.min.x = rect.right() - action_width;
+                    heading_rect.max.x = action_rect.left();
+                }
+            }
+            let header = ui.interact(heading_rect, id.with("header"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if header.clicked() {
+                open = !open;
+                header.request_focus();
+                ui.ctx().data_mut(|data| data.insert_persisted(id, open));
+            }
+            let icon = summary_icon.filter(|_| !open && delete.is_none());
+            let trailing = if icon.is_some() || delete.is_some() { action_width } else { 0.0 };
+            let center = rect.center().y;
+            let leading_x = if rtl { rect.right() - leading / 2.0 } else { rect.left() + leading / 2.0 };
+            let chevron_rect = egui::Rect::from_center_size(egui::pos2(leading_x, center), vec2(leading, leading));
+            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+            if rtl && !open {
+                crate::icons::paint_ink_mirrored(&painter, chevron_rect, "chevron_right", tokens.form_dim);
+            } else {
+                super::disclosure(&painter, chevron_rect.center(), open, tokens.form_dim);
+            }
+            let (text_left, text_right) = if rtl {
+                let left = rect.left() + trailing;
+                (left, (chevron_rect.left() - tokens.space_6).max(left))
+            } else {
+                let right = rect.right() - trailing;
+                ((chevron_rect.right() + tokens.space_6).min(right), right)
+            };
+            let text = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_right, rect.bottom()));
+            paint_text(ui, text, title, crate::type_face::semibold(tokens.font_label), tokens.form_ink, false);
+            if let Some(icon) = icon.filter(|_| trailing > 0.0) {
+                let icon_x = if rtl { rect.left() + trailing / 2.0 } else { rect.right() - trailing / 2.0 };
+                let area = egui::Rect::from_center_size(egui::pos2(icon_x, center), vec2(trailing, trailing));
+                crate::icons::paint_icon(ui.painter(), area, icon, f32::from(tokens.icon.a()) / 255.0);
+            }
+            if let Some(action) = delete {
+                let button = super::icon_button_colored(ui, action_rect, "delete", action.tooltip, Some(tokens.form_error));
+                *action.clicked = button.clicked();
+                let visible = button.rect.intersect(ui.clip_rect());
+                solidcraft_ui_registry::publish_rect(action.target, button.rect);
+                if visible.is_positive() {
+                    solidcraft_ui_registry::publish_handle(action.target, visible.center());
+                }
+            }
+            header.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, title));
+            ui.ctx().accesskit_node_builder(header.id, |node| node.set_expanded(open));
+            solidcraft_ui_registry::publish_target(&format!("dialog:card_header:{title}"), heading_rect);
+            hover(ui.rect_contains_pointer(rect));
+            open.then(|| add(ui))
+        });
+    solidcraft_ui_registry::publish_rect(&format!("dialog:card:{title}"), card.response.rect);
+    card.inner
 }
 
 /// Section with a renderer/method tag. Shares disclosure, typography and badge tokens with section_count.
@@ -649,6 +802,23 @@ fn section_with_badge<R>(
     badge: (Option<String>, bool, bool),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    let key = ui.make_persistent_id(id);
+    section_with_key_and_badge(ui, key, title, default_open, badge, add)
+}
+
+/// Present a section inside a nested field scope using the disclosure identity of its host.
+pub fn section_with_key<R>(ui: &mut Ui, id: egui::Id, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    section_with_key_and_badge(ui, id, title, default_open, (None, false, false), add)
+}
+
+fn section_with_key_and_badge<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    default_open: bool,
+    badge: (Option<String>, bool, bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
     let (count, pending, compact) = badge;
     // A search still walks the body, so a setting inside a folded section can match, without
     // leaving the folded heading on screen for every query.
@@ -658,7 +828,7 @@ fn section_with_badge<R>(
     let searching = super::settings_search::querying(ui);
     let t = Tokens::get();
     ui.add_space(t.space_2);
-    let id = ui.make_persistent_id(id);
+
     let mut open = !pending && (searching || ui.ctx().data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(default_open));
     let (rect, response) = ui.allocate_exact_size(
         vec2(
@@ -821,15 +991,82 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
 /// Tokens: control_height, space_8, font_label, text and icon-button tokens.
 /// Picked-item row with a remove action. Tokens: `control_height, space_8, font_label, text; icon-button tokens`.
 pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
+    list_row_inked(ui, key, text, Tokens::get().form_ink)
+}
+
+/// [`list_row`] with its text in `ink`: `form_error` for a saved pick that no longer finds its
+/// geometry (#26245). Tokens: `control_height, space_8, font_label; icon-button tokens`.
+pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) -> Response {
     let t = Tokens::get();
     let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
     let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
     let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
-    paint_text(ui, label, text, egui::FontId::proportional(t.font_label), t.form_ink, false);
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
     response.union(row)
+}
+
+/// [`list_row_inked`] for an item with its own turn about itself, `turn` degrees: before the remove action, an
+/// angle box (in `accent` when the turn is not 0) and a button that turns it another 90°. Returns the remove action's
+/// Response and the turn when the box or the button changed it. Every row's box is named Turn, so its angle target is
+/// shared; scripts reach a row's box by `dialog:list:{key}:turn_box` and its button by `dialog:list:{key}:turn`.
+/// Tokens: `control_height, space_4, space_8, font_label, accent; icon-button tokens`.
+pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, turn: f64) -> (Response, Option<f64>) {
+    let t = Tokens::get();
+    let h = row_height();
+    let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), h), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - h).max(rect.left()), rect.top()), rect.max);
+    let spin = egui::Rect::from_min_max(egui::pos2((remove.left() - h).max(rect.left()), rect.top()), egui::pos2(remove.left(), rect.bottom()));
+    let box_left = (spin.left() - t.space_4 - t.control_height * 2.5).max(rect.left());
+    let field = egui::Rect::from_min_max(egui::pos2(box_left, rect.top()), egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()));
+    let label = egui::Rect::from_min_max(rect.min, egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let mut value = turn;
+    let typed = ui
+        .push_id((key, "turn"), |ui| {
+            let mut boxed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            if turn != 0.0 {
+                boxed.visuals_mut().override_text_color = Some(t.accent);
+            }
+            named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
+        })
+        .inner;
+    let more = ui.push_id((key, "turn_more"), |ui| quarter_turn_button_at(ui, spin, "Turn another 90°")).inner;
+    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn"), spin.center());
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn_box"), field.center());
+    let turned = if more.clicked() { Some((value + 90.0).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
+    (response.union(row), turned)
+}
+
+/// A button showing a clockwise quarter-turn arrow (↻), painted: no icon master stands for turning an item a quarter
+/// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, space_2,
+/// form_ink, form_dim`.
+fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Response {
+    let t = Tokens::get();
+    let response = ui.interact(rect, ui.scope_id().with("quarter_turn"), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, t.control_radius, t.hover);
+    }
+    let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+    let glyph = rect.shrink(t.form_icon_inset);
+    let (c, r) = (glyph.center(), glyph.width().min(glyph.height()) * 0.36);
+    // Clockwise on screen (y down) from upper right round to upper left, the arrow's head at its end.
+    let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
+    let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
+    let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
+    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
+    let (end, along, out) = (at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
+    let head = r * 0.45;
+    ui.painter().add(egui::Shape::convex_polygon(vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6], ink, egui::Stroke::NONE));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
 
 /// Full-width rule; Tokens: dialog_rule. Use between groups without extra padding.
@@ -888,9 +1125,11 @@ pub enum Text<'a> {
     Note(&'a str),
     MonoNote(&'a str),
     Report(&'a str, bool),
+    SuccessReport(&'a str),
     Error(&'a str),
     Heading(&'a str),
     Inline,
+    MonoInline,
     Cell,
     NameCell(bool),
     SelectedNameCell,
@@ -920,13 +1159,25 @@ pub fn hint_space(ui: &mut Ui, text: &str) {
     ui.allocate_exact_size(vec2(width, galley.size().y), egui::Sense::hover());
 }
 
+enum CellTooltip<'a> {
+    Own,
+    Hint(&'a str),
+    Exact(&'a str),
+}
+
 pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
-    text_impl(ui, text, style, None)
+    text_impl(ui, text, style, CellTooltip::Own)
 }
 
 /// One name-cell tooltip: the action hint, with the full name only if the cell clips it.
 pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) -> Response {
-    text_impl(ui, name, Text::NameCell(strong), Some(hint))
+    text_impl(ui, name, Text::NameCell(strong), CellTooltip::Hint(hint))
+}
+
+/// One value-cell tooltip: shows `tooltip` (such as a value with its unit) without stacking a
+/// second hover box over the cell's own text (#25751).
+pub fn value_cell_with_tooltip(ui: &mut Ui, text: &str, key: &str, error: bool, tooltip: &str) -> Response {
+    text_impl(ui, text, Text::Value(key, error), CellTooltip::Exact(tooltip))
 }
 
 /// A value cell that puts its text on the clipboard when clicked (the Properties card's values,
@@ -934,7 +1185,7 @@ pub fn name_cell_with_hint(ui: &mut Ui, name: &str, strong: bool, hint: &str) ->
 /// only if the cell clips it; `name` is what it reads as, the value with what it is ("Mass:
 /// 12.500 g"). True on the click that copied.
 pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> bool {
-    let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, Some(hint));
+    let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, CellTooltip::Hint(hint));
     let response = if ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
         response.interact(egui::Sense::click())
     } else {
@@ -954,7 +1205,7 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     copied
 }
 
-fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>) -> Response {
+fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellTooltip<'_>) -> Response {
     if super::settings_search::querying(ui) {
         let heading = matches!(style, Text::Heading(_));
         if heading {
@@ -975,8 +1226,9 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
     let fixed = matches!(style, Text::Cell | Text::NameCell(_) | Text::SelectedNameCell | Text::MonoCell | Text::Value(_, _));
     let ink = match style {
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
-        Text::Inline if in_catalog(ui) => t.form_dim,
+        Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
         Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
+        Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,
     };
@@ -985,7 +1237,8 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
         Text::NameCell(true) | Text::SelectedNameCell => crate::type_face::semibold(t.font_label),
         Text::NameCell(false) => crate::type_face::medium(t.font_label),
         Text::Heading(_) => crate::type_face::semibold(t.font_button),
-        Text::MonoCell | Text::Value(_, _) => egui::FontId::monospace(t.font_body),
+        Text::SuccessReport(_) => crate::type_face::bold(t.font_label),
+        Text::MonoCell | Text::MonoInline | Text::Value(_, _) => egui::FontId::monospace(t.font_body),
         Text::MonoNote(_) => egui::FontId::monospace(t.font_small),
         Text::Hint(_) | Text::Error(_) => egui::FontId::proportional(t.font_body),
         Text::Note(_) => egui::FontId::proportional(t.font_small),
@@ -1000,16 +1253,23 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
                 egui::Sense::click()
             },
         );
-        let tooltip = hover_hint.map(|hint| {
-            if ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x > rect.width() {
-                format!("{text}\n{hint}")
-            } else {
-                hint.to_owned()
-            }
-        });
-        paint_text(ui, rect, text, font, ink, false);
+        // Keep the full cell interactive. Only its text needs to clear the grid's inside focus stroke.
+        let text_rect = if ui.stack().iter().any(|node| node.tags().contains(super::grid::GRID_CELL)) {
+            rect.shrink2(vec2(super::table::cell_inset(ui).min(rect.width() * 0.5), 0.0))
+        } else {
+            rect
+        };
+        let elided = super::text::paint_text_elided(ui, text_rect, text, font, ink, false);
+        let tooltip = match hover_tooltip {
+            CellTooltip::Own => (!text.is_empty()).then(|| text.to_owned()),
+            CellTooltip::Exact(tip) => (!tip.is_empty()).then(|| tip.to_owned()),
+            CellTooltip::Hint(hint) => Some(if elided { format!("{text}\n{hint}") } else { hint.to_owned() }),
+        };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
-        response.backing_on_hover_text(tooltip.as_deref().unwrap_or(text))
+        match tooltip {
+            Some(tip) => response.backing_on_hover_text(tip),
+            None => response,
+        }
     } else if matches!(style, Text::Error(_)) {
         crate::Container::show_backing(
             ui,
@@ -1033,14 +1293,14 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
         response
     } else {
         let label = egui::Label::new(RichText::new(text).font(font).color(ink));
-        ui.add(if matches!(style, Text::Inline) { label.truncate() } else { label.wrap() })
+        ui.add(if matches!(style, Text::Inline | Text::MonoInline) { label.truncate() } else { label.wrap() })
     };
     let response = if matches!(style, Text::Hint(_)) { response.backing_on_hover_text(text) } else { response };
     let (kind, key) = match style {
         Text::Hint(key) => ("hint", key),
         Text::Note(key) | Text::MonoNote(key) => ("note", key),
-        Text::Report(key, _) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
-        Text::Inline => ("inline", text),
+        Text::Report(key, _) | Text::SuccessReport(key) | Text::Value(key, _) | Text::Error(key) | Text::Heading(key) => ("report", key),
+        Text::Inline | Text::MonoInline => ("inline", text),
         Text::Cell | Text::MonoCell | Text::NameCell(_) | Text::SelectedNameCell => ("cell", text),
     };
     let id = format!("dialog:{kind}:{key}");
@@ -1053,38 +1313,4 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_hint: Option<&str>)
         solidcraft_ui_registry::publish_handle(&id, response.rect.center());
     }
     response
-}
-
-/// A two-line named item beside an enable checkbox and compact actions.
-/// Tokens: control_height, space_4/8/16, dialog_rule/footer, form_ink/dim, font_label/small.
-pub fn summary_row(ui: &mut Ui, name: &str, summary: &str, enabled: &mut bool, actions_width: f32, actions: impl FnOnce(&mut Ui)) -> bool {
-    let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height() + t.space_16), egui::Sense::hover());
-    t.container_rect(ui.painter(), rect, t.radius_lg, t.dialog_body, t.dialog_rule);
-    let check = egui::Rect::from_min_size(rect.min + vec2(t.space_6, 0.0), vec2(t.space_24, rect.height()));
-    let changed = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(check).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            super::checkbox(ui, "", enabled).backing_on_hover_text(solidcraft_ui_text::tr_label("Enable rule")).changed()
-        })
-        .inner;
-    let right = (rect.right() - dimension(actions_width) - t.space_6).max(check.right());
-    let text = egui::Rect::from_min_max(
-        egui::pos2(check.right() + t.space_4, rect.top()),
-        egui::pos2((right - t.space_8).max(check.right() + t.space_4), rect.bottom()),
-    );
-    let title = egui::Rect::from_min_max(text.min, egui::pos2(text.right(), text.center().y));
-    let detail = egui::Rect::from_min_max(egui::pos2(text.left(), text.center().y), text.max);
-    paint_text(ui, title, name, crate::type_face::semibold(t.font_label), t.form_ink, false);
-    paint_text(ui, detail, summary, egui::FontId::proportional(t.font_small), t.form_dim, false);
-    let response = ui.interact(text, ui.scope_id().with("summary"), egui::Sense::hover()).backing_on_hover_text(summary);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), format!("{name}: {summary}")));
-    solidcraft_ui_registry::publish_rect(&format!("dialog:inline:{name}"), title);
-    solidcraft_ui_registry::publish_rect("dialog:report:rule_report", detail);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(egui::Rect::from_min_max(egui::pos2(right, rect.top()), rect.max))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        actions,
-    );
-    changed
 }

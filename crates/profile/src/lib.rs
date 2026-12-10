@@ -183,7 +183,7 @@ impl Drop for Span {
     fn drop(&mut self) {
         #[cfg(any(feature = "enabled", test))]
         if let Some(open) = self.open.take() {
-            imp::close(&open);
+            imp::close(open);
         }
     }
 }
@@ -199,6 +199,27 @@ pub fn span(category: &'static str, name: &'static str) -> Span {
     {
         let _ = (category, name);
         Span {}
+    }
+}
+
+impl Span {
+    /// Name what this span is for (a feature, a body, a part in a file), as the trace's `args`
+    /// (#22473). Nothing is kept, or formatted, while the profiler is not recording.
+    #[inline]
+    pub fn arg(self, key: &'static str, value: impl std::fmt::Display) -> Span {
+        #[cfg(any(feature = "enabled", test))]
+        {
+            let mut span = self;
+            if let Some(open) = &mut span.open {
+                imp::arg(open, key, value.to_string());
+            }
+            span
+        }
+        #[cfg(not(any(feature = "enabled", test)))]
+        {
+            let _ = (key, value);
+            self
+        }
     }
 }
 
@@ -293,7 +314,7 @@ pub fn write_chrome_trace(w: &mut dyn std::io::Write) -> std::io::Result<()> {
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::Duration;
 
@@ -303,6 +324,9 @@ mod imp {
     use super::{MAX_EVENTS, MAX_NAMES, OTHER, Report, Row};
 
     pub(super) static ON: AtomicBool = AtomicBool::new(false);
+    // A reset starts a new recording. Old spans must neither be counted nor
+    // participate in the nesting of spans from the new recording.
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
 
     type Key = (&'static str, &'static str);
 
@@ -319,13 +343,20 @@ mod imp {
         max_ns: u64,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct Event {
         key: Key,
         tid: u32,
         start_ns: u64,
         dur_ns: u64,
+        /// What the span was for, as [`super::Span::arg`] named it: the trace's `args`.
+        args: Vec<(&'static str, String)>,
     }
+
+    /// Arguments one span keeps (more are dropped).
+    const MAX_ARGS: usize = 8;
+    /// The longest argument value kept, in bytes (a longer one is cut at a character boundary).
+    const MAX_ARG_LEN: usize = 256;
 
     #[derive(Default)]
     struct Global {
@@ -356,6 +387,7 @@ mod imp {
 
     struct Frame {
         key: Key,
+        generation: u64,
         child_ns: u64,
     }
 
@@ -367,26 +399,49 @@ mod imp {
 
     pub(super) struct Open {
         key: Key,
+        generation: u64,
         start_ns: u64,
         depth: usize,
+        args: Vec<(&'static str, String)>,
+    }
+
+    pub(super) fn arg(open: &mut Open, key: &'static str, mut value: String) {
+        if open.args.len() >= MAX_ARGS {
+            return;
+        }
+        if value.len() > MAX_ARG_LEN {
+            let mut end = MAX_ARG_LEN;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
+        open.args.push((key, value));
     }
 
     pub(super) fn open(key: Key) -> Option<Open> {
+        let generation = GENERATION.load(Ordering::Acquire);
         let depth = STACK
             .try_with(|s| {
                 let mut s = s.try_borrow_mut().ok()?;
+                if s.last().is_some_and(|frame| frame.generation != generation) {
+                    s.clear();
+                }
                 if s.len() >= MAX_DEPTH {
                     return None;
                 }
-                s.push(Frame { key, child_ns: 0 });
+                s.push(Frame { key, generation, child_ns: 0 });
                 Some(s.len() - 1)
             })
             .ok()
             .flatten()?;
-        Some(Open { key, start_ns: now_ns(), depth })
+        Some(Open { key, generation, start_ns: now_ns(), depth, args: Vec::new() })
     }
 
-    pub(super) fn close(o: &Open) {
+    pub(super) fn close(o: Open) {
+        if o.generation != GENERATION.load(Ordering::Acquire) {
+            return;
+        }
         let dur = now_ns().saturating_sub(o.start_ns);
         let (child, outermost) = STACK
             .try_with(|s| {
@@ -401,14 +456,18 @@ mod imp {
                 (child, outermost)
             })
             .unwrap_or((0, true));
-        add(o.key, o.start_ns, dur, dur.saturating_sub(child), outermost);
+        add(o.key, o.generation, o.start_ns, dur, dur.saturating_sub(child), outermost, o.args);
     }
 
     pub(super) fn record(key: Key, dur: u64) {
+        let generation = GENERATION.load(Ordering::Acquire);
         let start = now_ns().saturating_sub(dur);
         let outermost = STACK
             .try_with(|s| {
                 let Ok(mut s) = s.try_borrow_mut() else { return true };
+                if s.last().is_some_and(|frame| frame.generation != generation) {
+                    s.clear();
+                }
                 let outermost = !s.iter().any(|f| f.key == key);
                 if let Some(parent) = s.last_mut() {
                     parent.child_ns = parent.child_ns.saturating_add(dur);
@@ -416,7 +475,7 @@ mod imp {
                 outermost
             })
             .unwrap_or(true);
-        add(key, start, dur, dur, outermost);
+        add(key, generation, start, dur, dur, outermost, Vec::new());
     }
 
     fn thread_id(g: &mut Global) -> u32 {
@@ -443,8 +502,13 @@ mod imp {
         "main".into()
     }
 
-    fn add(key: Key, start_ns: u64, dur_ns: u64, self_ns: u64, outermost: bool) {
+    fn add(key: Key, generation: u64, start_ns: u64, dur_ns: u64, self_ns: u64, outermost: bool, args: Vec<(&'static str, String)>) {
         let mut g = global();
+        // Reset and insertion share the same lock, so an old span cannot race
+        // the reset and be inserted after the aggregate was cleared.
+        if generation != GENERATION.load(Ordering::Acquire) {
+            return;
+        }
         let tid = thread_id(&mut g);
         let a = g.agg.entry(key).or_default();
         a.count = a.count.saturating_add(1);
@@ -454,7 +518,7 @@ mod imp {
         a.self_ns = a.self_ns.saturating_add(self_ns);
         a.max_ns = a.max_ns.max(dur_ns);
         if g.events.len() < MAX_EVENTS {
-            g.events.push(Event { key, tid, start_ns, dur_ns });
+            g.events.push(Event { key, tid, start_ns, dur_ns, args });
         } else {
             g.dropped = g.dropped.saturating_add(1);
         }
@@ -492,6 +556,7 @@ mod imp {
         g.events = Vec::new();
         g.dropped = 0;
         g.since_ns = now;
+        GENERATION.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn report() -> Report {
@@ -537,10 +602,12 @@ mod imp {
         }
         for e in &events {
             sep(w)?;
-            serde_json::to_writer(
-                &mut *w,
-                &json!({"ph": "X", "cat": e.key.0, "name": e.key.1, "pid": 1, "tid": e.tid, "ts": us(e.start_ns), "dur": us(e.dur_ns)}),
-            )?;
+            let mut event = json!({"ph": "X", "cat": e.key.0, "name": e.key.1, "pid": 1, "tid": e.tid, "ts": us(e.start_ns), "dur": us(e.dur_ns)});
+            if !e.args.is_empty() {
+                event["args"] =
+                    e.args.iter().map(|(k, v)| ((*k).to_owned(), serde_json::Value::from(v.as_str()))).collect::<serde_json::Map<_, _>>().into();
+            }
+            serde_json::to_writer(&mut *w, &event)?;
         }
         w.write_all(b"]}\n")
     }

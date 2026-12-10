@@ -38,7 +38,7 @@ use super::check::{located, whole};
 use super::frame::SketchSolve;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::types::{LengthExpr, Point2, Point3, PointExpr3, present};
+use super::types::{Direction3, LengthExpr, Move2, Point2, Point3, PointExpr3, present};
 use crate::params;
 
 /// The words of `sketch.create`'s refusals, as `plane_frame` and `flip_param` give them.
@@ -263,9 +263,11 @@ impl JsonSchema for SketchPlane {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         plane_schema(
             &point,
+            &direction,
             json!({"anyOf": [origin, {"type": "null"}]}),
             "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, a picked planar face {\"face\": [x, y, z], \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"}: two directions [x, y, z] that aren't parallel and an origin in mm, each coordinate a number or a length expression (default: the origin); an origin with parameters in it is kept, and the sketch follows them.",
         )
@@ -581,7 +583,9 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire or link ids.
+    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
+    /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EntityIds")]
     pub entities: Option<EntityIds>,
@@ -613,6 +617,108 @@ pub struct BrokenLink {
     pub link: String,
     /// Why its deleted members could not be recorded.
     pub why: String,
+}
+
+fn detach_point_required(schema: &mut Schema) {
+    require(schema, "curve");
+    require(schema, "point");
+}
+
+fn opt_offset_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Move2>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    params::move2(&v).map(|p| Some(Move2(p))).ok_or_else(|| refuse("`offset` must be [dx, dy]"))
+}
+
+/// Detach a sketch curve from a shared or coincident point, placing its detached endpoint at an
+/// optional 2D offset so the curve can be dragged independently.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = detach_point_required)]
+pub struct DetachPointParams {
+    /// The curve to detach.
+    #[serde(default, deserialize_with = "curve_id", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub curve: Option<String>,
+    /// The shared or coincident point id (`p3`, `l1.end`, `origin`).
+    #[serde(default, deserialize_with = "point_id", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub point: Option<String>,
+    /// Optional 2D nudge [dx, dy] in sketch coordinates (mm) for the detached endpoint.
+    #[serde(default, deserialize_with = "opt_offset_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Move2")]
+    pub offset: Option<Move2>,
+    /// Optional scalar distance (mm) to nudge the detached endpoint inward along the real curve
+    /// (capped at half the curve's exact arc length). Used when `offset` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+    /// Optional specific `Coincident` constraint id to delete when detaching a fallback point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// What `sketch.detach_point` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DetachPointResult {
+    /// The point id now on that end/centre of `curve`.
+    pub point: String,
+    /// Any fallback `Coincident` constraint ids removed while detaching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_coincident: Vec<String>,
+    /// The sketch's solve; null when it was not solved again.
+    pub sketch: Option<SketchSolve>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Which connected curve-relation group `sketch.unlink_curve_group` removes a curve from.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveGroupKind {
+    Equal,
+    Parallel,
+}
+
+fn unlink_curve_group_required(schema: &mut Schema) {
+    require(schema, "curve");
+    require(schema, "kind");
+}
+
+/// Remove a curve from its connected `Equal` or `Parallel` constraint group while preserving
+/// constraints among any remaining curves in that group.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = unlink_curve_group_required)]
+pub struct UnlinkCurveGroupParams {
+    /// The curve to unlink from the group.
+    #[serde(default, deserialize_with = "curve_id", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub curve: Option<String>,
+    /// Which constraint group kind to unlink (`equal` or `parallel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CurveGroupKind>,
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// What `sketch.unlink_curve_group` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnlinkCurveGroupResult {
+    /// Constraint ids removed from `curve`.
+    pub removed: Vec<String>,
+    /// Any bridging constraint ids added to keep the remaining curves connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// The sketch's solve; null when it was not solved again.
+    pub sketch: Option<SketchSolve>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1106,6 +1212,38 @@ pub enum OptionsReply {
 }
 
 // ---------------------------------------------------------------------------------------------
+// sketch.set_color
+
+/// Give a sketch a colour of its own, or take it away (#18115). While the sketch is not being
+/// edited, its finished curves take the colour in the view and its icon in the Timeline and
+/// Browser is drawn in it; projected, lost, construction, centreline and locked curves, and every
+/// curve while the sketch is edited, keep the theme's colours. The colour is saved with the
+/// design and nothing is evaluated again. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetColorParams {
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, takes the sketch's
+    /// own colour away: it is drawn in the theme's colours again.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
+/// What `sketch.set_color` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The sketch, by feature id.
+    pub sketch: u64,
+    /// Its own colour now, as red, green and blue; null when it has none.
+    pub color: Option<[u8; 3]>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // sketch.chain, sketch.solve
 
 fn curve_required(schema: &mut Schema) {
@@ -1173,7 +1311,8 @@ pub struct SolveResult {
     pub status: SolveOutcome,
     /// The degrees of freedom left (0: fully constrained).
     pub dof: usize,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// The constraints still violated after a failed solve, by id.
     pub failing: Vec<String>,

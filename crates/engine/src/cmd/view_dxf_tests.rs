@@ -1,7 +1,8 @@
 use super::*;
-use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_viewport::StandardView;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -272,7 +273,7 @@ fn view_dxf_draws_a_bends_arcs_once() {
         let lines = lines(&export(&mut s, c, "omit"));
         // The bend's axis, 4 mm (radius and thickness) above the plate's underside, where the flange's
         // outside meets the edge flanged: on the view, less the camera's target.
-        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().tan() - 30., 4. - 5.);
+        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().det_tan() - 30., 4. - 5.);
         for radius in [2., 4.] {
             let on = |p: Vec2| (p.dist(axis) - radius).abs() < 1e-3;
             let drawn: f64 = lines.iter().filter(|&&(a, b)| on(a) && on(b)).map(|(a, b)| a.dist(*b)).sum();
@@ -311,6 +312,46 @@ fn view_dxf_exports_a_sketch_only_design_on_the_sketch_layer() {
         sides.sort_unstable();
         assert_eq!(sides, [40_000, 40_000, 60_000, 60_000], "finish={finish}");
         assert!(circle > 16, "{circle}");
+    }
+}
+
+/// A visible sketch's four straight sides, one circle and one quarter arc are six source
+/// curves. In arcs mode those remain four LINEs, one CIRCLE and one ARC, on SKETCH;
+/// finishing the sketch changes neither their geometry nor the requested representation.
+#[test]
+fn view_dxf_curves_arcs_preserve_visible_sketch_circles_and_arcs() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,40]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[45,20],"start":[51,20],"end":[45,26]}));
+    for finish in [false, true] {
+        if finish {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let doc = s.doc.clone();
+        let undo = s.undo.len();
+        let top = camera(StandardView::Top);
+        let default = export(&mut s, top, "omit");
+        let as_lines = run(&mut s, CMD, json!({"camera":top,"curves":"lines"}));
+        assert_eq!(default["dxf"], as_lines["dxf"], "the default remains lines; finish={finish}");
+        let line_file = solidcraft_io::read_dxf_file(as_lines["dxf"].as_str().unwrap()).unwrap();
+        assert_eq!(line_file.entities().len(), 6, "finish={finish}");
+        assert!(line_file.entities().iter().all(|e| !matches!(e.geometry(), DxfShape::Circle { .. } | DxfShape::Arc { .. })));
+
+        let as_arcs = run(&mut s, CMD, json!({"camera":top,"curves":"arcs"}));
+        assert_eq!(as_arcs["sketch"], 6, "finish={finish}");
+        let file = solidcraft_io::read_dxf_file(as_arcs["dxf"].as_str().unwrap()).unwrap();
+        assert_eq!(file.entities().len(), 6, "finish={finish}");
+        assert!(file.entities().iter().all(|e| file.layer(e.layer()).unwrap().name() == "SKETCH"));
+        let kinds = [
+            file.entities().iter().filter(|e| matches!(e.geometry(), DxfShape::Line(..))).count(),
+            file.entities().iter().filter(|e| matches!(e.geometry(), DxfShape::Circle { .. })).count(),
+            file.entities().iter().filter(|e| matches!(e.geometry(), DxfShape::Arc { .. })).count(),
+        ];
+        assert_eq!(kinds, [4, 1, 1], "four sides, a circle and a quarter arc; finish={finish}");
+        assert_eq!(s.undo.len(), undo, "export is not an edit; finish={finish}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
     }
 }
 
@@ -426,9 +467,203 @@ fn view_dxf_zero_origin_puts_the_model_origin_at_the_drawing_zero() {
 fn ring(c: Vec2, r: f64, n: usize, from: f64, to: f64) -> Vec<(Vec2, Vec2)> {
     let at = |i: usize| {
         let t = from + (to - from) * i as f64 / n as f64;
-        Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+        Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
     };
     (0..n).map(|i| (at(i), at(i + 1))).collect()
+}
+
+/// Top has right=X and up=(0,sin(pitch),cos(pitch)). All source curves lie at z=0,
+/// so their projected Y is (worldY-15)*sin(pitch)-5*cos(pitch), including the existing
+/// pole clamp. The projected radius anisotropy is at most R*(1-cos(1e-6)), below
+/// 4e-12 mm for R<=8. Expectations come from this frame, not the exported output.
+#[test]
+fn view_dxf_sketch_arcs_keep_projected_centers_radii_angles_and_rectangle_corners() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,40]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[45,20],"start":[51,20],"end":[45,26]}));
+    let top = camera(StandardView::Top);
+    let (sin, cos) = top.pitch.det_sin_cos();
+    let projected_y = |world_y: f64| (world_y - 15.) * sin - 5. * cos;
+    let center_y = projected_y(20.);
+    let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+    let corners =
+        [Vec2::new(-20., projected_y(0.)), Vec2::new(40., projected_y(0.)), Vec2::new(40., projected_y(40.)), Vec2::new(-20., projected_y(40.))];
+    let sides = [(corners[0], corners[1]), (corners[1], corners[2]), (corners[2], corners[3]), (corners[3], corners[0])];
+    for finish in [false, true] {
+        if finish {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let v = run(&mut s, CMD, json!({"camera":top,"curves":"arcs"}));
+        let file = solidcraft_io::read_dxf_file(v["dxf"].as_str().unwrap()).unwrap();
+        let (mut found_sides, mut circles, mut arcs) = (Vec::new(), 0, 0);
+        for entity in file.entities() {
+            match entity.geometry() {
+                DxfShape::Line(a, b) => {
+                    let side = sides.iter().position(|&(p, q)| (near(*a, p) && near(*b, q)) || (near(*a, q) && near(*b, p)));
+                    found_sides.push(side.expect("one original rectangle side"));
+                }
+                DxfShape::Circle { c, r } => {
+                    circles += 1;
+                    assert!(near(*c, Vec2::new(10., center_y)) && (*r - 8.).abs() < 1e-9, "finish={finish}: {c:?}, {r}");
+                }
+                DxfShape::Arc { c, r, a0, a1 } => {
+                    arcs += 1;
+                    assert!(near(*c, Vec2::new(25., center_y)) && (*r - 6.).abs() < 1e-9, "finish={finish}: {c:?}, {r}");
+                    assert!(a0.abs() < 1e-6 && (*a1 - 90.).abs() < 1e-6, "finish={finish}: {a0}..{a1}");
+                }
+                shape => panic!("unexpected sketch representation: {shape:?}"),
+            }
+        }
+        found_sides.sort_unstable();
+        assert_eq!(found_sides, [0, 1, 2, 3], "finish={finish}");
+        assert_eq!((circles, arcs), (1, 1), "finish={finish}");
+    }
+}
+
+#[test]
+fn view_dxf_sketch_arc_planning_keeps_original_fallback_points_and_hidden_policy() {
+    let points = |segments: Vec<(Vec2, Vec2)>| {
+        let mut points: Vec<_> = segments.iter().map(|(a, _)| *a).collect();
+        points.push(segments.last().unwrap().1);
+        points
+    };
+    let hidden_ring = points(ring(Vec2::new(40., 0.), 10., 64, 0., std::f64::consts::TAU));
+    let mut mixed = points(ring(Vec2::ZERO, 10., 20, 0., std::f64::consts::FRAC_PI_2));
+    mixed.push(Vec2::new(20., 20.));
+    let sources = [
+        (vec![Vec2::new(-0.0, 0.), Vec2::new(1e-14, -0.0)], false),
+        (vec![Vec2::ZERO, Vec2::ZERO], false),
+        (vec![Vec2::ZERO, Vec2::X, Vec2::new(1., 1.), Vec2::Y, Vec2::ZERO], false),
+        (mixed, false),
+        (hidden_ring, true),
+    ];
+    let bits = |points: &[Vec2]| points.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect::<Vec<_>>();
+    for dashed in [false, true] {
+        let paths: Vec<_> = sources.iter().map(|(p, hidden)| mesh_lines::Path { points: p.clone(), closed: false, hidden: *hidden }).collect();
+        let count = paths.iter().map(|p| p.points.len()).sum();
+        let plan = PlannedViewArcs::sketch(&paths, 0.01, &Stage::new("dxf_write", 1)).unwrap();
+        assert!(plan.sketch_shapes.is_empty() && plan.arc_source_points.is_empty(), "no full visible path is one circle/arc");
+        let mut file = DxfFile::for_current_view_arc_export_with_sketch_arcs(0, paths.len(), count, &plan.arc_source_points).unwrap();
+        let sketch = file.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+        let hidden = dashed.then(|| file.declare_layer("HIDDEN", 8, DxfLinetype::Hidden, None).unwrap());
+        assert_eq!(sketch_entities(paths, plan.sketch_shapes, dashed, &mut file, hidden, Some(sketch)).unwrap(), 4);
+        let expected: Vec<_> = sources.iter().filter(|(_, hidden)| dashed || !hidden).collect();
+        assert_eq!(file.entities().len(), expected.len());
+        for (entity, (original, hidden)) in file.entities().iter().zip(expected) {
+            assert_eq!(file.layer(entity.layer()).unwrap().name(), if *hidden { "HIDDEN" } else { "SKETCH" });
+            let retained = match entity.geometry() {
+                DxfShape::Line(a, b) => vec![*a, *b],
+                DxfShape::Polyline { points } => points.clone(),
+                shape => panic!("fallback changed representation: {shape:?}"),
+            };
+            assert_eq!(bits(&retained), bits(original), "fallback does not snap, deduplicate or reorder source points");
+        }
+        solidcraft_io::write_dxf_file(&file).unwrap();
+    }
+}
+
+#[test]
+fn view_dxf_sketch_arc_planning_does_not_join_separate_curves_into_one_circle() {
+    let mut paths = Vec::new();
+    for (from, to) in [(0., std::f64::consts::PI), (std::f64::consts::PI, std::f64::consts::TAU)] {
+        let segments = ring(Vec2::ZERO, 10., 40, from, to);
+        let mut points: Vec<_> = segments.iter().map(|(a, _)| *a).collect();
+        points.push(segments.last().unwrap().1);
+        paths.push(mesh_lines::Path { points, closed: false, hidden: false });
+    }
+    let plan = PlannedViewArcs::sketch(&paths, 0.01, &Stage::new("dxf_write", 1)).unwrap();
+    assert_eq!(plan.arc_source_points, [41, 41]);
+    assert_eq!(plan.sketch_shapes.len(), 2);
+    assert!(plan.sketch_shapes.iter().all(|(_, shape)| matches!(shape, DxfShape::Arc { .. })));
+    let mut file = DxfFile::for_current_view_arc_export_with_sketch_arcs(0, 2, 82, &plan.arc_source_points).unwrap();
+    let layer = file.declare_layer("SKETCH", 5, DxfLinetype::Continuous, None).unwrap();
+    assert_eq!(sketch_entities(paths, plan.sketch_shapes, false, &mut file, None, Some(layer)).unwrap(), 2);
+    solidcraft_io::write_dxf_file(&file).unwrap();
+}
+
+#[test]
+fn view_dxf_open_sketch_arc_far_from_origin_does_not_close_its_gap() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[1_000_000,1_000_000],"start":[1_000_008,1_000_000],"sweep":359.995}));
+    let segments = s.doc.sketch(s.active_sketch.unwrap()).unwrap().segs(0);
+    let [solidcraft_kernel::api::record::Seg2::Arc { sweep, .. }] = segments.as_slice() else { panic!("{segments:?}") };
+    assert!((sweep.to_degrees() - 359.995).abs() < 1e-6, "the actual command must retain the open arc: {segments:?}");
+    let mut top = camera(StandardView::Top);
+    top.target = Vec3::ZERO;
+    let result = run(&mut s, CMD, json!({"camera":top,"curves":"arcs","tolerance":0.0001}));
+    let file = solidcraft_io::read_dxf_file(result["dxf"].as_str().unwrap()).unwrap();
+    assert_eq!(file.entities().len(), 1);
+    let entity = &file.entities()[0];
+    assert_eq!(file.layer(entity.layer()).unwrap().name(), "SKETCH");
+    let DxfShape::Arc { a0, a1, .. } = entity.geometry() else {
+        panic!("an open sketch arc must not become a closed circle: {:?}", entity.geometry())
+    };
+    // The omitted0.005 degree arc spans0.000698 mm atR8, larger than the requested0.0001 mm.
+    assert!(((a1 - a0).rem_euclid(360.) - 359.995).abs() < 1e-6, "{a0}..{a1}");
+}
+
+#[test]
+fn view_dxf_true_sketch_circle_at_origin_stays_closed_with_zero_camera_target() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":8}));
+    let mut top = camera(StandardView::Top);
+    top.target = Vec3::ZERO;
+    let result = run(&mut s, CMD, json!({"camera":top,"curves":"arcs","tolerance":0.0001}));
+    let file = solidcraft_io::read_dxf_file(result["dxf"].as_str().unwrap()).unwrap();
+    assert_eq!(file.entities().len(), 1);
+    let entity = &file.entities()[0];
+    assert_eq!(file.layer(entity.layer()).unwrap().name(), "SKETCH");
+    let DxfShape::Circle { c, r } = entity.geometry() else { panic!("a true source circle must stay closed: {:?}", entity.geometry()) };
+    // The source is centered on the camera target; Top's pole clamp changes R8 by less than4e-12 mm.
+    assert!(c.len() < 1e-9 && (r - 8.).abs() < 1e-9, "center={c:?}, radius={r}");
+}
+
+#[test]
+fn view_dxf_clockwise_open_arc_preserves_sweep_when_camera_target_changes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[1_000_000,1_000_000],"start":[1_000_008,1_000_000],"sweep":-359.995}));
+    for target in [Vec3::ZERO, Vec3::new(1_000_000., 1_000_000., 0.)] {
+        let mut top = camera(StandardView::Top);
+        top.target = target;
+        let result = run(&mut s, CMD, json!({"camera":top,"curves":"arcs","tolerance":0.0001}));
+        let file = solidcraft_io::read_dxf_file(result["dxf"].as_str().unwrap()).unwrap();
+        assert_eq!(file.entities().len(), 1, "target={target:?}");
+        let entity = &file.entities()[0];
+        assert_eq!(file.layer(entity.layer()).unwrap().name(), "SKETCH");
+        let DxfShape::Arc { r, a0, a1, .. } = entity.geometry() else {
+            panic!("the open clockwise source must remain an ARC: {:?}; target={target:?}", entity.geometry())
+        };
+        // DXF writes arcs counter-clockwise, exchanging the clockwise source's endpoints.
+        // Moving the camera target changes coordinates, not radius or the359.995 degree sweep.
+        assert!((r - 8.).abs() < 1e-9, "radius={r}; target={target:?}");
+        assert!(((a1 - a0).rem_euclid(360.) - 359.995).abs() < 1e-6, "{a0}..{a1}; target={target:?}");
+    }
+}
+
+#[test]
+fn view_dxf_tilted_sketch_circle_keeps_original_polyline_within_requested_tolerance() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
+    let mut cam = camera(StandardView::Top);
+    cam.pitch = 89.0_f64.to_radians();
+    // The projected ellipse has radii 8 and 8*sin(89 degrees). Its approximately
+    // 0.000609 mm circle-fit error exceeds this 0.0001 mm export tolerance.
+    let as_lines = run(&mut s, CMD, json!({"camera":cam,"curves":"lines","tolerance":0.0001}));
+    let as_arcs = run(&mut s, CMD, json!({"camera":cam,"curves":"arcs","tolerance":0.0001}));
+    let file = solidcraft_io::read_dxf_file(as_arcs["dxf"].as_str().unwrap()).unwrap();
+    assert_eq!(file.entities().len(), 1);
+    let entity = &file.entities()[0];
+    assert_eq!(file.layer(entity.layer()).unwrap().name(), "SKETCH");
+    let DxfShape::Polyline { points } = entity.geometry() else { panic!("{:?}", entity.geometry()) };
+    assert!(points.len() > 2);
+    // Falling back must retain all original projected coordinates and their serialized bytes.
+    assert_eq!(as_arcs["dxf"].as_str().unwrap().as_bytes(), as_lines["dxf"].as_str().unwrap().as_bytes());
 }
 
 #[test]
@@ -463,6 +698,71 @@ fn view_dxf_arcs_turn_a_run_of_lines_into_an_arc_that_runs_counter_clockwise() {
     assert_eq!(arcs::recognise(ring(c, 10., 3, 0., quarter), 0.01).len(), 3);
 }
 
+/// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and
+/// its edges lines, wherever the chain happens to begin (#29064).
+#[test]
+fn view_dxf_arcs_find_the_rounded_corners_of_an_outline_and_keep_its_edges_as_lines() {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // An 80 x 60 plate with R5 corners, each corner 16 chords, going round counter-clockwise.
+    let corners = [(35., 25., 0.), (-35., 25., 1.), (-35., -25., 2.), (35., -25., 3.)];
+    let mut outline: Vec<(Vec2, Vec2)> = Vec::new();
+    for (x, y, turn) in corners {
+        outline.extend(ring(Vec2::new(x, y), 5., 16, turn * quarter, (turn + 1.) * quarter));
+    }
+    for corner in 0..4 {
+        let (from, to) = (outline[corner * 16 + 15].1, outline[(corner * 16 + 16) % 64].0);
+        outline.push((from, to));
+    }
+    for begin in [0, 7, 16, 40, 65] {
+        let mut turned = outline.clone();
+        turned.rotate_left(begin);
+        let shapes = arcs::recognise(turned, 0.01);
+        let arcs: Vec<_> =
+            shapes.iter().filter_map(|shape| if let DxfShape::Arc { c, r, a0, a1 } = shape { Some((*c, *r, *a0, *a1)) } else { None }).collect();
+        let lines = shapes.iter().filter(|shape| matches!(shape, DxfShape::Line(..))).count();
+        assert_eq!((arcs.len(), lines, shapes.len()), (4, 4, 8), "begun at {begin}: {shapes:?}");
+        for (x, y, turn) in corners {
+            let found = arcs.iter().find(|(c, ..)| (*c - Vec2::new(x, y)).len() < 1e-6).unwrap_or_else(|| panic!("no arc about {x}, {y}: {arcs:?}"));
+            assert!(
+                (found.1 - 5.).abs() < 1e-6
+                    && (found.2 - turn * 90.).abs() < 1e-6
+                    && ((found.3 - (turn + 1.) * 90. + 180.).rem_euclid(360.) - 180.).abs() < 1e-6,
+                "{found:?}"
+            );
+        }
+    }
+    // A disc with a flat cut across it: one arc and one line, the arc meeting the line at sharp corners.
+    let mut cut = ring(Vec2::new(0., 0.), 25., 96, 0.3, std::f64::consts::TAU - 0.3);
+    cut.push((cut[95].1, cut[0].0));
+    let shapes = arcs::recognise(cut, 0.01);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { r, .. } if (r - 25.).abs() < 1e-6)), "{shapes:?}");
+    // A short arc closed by a line, the chain beginning halfway along the arc: too few of its
+    // chords lie on either side of the seam to be found there, so it is found round the seam.
+    let mut wedge = ring(Vec2::new(0., 0.), 5., 4, 0., std::f64::consts::FRAC_PI_3);
+    wedge.push((wedge[3].1, wedge[0].0));
+    wedge.rotate_left(2);
+    let shapes = arcs::recognise(wedge, 0.1);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 60.).abs() < 1e-6)), "{shapes:?}");
+    // A long arc before a straight run ends where the arc ends, to the chord.
+    let mut long = ring(Vec2::new(0., 0.), 500., 2999, 0., 3.);
+    long.push((long[2998].1, long[2998].1 + Vec2::new(-40., -300.)));
+    let shapes = arcs::recognise(long, 0.01);
+    assert_eq!(shapes.len(), 2, "{} shapes", shapes.len());
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 3_f64.to_degrees()).abs() < 1e-6)));
+    // A polygon's sides are no arcs run by run either, and a slot's two half circles are two arcs.
+    let hexagon = arcs::recognise(ring(Vec2::new(0., 0.), 10., 6, 0., std::f64::consts::TAU), 0.01);
+    assert!(hexagon.iter().all(|shape| matches!(shape, DxfShape::Line(..))) && hexagon.len() == 6, "{hexagon:?}");
+    let mut slot = ring(Vec2::new(10., 0.), 4., 32, -quarter, quarter);
+    slot.extend(ring(Vec2::new(-10., 0.), 4., 32, quarter, 3. * quarter));
+    slot.push((slot[31].1, slot[32].0));
+    slot.push((slot[63].1, slot[0].0));
+    let shapes = arcs::recognise(slot, 0.01);
+    assert_eq!(shapes.iter().filter(|shape| matches!(shape, DxfShape::Arc { .. })).count(), 2, "{shapes:?}");
+    assert_eq!(shapes.len(), 4, "{shapes:?}");
+}
+
 #[test]
 fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_writes_lines() {
     let mut s = sample();
@@ -483,6 +783,28 @@ fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_w
     assert!(as_lines.len() > 40);
     let err = s.execute(CMD, &json!({"camera": top, "curves": "splines"})).unwrap_err().to_string();
     assert!(err.contains("curves must be lines or arcs"), "{err}");
+}
+
+/// A plate with rounded corners and a hole, seen from above: four lines, four arcs and a circle (#29064).
+#[test]
+fn view_dxf_curves_arcs_write_a_plates_rounded_corners_as_arcs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":60,"height":5,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5], [80, 0, 2.5], [80, 60, 2.5], [0, 60, 2.5]], "radius": 5}));
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[40,30,0],"operation":"cut","targets":["Plate"]}));
+    let top = camera(StandardView::Top);
+    for tolerance in [0.01, 0.1] {
+        let shapes =
+            solidcraft_io::read_dxf(run(&mut s, CMD, json!({"camera": top, "curves": "arcs", "tolerance": tolerance}))["dxf"].as_str().unwrap())
+                .unwrap();
+        let count = |kind: fn(&solidcraft_io::Geom2) -> bool| shapes.iter().filter(|g| kind(g)).count();
+        let (lines, arcs, circles) = (
+            count(|g| matches!(g, solidcraft_io::Geom2::Line(..))),
+            count(|g| matches!(g, solidcraft_io::Geom2::Arc { .. })),
+            count(|g| matches!(g, solidcraft_io::Geom2::Circle(..))),
+        );
+        assert_eq!((lines, arcs, circles, shapes.len()), (4, 4, 1, 9), "tolerance {tolerance}: {shapes:?}");
+    }
 }
 
 /// With `curves: "arcs"` and dashed hidden lines, each kind of entity sits on its own layer: the
@@ -633,4 +955,249 @@ fn view_dxf_front_view_of_a_tray_with_round_corner_reliefs_is_exported_not_refus
     assert!(stats["segments"].as_u64().unwrap() < 2_000, "{stats}");
     assert!(stats["occlusion_work"].as_u64().unwrap() < 2_000_000, "{stats}");
     assert!(v["visible"].as_u64().unwrap() > 0 && v["hidden"].as_u64().unwrap() > 0, "{v}");
+}
+
+/// #22913: with Section Analysis on, the view is exported as the section cuts it, not refused: the
+/// side each plane's normal points to is left out, and the cut faces' outlines are drawn. A
+/// `section` of its own stands in for the session's; `[]` draws the bodies whole.
+#[test]
+fn view_dxf_exports_the_view_as_the_section_cuts_it() {
+    let mut s = sample();
+    let top = camera(StandardView::Top);
+    let width = |v: &Value| {
+        let xs: Vec<f64> = lines(v).iter().flat_map(|(a, b)| [a.x, b.x]).collect();
+        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - xs.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    assert!((width(&export(&mut s, top, "omit")) - 40.).abs() < 1e-3);
+    // Section Analysis on the YZ plane at x = 20: half the plate is left.
+    run(&mut s, "inspect.section", json!({"plane":"YZ","at":20}));
+    let cut = export(&mut s, top, "omit");
+    assert!((width(&cut) - 20.).abs() < 1e-3, "{}", width(&cut));
+    assert!((width(&run(&mut s, CMD, json!({"camera":top,"section":[]}))) - 40.).abs() < 1e-3);
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    // Cut across y at 12, the side toward -y left out: from above, 40 by 18 of the plate is left.
+    let height = |v: &Value| {
+        let ys: Vec<f64> = lines(v).iter().flat_map(|(a, b)| [a.y, b.y]).collect();
+        ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) - ys.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let across_y = run(&mut s, CMD, json!({"camera":top,"section":[{"origin":[0,12,0],"normal":[0,-1,0]}]}));
+    assert!((width(&across_y) - 40.).abs() < 1e-3 && (height(&across_y) - 18.).abs() < 1e-3, "{} by {}", width(&across_y), height(&across_y));
+    // From the front, the blind hole is hidden in the plate; cut through its axis, its section shows:
+    // a line across the hole's top, 4 mm up, from x = 7 to 13 (the view is centred on (20, 15, 5)).
+    let front = camera(StandardView::Front);
+    let across_the_hole = |v: &Value| {
+        lines(v)
+            .iter()
+            .any(|(a, b)| (a.y + 1.).abs() < 1e-3 && (b.y + 1.).abs() < 1e-3 && (a.x.min(b.x) + 13.).abs() < 1e-3 && (a.x.max(b.x) + 7.).abs() < 1e-3)
+    };
+    assert!(!across_the_hole(&export(&mut s, front, "omit")));
+    let through_the_axis = json!([{"origin":[0,10,0],"normal":[0,-1,0]}]);
+    let section = run(&mut s, CMD, json!({"camera":front,"section":through_the_axis}));
+    assert!(across_the_hole(&section), "{:?}", lines(&section));
+    // Bad planes are refused, and so is a section that leaves nothing.
+    let refused = |s: &mut Session, section: Value| s.execute(CMD, &json!({"camera":front,"section":section})).unwrap_err().to_string();
+    assert!(refused(&mut s, json!([{"origin":[0,0,0],"normal":[0,0,0]}])).contains("normal that isn't zero"));
+    assert!(refused(&mut s, json!([{"origin":[0,0,-1],"normal":[0,0,1]}])).contains("cuts away every visible body"));
+    assert!(refused(&mut s, json!([{"origin":[0,0,0]}])).contains("each with an origin and a normal"));
+}
+
+/// #28635: `sectioned` cuts the shown bodies side by side. The bodies it leaves, their lines, the
+/// cuts it makes and its errors are those of the loop that cut them one at a time.
+mod sectioned_side_by_side {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The loop before #28635, kept as the reference: each shown body cloned, then cut by each
+    /// plane in turn, one body after another.
+    fn one_at_a_time(
+        world: Arc<ModelState>,
+        planes: &[Plane],
+        shown: impl Fn(&ModelBody) -> bool,
+        cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>>,
+    ) -> Result<(Arc<ModelState>, usize)> {
+        if planes.is_empty() {
+            return Ok((world, 0));
+        }
+        let mut state = ModelState::clone(&world);
+        let (mut keep, mut meshes, mut cuts, mut left) = (Vec::new(), 0, 0, 0);
+        for body in &mut state.bodies {
+            if !shown(body) || body.body.is_mesh() {
+                meshes += usize::from(shown(body));
+                keep.push(true);
+                continue;
+            }
+            cuts += 1;
+            let mut kept = Some(body.clone());
+            for plane in planes {
+                let Some(whole) = kept else { break };
+                kept = cut(&whole, plane).map_err(|e| bad(CMD, format!("the section can't cut {}: {e}", body.name)))?;
+            }
+            keep.push(kept.is_some());
+            if let Some(kept) = kept {
+                left += 1;
+                *body = kept;
+            }
+        }
+        if cuts > 0 && left == 0 && meshes == 0 {
+            return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
+        }
+        let mut kept = keep.into_iter();
+        state.bodies.retain(|_| kept.next().unwrap_or(true));
+        Ok((Arc::new(state), meshes))
+    }
+
+    /// `n` 10 x 30 x 10 mm blocks in a row along x, 20 mm apart, each with a 4 mm hole through it
+    /// at y = 15; block 1 hidden; and a mesh tetrahedron at x = -30..-20.
+    fn row(n: usize) -> Session {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let mut s = Session::default();
+        for i in 0..n {
+            let (name, x) = (format!("Block {i}"), 20. * i as f64);
+            let hole = [x + 5., 15., 0.];
+            run(&mut s, "solid.box", json!({"length":10,"width":30,"height":10,"corner":[x,0,0],"operation":"new","body_name":name}));
+            run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":hole,"operation":"cut","targets":[name]}));
+        }
+        if n > 1 {
+            run(&mut s, "browser.visibility", json!({"items":["Block 1"],"visible":false}));
+        }
+        let facet = |[a, b, c]: [[i32; 3]; 3]| {
+            let v: String = [a, b, c].iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+            format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+        };
+        let (o, x, y, z) = ([-30, 0, 0], [-20, 0, 0], [-30, 10, 0], [-30, 0, 10]);
+        let stl = format!("solid tetra\n{}{}{}{}endsolid tetra\n", facet([o, y, x]), facet([o, x, z]), facet([o, z, y]), facet([x, y, z]));
+        // The mesh body is named after its file: the same name in every session, each file in its own folder.
+        let dir = std::env::temp_dir().join(format!("solidcraft-dxf-sectioned-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Tetra.stl");
+        std::fs::write(&path, stl).unwrap();
+        run(&mut s, "file.insert_mesh", json!({"path": path}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+        s
+    }
+
+    fn planes(s: &Session, section: Value) -> Vec<Plane> {
+        section_planes(s, &json!({ "section": section })).unwrap()
+    }
+
+    /// The lines of `world` seen from the front, hidden ones included, to the bit.
+    fn drawn(s: &Session, world: &ModelState) -> Vec<[u64; 5]> {
+        let meshes = mesh_lines::prepare(s, world, CMD, 0.01, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused).unwrap();
+        let parts = sketch::parts(s, 0.01).unwrap();
+        let drawing = mesh_lines::drawing(&meshes, &parts, &View::from_camera(&camera(StandardView::Front))).unwrap();
+        drawing.lines.iter().map(|l| [l.a.x.to_bits(), l.a.y.to_bits(), l.b.x.to_bits(), l.b.y.to_bits(), u64::from(l.hidden)]).collect()
+    }
+
+    type Outcome = std::result::Result<(Vec<String>, usize, Vec<[u64; 5]>), String>;
+
+    /// What a sectioning gave: the bodies' names in order, the mesh bodies drawn whole and the
+    /// lines; or its error.
+    fn outcome(s: &Session, sectioned: Result<(Arc<ModelState>, usize)>) -> Outcome {
+        sectioned.map(|(world, meshes)| (world.bodies.iter().map(|b| b.name.clone()).collect(), meshes, drawn(s, &world))).map_err(|e| e.to_string())
+    }
+
+    /// [`ModelBody::section`], counting the cuts. How many run at once is not checked: the cuts
+    /// may all run on the calling thread when no worker starts (`map_on_threads`).
+    #[derive(Default)]
+    struct Counted {
+        calls: AtomicUsize,
+    }
+
+    impl Counted {
+        fn cut(&self, body: &ModelBody, plane: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            body.section(plane)
+        }
+    }
+
+    /// Both ways on two sessions built alike, so neither reuses the other's remembered cuts.
+    fn both(n: usize, section: &Value, shown: fn(&Session, &ModelBody) -> bool) -> (Outcome, Outcome, [Counted; 2]) {
+        let (a, b) = (row(n), row(n));
+        let counted = [Counted::default(), Counted::default()];
+        let (old_planes, new_planes) = (planes(&a, section.clone()), planes(&b, section.clone()));
+        let old = one_at_a_time(a.world_state().unwrap(), &old_planes, |body| shown(&a, body), |body, plane| counted[0].cut(body, plane));
+        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
+        (outcome(&a, old), outcome(&b, new), counted)
+    }
+
+    fn visible(s: &Session, body: &ModelBody) -> bool {
+        s.body_visible(&body.name)
+    }
+
+    #[test]
+    fn side_by_side_cuts_leave_the_same_bodies_and_lines_with_the_same_cuts() {
+        // Past x = 50 left out (block 2 lies against it, on the kept side), then through the holes'
+        // axes, then above z = 7.
+        let section = json!([{"origin":[50,0,0],"normal":[1,0,0]},{"origin":[0,15,0],"normal":[0,-1,0]},{"origin":[0,0,7],"normal":[0,0,1]}]);
+        let (old, new, [old_cuts, new_cuts]) = both(8, &section, visible);
+        assert_eq!(old, new);
+        let (names, meshes, lines) = new.unwrap();
+        // Blocks 0 and 2 cut, block 1 hidden and whole, blocks 3 to 7 gone, the mesh drawn whole.
+        assert_eq!(names.iter().filter(|n| n.starts_with("Block")).collect::<Vec<_>>(), ["Block 0", "Block 1", "Block 2"]);
+        assert_eq!((names.len(), meshes), (4, 1));
+        assert!(!lines.is_empty());
+        // Blocks 0 and 2 by the three planes, blocks 3 to 7 by the first one only: 11 cuts either way.
+        let calls = |c: &Counted| c.calls.load(Ordering::SeqCst);
+        assert_eq!((calls(&old_cuts), calls(&new_cuts)), (11, 11));
+    }
+
+    #[test]
+    fn one_body_no_planes_and_everything_cut_away_match_the_loop() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        // One body to cut: cut on the calling thread.
+        let (old, new, _) = both(1, &through, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2);
+        // Every block left out: the mesh is drawn whole, or with no mesh shown the section is refused.
+        let away = json!([{"origin":[-100,0,0],"normal":[1,0,0]}]);
+        let (old, new, _) = both(4, &away, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2, "the hidden block and the mesh");
+        let (old, new, _) = both(4, &away, |s, b| !b.body.is_mesh() && s.body_visible(&b.name));
+        assert_eq!(old, new);
+        assert!(new.unwrap_err().contains("cuts away every visible body"));
+        // No planes: the world as it is.
+        let s = row(2);
+        let world = s.world_state().unwrap();
+        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
+        assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
+    }
+
+    #[test]
+    fn the_first_failing_body_in_order_is_the_error() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        fn fails(b: &ModelBody, p: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            if b.name == "Block 4" || b.name == "Block 6" {
+                return Err(solidcraft_doc::DocError::Invalid(format!("no cut for {}", b.name)));
+            }
+            b.section(p)
+        }
+        let (a, b) = (row(8), row(8));
+        let old = one_at_a_time(a.world_state().unwrap(), &planes(&a, through.clone()), |body| visible(&a, body), fails).unwrap_err().to_string();
+        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 4: ") && new.contains("no cut for Block 4"), "{new}");
+        // Cancelled: every cut stops, on the workers too, and the first body's error is the one given.
+        struct Cancelled;
+        impl solidcraft_kernel::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let (a, b) = (row(8), row(8));
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        let (old_world, new_world) = (a.world_state().unwrap(), b.world_state().unwrap());
+        let (old_planes, new_planes) = (planes(&a, through.clone()), planes(&b, through));
+        let old = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            one_at_a_time(old_world, &old_planes, |body| visible(&a, body), ModelBody::section).map(|_| ())
+        });
+        let new = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            sectioned(new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
+        });
+        let (old, new) = (old.unwrap_err().to_string(), new.unwrap_err().to_string());
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 0: ") && new.contains("cancel"), "{new}");
+    }
 }

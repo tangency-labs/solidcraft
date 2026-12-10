@@ -138,6 +138,20 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
 }
 
+/// Whether [`begin_frame`] just asked the currently focused editor to open completions explicitly
+/// (`Ctrl+Space` or `ArrowDown` in an empty box), after consuming that key from raw input (#24011).
+pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
+}
+
+/// Whether the focused editor currently has an open completion popup, and whether it is accepting
+/// the displayed selection on this frame (#24011).
+pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed)
+        .map_or((false, false), |p| (p.count > 0, p.accept))
+}
+
 /// Whether `editor`'s suggestions were drawn in the last frame.
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
@@ -145,7 +159,40 @@ pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
         .is_some_and(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
 }
 
+/// Whether the char at `at` is inside a text in quotes (`'…'` or `"…"`, a doubled quote within
+/// it standing for one), as the text parameters' expressions read them.
+fn in_quotes(text: &str, at: usize) -> bool {
+    let chars: Vec<char> = text.chars().take(at).collect();
+    let mut open: Option<char> = None;
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        match open {
+            None if c == '\'' || c == '"' => open = Some(c),
+            Some(q) if c == q => {
+                if chars.get(i + 1) == Some(&q) {
+                    i += 1;
+                } else {
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    open.is_some()
+}
+
 pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    complete_in(ui, resp, text, false)
+}
+
+/// [`complete`] for a box of words (sketch Text's `=` expressions): a name in quotes there is
+/// text, so nothing is listed. A number field reads `1'` as a foot, so it keeps listing.
+pub(crate) fn complete_text(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    complete_in(ui, resp, text, true)
+}
+
+fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quoted_is_text: bool) -> bool {
     let ctx = ui.ctx().clone();
     // The field's right-click menu is open (#8875): the suggestions wait rather than cover it.
     if ui_kit::text_menu_open(&ctx, resp.id) {
@@ -171,6 +218,14 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     let state = egui::TextEdit::load_state(&ctx, resp.id);
     let cursor = state.as_ref().and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0).unwrap_or_else(|| text.chars().count());
     let (start, word) = word_before(text, cursor);
+    // In a box of words, words in quotes are text as typed, not names (`='p_S'`, #29737
+    // review): nothing to list. In a number field `1'` is a foot.
+    if quoted_is_text && in_quotes(text, start) {
+        if ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| p.editor == resp.id) {
+            ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
+        }
+        return false;
+    }
     let previous = ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.editor == resp.id);
     // Dismissed suggestions stay closed until this box is typed in: another control rewriting
     // its text (a slider dragged while the box keeps the focus) or a moved caret is no reason.
@@ -210,9 +265,16 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     // A unit right after a number (`2 in`, `10 mm`, the form every dialog starts its sizes in)
     // is a unit, not the start of a name: no popup there, so nothing sits over the OK button.
     let number_before = before.is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ')');
+    let suppress_unit = !popup.explicit && number_before && unit_token(&ctx, &popup.word);
+    let wants_completions = !popup.dismissed
+        && (popup.every
+            || (!suppress_unit && (popup.explicit || !popup.word.is_empty()) && !popup.word.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    if wants_completions {
+        crate::params_dialog::request_completions(&ctx);
+    }
     let list = if popup.every {
         every_parameter(&ctx)
-    } else if !popup.explicit && number_before && unit_token(&ctx, &popup.word) {
+    } else if suppress_unit {
         Vec::new()
     } else {
         suggestions_for(&ctx, &popup.word, popup.explicit)
@@ -221,7 +283,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     popup.count = list.len();
     popup.selected = popup.selected.min(list.len().saturating_sub(1));
     if list.is_empty() || popup.dismissed {
-        // Nothing drawn: a press where the rows were is not on one.
+        // Nothing drawn: a press where the rows were is not on one, and a stale accept must
+        // never carry over to a later repaint with a different list.
+        popup.accept = false;
         popup.rows.clear();
         ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
         return false;
@@ -239,9 +303,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
             text: &suggestion.text,
             kind: match suggestion.kind.as_str() {
                 "parameter" => solidcraft_ui_text::tr_label("Parameter"),
-                "function" => solidcraft_ui_text::tr("ui.function"),
+                "function" => tr!("ui.function"),
                 "unit" => solidcraft_ui_text::tr_label("Unit"),
-                "constant" => solidcraft_ui_text::tr("ui.constant"),
+                "constant" => tr!("ui.constant"),
                 _ => &suggestion.kind,
             },
             detail: &suggestion.detail,
@@ -300,6 +364,20 @@ pub(crate) fn popup_state(ctx: &egui::Context) -> Option<(usize, bool)> {
 
 #[cfg(test)]
 mod tests {
+    /// #29737 review: a name in quotes is text, so it is not completed; a doubled quote stays
+    /// within the text, and a name after the closing quote is completed again.
+    #[test]
+    fn a_word_in_quotes_is_text_not_a_name() {
+        let at = |t: &str| super::in_quotes(t, t.chars().count());
+        assert!(!at("=p_S"));
+        assert!(at("='p_S"));
+        assert!(at("=\"p_S"));
+        assert!(at("='it''s p_S"));
+        assert!(!at("='SN-' + p_S"));
+        assert!(!at("='a''' + p_S"));
+        assert!(at("=\"'\" + 'p_S"));
+    }
+
     use super::*;
     use crate::params_dialog::suggestions;
     use crate::{SolveApp, params_dialog};

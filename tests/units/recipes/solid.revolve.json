@@ -1,0 +1,638 @@
+[
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "axis": {
+          "edge": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.edge",
+    "note": "a pick on the cylinder's circular edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.revolve): invalid parameters for `solid.revolve`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "2 in",
+            0
+          ],
+          "p1": [
+            "3 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "axis": {
+          "face": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.face",
+    "note": "a pick on the cylinder face; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.revolve): invalid parameters for `solid.revolve`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "2 in",
+            0
+          ],
+          "p1": [
+            "3 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "360 deg",
+        "axis": {
+          "dir": [
+            0,
+            1,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 101.1,
+        "text": 101.1,
+        "unit": 88.9
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "360 deg",
+        "axis": {
+          "dir": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 101.1,
+        "text": 101.1,
+        "unit": 88.9
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "360 deg",
+        "axis": {
+          "dir": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 101.1,
+        "text": 101.1,
+        "unit": 88.9
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "1 in"
+          ],
+          "p1": [
+            "1 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "360 deg",
+        "axis": {
+          "dir": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 102.1,
+        "text": 102.1,
+        "unit": 114.3
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "1 in"
+          ],
+          "p1": [
+            "1 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "360 deg",
+        "axis": {
+          "dir": [
+            0,
+            1,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "sketch": "S"
+      }
+    },
+    "field": ".axis<RevolveAxis>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 101.1,
+        "text": 101.1,
+        "unit": 88.9
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "angle": "90 deg",
+        "axis": "Y",
+        "face": [
+          0,
+          "$V",
+          12.7
+        ]
+      }
+    },
+    "field": ".face",
+    "note": "a pick on the box's x=0 face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.revolve): invalid parameters for `solid.revolve`: there is no sketch to use (create one first)"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            1,
+            0
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        },
+        "profiles": [
+          {
+            "point": [
+              38.1,
+              "$V"
+            ]
+          }
+        ],
+        "sketch": "S"
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "note": "a point inside the profile (sketch coordinates); the reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 101.6,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.revolve): invalid parameters for `solid.revolve`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "1 in",
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.revolve",
+      "params": {
+        "axis": "y",
+        "body_name": "Arc",
+        "sketch": "S",
+        "to": [
+          4,
+          14,
+          "$V"
+        ]
+      }
+    },
+    "field": ".to",
+    "note": "To Object: a pick on the post's round side; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 60.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.revolve): invalid parameters for `solid.revolve`: `to` must be a point [x, y, z] to turn to"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            0,
+            14,
+            -30
+          ],
+          "body_name": "Post",
+          "height": "60 mm",
+          "radius": "4 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "10 mm",
+            0
+          ],
+          "p1": [
+            "15 mm",
+            "5 mm"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 use crate::expr;
-use crate::sheet::{AngleDisplay, ReliefShape, SheetRule};
+use crate::sheet::{AngleDisplay, ReliefShape, SheetRule, UnfoldMethod};
 
 /// The `format` a JSON pack names.
 pub const FORMAT: &str = "solidcraft-sheet-rules";
@@ -55,6 +55,8 @@ const COLUMNS: &[&str] = &[
     "thickness",
     "k_factor",
     "bend_radius",
+    "unfold_method",
+    "unfold_value",
     "relief_width",
     "relief_depth",
     "corner_relief",
@@ -170,8 +172,36 @@ pub struct Given {
 
 impl PackRule {
     /// A design's or a person's rule as a pack row: every value is its own, K-factor and radius too.
-    pub fn of(rule: SheetRule) -> PackRule {
-        PackRule {
+    ///
+    /// A rule that unfolds from a 90° bend deduction or allowance (#6794, #25852) keeps its
+    /// `unfold_method` and `unfold_value`, and carries the K-factor that value works out to as
+    /// `k_factor` (so older builds that skip those two fields still unfold the same way). `None`
+    /// when the rule cannot be worked out without a design: its thickness, radius or 90° value
+    /// reads a design's parameters (`BD90`), its 90° value has no unit, its unfold method is
+    /// unknown, or the value is out of range.
+    pub fn of(mut rule: SheetRule) -> Option<PackRule> {
+        let method = UnfoldMethod::parse(&rule.unfold_method)?;
+        if method == UnfoldMethod::KFactor {
+            rule.unfold_method = UnfoldMethod::KFactor.name().into();
+            rule.unfold_value.clear();
+        } else {
+            let no_parameters = std::collections::BTreeMap::new();
+            let values = crate::Document::default().rule_values(&no_parameters, &rule).ok()?;
+            let with_thickness = |n: &str| {
+                if n == "Thickness" {
+                    Ok(expr::Value::length(values.thickness))
+                } else {
+                    Err(crate::DocError::Expr(format!("unknown parameter `{n}`")))
+                }
+            };
+            if expr::eval_with(&rule.unfold_value, &with_thickness).ok()?.unitless() {
+                return None;
+            }
+            rule.k_factor = values.k_factor.to_string();
+            rule.unfold_method = method.name().into();
+            rule.unfold_value = rule.unfold_value.trim().into();
+        }
+        Some(PackRule {
             rule,
             gauge: String::new(),
             chart: String::new(),
@@ -179,7 +209,7 @@ impl PackRule {
             min_bend_radius: String::new(),
             given: Given { k_factor: true, bend_radius: true },
             sources: Vec::new(),
-        }
+        })
     }
 
     /// The minimum inside radius for a sheet `thickness` mm thick, when one is published.
@@ -475,6 +505,14 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         }
         *slot = text.to_string();
     }
+    let unfold_method = match get("unfold_method") {
+        None => UnfoldMethod::KFactor,
+        Some(method) => UnfoldMethod::parse(method).ok_or_else(|| fail("`unfold_method` must be k_factor, deduction or allowance".into()))?,
+    };
+    rule.unfold_method = unfold_method.name().into();
+    if unfold_method == UnfoldMethod::KFactor && !rule.unfold_value.is_empty() {
+        return Err(fail("`unfold_value` needs `unfold_method` set to `deduction` or `allowance`".into()));
+    }
     if let Some(shape) = get("corner_relief_shape") {
         rule.corner_relief_shape =
             ReliefShape::parse(shape).ok_or_else(|| fail("`corner_relief_shape` must be notch, round, rectangular or tear".into()))?.name().into();
@@ -484,6 +522,27 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
     }
     let no_parameters = std::collections::BTreeMap::new();
     let values = crate::Document::default().rule_values(&no_parameters, &rule).map_err(|e| fail(e.to_string()))?;
+    if unfold_method != UnfoldMethod::KFactor {
+        let with_thickness = |n: &str| {
+            if n == "Thickness" { Ok(expr::Value::length(values.thickness)) } else { Err(crate::DocError::Expr(format!("unknown parameter `{n}`"))) }
+        };
+        if !expr::eval_with(&rule.unfold_value, &with_thickness).is_ok_and(|v| !v.unitless()) {
+            return Err(fail(format!(
+                "`unfold_value` is `{}` with no unit: write it in mm or in (`2 mm`, `0.0598 in`), since a pack goes into designs of any unit",
+                rule.unfold_value
+            )));
+        }
+        if given.k_factor {
+            // `rule_values` ignores `k_factor` on a deduction/allowance rule, so still check a
+            // supplied `k_factor` expression before accepting the row.
+            let k_check = SheetRule { unfold_method: UnfoldMethod::KFactor.name().into(), unfold_value: String::new(), ..rule.clone() };
+            crate::Document::default().rule_values(&no_parameters, &k_check).map_err(|e| fail(e.to_string()))?;
+        } else {
+            // Fill the rule's stored `k_factor` from the 90° value while keeping `given.k_factor`
+            // false so re-exporting the pack stays faithful and personal rules hold a consistent K.
+            rule.k_factor = values.k_factor.to_string();
+        }
+    }
     let pack_rule = PackRule { rule, gauge, chart, hardness, min_bend_radius, given, sources: Vec::new() };
     if !pack_rule.min_bend_radius.is_empty() && !pack_rule.min_bend_radius_mm(values.thickness).is_some_and(|r| r > 0.0 && r.is_finite()) {
         return Err(fail("`min_bend_radius` must be a length more than 0".into()));
@@ -575,12 +634,20 @@ fn rule_json(r: &PackRule) -> Value {
     if let Some(h) = r.hardness {
         row.insert("hardness".into(), json!(h.name()));
     }
+    let is_k_factor = UnfoldMethod::parse(&rule.unfold_method) == Some(UnfoldMethod::KFactor);
     for (key, text, _) in rule.fields() {
         // A K-factor or radius the row didn't give stays out: it is the bend model's or the tooling's.
-        if (key == "k_factor" && !r.given.k_factor) || (key == "bend_radius" && !r.given.bend_radius) {
+        // Only a deduction or allowance rule carries `unfold_value`.
+        if (key == "k_factor" && !r.given.k_factor)
+            || (key == "bend_radius" && !r.given.bend_radius)
+            || (key == "unfold_value" && (is_k_factor || text.is_empty()))
+        {
             continue;
         }
         row.insert(key.into(), json!(text));
+    }
+    if !is_k_factor {
+        row.insert("unfold_method".into(), json!(rule.unfold_method));
     }
     row.insert("corner_relief_shape".into(), json!(rule.corner_relief_shape));
     row.insert("angle_display".into(), json!(rule.angle_display));
@@ -616,6 +683,7 @@ pub fn write_csv(pack: &RulePack) -> String {
     out.push('\n');
     for r in &pack.rules {
         let rule = &r.rule;
+        let is_k_factor = UnfoldMethod::parse(&rule.unfold_method) == Some(UnfoldMethod::KFactor);
         let value = |column: &str| -> &str {
             match column {
                 "name" => &rule.name,
@@ -626,6 +694,20 @@ pub fn write_csv(pack: &RulePack) -> String {
                 "min_bend_radius" => &r.min_bend_radius,
                 "k_factor" if !r.given.k_factor => "",
                 "bend_radius" if !r.given.bend_radius => "",
+                "unfold_method" => {
+                    if is_k_factor {
+                        ""
+                    } else {
+                        &rule.unfold_method
+                    }
+                }
+                "unfold_value" => {
+                    if is_k_factor {
+                        ""
+                    } else {
+                        &rule.unfold_value
+                    }
+                }
                 "corner_relief_shape" => &rule.corner_relief_shape,
                 "angle_display" => &rule.angle_display,
                 key => rule.fields().into_iter().find(|(k, _, _)| *k == key).map_or("", |(_, text, _)| text.as_str()),
@@ -643,7 +725,7 @@ pub fn write_csv(pack: &RulePack) -> String {
 pub fn standard() -> &'static RulePack {
     static LIBRARY: OnceLock<RulePack> = OnceLock::new();
     LIBRARY.get_or_init(|| {
-        read(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sheet-metal/standard-library.json")).as_bytes())
+        read(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/sheet-metal/standard-library.json")).as_bytes())
             .map(|r| r.pack)
             .unwrap_or_default()
     })

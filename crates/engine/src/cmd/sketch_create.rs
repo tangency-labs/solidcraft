@@ -1,20 +1,21 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Shape, Sketch, TextAlign, TextExprs, TextStyle, TextVerticalAlign};
 
 /// The style parameters of `sketch.text` and `sketch.edit_text`.
 macro_rules! text_style_doc {
     () => {
-        "bold?, italic?: bool (an installed family's bold or italic face; italic without one is slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, line_spacing?: times the font's line distance (default 1), path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
+        "bold?, italic?: bool (an installed family's bold or italic face; italic without one is slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, or an expression, line_spacing?: times the font's line distance (default 1), or an expression, path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
     };
 }
 
 use super::sketch::{
-    add_c, circumcircle, corner_arg, edit, ids_of, length_expr, mark_construction, place_point, req_parg_in, slot_parts, slot_width,
+    add_c, circumcircle, corner_arg, edit, edit_untied, ids_of, length_expr, mark_construction, place_point, req_parg_in, slot_parts, slot_width,
     slot_width_dimension,
 };
 use super::sketch_store;
@@ -22,11 +23,11 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
-    ControlKnotsSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
-    InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams,
-    SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult,
-    SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions,
-    TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
+    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams,
+    SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
+    SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange,
+    TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -34,10 +35,6 @@ use crate::{EngineError, Result, Session};
 #[cfg(test)]
 #[path = "sketch_text_move_tests.rs"]
 mod text_move_tests;
-
-#[cfg(test)]
-#[path = "sketch_text_expr_tests.rs"]
-mod text_expr_tests;
 
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
@@ -50,6 +47,7 @@ const ELLIPSE_CONTRACT: TypedContract<EllipseParams> = TypedContract::new();
 const SPLINE_FIT_CONTRACT: TypedContract<FitPointSplineParams> = TypedContract::new();
 const SPLINE_FIT_TOLERANCE_CONTRACT: TypedContract<ToleranceSplineParams> = TypedContract::new();
 const SPLINE_CONTROL_CONTRACT: TypedContract<ControlPointSplineParams> = TypedContract::new();
+const SPLINE_CONTROL_DEGREE_CONTRACT: TypedContract<ControlPointDegreeSplineParams> = TypedContract::new();
 const SPLINE_KNOTS_CONTRACT: TypedContract<ControlKnotsSplineParams> = TypedContract::new();
 const CONIC_CONTRACT: TypedContract<ConicParams> = TypedContract::new();
 const BLEND_CONTRACT: TypedContract<BlendCurveParams> = TypedContract::new();
@@ -161,9 +159,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "CREATE")
         .icon("spline_cv")
         .enabled(in_sketch)
-        .contract(&SPLINE_CONTROL_CONTRACT)
+        .contract(&SPLINE_CONTROL_DEGREE_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("points: control points (2…500), cubic; periodic?: boolean (default false): closes the control polygon into a loop (at least 4 points); control_polygon?: create selectable construction sides (default false)", created_doc!())),
+        .params(concat!("points: control points (2…500); degree?: whole number 1…9 (default 3, a cubic; fewer than degree + 1 points take the highest degree they allow); periodic?: boolean (default false): closes the control polygon into a loop (degree 3 to 9, at least degree + 1 points); control_polygon?: create selectable construction sides (default false)", created_doc!())),
     CommandSpec::new("sketch.spline.control_point_5", "Control Point Spline (Degree 5)", crate::checked!("sketch.spline.control_point_5", spline_cv5))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -236,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!(
-            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9)",
+            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9); construction?",
             created_doc!()
         )),
     CommandSpec::new("sketch.centerline", "Centerline", crate::checked!("sketch.centerline", centerline))
@@ -331,13 +329,19 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
         }
         Some(_) => return Err(bad(cmd, VERTICAL_MUST)),
     }
-    if p.get("letter_spacing").is_some_and(|v| !v.is_null()) {
-        style.letter_spacing =
-            num(p, "letter_spacing").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`letter_spacing` must be a length in mm"))?;
+    // An expression (a string) is `text_source`'s to read.
+    if p.get("letter_spacing").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        style.letter_spacing = num(p, "letter_spacing")
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| bad(cmd, "`letter_spacing` must be a length in mm, or an expression"))?;
     }
-    if p.get("line_spacing").is_some_and(|v| !v.is_null()) {
-        style.line_spacing =
-            num(p, "line_spacing").filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| bad(cmd, "`line_spacing` must be a positive factor"))?;
+    if p.get("line_spacing").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        let s =
+            num(p, "line_spacing").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`line_spacing` must be a positive factor, or an expression"))?;
+        if s <= 0.0 {
+            return Err(bad(cmd, "`line_spacing` must be a positive factor"));
+        }
+        style.line_spacing = s;
     }
     match p.get("path") {
         None | Some(Value::Null) => {}
@@ -349,7 +353,8 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
 }
 
 /// What a text's `at` must be.
-pub(crate) const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
+#[doc(hidden)]
+pub const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
 
 /// One number of a text, from a command's parameter `key`. A number is that number (mm, or
 /// degrees for the angle). A string is an expression over the design's parameters: a bare number
@@ -358,7 +363,8 @@ pub(crate) const AT_MUST: &str = "`at` must be the baseline start [x, y], each a
 /// to. Returns the value (mm or radians) and the expression kept. Anything else is refused with
 /// `must`.
 pub(super) fn text_number(doc: &solidcraft_doc::Document, v: &Value, cmd: &str, key: &str, must: &str, angle: bool) -> Result<(f64, Option<String>)> {
-    text_number_in(doc, v, cmd, key, must, angle, false)
+    use solidcraft_doc::expr::Kind;
+    text_number_in(doc, v, cmd, key, must, if angle { Kind::Angle } else { Kind::Length }, false)
 }
 
 /// Shared numeric parsing with explicit paper defaults. The source parameter
@@ -369,11 +375,11 @@ pub(super) fn text_number_in(
     cmd: &str,
     key: &str,
     must: &str,
-    angle: bool,
+    kind: solidcraft_doc::expr::Kind,
     paper: bool,
 ) -> Result<(f64, Option<String>)> {
     use solidcraft_doc::expr::{self, Kind};
-    let kind = if angle { Kind::Angle } else { Kind::Length };
+    let angle = kind == Kind::Angle;
     match v {
         Value::Number(n) => {
             let x = n.as_f64().and_then(crate::params::finite).ok_or_else(|| bad(cmd, must))?;
@@ -392,6 +398,24 @@ pub(super) fn text_number_in(
         }
         _ => Err(bad(cmd, must)),
     }
+}
+
+/// A text field's number and expression: [`text_number_in`], and a value typed as a definition
+/// (`gap = 2 mm`, #4071) is kept too, so the design stores that parameter and the text follows it.
+fn text_value(
+    doc: &solidcraft_doc::Document,
+    v: &Value,
+    cmd: &str,
+    key: &str,
+    must: &str,
+    kind: solidcraft_doc::expr::Kind,
+) -> Result<(f64, Option<String>)> {
+    let (x, e) = text_number_in(doc, v, cmd, key, must, kind, false)?;
+    let defined = match v {
+        Value::String(t) if solidcraft_doc::expr::definition(t.trim()).is_some() => Some(doc.with_design_unit(t.trim(), kind)),
+        _ => None,
+    };
+    Ok((x, e.or(defined)))
 }
 
 /// A text's values as `text_source` works on them: text, place, height, angle (radians), font,
@@ -429,8 +453,8 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         None | Some(Value::Null) => {}
         Some(Value::Array(a)) => {
             let [x, y] = a.as_slice() else { return Err(bad(cmd, AT_MUST)) };
-            (at.x, exprs.x) = text_number(doc, x, cmd, "`at` x", AT_MUST, false)?;
-            (at.y, exprs.y) = text_number(doc, y, cmd, "`at` y", AT_MUST, false)?;
+            (at.x, exprs.x) = text_value(doc, x, cmd, "`at` x", AT_MUST, solidcraft_doc::expr::Kind::Length)?;
+            (at.y, exprs.y) = text_value(doc, y, cmd, "`at` y", AT_MUST, solidcraft_doc::expr::Kind::Length)?;
         }
         Some(v) => {
             at = crate::params::vec2(v).ok_or_else(|| bad(cmd, AT_MUST))?;
@@ -438,13 +462,15 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         }
     }
     if let Some(v) = p.get("height").filter(|v| !v.is_null()) {
-        (height, exprs.height) = text_number(doc, v, cmd, "`height`", "`height` must be a length in mm, or an expression", false)?;
+        (height, exprs.height) =
+            text_value(doc, v, cmd, "`height`", "`height` must be a length in mm, or an expression", solidcraft_doc::expr::Kind::Length)?;
     }
     if !(height > 1e-6 && height < 1e5) {
-        return Err(bad(cmd, "`height` must be positive"));
+        return Err(bad(cmd, if height >= 1e5 { "`height` must be less than 100000 mm" } else { "`height` must be positive" }));
     }
     if let Some(v) = p.get("angle").filter(|v| !v.is_null()) {
-        (angle, exprs.angle) = text_number(doc, v, cmd, "`angle`", "`angle` must be an angle in degrees, or an expression", true)?;
+        (angle, exprs.angle) =
+            text_value(doc, v, cmd, "`angle`", "`angle` must be an angle in degrees, or an expression", solidcraft_doc::expr::Kind::Angle)?;
     }
     let font = match p.get("font") {
         None | Some(Value::Null) => f0,
@@ -453,11 +479,44 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         Some(Value::String(f)) => Some(super::design_link::whole_font(design, f).unwrap_or_else(|| f.trim().to_string())),
         Some(_) => return Err(bad(cmd, "`font` must be a font family name or a font file path")),
     };
-    let style = text_style(p, cmd, s0)?;
+    let mut style = text_style(p, cmd, s0)?;
+    // The spacing: a number replaces an expression, a string is one (in the design's units for
+    // the letter spacing; the line spacing is a factor).
+    match p.get("letter_spacing") {
+        None | Some(Value::Null) => {}
+        Some(v @ Value::String(_)) => {
+            (style.letter_spacing, exprs.letter_spacing) = text_value(
+                doc,
+                v,
+                cmd,
+                "`letter_spacing`",
+                "`letter_spacing` must be a length in mm, or an expression",
+                solidcraft_doc::expr::Kind::Length,
+            )?;
+        }
+        Some(_) => exprs.letter_spacing = None,
+    }
+    match p.get("line_spacing") {
+        None | Some(Value::Null) => {}
+        Some(v @ Value::String(_)) => {
+            (style.line_spacing, exprs.line_spacing) = text_value(
+                doc,
+                v,
+                cmd,
+                "`line_spacing`",
+                "`line_spacing` must be a positive factor, or an expression",
+                solidcraft_doc::expr::Kind::Unitless,
+            )?;
+            if style.line_spacing <= 0.0 {
+                return Err(bad(cmd, "`line_spacing` must be a positive factor"));
+            }
+        }
+        Some(_) => exprs.line_spacing = None,
+    }
     // An unknown font, an unreadable file or a style the font lacks is an error now, not a lost
     // link later; so is a font file outside an agent's folders (the font reader asks `vfs`).
     solidcraft_sketch::font_data_styled(font.as_deref(), style.bold, style.italic).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(LinkSource::Text { text, at, height, angle, font, style, exprs })
+    Ok(LinkSource::Text { text, at, height, angle, font, style, exprs: Box::new(exprs) })
 }
 
 /// The expressions behind a text's numbers, for a command's reply (`{"height": "plate_h / 10"}`).
@@ -468,9 +527,11 @@ fn text_exprs(src: &LinkSource) -> Option<TextExpressions> {
         y: exprs.y.clone(),
         height: exprs.height.clone(),
         angle: exprs.angle.clone(),
+        letter_spacing: exprs.letter_spacing.clone(),
+        line_spacing: exprs.line_spacing.clone(),
         text: exprs.text.clone(),
     };
-    let any = [&out.x, &out.y, &out.height, &out.angle, &out.text].iter().any(|e| e.is_some());
+    let any = [&out.x, &out.y, &out.height, &out.angle, &out.letter_spacing, &out.line_spacing, &out.text].iter().any(|e| e.is_some());
     any.then_some(out)
 }
 
@@ -524,7 +585,7 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
 pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
-    let (sin, cos) = rotation.sin_cos();
+    let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
@@ -614,7 +675,7 @@ fn apply_text_edits(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opt
     match p.get("edits") {
         None | Some(Value::Null) => {
             let change = apply_text_edit(sk, doc, design, p)?;
-            Ok(EditTextResult::One(TextResult { change, created: None, param_warnings: Vec::new() }))
+            Ok(EditTextResult::One(Box::new(TextResult { change, created: None, param_warnings: Vec::new() })))
         }
         Some(Value::Array(edits)) => {
             if edits.is_empty() || edits.len() > MAX_TEXT_EDITS {
@@ -637,7 +698,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         _ => return Err(bad(cmd, "give `link` or `entity`")),
     };
     let old = match sk.link(&l).map(|x| (x.kind, x.source.clone())) {
-        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, style, exprs })) => (text, at, height, angle, font, style, exprs),
+        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, style, exprs })) => (text, at, height, angle, font, style, *exprs),
         _ => return Err(bad(cmd, format!("`{l}` is not text"))),
     };
     let src = text_source(doc, design, p, cmd, Some(old))?;
@@ -647,15 +708,20 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     }
     let guide = guide(sk, &src);
     let exprs = text_exprs(&src);
-    sk.set_link_source(&l, src.clone());
     sk.update_link(&l, &geom)?;
+    sk.set_link_source(&l, src);
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok(TextChange { link: l, curves, guide, exprs })
 }
 
-/// The curve ending at point `pi` and the direction leaving it there.
+/// The curve ending at point `pi` and the direction leaving it there. Where a normal and a
+/// construction curve share the end, the normal one; a construction curve alone counts too
+/// (#28151).
 fn end_of(sk: &Sketch, pi: usize) -> Option<(usize, Vec2)> {
-    sk.curves.iter().enumerate().filter(|(_, c)| !c.construction).find_map(|(i, _)| leaving_dir(sk, i, pi).map(|d| (i, d)))
+    let ending = |construction: bool| {
+        sk.curves.iter().enumerate().filter(|(_, c)| c.construction == construction).find_map(|(i, _)| leaving_dir(sk, i, pi).map(|d| (i, d)))
+    };
+    ending(false).or_else(|| ending(true))
 }
 
 /// The continuity a blend asks for: the number of derivatives of each reference curve it
@@ -718,7 +784,7 @@ fn blend(s: &mut Session, p: &Value) -> Result<Value> {
     if on_sheet && order > 2 {
         return Err(bad(cmd, "sheet sketches support G1/G2 blends; higher-order splines need their own bounded record contract"));
     }
-    let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+    let (out, info) = edit_untied(s, p, cmd, |sk, doc| {
         let pa = req_parg_in(sk, doc, p, "a", cmd, on_sheet)?.idx().ok_or_else(|| bad(cmd, "`a` must be the end point of a curve"))?;
         let pb = req_parg_in(sk, doc, p, "b", cmd, on_sheet)?.idx().ok_or_else(|| bad(cmd, "`b` must be the end point of a curve"))?;
         let (ca, ta) = end_of(sk, pa).ok_or_else(|| bad(cmd, "no curve ends at `a`"))?;
@@ -760,6 +826,7 @@ fn blend(s: &mut Session, p: &Value) -> Result<Value> {
             let sp = sk.add_curve(CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles: Vec::new() }, None)?;
             (sp, Vec::new())
         };
+        mark_construction(sk, &[sp], p);
         solve_new_only(sk, first_new);
         Ok((ids_of(sk, &[sp]), cons))
     })?;
@@ -823,6 +890,7 @@ fn infinite_line(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.ellipse";
+    let on_sheet = s.sheet_sketching();
     // The centre and the major end follow the parameters a coordinate typed as an expression
     // names, and a minor radius typed as one is a dimension driven by them, as for a circle.
     // A coordinate may read another point's coordinate: it is worked out against the sketch.
@@ -839,7 +907,7 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
             // Minor radius so the ellipse passes through q.
             let d = q - c;
             let (x, y) = (d.dot(u), d.cross(u).abs());
-            let k = 1.0 - (x / a).powi(2);
+            let k = 1.0 - (x / a).det_powi(2);
             if k <= 1e-12 {
                 return Err(bad(cmd, "the minor point must lie within the major axis span"));
             }
@@ -864,8 +932,12 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
         mark_construction(sk, &[e], p);
         let mut cons = Vec::new();
         if let Some(expr) = &size {
-            let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
-            let pname = doc.new_model_param(expr, &unit);
+            let pname = if on_sheet {
+                expr.clone()
+            } else {
+                let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
+                doc.new_model_param(expr, &unit)?
+            };
             cons.push(sk.add_constraint(ConstraintKind::Radius { c: e, value: r }, Some(pname))?);
         }
         if !axes {
@@ -925,7 +997,7 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
         return Err(bad(cmd, "periodic mode requires a cubic fit spline"));
     }
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
-    let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+    let (out, info) = edit_untied(s, p, cmd, |sk, doc| {
         let mut pts = point_list(sk, doc, p, cmd, on_sheet)?;
         if periodic
             && !control
@@ -1004,8 +1076,19 @@ fn spline_fit_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
 }
+/// `sketch.spline.control_point`: a control point spline of the degree it is given, a cubic
+/// without one (#12323).
 fn spline_cv3(s: &mut Session, p: &Value) -> Result<Value> {
-    spline(s, p, "sketch.spline.control_point", true, 3, None)
+    let cmd = "sketch.spline.control_point";
+    let degree = match p.get("degree") {
+        None => 3,
+        Some(d) => d
+            .as_u64()
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
+            .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?,
+    };
+    spline(s, p, cmd, true, degree, None)
 }
 fn spline_cv5(s: &mut Session, p: &Value) -> Result<Value> {
     spline(s, p, "sketch.spline.control_point_5", true, 5, None)
@@ -1030,7 +1113,7 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
         .get("degree")
         .and_then(Value::as_u64)
         .and_then(|d| u8::try_from(d).ok())
-        .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+        .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
         .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
     let knots = number_list(p, "knots", cmd)?;
     let weights = match p.get("weights") {
@@ -1058,6 +1141,7 @@ fn spline_insert_point(s: &mut Session, p: &Value) -> Result<Value> {
     let ((point, curve), info) = edit(s, p, cmd, false, |sk, _| {
         let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?;
         let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
         let new = match end {
             None => sk.insert_spline_point(c, at),
             Some(at_start) => sk.extend_spline(c, at, at_start),
@@ -1077,6 +1161,7 @@ fn spline_remove_point(s: &mut Session, p: &Value) -> Result<Value> {
     let point = str_(p, "point").ok_or_else(|| bad(cmd, "`point` must be one of the spline's points"))?.to_string();
     let ((point, deleted), info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let at = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
         let name = sk.points.get(at).map_or(point.clone(), |q| q.id.clone());
         let deleted = sk.remove_spline_point(c, at).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1091,6 +1176,7 @@ fn spline_control_polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?;
     let (out, info) = edit(s, p, cmd, false, |sk, _| {
         let curve = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
         let sides = sk.add_spline_control_polygon(curve).map_err(|error| bad(cmd, error.to_string()))?;
         Ok((ids_of(sk, &sides), Vec::new()))
     })?;
@@ -1102,6 +1188,7 @@ fn spline_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
     let (handles, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if !handles.is_empty()) {
             return Err(bad(cmd, format!("`{id}` already has tangent handles")));
         }
@@ -1120,6 +1207,7 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
     let (removed, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let (spline, handles) = match sk.curves.get(c) {
             Some(curve) => match &curve.kind {
                 CurveKind::Spline { handles, .. } => (curve.id.clone(), handles.clone()),
@@ -1168,7 +1256,7 @@ fn conic(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`rho` must be between 0 and 1"));
     }
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
-    let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+    let (out, info) = edit_untied(s, p, cmd, |sk, doc| {
         let mut idx = Vec::new();
         for k in ["start", "end", "apex"] {
             let a = req_parg_in(sk, doc, p, k, cmd, on_sheet)?;
@@ -1326,7 +1414,7 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     // An id ends the arc on that point, so a chain can close; coordinates make a new point.
     let end_ref = p.get("end").and_then(Value::as_str);
     let at = if end_ref.is_some() { None } else { Some(req_vec2(cmd, p, "end")?) };
-    let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+    let (out, info) = edit_untied(s, p, cmd, |sk, doc| {
         let (end, end_point) = match (end_ref, at) {
             (Some(r), _) => {
                 let q = sk.resolve_point(r).ok_or_else(|| bad(cmd, format!("unknown sketch point `{r}`")))?;
@@ -1363,7 +1451,19 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         let a = if ccw {
             sk.add_arc(center, s0, end, [None, Some(pi), end_point], None)?
         } else {
-            let a = sk.add_arc(center, end, s0, [None, end_point, Some(pi)], None)?;
+            // Stored counter-clockwise from the end and reversed. The new point is the arc's end
+            // as drawn and is named so: left to `add_arc` it would take the stored start's name,
+            // `<id>.start`, and that id would then be found before the arc's drawn start (#28343).
+            let id = sk.fresh("a")?;
+            let end_point = match end_point {
+                Some(q) => q,
+                // A name something else already has gives way to a numbered one, as `add_arc` does.
+                None => match sk.add_point(end, Some(&format!("{id}.end"))) {
+                    Ok(q) => q,
+                    Err(_) => sk.add_point(end, None)?,
+                },
+            };
+            let a = sk.add_arc(center, end, s0, [None, Some(end_point), Some(pi)], Some(&id))?;
             if let Some(c) = sk.curves.get_mut(a) {
                 c.reversed = true;
             }
@@ -1449,7 +1549,7 @@ fn tangent_circle(s: &mut Session, p: &Value, cmd: &str, n: usize, radius: Optio
             cons.push(add_c(sk, ConstraintKind::Tangent { a: *k, b: c })?);
         }
         if let Some(e) = &radius {
-            let pname = if on_sheet { e.to_string() } else { doc.new_model_param(e, "mm") };
+            let pname = if on_sheet { e.to_string() } else { doc.new_model_param(e, "mm")? };
             let k = sk.add_constraint(ConstraintKind::Radius { c, value: r0 }, Some(pname))?;
             cons.push(k);
         }
@@ -1603,8 +1703,8 @@ pub(super) fn solve_new_only(sk: &mut Sketch, first_new: usize) {
 
 #[cfg(test)]
 mod blend_tests {
+    use cad_values::{Seg2, Vec2};
     use serde_json::{Value, json};
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::prelude::*;
     use solidcraft_sketch::CurveKind;
 
@@ -2061,6 +2161,57 @@ mod blend_tests {
         }
     }
 
+    /// #28151: the end of a construction line is an end to blend to, on either side and on
+    /// both, at G1 and G2; the blend itself is normal geometry. Where a normal line shares the
+    /// end with a construction line, the blend still follows the normal one.
+    #[test]
+    fn blend_curve_takes_the_ends_of_construction_lines() {
+        for (first, second) in [(false, true), (true, false), (true, true)] {
+            for continuity in ["g1", "g2"] {
+                let mut s = new_sketch();
+                let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": first}))["curves"])[0].clone();
+                let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "construction": second}))["curves"])[0].clone();
+                let r = run(&mut s, "sketch.blend_curve", json!({"a": format!("{a}.end"), "b": format!("{b}.start"), "continuity": continuity}));
+                let sp = ids(&r["curves"])[0].clone();
+                let (ctrl, _, _) = blend_of(&s, &sp);
+                let (start, end) = (blend_derivatives(&ctrl, false, 1)[0], blend_derivatives(&ctrl, true, 1)[0]);
+                assert!(start.y.abs() < 1e-9 && start.x > 0.0, "{first} {second} {continuity}: leaves along the first line, {start:?}");
+                assert!(end.y.abs() < 1e-9 && end.x != 0.0, "{first} {second} {continuity}: meets the second line along it, {end:?}");
+                let sk = sketch(&s);
+                assert!(!sk.curves[sk.curve_index(&sp).unwrap()].construction, "the blend is normal geometry");
+            }
+        }
+        let mut s = new_sketch();
+        let c = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [format!("{c}.end"), [10, 10]]}));
+        let b = ids(&run(&mut s, "sketch.line", json!({"points": [[30, 20], [40, 20]]}))["curves"])[0].clone();
+        let r = run(&mut s, "sketch.blend_curve", json!({"a": format!("{c}.end"), "b": format!("{b}.start")}));
+        let (ctrl, _, _) = blend_of(&s, &ids(&r["curves"])[0]);
+        let start = blend_derivatives(&ctrl, false, 1)[0];
+        assert!(start.x.abs() < 1e-9 && start.y != 0.0, "the normal line at the shared end gives the tangent, {start:?}");
+    }
+
+    /// #29333: `construction: true` makes the blend construction geometry, at every continuity
+    /// and whatever the two lines are.
+    #[test]
+    fn blend_curve_with_construction_is_construction_geometry() {
+        for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            for continuity in ["g1", "g2"] {
+                let mut s = new_sketch();
+                let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": first}))["curves"])[0].clone();
+                let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "construction": second}))["curves"])[0].clone();
+                let r = run(
+                    &mut s,
+                    "sketch.blend_curve",
+                    json!({"a": format!("{a}.end"), "b": format!("{b}.start"), "continuity": continuity, "construction": true}),
+                );
+                let sp = ids(&r["curves"])[0].clone();
+                let sk = sketch(&s);
+                assert!(sk.curves[sk.curve_index(&sp).unwrap()].construction, "{first} {second} {continuity}: {r}");
+            }
+        }
+    }
+
     #[test]
     fn blend_curve_refuses_hostile_orders_and_degenerate_references() {
         let mut s = new_sketch();
@@ -2159,11 +2310,3 @@ mod blend_tests {
         assert!(m["bodies"][0]["faces"].as_u64().unwrap_or(0) >= 3, "a solid with the blend as a side: {m}");
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_knots_tests.rs"]
-mod knots_tests;
-
-#[cfg(test)]
-#[path = "sketch_fit_tolerance_tests.rs"]
-mod fit_tolerance_tests;

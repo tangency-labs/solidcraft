@@ -2,9 +2,11 @@
 //! and motion links closed by equality constraints. The `checker_*` tests read the file back and
 //! move it as MuJoCo does, against values worked out by hand.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::MjcfPackage;
 
 use super::urdf_tests::{M4, fan, hinge, joint, link, m4_apply, m4_mul, m4_rot, m4_shift, occ, run, temp, tool_frame, two_cubes};
@@ -314,7 +316,7 @@ fn checker_planar_moves_b_in_the_face() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [2, 3, 40]}));
     let m = Model::of(&s);
     let c = m.com("B", &[]);
-    assert_near(&[(c[0] - 0.005).hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
+    assert_near(&[(c[0] - 0.005).det_hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
     assert_near(&m.com("B", &[("J_dof1", 0.0), ("J_dof2", 0.0)]), &[0.005, 0.005, 0.015], "back on the axis");
 }
 
@@ -327,7 +329,7 @@ fn checker_ball_is_written_where_b_is() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [20, 30, 40]}));
     let c = Model::of(&s).com("B", &[]);
     let d = [c[0] - 0.005, c[1] - 0.005, c[2] - 0.01];
-    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().cos()], "centre");
+    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().det_cos()], "centre");
 }
 
 /// (driver, constant, ratio) of the coupling of `joint`, whichever way round it is written. Written
@@ -395,6 +397,48 @@ fn mjcf_writes_saved_damping_and_friction() {
     let m = Model::of(&s);
     let j = m.joint("Hinge");
     assert_eq!((j.get("damping"), j.get("frictionloss")), ("0.1", "0.02"));
+}
+
+/// Each hinge and slide gets a motor on it, limited to its saved effort; without one, unlimited.
+#[test]
+fn mjcf_gives_each_moving_joint_a_motor_within_its_effort() {
+    let mut s = fan(&["revolute", "slider"]);
+    run(&mut s, "joint.dynamics", json!({"joint": "J0", "effort": 12.5}));
+    let m = Model::of(&s);
+    let motors = m.within("actuator", "motor");
+    assert_eq!(motors.iter().map(|a| (a.get("name"), a.get("joint"))).collect::<Vec<_>>(), [("J0", "J0"), ("J1", "J1")]);
+    assert_near(&motors[0].numbers("ctrlrange"), &[-12.5, 12.5], "ctrlrange");
+    assert_eq!(motors[1].get("ctrlrange"), "", "no effort saved: no limit");
+}
+
+/// A joint that follows another, one held at a single value and a ball joint get no motor: the
+/// first two would fight the constraint that moves or holds them.
+#[test]
+fn mjcf_gives_no_motor_to_a_follower_a_held_joint_or_a_ball() {
+    let mut s = fan(&["revolute", "revolute"]);
+    run(&mut s, "joint.gear", json!({"a": "J0", "b": "J1", "ra": 10, "rb": 20}));
+    assert_eq!(Model::of(&s).names("motor"), ["J0"]);
+
+    let mut s = two_cubes();
+    joint(&mut s, "revolute", "Turn", json!([[-30, 45]]));
+    s.doc_mut().assembly.joints[0].limits = vec![Some((0.3, 0.3))];
+    assert!(Model::of(&s).names("motor").is_empty());
+
+    let mut s = two_cubes();
+    joint(&mut s, "ball", "Ball", Value::Null);
+    let p = package(&s);
+    assert!(!p.xml.contains("<actuator>"), "{}", p.xml);
+}
+
+/// A link driven by a ball joint is left out, so the joint it would drive keeps its motor: without
+/// the link it moves on its own.
+#[test]
+fn mjcf_keeps_the_motor_of_a_joint_whose_link_is_left_out() {
+    let mut s = fan(&["ball", "revolute"]);
+    link(&mut s, "J0", "J1", 2.0, 0.0);
+    let p = package(&s);
+    assert!(!p.xml.contains("<equality>"), "{}", p.xml);
+    assert_eq!(Model::read(&p.xml).names("motor"), ["J1"]);
 }
 
 /// A 10 mm cube that collides as a box is drawn by its mesh and collides as its half sizes, 5 mm.

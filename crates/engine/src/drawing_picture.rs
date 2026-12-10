@@ -16,22 +16,21 @@
 //! find a view's pictures by one rule ([`view_pictures`]) and draw each the one way ([`PictureRows`]).
 
 use std::cell::{Cell, OnceCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::{Item, Picture, Pictures};
+use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_render::job::{
     BodyRole, CancelToken, MAX_PICTURE_PIXEL_TESTS, OrthoFrame, Phase, PicturePoll, PictureRequest, PictureTask, PixelWindow, Projection, Supersample,
 };
 use solidcraft_render::{ProductScene, VisualStyle};
 
-use crate::drawing_view::{ShownSet, Styles, Unmeasured};
+use crate::drawing_view::{DrawnView, ShownSet, Styles, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -86,20 +85,35 @@ fn source(view: u64, index: usize, count: usize) -> u64 {
     if index + 1 == count { view } else { view ^ UNDER }
 }
 
-/// View `view`'s pictures as scene items over `rect`, its boundary, bottom first.
-pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2) -> Vec<Item> {
-    (0..parts.len()).map(|i| Item::Picture(Picture { source: source(view, i, parts.len()), rect, opacity: 1.0 })).collect()
+/// Every source the pictures of the views on sheet `sheet` of `d` can have ([`source`]): a sheet's
+/// image takes none of them, as the page and the writers tell pictures apart by source.
+pub(crate) fn sources_on(d: &Drawing, sheet: u64) -> BTreeSet<u64> {
+    d.views.iter().filter(|view| view.sheet == sheet).flat_map(|view| [view.id, view.id ^ UNDER]).collect()
+}
+
+/// View `view`'s pictures as scene items over `rect`, its boundary, bottom first, each cut to `clip`.
+pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<Clip>) -> Vec<Item> {
+    (0..parts.len()).map(|i| Item::Picture(Picture { source: source(view, i, parts.len()), rect, opacity: 1.0, clip })).collect()
 }
 
 /// The bodies one picture draws, of those `chosen` holds with their `parts`: each by its place among
 /// the bodies the design places ([`crate::drawing_view::Shown::index`]), with its role.
-fn drawn_bodies(chosen: &ShownSet, parts: Vec<Part>) -> Vec<(usize, BodyRole)> {
-    let role = |part| match part {
-        Part::Painted => Some(BodyRole::Painted),
-        Part::DepthOnly => Some(BodyRole::DepthOnly),
-        Part::Left => None,
-    };
-    chosen.bodies.iter().zip(parts).filter_map(|(body, part)| Some((body.index, role(part)?))).collect()
+fn drawn_bodies(chosen: &ShownSet, parts: Vec<Part>, styles: Styles) -> Vec<(usize, BodyRole)> {
+    chosen
+        .bodies
+        .iter()
+        .zip(parts)
+        .filter_map(|(body, part)| {
+            let style = if body.reference { styles.reference } else { styles.display };
+            let role = match part {
+                Part::Painted if style == VisualStyle::UnlitVisible => BodyRole::Unlit,
+                Part::Painted => BodyRole::Painted,
+                Part::DepthOnly => BodyRole::DepthOnly,
+                Part::Left => return None,
+            };
+            Some((body.index, role))
+        })
+        .collect()
 }
 
 /// What placed a view's lines, as the renderer takes it.
@@ -125,7 +139,7 @@ pub(crate) struct ViewPicture {
 pub(crate) fn view_pictures(
     shown: &std::result::Result<ShownSet, Unmeasured>,
     id: u64,
-    view: &ResolvedView,
+    view: &DrawnView,
     centre: Vec2,
 ) -> Result<Vec<(u64, ViewPicture)>> {
     if shown.is_err() || view.flat.is_some() || view.cut.is_some() || crate::drawing_view::not_drawable_apart(view).is_some() {
@@ -133,9 +147,11 @@ pub(crate) fn view_pictures(
     }
     let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
     let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
-    let pictures = view_parts(&chosen, Styles::from(view));
+    let styles = Styles::from(&view.view);
+    let pictures = view_parts(&chosen, styles);
     let count = pictures.len();
-    let picture = |(i, parts): (usize, Vec<Part>)| (source(id, i, count), ViewPicture { view: id, frame, bodies: drawn_bodies(&chosen, parts) });
+    let picture =
+        |(i, parts): (usize, Vec<Part>)| (source(id, i, count), ViewPicture { view: id, frame, bodies: drawn_bodies(&chosen, parts, styles) });
     Ok(pictures.into_iter().enumerate().map(picture).collect())
 }
 
@@ -236,7 +252,7 @@ impl<'a> ViewPictures<'a> {
     pub fn new(s: &'a Session, d: &Drawing, sheet: u64) -> Result<ViewPictures<'a>> {
         let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
         let shown = crate::drawing_view::shown(s);
-        for (id, view, centre) in crate::drawing_scene::views_on(d, sheet)? {
+        for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
             for (source, picture) in view_pictures(&shown, id, &view, centre)? {
                 spent.entry(id).or_default();
                 if pictures.insert(source, picture).is_some() {

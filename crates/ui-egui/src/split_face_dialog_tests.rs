@@ -11,8 +11,9 @@
 use crate::dialogs::{Dialog, Kind, apply_commands};
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 
@@ -20,7 +21,7 @@ const R: f64 = 29.0;
 
 /// Half the arc's angle, asin(20/29).
 fn half() -> f64 {
-    (20.0 / R).asin()
+    (20.0 / R).det_asin()
 }
 
 /// The whole sheet's area, 29 · 2 asin(20/29) · 30.
@@ -30,7 +31,7 @@ fn whole() -> f64 {
 
 /// The strip of the sheet past x = 30 (or short of x = 10): 29 · (asin(20/29) − asin(10/29)) · 30.
 fn side() -> f64 {
-    R * (half() - (10.0 / R).asin()) * 30.0
+    R * (half() - (10.0 / R).det_asin()) * 30.0
 }
 
 /// The sheet's height at `x`: y = sqrt(29² − (x − 20)²) − 21.
@@ -176,7 +177,7 @@ fn several_3d_curves_picked_split_with_each_one() {
     h.app.dialog = Some(d);
     ok(&mut h);
     let a = areas(&mut h, "Sheet");
-    let middle = R * 2.0 * (10.0 / R).asin() * 30.0;
+    let middle = R * 2.0 * (10.0 / R).det_asin() * 30.0;
     assert_eq!(a.len(), 3, "{a:?}");
     assert!(close(a[0], side()) && close(a[1], side()) && close(a[2], middle), "{a:?} against {}, {} and {middle}", side(), side());
     assert!(close(a.iter().sum(), whole()));
@@ -193,7 +194,7 @@ fn a_picked_direction_is_sent_and_comes_back_in_an_edit() {
     let mut h = Harness::new();
     let (sketch, wires) = sheet_with(&mut h, &[("sketch.spline3d.control_point", json!({"points": [[0, 0, 10], [20, 16, 0], [40, 0, 10]]}))]);
     let [spline] = wires.as_slice() else { panic!("{wires:?}") };
-    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, spline)], Some(Sel::Axis { name: "Y".into() }));
+    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, spline)], Some(Sel::Axis { name: "Y".into(), feature: None }));
     let (_, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     assert_eq!((&p["wires"], &p["direction"]), (&json!([spline]), &json!([0.0, 1.0, 0.0])), "{p}");
     h.app.dialog = Some(d);
@@ -210,7 +211,7 @@ fn a_picked_direction_is_sent_and_comes_back_in_an_edit() {
     let d = h.app.dialog.as_ref().unwrap();
     assert!(matches!(d.kind, Kind::Surface(Surf::SplitFace { direction: None, .. })), "{:?}", d.kind);
     assert_eq!(d.inputs[1].items, vec![wire(sketch, spline)]);
-    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into() }]);
+    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into(), feature: None }]);
     assert!(h.widget("Keep the saved direction").is_none(), "an axis is shown as the pick");
     ok(&mut h);
     assert_eq!(kind(&h, &name), made, "OK on the unchanged edit keeps the feature");
@@ -284,15 +285,15 @@ fn the_dialog_refuses_tools_it_cannot_send() {
     let [flat] = planar.as_slice() else { panic!("{planar:?}") };
     let refusal = |d: &Dialog| apply_commands(&h.app, d).unwrap_err();
 
-    let d = split_dialog(&h, ON_SHEET, vec![Sel::Plane { name: "YZ".into() }], Some(Sel::Axis { name: "Y".into() }));
+    let d = split_dialog(&h, ON_SHEET, vec![Sel::Plane { name: "YZ".into(), feature: None }], Some(Sel::Axis { name: "Y".into(), feature: None }));
     assert_eq!(refusal(&d), h.app.tr("ui.split_face_direction_needs_curves"));
-    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, line)], Some(Sel::Plane { name: "XY".into() }));
+    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, line)], Some(Sel::Plane { name: "XY".into(), feature: None }));
     assert_eq!(refusal(&d), h.app.tr("ui.split_face_direction_pick"));
     let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, line), wire(sketch, flat)], None);
     assert_eq!(refusal(&d), h.app.tr("ui.split_face_mixed_curves"));
     // A plane among curves never reaches OK from the view (the last pick replaces it), but is
     // refused if it does.
-    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, line), Sel::Plane { name: "YZ".into() }], None);
+    let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, line), Sel::Plane { name: "YZ".into(), feature: None }], None);
     assert_eq!(refusal(&d), h.app.tr("ui.split_face_one_tool"));
     // The planar curve alone is the planar sketch tool, as before: the sketch, its loops joined.
     let d = split_dialog(&h, ON_SHEET, vec![wire(sketch, flat)], None);
@@ -305,7 +306,7 @@ fn the_dialog_refuses_tools_it_cannot_send() {
 /// a curve picked replaces a plane, a face or curves of another sketch.
 #[test]
 fn a_pick_replaces_tool_picks_that_cannot_go_with_it() {
-    let plane = Sel::Plane { name: "XY".into() };
+    let plane = Sel::Plane { name: "XY".into(), feature: None };
     let tidy = |mut picks: Vec<Sel>| {
         crate::dialogs_surface::tidy_split_tool(&mut picks);
         picks
@@ -327,7 +328,7 @@ fn a_refused_split_leaves_the_design_unchanged() {
     let [line] = wires.as_slice() else { panic!("{wires:?}") };
     let before = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
-    let d = split_dialog(&h, Vec3::new(20.0, 10.0, 20.0), vec![wire(sketch, line)], Some(Sel::Axis { name: "Y".into() }));
+    let d = split_dialog(&h, Vec3::new(20.0, 10.0, 20.0), vec![wire(sketch, line)], Some(Sel::Axis { name: "Y".into(), feature: None }));
     h.app.dialog = Some(d);
     h.frames(4);
     // OK may be held back while the preview fails; pressed or not, nothing is made.

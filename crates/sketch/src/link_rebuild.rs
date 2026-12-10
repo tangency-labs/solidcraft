@@ -2,19 +2,27 @@
 //! sketch's own geometry held on it. The new entities are made first; the sketch's curves and
 //! constraints on the old ones move to the new ones that match them (the same corner, the same
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
-use super::{LCurve, Layout, curve_points, point_roles, same_shape};
+use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
 use crate::model::{ConstraintKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
 
-/// Most (old point, new point) pairs compared to match points; past it nothing is matched.
+/// Centres of a link's circles closer than this, times one plus the smaller radius, are one
+/// centre when circles are matched. Circles fitted to the section of a body of revolution come
+/// back about one point where its faces are cylinders, cones and tori, and where they are
+/// splines about points some 1e-5 mm apart (6e-7 of their radius of 18 mm).
+const CONCENTRIC: f64 = 1e-5;
+
+/// Most (old point, new point) pairs compared to match points, and most circles compared to match
+/// circles ([`circle_map`]); past it nothing is matched, or no more circles are.
 const MAX_MATCH_WORK: usize = 4_000_000;
 
 /// Coarsely, what a point is to the curves that use it ([`point_roles`]): a centre, an end,
@@ -31,6 +39,24 @@ fn kind_of(roles: &[usize; 10]) -> u8 {
     } else {
         3
     }
+}
+
+/// How deep the loops of a face's boundary each old and each new curve is on lie
+/// ([`super::loops::depths`]): a curve only becomes one as deep as it was.
+pub(super) type Depths = (Vec<usize>, Vec<usize>);
+
+/// The kinds of the points of `curves` ([`kind_of`]), told apart by whether a point is on the
+/// outer loop, on a hole or on both when the `depths` of the curves are known.
+fn point_kinds(curves: &[LCurve], points: usize, depths: Option<&[usize]>) -> Vec<u8> {
+    let mut kinds: Vec<u8> = point_roles(curves, points).iter().map(kind_of).collect();
+    for (curve, depth) in curves.iter().zip(depths.unwrap_or_default()) {
+        for p in curve_points(curve) {
+            if let Some(kind) = kinds.get_mut(p) {
+                *kind |= if *depth == 0 { 4 } else { 8 };
+            }
+        }
+    }
+    kinds
 }
 
 /// The new point (an index into `new`) each `needed` old point becomes: the one of its kind
@@ -112,11 +138,8 @@ fn circle_of_arc(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &Layout) 
     let new_centre = map.get(centre).copied().flatten()?;
     let radius = old.get(centre)?.dist(*old.get(a)?);
     let tol = TOL * (1.0 + radius);
-    let mut hits = lay.curves.iter().enumerate().filter(|(_, n)| matches!(n, LCurve::Circle(x, r) if *x == new_centre && (r - radius).abs() <= tol));
-    match (hits.next(), hits.next()) {
-        (Some((j, _)), None) => Some(j),
-        _ => None,
-    }
+    only(lay.curves.iter().enumerate().filter(|(_, n)| matches!(n, LCurve::Circle(x, r) if *x == new_centre && (r - radius).abs() <= tol)))
+        .map(|(j, _)| j)
 }
 
 /// The new arc (an index into `lay.curves`) old arc `c` is when its centre became a different
@@ -131,59 +154,197 @@ fn arc_about_same_centre(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &
     let was = *old.get(centre)?;
     let became = map.get(centre).copied().flatten().and_then(|i| lay.pts.get(i)).copied();
     let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
-    let mut hits = lay.curves.iter().enumerate().filter(|(_, n)| {
+    only(lay.curves.iter().enumerate().filter(|(_, n)| {
         matches!(**n, LCurve::Arc(x, y, z) if y == ma && z == mb
             && lay.pts.get(x).is_some_and(|p| near(*p, was) || became.is_some_and(|q| near(*p, q))))
-    });
-    match (hits.next(), hits.next()) {
-        (Some((j, _)), None) => Some(j),
+    }))
+    .map(|(j, _)| j)
+}
+
+/// The one item of `items`, if there is exactly one.
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    match (items.next(), items.next()) {
+        (Some(x), None) => Some(x),
         _ => None,
     }
 }
 
-/// The new curve (an index into `lay.curves`) old curve `c` becomes, and whether it is only a
-/// piece of the line `c` was: the curve of the same kind on the points `c`'s points became, for
-/// an arc without one the arc between the same ends about the same centre
-/// ([`arc_about_same_centre`]) or else the whole circle it lies on ([`circle_of_arc`], a piece too), or for a
-/// line without one, the longest new line along it (where it was, or between the points its
-/// ends became).
-fn match_curve(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &Layout) -> Option<(usize, bool)> {
-    let mapped: Option<Vec<usize>> = curve_points(c).iter().map(|p| map.get(*p).copied().flatten()).collect();
-    if let Some(m) = &mapped {
-        let hits: Vec<usize> = lay
-            .curves
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| {
-                let at = curve_points(n);
-                same_shape(c, n) && (at == *m || matches!(c, LCurve::Line(..)) && at.iter().rev().eq(m.iter()))
-            })
-            .map(|(j, _)| j)
-            .collect();
-        match (hits.as_slice(), c) {
-            ([j], _) => return Some((*j, false)),
-            // Concentric circles: the one with the nearest radius, when one is clearly nearest.
-            ([_, _, ..], LCurve::Circle(_, r)) => {
-                let mut by: Vec<(usize, f64)> = hits
-                    .iter()
-                    .filter_map(|j| match lay.curves.get(*j) {
-                        Some(LCurve::Circle(_, s)) => Some((*j, (s - r).abs())),
-                        _ => None,
-                    })
-                    .collect();
-                by.sort_by(|x, y| x.1.total_cmp(&y.1));
-                return match by.as_slice() {
-                    [(j, d), (_, e), ..] if *d < *e => Some((*j, false)),
-                    _ => None,
-                };
-            }
-            _ => {}
+/// Whether circles of radii `r` and `s` about `p` and `q` are about one centre: within
+/// [`CONCENTRIC`] times one plus the smaller radius.
+fn concentric(p: Vec2, r: f64, q: Vec2, s: f64) -> bool {
+    p.dist(q) <= CONCENTRIC * (1.0 + r.abs().min(s.abs()))
+}
+
+/// A circle that takes part in matching: its index, centre point, centre and radius.
+type Circle = (usize, usize, Vec2, f64);
+
+/// Circles by radius class and centre cell. A circle of radius r is in class floor(log2(1 + |r|)),
+/// whose cells have the side [`CONCENTRIC`] × 2^(class + 1): no smaller than the distance
+/// [`concentric`] allows between its centre and any other circle's. A link's geometry lies within
+/// [`crate::MAX_COORD`], so there are at most 31 classes and no cell index saturates.
+type CircleGrid = BTreeMap<(i32, i64, i64), Vec<Circle>>;
+
+/// The radius class of a circle of radius `r` ([`CircleGrid`]).
+fn circle_class(r: f64) -> i32 {
+    (1.0 + r.abs()).det_log2().floor().clamp(0.0, 1000.0) as i32
+}
+
+/// The side of the cells of radius class `class` ([`CircleGrid`]).
+fn class_side(class: i32) -> f64 {
+    CONCENTRIC * 2f64.det_powi(class.saturating_add(1))
+}
+
+/// The cell of side `side` point `p` is in (`as` saturates far out).
+fn cell_of(p: Vec2, side: f64) -> (i64, i64) {
+    ((p.x / side).floor() as i64, (p.y / side).floor() as i64)
+}
+
+/// The circles of `curves` that `keep` lets take part ([`CircleGrid`]).
+fn circle_grid(curves: &[LCurve], pts: &[Vec2], keep: &dyn Fn(usize) -> bool) -> CircleGrid {
+    let mut grid = CircleGrid::new();
+    for (k, c) in curves.iter().enumerate() {
+        if let LCurve::Circle(x, r) = *c
+            && keep(k)
+            && let Some(p) = pts.get(x)
+        {
+            let class = circle_class(r);
+            let (i, j) = cell_of(*p, class_side(class));
+            grid.entry((class, i, j)).or_default().push((k, x, *p, r));
         }
     }
-    if let Some(j) = arc_about_same_centre(c, old, map, lay) {
+    grid
+}
+
+/// The circles of `grid` in the cells around point `p`, in each radius class of `classes`: every
+/// circle [`concentric`] with one about `p` is among them. It looks in 9 cells a class.
+fn around<'a>(grid: &'a CircleGrid, classes: &'a BTreeSet<i32>, p: Vec2) -> impl Iterator<Item = &'a Circle> {
+    classes
+        .iter()
+        .flat_map(move |&class| {
+            let (x, y) = cell_of(p, class_side(class));
+            (-1..=1).flat_map(move |dx| (-1..=1).map(move |dy| (class, x.saturating_add(dx), y.saturating_add(dy))))
+        })
+        .filter_map(|k| grid.get(&k))
+        .flatten()
+}
+
+/// The new circle (an index into `lay.curves`) each old circle `pick` names (indices into `cur`)
+/// becomes, among the new circles not `taken`, family by family: the old circles [`concentric`]
+/// with one, and the new ones on the points their centres became or concentric with the first of
+/// those (with the seed's centre, where none became a point), paired by radius
+/// ([`pair_by_radius`]), a circle `held` before one nothing holds. The `context` circles are in the
+/// families but not paired, and a circle whose radius is not told from one of theirs is not paired
+/// either (a circle the held pass could not tell from a held one). Families are seeded in the order
+/// of the old circles; where some are held, only from held circles, and only the held circles keep
+/// their pairs. Circles are looked for in the cells about a centre ([`around`]), so the work grows
+/// with the number of circles; past [`MAX_MATCH_WORK`] cells and circles looked at, no more
+/// families are matched. Concentric circles fitted about one point and read again about centres
+/// some 1e-5 mm apart, or the other way round, are still each other's, and no two old circles
+/// become one new one.
+fn circle_map(
+    cur: &[LCurve],
+    old: &[Vec2],
+    map: &[Option<usize>],
+    lay: &Layout,
+    pick: &BTreeSet<usize>,
+    held: &BTreeSet<usize>,
+    context: &BTreeSet<usize>,
+    taken: &BTreeSet<usize>,
+) -> BTreeMap<usize, usize> {
+    let olds = circle_grid(cur, old, &|k| pick.contains(&k) || context.contains(&k));
+    let news = circle_grid(&lay.curves, &lay.pts, &|j| !taken.contains(&j));
+    let classes = |grid: &CircleGrid| grid.keys().map(|k| k.0).collect::<BTreeSet<i32>>();
+    let (old_classes, new_classes) = (classes(&olds), classes(&news));
+    let mut seeds: Vec<&Circle> = olds.values().flatten().collect();
+    seeds.sort_by_key(|o| o.0);
+    let (mut grouped, mut used, mut out) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+    let mut work = 0usize;
+    'families: for &&(k, _, at, r) in &seeds {
+        if grouped.contains(&k) || !pick.contains(&k) || !(held.is_empty() || held.contains(&k)) {
+            continue;
+        }
+        if work > MAX_MATCH_WORK {
+            break;
+        }
+        let mut seen = 9 * old_classes.len();
+        let mut family: Vec<&Circle> =
+            around(&olds, &old_classes, at).inspect(|_| seen += 1).filter(|o| !grouped.contains(&o.0) && concentric(o.2, o.3, at, r)).collect();
+        family.sort_by_key(|o| o.0);
+        family.dedup_by_key(|o| o.0);
+        grouped.extend(family.iter().map(|o| o.0));
+        // The `context` circles are not paired, and neither is one whose radius is not told from
+        // one of theirs.
+        let shaped: Vec<f64> = family.iter().filter(|o| context.contains(&o.0)).map(|o| o.3).collect();
+        family.retain(|o| !context.contains(&o.0) && shaped.iter().all(|s| radii_apart(o.3, *s)));
+        // The points the family's centres became; the first of them is where it is now, or where
+        // the seed's was when none became a point (centres that merge or split where the section
+        // did not move are found where they were, and no new point stands for them).
+        let on: BTreeSet<usize> = family.iter().filter_map(|o| map.get(o.1).copied().flatten()).collect();
+        let to = family.iter().find_map(|o| map.get(o.1).copied().flatten()).and_then(|i| lay.pts.get(i)).copied().unwrap_or(at);
+        let starts: Vec<Vec2> = if on.is_empty() { vec![to] } else { on.iter().filter_map(|i| lay.pts.get(*i)).copied().collect() };
+        let mut fresh: BTreeMap<usize, f64> = BTreeMap::new();
+        for p in starts {
+            seen += 9 * new_classes.len();
+            for n in around(&news, &new_classes, p) {
+                seen += 1;
+                if work.saturating_add(seen) > MAX_MATCH_WORK {
+                    break 'families;
+                }
+                if !used.contains(&n.0) && (on.contains(&n.1) || concentric(n.2, n.3, to, r)) {
+                    fresh.insert(n.0, n.3);
+                }
+            }
+        }
+        work = work.saturating_add(seen);
+        if work > MAX_MATCH_WORK {
+            break;
+        }
+        let fresh: Vec<(usize, f64)> = fresh.into_iter().collect();
+        let family: Vec<(usize, f64, bool)> = family.iter().map(|o| (o.0, o.3, held.contains(&o.0))).collect();
+        // Where some are held, the free circles of their families wait for the circles nothing
+        // holds, which are matched to what the held ones leave.
+        for (i, j) in pair_by_radius(&family, &fresh).unwrap_or_default().into_iter().filter(|(i, _)| held.is_empty() || held.contains(i)) {
+            used.insert(j);
+            out.insert(i, j);
+        }
+    }
+    out
+}
+
+/// The new curve (an index into `lay.curves`) old curve `k` of `cur` becomes, and whether it is
+/// only a piece of the line it was: for a circle the one `circles` gives it ([`circle_map`]);
+/// else the curve of the same kind on the points its points became, for an arc without one the
+/// arc between the same ends about the same centre ([`arc_about_same_centre`]) or else the
+/// whole circle it lies on ([`circle_of_arc`], a piece too), or for a line without one, the
+/// longest new line along it (where it was, or between the points its ends became). Only a new
+/// curve `same_loop` allows for `k` is taken.
+fn match_curve(
+    k: usize,
+    cur: &[LCurve],
+    circles: &BTreeMap<usize, usize>,
+    old: &[Vec2],
+    map: &[Option<usize>],
+    lay: &Layout,
+    same_loop: &dyn Fn(usize, usize) -> bool,
+) -> Option<(usize, bool)> {
+    let c = cur.get(k)?;
+    if let LCurve::Circle(..) = c {
+        return circles.get(&k).filter(|j| same_loop(k, **j)).map(|j| (*j, false));
+    }
+    let mapped: Option<Vec<usize>> = curve_points(c).iter().map(|p| map.get(*p).copied().flatten()).collect();
+    if let Some(m) = &mapped {
+        let hit = only(lay.curves.iter().enumerate().filter(|(j, n)| {
+            let at = curve_points(n);
+            same_loop(k, *j) && same_shape(c, n) && (at == *m || matches!(c, LCurve::Line(..)) && at.iter().rev().eq(m.iter()))
+        }));
+        if let Some((j, _)) = hit {
+            return Some((j, false));
+        }
+    }
+    if let Some(j) = arc_about_same_centre(c, old, map, lay).filter(|j| same_loop(k, *j)) {
         return Some((j, false));
     }
-    if let Some(j) = circle_of_arc(c, old, map, lay) {
+    if let Some(j) = circle_of_arc(c, old, map, lay).filter(|j| same_loop(k, *j)) {
         return Some((j, true));
     }
     let LCurve::Line(a, b) = *c else { return None };
@@ -193,7 +354,7 @@ fn match_curve(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &Layout) ->
         _ => None,
     };
     let mut best: Option<(usize, f64)> = None;
-    for (j, n) in lay.curves.iter().enumerate() {
+    for (j, n) in lay.curves.iter().enumerate().filter(|(j, _)| same_loop(k, *j)) {
         let LCurve::Line(x, y) = *n else { continue };
         let (Some(u), Some(w)) = (lay.pts.get(x), lay.pts.get(y)) else { continue };
         let along = overlap(p, q, *u, *w).max(ends.map_or(0.0, |(p2, q2)| overlap(*p2, *q2, *u, *w)));
@@ -227,10 +388,22 @@ fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     }
 }
 
-/// Names have already fixed a one-to-one whole-edge correspondence. Only
-/// witness its extent and direction here; endpoints never choose another edge.
-/// Closed or changed extents without a unique witness keep the ordinary refusal.
-fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, bool)> {
+/// Twice the signed area a closed spline's control polygon encloses (its start, its inner points,
+/// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
+/// it does not have.
+pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
+    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let next = ring.iter().skip(1).chain(ring.first());
+    Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
+}
+
+/// Names have already fixed a one-to-one whole-edge correspondence. Returns
+/// `old_curve_idx -> (fresh_curve_idx, direction)` where `direction` is `Some(reversed)` when
+/// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
+/// established (so offsets never silently assume unchanged orientation; #29086).
+fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, Option<bool>)> {
+    let old_all = old;
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
         _ => None,
@@ -239,16 +412,37 @@ fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(
         .iter()
         .filter_map(|&(i, j)| {
             let (a, b) = (cur.get(i)?, lay.curves.get(j)?);
-            let [a0, a1] = ends(a)?;
-            let [b0, b1] = ends(b)?;
-            let old = [*old.get(a0)?, *old.get(a1)?];
-            let fresh = [*lay.pts.get(b0)?, *lay.pts.get(b1)?];
-            let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
-            match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
-                (true, false) => Some((i, (j, false))),
-                (false, true) => Some((i, (j, true))),
-                _ => None,
+            // Canonically oriented curves (CCW arcs, circles, ellipses) keep their orientation
+            // whenever they keep their kind.
+            if matches!(
+                (a, b),
+                (LCurve::Arc(..), LCurve::Arc(..)) | (LCurve::Circle(..), LCurve::Circle(..)) | (LCurve::Ellipse(..), LCurve::Ellipse(..))
+            ) {
+                return Some((i, (j, Some(false))));
             }
+            if let (Some([a0, a1]), Some([b0, b1])) = (ends(a), ends(b)) {
+                let old = [*old.get(a0)?, *old.get(a1)?];
+                let fresh = [*lay.pts.get(b0)?, *lay.pts.get(b1)?];
+                // A closed spline (its ends one point, in both readings) is the whole named edge
+                // wherever its ends lie: the way its control polygon turns says whether the fresh
+                // reading runs the other way.
+                let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+                if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
+                    if let (Some(was), Some(now)) = (spline_turn(a, old_all), spline_turn(b, &lay.pts))
+                        && (was * now).abs() > 0.0
+                    {
+                        return Some((i, (j, Some(was * now < 0.0))));
+                    }
+                    return same_shape(a, b).then_some((i, (j, None)));
+                }
+                let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
+                match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
+                    (true, false) => return Some((i, (j, Some(false)))),
+                    (false, true) => return Some((i, (j, Some(true)))),
+                    _ => {}
+                }
+            }
+            same_shape(a, b).then_some((i, (j, None)))
         })
         .collect()
 }
@@ -260,7 +454,8 @@ impl Sketch {
     /// a constraint moves to the new points and curves that match, and goes only when one of
     /// them has no match. A new point or curve that matches an old one takes its id; one that
     /// nothing in the sketch holds is matched afterwards, to what the held ones left, and not
-    /// at all past [`MAX_MATCH_WORK`]. All or nothing: on an error the sketch is as it was.
+    /// at all past [`MAX_MATCH_WORK`]. With `depths`, nothing on the outer loop of a face moves to
+    /// a hole, or the other way round. All or nothing: on an error the sketch is as it was.
     pub(super) fn rebuild_link(
         &mut self,
         id: &str,
@@ -269,9 +464,10 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
+        depths: Option<&Depths>,
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, depths);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -286,13 +482,17 @@ impl Sketch {
         curves: &[usize],
         cur: Option<&[LCurve]>,
         named_edges: &[(usize, usize)],
+        depths: Option<&Depths>,
     ) -> Result<()> {
+        let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
         let keep = self.links.clone();
         let old_point: BTreeMap<usize, usize> = points.iter().enumerate().map(|(k, p)| (*p, k)).collect();
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges);
+        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges);
+        let named_old: BTreeSet<usize> = identities.keys().copied().collect();
+        let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
         let mut needed: BTreeSet<usize> = BTreeSet::new();
         let mut needed_curves: BTreeSet<usize> = BTreeSet::new();
@@ -321,12 +521,25 @@ impl Sketch {
         // before.
         let (point_map, curve_map, id_points, id_curves) = match cur {
             Some(cur) => {
-                let kinds = |roles: Vec<[usize; 10]>| roles.iter().map(kind_of).collect::<Vec<_>>();
-                let (old_kind, mut new_kind) = (kinds(point_roles(cur, points.len())), kinds(point_roles(&lay.curves, lay.pts.len())));
+                let old_kind = point_kinds(cur, points.len(), depths.map(|d| d.0.as_slice()));
+                let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
-                let curve_map: BTreeMap<usize, (usize, bool)> =
-                    needed_curves.iter().filter_map(|k| Some((*k, match_curve(cur.get(*k)?, &old_pos, &map, lay)?))).collect();
+                let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
+                // Past the work bound no point was matched, and no circle is either.
+                let within_held = held.len().saturating_mul(lay.pts.len()) <= MAX_MATCH_WORK;
+                let circles = if within_held && needed_geom.iter().any(|k| matches!(cur.get(*k), Some(LCurve::Circle(..)))) {
+                    circle_map(cur, &old_pos, &map, lay, &(0..cur.len()).collect(), &needed_geom, &named_old, &named_fresh)
+                } else {
+                    BTreeMap::new()
+                };
+                let curve_map: BTreeMap<usize, (usize, bool)> = needed_geom
+                    .iter()
+                    .filter_map(|k| {
+                        let (j, piece) = match_curve(*k, cur, &circles, &old_pos, &map, lay, &same_loop)?;
+                        (!named_fresh.contains(&j)).then_some((*k, (j, piece)))
+                    })
+                    .collect();
                 // A new point a held one became is no candidate any more.
                 for i in map.iter().flatten() {
                     if let Some(kind) = new_kind.get_mut(*i) {
@@ -342,24 +555,24 @@ impl Sketch {
                 }
                 // Past the work bound no point was matched, and the curves are not either.
                 let within = rest.len().saturating_mul(lay.pts.len()) <= MAX_MATCH_WORK;
-                // (a piece, how far the radius moved, old curve, new curve): the closest matches
-                // take their curve first, so a circle that kept its radius keeps its id.
-                let mut found: Vec<(bool, f64, usize, usize)> = (0..curves.len())
-                    .filter(|k| within && !needed_curves.contains(k))
-                    .filter_map(|k| {
-                        let c = cur.get(k)?;
-                        let (j, piece) = match_curve(c, &old_pos, &id_points, lay)?;
-                        let moved = match (c, lay.curves.get(j)) {
-                            (LCurve::Circle(_, r), Some(LCurve::Circle(_, s))) => (r - s).abs(),
-                            _ => 0.0,
-                        };
-                        Some((piece, moved, k, j))
+                let mut taken: BTreeSet<usize> = curve_map.values().map(|(j, _)| *j).chain(named_fresh.iter().copied()).collect();
+                let taken_old: BTreeSet<usize> = needed_curves.iter().copied().chain(named_old.iter().copied()).collect();
+                // The circles nothing holds, among the new ones the held and named ones left.
+                let free: BTreeSet<usize> = (0..cur.len()).filter(|k| !taken_old.contains(k)).collect();
+                let none = BTreeSet::new();
+                let id_circles = if within { circle_map(cur, &old_pos, &id_points, lay, &free, &none, &taken_old, &taken) } else { BTreeMap::new() };
+                // (a piece, old curve, new curve): whole matches take their curve first.
+                let mut found: Vec<(bool, usize, usize)> = free
+                    .iter()
+                    .filter(|_| within)
+                    .filter_map(|&k| {
+                        let (j, piece) = match_curve(k, cur, &id_circles, &old_pos, &id_points, lay, &same_loop)?;
+                        Some((piece, k, j))
                     })
                     .collect();
-                found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-                let mut taken: BTreeSet<usize> = curve_map.values().map(|(j, _)| *j).collect();
+                found.sort_by_key(|f| f.0);
                 let mut id_curves: BTreeMap<usize, usize> = BTreeMap::new();
-                for (_, _, k, j) in found {
+                for (_, k, j) in found {
                     if taken.insert(j) {
                         id_curves.insert(k, j);
                     }
@@ -371,8 +584,12 @@ impl Sketch {
         // Arcs that are one whole circle now (old local curve -> new layout curve), and their
         // ends, which no new point stands for: the circle each of those lay on. What the sketch
         // held on such an end keeps its place, on the circle.
-        let arcs_on_circles: BTreeMap<usize, usize> =
-            cur.unwrap_or_default().iter().enumerate().filter_map(|(k, c)| Some((k, circle_of_arc(c, &old_pos, &point_map, lay)?))).collect();
+        let arcs_on_circles: BTreeMap<usize, usize> = cur
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| Some((k, circle_of_arc(c, &old_pos, &point_map, lay).filter(|j| same_loop(k, *j))?)))
+            .collect();
         let mut end_on_circle: BTreeMap<usize, usize> = BTreeMap::new();
         for (k, j) in &arcs_on_circles {
             if let Some(LCurve::Arc(_, a, b)) = cur.and_then(|cur| cur.get(*k)) {
@@ -406,10 +623,46 @@ impl Sketch {
             }
         }
         let to_point = |p: usize| if old_point.contains_key(&p) { new_point(p).or_else(|| free.get(&p).copied()) } else { Some(p) };
-        // A curve whose kind changed (a spline that is an arc again) has no geometric match in
-        // `curve_map`, but a named identity says which new curve it is: constraints on it follow.
+        // Resolve unknown directions on named open curves from endpoint matches or adjacency to
+        // already-oriented named curves (such as CCW arcs).
+        if let Some(cur) = cur {
+            let open_ends = |c: &LCurve| match *c {
+                LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) if a != b => Some([a, b]),
+                _ => None,
+            };
+            let mut witnessed_pts: BTreeMap<usize, usize> = BTreeMap::new();
+            for (&k, &(j, dir)) in &identities {
+                let Some(rev) = dir else { continue };
+                if let (Some([a0, a1]), Some([b0, b1])) = (cur.get(k).and_then(open_ends), lay.curves.get(j).and_then(open_ends)) {
+                    let (t0, t1) = if rev { (b1, b0) } else { (b0, b1) };
+                    witnessed_pts.entry(a0).or_insert(t0);
+                    witnessed_pts.entry(a1).or_insert(t1);
+                }
+            }
+            for (&k, (j, dir)) in &mut identities {
+                if dir.is_some() {
+                    continue;
+                }
+                let (Some([a0, a1]), Some([b0, b1])) = (cur.get(k).and_then(open_ends), lay.curves.get(*j).and_then(open_ends)) else {
+                    continue;
+                };
+                let m0 = witnessed_pts.get(&a0).copied().or_else(|| id_points.get(a0).copied().flatten());
+                let m1 = witnessed_pts.get(&a1).copied().or_else(|| id_points.get(a1).copied().flatten());
+                match (m0, m1) {
+                    (Some(x), Some(y)) if x == b0 && y == b1 => *dir = Some(false),
+                    (Some(x), Some(y)) if x == b1 && y == b0 => *dir = Some(true),
+                    (Some(x), None) if x == b0 => *dir = Some(false),
+                    (Some(x), None) if x == b1 => *dir = Some(true),
+                    (None, Some(y)) if y == b1 => *dir = Some(false),
+                    (None, Some(y)) if y == b0 => *dir = Some(true),
+                    _ => {}
+                }
+            }
+        }
+        // Whole-edge persistent names take precedence over geometric matches, and constraints and
+        // saved curve ids use the exact same resolution.
         let to_curve = |c: usize| match old_curve.get(&c) {
-            Some(k) => curve_map.get(k).or_else(|| identities.get(k)).map(|(j, _)| first_curve + j),
+            Some(k) => identities.get(k).map(|(j, _)| first_curve + j).or_else(|| curve_map.get(k).map(|(j, _)| first_curve + j)),
             None => Some(c),
         };
         for c in self.curves.iter_mut().filter(|c| c.link.as_deref() != Some(id)) {
@@ -453,12 +706,19 @@ impl Sketch {
         // construction stays out of profiles (#17732).
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
-        for (k, (j, reverse)) in &identities {
+        let mut unknown_direction = BTreeSet::new();
+        for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
                 curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
-                if *reverse {
-                    reversed.insert(old.id.clone());
+                match dir {
+                    Some(true) => {
+                        reversed.insert(old.id.clone());
+                    }
+                    Some(false) => {}
+                    None => {
+                        unknown_direction.insert(old.id.clone());
+                    }
                 }
             }
         }
@@ -494,15 +754,33 @@ impl Sketch {
         }
         for offset in &mut self.offsets {
             for (source, forward) in &mut offset.sources {
-                *forward ^= reversed.contains(source);
+                if unknown_direction.contains(source) {
+                    if let Some(temp) = retired.get(source) {
+                        source.clone_from(temp);
+                    }
+                } else {
+                    *forward ^= reversed.contains(source);
+                }
             }
         }
         for offset in &mut self.freeform_offsets {
-            offset.forward ^= reversed.contains(&offset.source);
+            if unknown_direction.contains(&offset.source) {
+                if let Some(temp) = retired.get(&offset.source) {
+                    offset.source.clone_from(temp);
+                }
+            } else {
+                offset.forward ^= reversed.contains(&offset.source);
+            }
         }
         for offset in &mut self.freeform_chain_offsets {
             for (source, forward) in &mut offset.sources {
-                *forward ^= reversed.contains(source);
+                if unknown_direction.contains(source) {
+                    if let Some(temp) = retired.get(source) {
+                        source.clone_from(temp);
+                    }
+                } else {
+                    *forward ^= reversed.contains(source);
+                }
             }
         }
         // Nothing refers to the old entities any more: they go without taking anything along.

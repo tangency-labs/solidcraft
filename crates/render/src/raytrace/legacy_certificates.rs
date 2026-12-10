@@ -9,7 +9,7 @@ use crate::{
     ProductScene,
     job::{CancelToken, DielectricBoundary, ImageRequest, RaytraceOptions},
 };
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::mem::size_of;
 

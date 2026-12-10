@@ -10,10 +10,13 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 
 | Piece | Where | What it gives |
 |---|---|---|
-| `ErrorKind` | `crates/solidcore/src/error.rs` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 to 133 the blend classes, 200 and up offset. Codes never change meaning once released. |
+| `ErrorKind` | `crates/solidcore-failure/src/kind.rs`, re-exported as `solidcore::error::ErrorKind` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 and up the blend classes, 200 and up offset. Codes never change meaning once released; every code has its row in the registry `crates/solidcore-failure/kinds.txt`, and `ErrorKind::response()` says how a caller responds to each. |
 | `SolidError::operation()` | same | The `&'static str` path of the routine that failed (`"blend::fillet_executive::…"`). |
 | `SolidError::site()` | same, `Site` | The edge, face or vertex of the caller's body the failure is about, and the point, where the error names one. |
+| `SolidError::fit()` | `Fit` in `crates/solidcore-failure/src/fit.rs` | The size that builds, where the refusing check computed one: finite and positive, what it measures, which way a size must move (`Bound`: at most or at least), and whether the size itself meets the check (`inclusive`). Where the check found that no size builds there is no fit, and `SolidError::none_builds()` names what it sizes. |
+| `Failure::remedy()` | `Remedy` and `ErrorKind::remedy()` in `crates/solidcore-failure/src/remedy.rs` | What to do about the failure: a different size (the fit, where the check computed one; none where it found that no size builds), a named change of the input, `Unsupported` (this kernel does not build it), more fuel, or a report. Derived from the kind and the fit of the error that decides the failure's class, never stored. |
 | ops `Error` | `crates/solidcore-ops/src/error.rs` | What applications see. `status()` maps every `SolidError` to it. |
+| ops `Error::remedy()` | same | What a caller can do about an ops error, as `Remedy` with edges by the index the error names them by: one arm per variant, following its fields (a size it names is the fit where the refusing check bounds the sizes at it), and the kind's own remedy where the variant carries the kernel's kind. `None` where the error names no way out. |
 | failure hook | `crates/solidcore-ops/src/session.rs`, `Failure` | The failed call's name, its error as text, and its input bodies as `.smb`. |
 | kernel rig | `crates/solidcore/tests/kernel_cases/`, runner `crates/solidcore-ops/tests/kernel_cases.rs` | Operation-level cases as data: the calls (`op`, `inputs`, `params`, `outputs` or `error`), the operand records, the fix set; replayed on the kernel alone. `KERNEL_CASES_CASE` selects cases by name. |
 
@@ -40,13 +43,16 @@ pub struct FailureCode {
     pub kind: u16,
     /// `SolidError::operation()`: the kernel routine that failed.
     pub operation: &'static str,
+    /// `SolidError::class()`: refusal, defect, port failure or unclassed; unclassed for kind 0.
+    pub class: ErrorClass,
 }
 ```
 
 - `session::take_failure_code() -> Option<FailureCode>` reads it after a failed call, on the thread that made it, beside `session::take_failure_detail()` (the kernel's words), and taken like it. The session sets it in `run_with`, which holds the call name: a call that fails with a kernel error has that error's kind and operation; a refusal the call's answer carries has those of the kernel error it is, as ops typed it (each place ops types a kernel error, `status()` and the blend, round and offset refusals, notes it for the call; the refusal must be of the variant the note became, so a point or an index ops adds afterwards keeps it, and an attempt the call tries and gives up puts the note back); a failure ops decided itself (an argument, a result its own checks refuse, a caught panic) is kind `FailureCode::OPS` (0) with the `Error`'s variant name (`Error::name()`) as its operation. A cancellation is no failure and has none, nor has an argument an operation refuses before it starts a call. A call that ran out of fuel (`solidcore_ops::fuel`, `Error::OutOfFuel`) is a failure: kind `ErrorKind::OutOfFuel` (95), and as its operation the kernel check that found the tank empty, or `OutOfFuel` when no kernel error came back up with it. It is beside `Error`, not inside it: `Error` is a plain value applications compare and match by its variants, and every variant would have to carry it.
 - `Failure` (the hook) gets `code: FailureCode`, the same code.
 - Its `Display` is `call · kind · operation`.
-- Every field is a static string or an integer: no geometry, no names, no numbers from the model. Two reports of one failure have equal codes, compared as strings.
+- Every field is a static string, an integer or the error's class: no geometry, no names, no numbers from the model. Two reports of one failure have equal codes, compared as strings.
+- `class` is the class solidcore gives the error (`SolidError::class`, from its cause chain as `is_port_failure`, `is_defect` and `is_refusal` decide it, in that order), so an application tells a refusal (change the input) from the kernel's fault without keeping a table of the kinds. A failure ops decided itself is unclassed. It is not part of the `Display`, and a grouping never keys on it: it follows from the error, as `kind` does.
 - `kind` is the stable part and the bucket. `operation` splits a coarse kind (6, `Failed`, "does not describe how yet") and follows the module path, so a refactor can move it: it is the second level of a signature, never its key.
 
 ### 3.2 Arguments with the bodies
@@ -111,12 +117,12 @@ The phrase-cause and stage-failure counts are one file per library file: `src/er
 
 ### 1. Keep the status
 
-This rule comes first. A conversion keeps the numeric status the site reports today. The goldens compare the status exactly, so a changed status fails them.
+This rule comes first. A conversion keeps the numeric status the site reports today. The nightly results check compares the status exactly, so a changed status is a move its PR must declare.
 
 - Stay on the typed record: `Failure::new(OP, cause)`, or the area's constructor (`SolidError::curve(OP, cause)`).
 - Each cause has a default status. When the site's status is not the default, keep it with `.with_status(status)`.
 - Do not convert a site to `SolidError::InvalidInput` or `SolidError::PortInvariant`. They report no status.
-- A change of status is a separate PR. That PR re-blesses the goldens and says why.
+- A change of status is a separate PR. That PR says `Results change: yes`, lists the cases and says why.
 
 ### 2. A missing thing
 
@@ -129,7 +135,7 @@ A `Missing` site is a defect unless the missing thing came from the caller.
 - A solve that stops with its numbers: a named cause that carries them (the residual, the tolerance, the iterations). It is a defect. `BlendFailure::StationDidNotConverge` is the model.
 - A refusal only where a separate check measures the fit. Then the refusal carries the fit.
 - A drop or an intersection that stops with no numbers: `Defect { why }` only when the site establishes that the stop is the kernel's fault (the inputs were proved fit, and the step still stopped).
-- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `ssi` crate, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/ssi/src/lib.rs`). Such a contact is never a `Defect`.
+- Where the area's contract already names a refusal for the situation, the site keeps that refusal, or builds it. For code that calls the `patches` module of `solidcore-ssi`, the surface-surface intersection's contract is one: a contact it cannot prove is refused by name, as `Tangent` (`docs/ssi.md` §1 and its refusals, `crates/solidcore-ssi/src/patches.rs`). Such a contact is never a `Defect`.
 
 ### 4. What a `why` is
 
@@ -202,4 +208,4 @@ The reviewer checks four things:
 
 ## If you're stuck
 
-The code's fields come from `SolidError::kind`, `SolidError::operation` and `SolidError::site`: read their docs in `crates/solidcore/src/error.rs`. The entry format is the rig's README (`crates/solidcore/tests/kernel_cases/README.md`). If a failure replays differently in a fresh process, it is state-dependent (3.5, step 1): say so on the ticket and do not reduce it.
+The code's fields come from `SolidError::kind`, `SolidError::operation` and `SolidError::site`: read their docs in `crates/solidcore-kernel/src/error.rs`. The entry format is the rig's README (`crates/solidcore/tests/kernel_cases/README.md`). If a failure replays differently in a fresh process, it is state-dependent (3.5, step 1): say so on the ticket and do not reduce it.

@@ -1,0 +1,403 @@
+//! The geometry of vectors and points ([`Vec2`], [`Vec3`], plain data in the record): dot and
+//! cross products, lengths, distances, directions and interpolation, as methods for an
+//! application's code (`use cad_geom::prelude::*`). Moved here unchanged from SolidCraft's
+//! `crates/math`, operation for operation, so its results are bit-identical; the transcendentals
+//! go through [`det`](crate::det), which calls the same `std` functions today.
+use cad_values::{Vec2, Vec3};
+
+use crate::UnitVec3;
+use crate::det;
+
+/// What two lengths or coordinates may differ by and still be taken as equal: the least length
+/// [`Vec2Geom::normalized`] and [`Vec3Geom::normalized`] take a direction from.
+pub const EPS: f64 = 1e-9;
+
+/// The geometry of a 2D vector or point.
+// `len` is the vector's length, not a count.
+#[allow(clippy::len_without_is_empty)]
+pub trait Vec2Geom {
+    /// The dot product.
+    fn dot(self, o: Vec2) -> f64;
+    /// z component of the 3D cross product.
+    fn cross(self, o: Vec2) -> f64;
+    /// The length, by `hypot`.
+    fn len(self) -> f64;
+    /// The squared length.
+    fn len2(self) -> f64;
+    /// The distance to `o`, as [`Vec2Geom::len`] of the difference.
+    fn dist(self, o: Vec2) -> f64;
+    /// The unit vector by [`Vec2Geom::len`]: `None` unless the length is finite and above [`EPS`].
+    fn normalized(self) -> Option<Vec2>;
+    /// Rotated +90°.
+    fn perp(self) -> Vec2;
+    /// The angle from the x axis, `atan2(y, x)`.
+    fn angle(self) -> f64;
+    /// The unit vector at angle `a` from the x axis.
+    fn from_angle(a: f64) -> Vec2;
+    /// The point a fraction `t` of the way to `o`.
+    fn lerp(self, o: Vec2, t: f64) -> Vec2;
+    /// The length as the square root of the summed squares, `sqrt(x² + y²)`. [`Vec2Geom::len`]
+    /// is `hypot`, which can differ from this in the last bit: code written with this form
+    /// keeps it, so its results do not move.
+    fn length(self) -> f64;
+    /// The distance to `o`, as [`Vec2Geom::length`] of the difference.
+    fn distance(self, o: Vec2) -> f64;
+    /// The unit vector by [`Vec2Geom::length`]: `None` where the squared length is below
+    /// [`UNIT_ZERO_SQ`], the vector itself where its squared length is within that of 1.
+    fn unitized(self) -> Option<Vec2>;
+    /// The unit vector by [`Vec2Geom::len`] (`hypot`), each component divided by it: `None`
+    /// unless the length is finite and above `min_len`. [`Vec2Geom::normalized`] is `min_len`
+    /// [`EPS`](EPS).
+    fn unit_above(self, min_len: f64) -> Option<Vec2>;
+    /// The angle between two directions, 0 to pi: `atan2(cross, dot)` without its sign.
+    fn angle_between(self, o: Vec2) -> f64;
+}
+
+impl Vec2Geom for Vec2 {
+    fn dot(self, o: Vec2) -> f64 {
+        self.x * o.x + self.y * o.y
+    }
+    fn cross(self, o: Vec2) -> f64 {
+        self.x * o.y - self.y * o.x
+    }
+    fn len(self) -> f64 {
+        det::hypot(self.x, self.y)
+    }
+    fn len2(self) -> f64 {
+        self.dot(self)
+    }
+    fn dist(self, o: Vec2) -> f64 {
+        (self - o).len()
+    }
+    fn normalized(self) -> Option<Vec2> {
+        let l = self.len();
+        (l > EPS && l.is_finite()).then(|| self / l)
+    }
+    fn perp(self) -> Vec2 {
+        Vec2::new(-self.y, self.x)
+    }
+    fn angle(self) -> f64 {
+        det::atan2(self.y, self.x)
+    }
+    fn from_angle(a: f64) -> Vec2 {
+        Vec2::new(det::cos(a), det::sin(a))
+    }
+    fn lerp(self, o: Vec2, t: f64) -> Vec2 {
+        self + (o - self) * t
+    }
+    fn length(self) -> f64 {
+        det::sqrt((self.x * self.x) + (self.y * self.y))
+    }
+    fn distance(self, o: Vec2) -> f64 {
+        (self - o).length()
+    }
+    fn unitized(self) -> Option<Vec2> {
+        let len_sq = (self.x * self.x) + (self.y * self.y);
+        if len_sq < UNIT_ZERO_SQ {
+            return None;
+        }
+        if (len_sq - 1.0).abs() > UNIT_ZERO_SQ {
+            let len = det::sqrt(len_sq);
+            return Some(Vec2::new(self.x / len, self.y / len));
+        }
+        Some(self)
+    }
+    fn unit_above(self, min_len: f64) -> Option<Vec2> {
+        let l = self.len();
+        (l.is_finite() && l > min_len).then(|| Vec2::new(self.x / l, self.y / l))
+    }
+    fn angle_between(self, o: Vec2) -> f64 {
+        det::atan2(self.cross(o), self.dot(o)).abs()
+    }
+}
+
+/// The squared length below which a vector has no direction for [`Vec2Geom::unitized`] and
+/// [`Vec3Geom::unitized`], and how far from 1 a squared length may be and still be a unit's.
+pub const UNIT_ZERO_SQ: f64 = 1.0e-24;
+
+/// The geometry of a 3D vector or point.
+// `len` is the vector's length, not a count.
+#[allow(clippy::len_without_is_empty)]
+pub trait Vec3Geom {
+    /// Takes a [`Vec3`] or a [`UnitVec3`](crate::UnitVec3).
+    fn dot(self, o: impl Into<Vec3>) -> f64;
+    /// Takes a [`Vec3`] or a [`UnitVec3`](crate::UnitVec3).
+    fn cross(self, o: impl Into<Vec3>) -> Vec3;
+    /// The length, the square root of [`Vec3Geom::len2`].
+    fn len(self) -> f64;
+    /// The squared length.
+    fn len2(self) -> f64;
+    /// The distance to `o`, as [`Vec3Geom::len`] of the difference.
+    fn dist(self, o: Vec3) -> f64;
+    /// The unit vector by [`Vec3Geom::len`]: `None` unless the length is finite and above [`EPS`].
+    fn normalized(self) -> Option<Vec3>;
+    /// The point a fraction `t` of the way to `o`.
+    fn lerp(self, o: Vec3, t: f64) -> Vec3;
+    /// The smaller of each component (`f64::min`).
+    fn min(self, o: Vec3) -> Vec3;
+    /// The larger of each component (`f64::max`).
+    fn max(self, o: Vec3) -> Vec3;
+    /// Any unit vector perpendicular to `self` (which should be non-zero).
+    fn any_perp(self) -> Vec3;
+    /// Distance from this point to the segment `a`–`b`.
+    fn dist_to_segment(self, a: Vec3, b: Vec3) -> f64;
+    /// This vector scaled to length 1 ([`UnitVec3::new`]).
+    fn unit(self) -> Option<UnitVec3>;
+    /// The length, [`Vec3Geom::len`] under the name code ported from a kernel wrote it with.
+    fn length(self) -> f64;
+    /// The distance to `o`, as the square root of the squared distance.
+    fn distance(self, o: Vec3) -> f64;
+    /// The unit vector: `None` where the squared length is below [`UNIT_ZERO_SQ`], the vector
+    /// itself where its squared length is within that of 1.
+    fn unitized(self) -> Option<Vec3>;
+    /// The unit vector as the vector times `1.0 / length` (the [`Vec3Geom::length`] form):
+    /// `None` unless the length is finite and above zero. A divide by the length rounds
+    /// differently in the last bit.
+    fn unit_by_reciprocal(self) -> Option<Vec3>;
+}
+
+impl Vec3Geom for Vec3 {
+    fn dot(self, o: impl Into<Vec3>) -> f64 {
+        let o = o.into();
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    fn cross(self, o: impl Into<Vec3>) -> Vec3 {
+        let o = o.into();
+        Vec3::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+    fn len(self) -> f64 {
+        det::sqrt(self.len2())
+    }
+    fn len2(self) -> f64 {
+        self.dot(self)
+    }
+    fn dist(self, o: Vec3) -> f64 {
+        (self - o).len()
+    }
+    fn normalized(self) -> Option<Vec3> {
+        let l = self.len();
+        (l > EPS && l.is_finite()).then(|| self / l)
+    }
+    fn lerp(self, o: Vec3, t: f64) -> Vec3 {
+        self + (o - self) * t
+    }
+    fn min(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x.min(o.x), self.y.min(o.y), self.z.min(o.z))
+    }
+    fn max(self, o: Vec3) -> Vec3 {
+        Vec3::new(self.x.max(o.x), self.y.max(o.y), self.z.max(o.z))
+    }
+    fn any_perp(self) -> Vec3 {
+        let a = if self.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        self.cross(a).normalized().unwrap_or(Vec3::Z)
+    }
+    fn dist_to_segment(self, a: Vec3, b: Vec3) -> f64 {
+        let ab = b - a;
+        let l2 = ab.len2();
+        let t = if l2 > 0.0 {
+            ((self - a).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.dist(a + ab * t)
+    }
+    fn unit(self) -> Option<UnitVec3> {
+        UnitVec3::new(self)
+    }
+    fn length(self) -> f64 {
+        det::sqrt((self.x * self.x) + (self.y * self.y) + (self.z * self.z))
+    }
+    fn distance(self, o: Vec3) -> f64 {
+        let d = self - o;
+        det::sqrt((d.x * d.x) + (d.y * d.y) + (d.z * d.z))
+    }
+    fn unitized(self) -> Option<Vec3> {
+        let len_sq = (self.x * self.x) + (self.y * self.y) + (self.z * self.z);
+        if len_sq < UNIT_ZERO_SQ {
+            return None;
+        }
+        if (len_sq - 1.0).abs() > UNIT_ZERO_SQ {
+            let len = det::sqrt(len_sq);
+            return Some(Vec3::new(self.x / len, self.y / len, self.z / len));
+        }
+        Some(self)
+    }
+    fn unit_by_reciprocal(self) -> Option<Vec3> {
+        let n = self.length();
+        (n.is_finite() && n > 0.0).then(|| self * (1.0 / n))
+    }
+}
+
+/// The squared length under which a line's direction is taken as no direction.
+const NO_DIRECTION_SQ: f64 = 1.0e-24;
+
+/// The distance of `point` from the line through `line_point` along `line_dir` (not necessarily
+/// a unit vector): its distance from its foot on the line. A direction whose squared length is
+/// below `1e-24` is no direction, and the line's start is the foot. Numbers that are not finite
+/// give a distance that is not finite.
+#[must_use]
+pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64 {
+    let along = line_dir.dot(line_dir);
+    let param = if along < NO_DIRECTION_SQ {
+        0.0
+    } else {
+        (point - line_point).dot(line_dir) / along
+    };
+    let foot = line_point + line_dir * param;
+    foot.distance(point)
+}
+
+/// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
+/// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
+/// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
+/// are not finite, or NaN.
+#[must_use]
+pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 2] {
+    let (mut low, mut high) = (0.0, 0.0);
+    for (lo, hi, o, d) in [
+        (min.x, max.x, origin.x, direction.x),
+        (min.y, max.y, origin.y, direction.y),
+        (min.z, max.z, origin.z, direction.z),
+    ] {
+        let ends = [(lo - o) * d, (hi - o) * d];
+        low += ends[0].min(ends[1]);
+        high += ends[0].max(ends[1]);
+    }
+    [low, high]
+}
+
+/// The unit direction text set along the line from `a` to `b` on paper runs in, so that it reads
+/// from below or from the right: the line's own direction, or the opposite one when that points
+/// left (beyond [`EPS`]) or straight down. `None` when the ends are not [`EPS`] apart.
+#[must_use]
+pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
+    let along = (b - a).normalized()?;
+    Some(
+        if along.x < -EPS || (along.x.abs() <= EPS && along.y < 0.0) {
+            -along
+        } else {
+            along
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
+    /// no length leaves the start as the foot.
+    #[test]
+    fn a_point_is_as_far_from_a_line_as_its_foot() {
+        let p = Vec3::new(3.0, 0.0, 7.0);
+        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::Z, p), 3.0);
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), p),
+            3.0
+        );
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::ZERO, p),
+            p.distance(Vec3::ZERO)
+        );
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 1e-13), p),
+            p.distance(Vec3::ZERO)
+        );
+        assert!(line_point_distance(Vec3::ZERO, Vec3::Z, Vec3::new(f64::NAN, 0.0, 0.0)).is_nan());
+    }
+
+    /// The box 1..3 by -1..1 by 0..2 reaches from 0 to 6 along (1, 1, 1) from the origin
+    /// (x: 1..3, y: -1..1, z: 0..2), and along (-1, 0, 0) from -3 to -1.
+    #[test]
+    fn a_box_reaches_along_a_direction() {
+        let (min, max) = (Vec3::new(1.0, -1.0, 0.0), Vec3::new(3.0, 1.0, 2.0));
+        assert_eq!(
+            span_along(min, max, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+            [0.0, 6.0]
+        );
+        assert_eq!(
+            span_along(min, max, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)),
+            [-3.0, -1.0]
+        );
+        assert_eq!(
+            span_along(min, max, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            [0.0, 2.0]
+        );
+    }
+
+    /// A direction is taken from a length above the given minimum only, by dividing each component.
+    #[test]
+    fn a_direction_needs_a_length_above_the_minimum() {
+        let tiny = Vec2::new(0.0, 1e-10);
+        assert_eq!(tiny.unit_above(1e-12), Some(Vec2::new(0.0, 1.0)));
+        assert_eq!(tiny.unit_above(EPS), None);
+        assert_eq!(
+            Vec2::new(3.0, 4.0).unit_above(0.0),
+            Some(Vec2::new(0.6, 0.8))
+        );
+        assert_eq!(Vec2::new(0.0, 0.0).unit_above(0.0), None);
+        assert_eq!(Vec2::new(f64::NAN, 1.0).unit_above(0.0), None);
+        assert_eq!(Vec2::new(f64::INFINITY, 1.0).unit_above(0.0), None);
+    }
+
+    /// The reciprocal form rounds as `3 * (1 / 5)`, one bit from the divide `3 / 5`; zero and
+    /// numbers that are not finite have no direction.
+    #[test]
+    fn a_reciprocal_direction_scales_by_one_over_the_length() {
+        let u = Vec3::new(3.0, 4.0, 0.0).unit_by_reciprocal();
+        assert_eq!(
+            u,
+            Some(Vec3::new(3.0 * (1.0 / 5.0), 4.0 * (1.0 / 5.0), 0.0))
+        );
+        assert_ne!(u.map(|v| v.x), Some(3.0 / 5.0));
+        assert_eq!(Vec3::ZERO.unit_by_reciprocal(), None);
+        assert_eq!(Vec3::new(f64::NAN, 0.0, 0.0).unit_by_reciprocal(), None);
+    }
+
+    /// The angle between two directions is the same whichever way round they are given.
+    #[test]
+    fn the_angle_between_directions_has_no_sign() {
+        let (a, b) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, -2.0));
+        assert_eq!(a.angle_between(b), std::f64::consts::FRAC_PI_2);
+        assert_eq!(b.angle_between(a), std::f64::consts::FRAC_PI_2);
+        assert_eq!(a.angle_between(Vec2::new(-3.0, 0.0)), std::f64::consts::PI);
+        assert_eq!(a.angle_between(Vec2::new(5.0, 0.0)), 0.0);
+    }
+
+    /// Text along a line reads from below or from the right whichever end the line starts at:
+    /// rightwards, upwards, and a (3, 4) slant as (0.6, 0.8); a line of no length has no way.
+    #[test]
+    fn text_along_a_line_reads_from_below_or_from_the_right() {
+        let (o, right, up) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(0.0, 10.0),
+        );
+        assert_eq!(reading_way(o, right), Some(Vec2::new(1.0, 0.0)));
+        assert_eq!(
+            reading_way(right, o),
+            Some(Vec2::new(1.0, 0.0)),
+            "a line drawn leftwards reads left to right"
+        );
+        assert_eq!(reading_way(o, up), Some(Vec2::new(0.0, 1.0)));
+        assert_eq!(
+            reading_way(up, o),
+            Some(Vec2::new(0.0, 1.0)),
+            "a line drawn downwards reads upwards"
+        );
+        let slanted = reading_way(Vec2::new(3.0, 4.0), o);
+        assert!(
+            slanted.is_some_and(|w| (w - Vec2::new(0.6, 0.8)).length() < 1e-12),
+            "{slanted:?}"
+        );
+        assert_eq!(
+            reading_way(Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
+            None,
+            "no length, no direction"
+        );
+    }
+}
