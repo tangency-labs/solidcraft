@@ -531,3 +531,30 @@ fn to_object_takes_a_parts_origin_plane_and_edit_shows_it_again() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
 }
+
+/// A Revolve that ends in a planar face's plane (`to: {face: [..]}`) keeps that face when Edit
+/// Feature is opened and OK is pressed unchanged: it is not turned into "turn to that point".
+#[test]
+fn edit_feature_ok_keeps_a_revolves_face_to_object() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":[-20,-20,8],"body_name":"Stop"})).unwrap();
+    let mut h = fixture(h, json!({"to": {"face": [12, 2, 8]}}));
+    let stored = |h: &Harness| {
+        let FeatureKind::Revolve { to_ref, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+        to_ref.clone()
+    };
+    let before = stored(&h);
+    assert!(before.is_some(), "the face form stores its plane");
+    let volume_before = volume(&h);
+    open(&mut h);
+    // The angle is dormant under To Object; changing it makes OK redefine the feature.
+    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "45 deg".into();
+    }
+    let sent = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["params"]["to"], json!({"face": [12.0, 2.0, 8.0]}), "OK sends the face, not the point");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(stored(&h), before, "an unchanged OK keeps the face reference");
+    assert!((volume(&h) - volume_before).abs() < 1e-6, "{} != {volume_before}", volume(&h));
+}

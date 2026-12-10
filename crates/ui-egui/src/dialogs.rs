@@ -2947,7 +2947,7 @@ impl Dialog {
 
     /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
     /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
-    /// hole runs along, or one that does not hold the revolve's axis.
+    /// hole runs along; a revolve ends its solid in a plane that does not hold its axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
         if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
@@ -7932,6 +7932,8 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 
 /// The pick input an extent of To Object adds (a face, vertex or point to go to).
 pub(crate) const TO_OBJECT: &str = "To Object";
+/// `Dialog::extra` key: where an edited Revolve's To Object (a planar face's plane) is shown.
+const REVOLVE_TO_FACE: &str = "revolve_to_face";
 const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
 pub(crate) const TO_OBJECT2: &str = "ui.extrude_to_object_2";
@@ -9855,6 +9857,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if to_object_on(&d.inputs) {
                 p["to"] = to_object_point(&d.inputs).ok_or("select the object to turn to")?;
+                // The To Object an edit opened with, a planar face's plane, still ends the solid in it.
+                if d.extra.get(REVOLVE_TO_FACE) == Some(&p["to"]) {
+                    p["to"] = json!({"face": p["to"]});
+                }
             }
             ("solid.revolve", p)
         }
@@ -11225,6 +11231,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            // Edit state of a Revolve's face To Object, sent as `to` above.
+            if k == REVOLVE_TO_FACE {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -12778,8 +12788,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
                     // A plane or construction point To Object shows as itself (#8527).
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
-                    input.items =
-                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
+                    let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
+                    // A planar face's plane shows at its point; OK unchanged sends it as the
+                    // face again, not as turning to the point.
+                    if pick.is_none() && to_ref.as_ref().is_some_and(|r| matches!(r.0, solidcraft_engine::doc::construct::GeoRef::Plane { .. })) {
+                        d.extra.insert(REVOLVE_TO_FACE.into(), pt(shown));
+                    }
+                    input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
