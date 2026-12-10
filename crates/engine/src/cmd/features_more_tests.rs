@@ -2771,6 +2771,39 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// A coil's numbers that are not numbers in range, or not expressions, are refused naming them:
+/// not taken as left out, which said "give two of …" for a pitch or built the coil from 0° for a
+/// start angle. Blank text is still left out.
+#[test]
+fn a_coil_value_that_is_no_expression_is_refused_naming_it() {
+    let mut s = Session::default();
+    let coil = || json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4});
+    for (key, value) in [
+        ("revolutions", json!(1e10)),
+        ("turns", json!(1e10)),
+        ("pitch", json!(1e300)),
+        ("height", json!(-2e9)),
+        ("start_angle", json!(1e10)),
+        ("start_angle", json!(true)),
+    ] {
+        let mut p = coil();
+        if key == "turns" {
+            p.as_object_mut().unwrap().remove("revolutions");
+        }
+        if key == "height" {
+            p.as_object_mut().unwrap().remove("pitch");
+        }
+        p[key] = value;
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && !e.contains("give two of"), "{p}: {e}");
+        assert!(s.doc.features.is_empty(), "{p}");
+    }
+    let mut p = coil();
+    p["height"] = json!("  ");
+    p["start_angle"] = json!("");
+    run(&mut s, "solid.coil", p);
+}
+
 /// A coil of pitch 0 (every turn on the first), or of fewer turns than the screw sweep takes, is
 /// refused saying which, not as the sweep's "invalid argument".
 #[test]

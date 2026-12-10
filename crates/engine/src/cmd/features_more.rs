@@ -150,8 +150,11 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => p,
     };
-    let turns = expr(p, "revolutions").or_else(|| expr(p, "turns"));
-    let (height, pitch) = (expr(p, "height"), expr(p, "pitch"));
+    let turns = match coil_expr(p, "revolutions", cmd)? {
+        Some(n) => Some(n),
+        None => coil_expr(p, "turns", cmd)?,
+    };
+    let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -188,7 +191,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some("outside") => 1,
         Some(o) => return Err(bad(cmd, format!("unknown section position `{o}` (inside, center or outside)"))),
     };
-    let start_angle = expr(p, "start_angle");
+    let start_angle = coil_expr(p, "start_angle", cmd)?;
     if let Some(a) = &start_angle {
         check_expr(s, a, Kind::Angle, cmd, "start_angle")?;
     }
@@ -222,6 +225,16 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
         },
     )
+}
+
+/// A Coil's optional expression `k`: left out, null or blank text is none; any other value that is
+/// not a number in range or an expression is refused, naming `k`, rather than taken as left out.
+fn coil_expr(p: &Value, k: &str, cmd: &str) -> Result<Option<Expr>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, k).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` {}", expr_problem(given)))),
+    }
 }
 
 fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
