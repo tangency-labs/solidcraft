@@ -1046,6 +1046,27 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
 }
 
+#[test]
+fn merge_undo_counts_commands_across_a_second_merge() {
+    let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
+    let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
+    let docs: Vec<_> = (0..7).map(doc).collect();
+    let start = UndoMark { depth: 1, top: Some(Box::new(snap(&docs[0]))) };
+
+    // First merge collapses 3 single-command steps into one step counting 3 commands.
+    let mut undo: Vec<_> = docs[0..4].iter().map(snap).collect();
+    assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[1].steps, 3);
+
+    // Two more commands arrive and merge again from the same start mark: total is 5.
+    undo.push(snap(&docs[4]));
+    undo.push(snap(&docs[5]));
+    assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[1].steps, 5);
+}
+
 /// The user's own section step is theirs: a message that changed nothing does not take it over,
 /// and the chat's Undo of an agent's changes stops once the user has sectioned since.
 #[test]

@@ -1,6 +1,7 @@
 //! TEXT and MTEXT adapter over the real parsed Ent. No parser or glyph layout.
 //! Registration and the production call remain with the parent dxf module owner.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 
 use super::text_value::{decode_mtext_values, decode_text_value};
@@ -87,7 +88,7 @@ fn mtext_placement(entity: &Ent) -> Result<Placement> {
     let (horizontal, vertical) = crate::dxf_out::alignment_from_mtext_attachment(number(entity, 71)?.unwrap_or(1.0))
         .ok_or_else(|| invalid("not supported yet: MTEXT attachment point"))?;
     let vector = match (number(entity, 11)?, number(entity, 21)?) {
-        (Some(x), Some(y)) if x != 0.0 || y != 0.0 => Some(y.atan2(x).to_degrees()),
+        (Some(x), Some(y)) if x != 0.0 || y != 0.0 => Some(y.det_atan2(x).to_degrees()),
         (None, None) => None,
         _ => return Err(invalid("MTEXT direction vector must have two components, not both zero")),
     };

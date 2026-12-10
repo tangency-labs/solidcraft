@@ -2201,7 +2201,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
 
 /// The body of a member in the current model, by its feature and line.
 fn body_of(app: &SolveApp, r: &TrimMemberRef) -> Option<String> {
-    let id = app.session.doc.find_feature(&r.feature)?.id;
+    let id = app.session.doc.feature(r.feature.0)?.id;
     let st = app.session.model.state();
     let record = st.frame_members.iter().find(|m| m.feature == id && m.line == r.line)?;
     st.body(&record.body).filter(|b| b.feature == id).map(|b| b.name.clone())

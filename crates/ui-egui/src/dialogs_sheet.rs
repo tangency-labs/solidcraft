@@ -6,6 +6,7 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
@@ -3114,7 +3115,7 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     let turn =
         crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(std::f64::consts::FRAC_PI_2);
     let side = if flip { -n } else { n };
-    Some(side * turn.sin() + end * turn.cos())
+    Some(side * turn.det_sin() + end * turn.det_cos())
 }
 
 /// The sheet at the dialog's first picked edge: the unit normal of the larger neighbouring face

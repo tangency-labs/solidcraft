@@ -6,11 +6,11 @@
 //! are merged, edges between merged faces disappear, and chains of edges through vertices that
 //! only join two pieces of one edge are counted once.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::{Mesh, UnitVec3};
@@ -23,13 +23,7 @@ use crate::history::faces_of;
 use crate::offset::{Surf, surf_from, surf_of};
 use crate::topology::{BodyTopology, TopoLoop, Topology};
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct TopoCounts {
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub face_types: BTreeMap<String, usize>,
-}
+pub use solidcraft_kernel_api::measure::TopoCounts;
 
 /// The kind of a face's surface, as counted.
 fn name(s: Option<&Surf>) -> &'static str {
@@ -514,7 +508,7 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // between two pieces of one face pair needs the surfaces to touch there (or a record whose
     // curves leave their surfaces); no body the kernel builds reaches it.
     let (da, db) = (faces.leaving(a, v)?, faces.leaving(b, v)?);
-    if da.dot(db) > -crate::smooth_edges::ANGLE.cos() {
+    if da.dot(db) > -crate::smooth_edges::ANGLE.det_cos() {
         return None;
     }
     // Two faces that touch at `v` but cross along the pieces, as two tubes meeting at a mitre are
@@ -572,7 +566,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let tol = (b.size() * 1e-4).max(1e-6);
     let faces = Faces::of(b, tol * 10.0);
     let nf = faces.face_count();
-    let tiny = (b.size() * 1e-6).powi(2);
+    let tiny = (b.size() * 1e-6).det_powi(2);
     let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
@@ -732,18 +726,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-/// A cylindrical face of a body near a point: where its axis is, which way, its radius, the
-/// extent of the face along the axis (from the axis point), and whether it is a hole (the
-/// material outside the cylinder).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct CylinderFace {
-    pub axis_point: Vec3,
-    pub axis: UnitVec3,
-    pub radius: f64,
-    pub start: f64,
-    pub end: f64,
-    pub internal: bool,
-}
+pub use solidcraft_kernel_api::picks::CylinderFace;
 
 /// A face's cylinder (its axis pointing the one way for every face of that cylinder), if it
 /// lies on one.
@@ -849,7 +832,7 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         return None;
     }
     let axis = a.unit()?;
-    let cos_h = half_angle.cos();
+    let cos_h = half_angle.det_cos();
     let tol = (b.size() * 1e-4).max(1e-3);
     let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut note = |s: f64| {
@@ -902,17 +885,8 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
     if !(start.is_finite() && end.is_finite() && end > 1e-9) {
         return None;
     }
-    let radius = end * half_angle.tan();
+    let radius = end * half_angle.det_tan();
     (radius.is_finite() && radius > 1e-9).then_some((CylinderFace { axis_point: apex, axis, radius, start, end, internal: !convex }, half_angle))
-}
-
-impl CylinderFace {
-    /// How far `p` is from the face: off its cylinder, and past its ends along the axis.
-    pub fn off(&self, p: Vec3) -> f64 {
-        let v = p - self.axis_point;
-        let along = v.dot(self.axis);
-        ((v - self.axis * along).len() - self.radius).abs() + (self.start - along).max(along - self.end).max(0.0)
-    }
 }
 
 /// Whether any of `b`'s material lies in the ring between radii `r_in` and `r_out` about the

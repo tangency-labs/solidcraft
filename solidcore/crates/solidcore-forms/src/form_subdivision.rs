@@ -1,5 +1,6 @@
 //! Coordinate stencils used by an editable Catmull–Clark cage.
 use solidcore_kernel::eval::vec::VecExt;
+use solidcore_kernel::math::det;
 use solidcore_kernel::Vec3;
 
 /// Numerical edge data in the caller's stable topology order.
@@ -401,6 +402,21 @@ pub fn smooth_limit(
     (point * (n * n) + neighbors * 4.0 + diagonals) / (n * (n + 5.0))
 }
 
+/// The tangents of the curves along the edges of a smooth extraordinary vertex, brought into one
+/// plane: the first angular harmonic `t_j = (2/n) Σ_i cos(2π(i - j)/n) d_i` of their end
+/// derivatives `d_i` as fitted one by one, in cyclic order. A Catmull-Clark surface's limit
+/// tangents there are such a harmonic (the subdominant eigenvectors of the vertex's subdivision
+/// matrix). A common tilt of all `d_i`, the zeroth harmonic, and the higher ones are fit errors.
+pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
+    let n = derivatives.len();
+    let weight = |k: usize| det::cos(std::f64::consts::TAU * k as f64 / n as f64) * 2.0 / n as f64;
+    let tangent = |j: usize| {
+        let terms = derivatives.iter().enumerate();
+        terms.fold(Vec3::ZERO, |sum, (i, d)| sum + *d * weight(i.abs_diff(j)))
+    };
+    (0..n).map(tangent).collect()
+}
+
 /// Whether a semi-sharp corner's successive values have converged.
 pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
     current.distance(previous) < 1e-12 * current.length().max(1.0)
@@ -739,6 +755,24 @@ mod tests {
         assert!(trim_wall(&base, [Vec3::ZERO, Vec3::X], Vec3::X).is_err());
         assert!(trim_wall(&base, [Vec3::ZERO, Vec3::new(100_000.0, 0.0, 0.0)], Vec3::X).is_err());
         assert!(move_trim_wall(Vec3::Z, -Vec3::Z).is_err());
+    }
+
+    #[test]
+    fn star_tangents_keep_the_first_harmonic_of_the_fitted_ones() {
+        // 2.5 (cos θ_j, sin θ_j, 0), tilted along z by the same 0.04 and by 0.03 cos 2θ_j.
+        for n in [3_usize, 5, 6] {
+            let angle = |j: usize| std::f64::consts::TAU * j as f64 / n as f64;
+            let (cos, sin) = (det::cos, det::sin);
+            let limit = |j| Vec3::new(cos(angle(j)), sin(angle(j)), 0.0) * 2.5;
+            // (at valence 3 the second harmonic is the first)
+            let second = if n == 3 { 0.0 } else { 0.03 };
+            let fitted = (0..n)
+                .map(|j| limit(j) + Vec3::Z * (0.04 + second * cos(2.0 * angle(j))))
+                .collect::<Vec<_>>();
+            for (j, t) in star_tangents(&fitted).into_iter().enumerate() {
+                assert!(t.distance(limit(j)) < 1e-14, "valence {n} edge {j}: {t:?}");
+            }
+        }
     }
 
     #[test]

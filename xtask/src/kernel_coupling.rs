@@ -46,7 +46,7 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// The feature crates in stage A of the feature-maths move: each holds maths that left solidcore and
 /// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
-pub const STAGE_A: &[&str] = &["crates/feature-plastic", "crates/feature-mesh-fit"];
+pub const STAGE_A: &[&str] = &["crates/feature-mesh-fit"];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
 /// reference count reads solidcore's own crate names, so a renamed key would hide its uses. Each

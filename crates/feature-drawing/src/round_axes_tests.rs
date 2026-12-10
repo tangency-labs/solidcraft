@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::record::brep::{Curve2, Face, OrientedEdge, Vertex};
 
 const L: f64 = 80.0;
@@ -23,7 +24,7 @@ fn uses(edges: &[u32]) -> Loop {
 fn add_round(b: &mut Brep, x0: f64, x1: f64, r: f64, sweep: f64) {
     let v = b.vertices.len() as u32;
     let e = b.edges.len() as u32;
-    let at = |x: f64, t: f64| Vertex { point: [x, r * t.cos(), r * t.sin()], tolerance: 1e-7 };
+    let at = |x: f64, t: f64| Vertex { point: [x, r * t.det_cos(), r * t.det_sin()], tolerance: 1e-7 };
     let whole = sweep >= TAU;
     b.vertices.extend([at(x0, 0.0), at(x0, sweep), at(x1, 0.0), at(x1, sweep)]);
     let rim = |x: f64| Curve::Circle { frame: frame([x, 0.0, 0.0]), radius: r };
@@ -113,7 +114,7 @@ fn coaxial_faces_share_one_axis() {
 #[test]
 fn a_rim_on_its_nurbs_form_is_read_by_its_control_points() {
     let mut b = round(1.5 * PI);
-    let points = (0..=6).map(|k| f64::from(k) * 0.25 * PI).map(|t| [0.0, R * t.cos(), R * t.sin()]).collect();
+    let points = (0..=6).map(|k| f64::from(k) * 0.25 * PI).map(|t| [0.0, R * t.det_cos(), R * t.det_sin()]).collect();
     if let Some(e) = b.edges.get_mut(0) {
         e.nurbs = Some(Curve::Spline { knots: Vec::new(), points });
         e.interval = [f64::NAN, f64::NAN];

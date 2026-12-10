@@ -343,6 +343,7 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn rect(w: f64, h: f64) -> Loop2 {
         let c = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];
@@ -466,8 +467,8 @@ mod tests {
     #[test]
     fn a_turned_ellipse_is_four_elliptical_arcs_that_read_back_on_it() {
         let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
-        let u = Vec2::new(turn.cos(), turn.sin()) * 20.0;
-        let v = Vec2::new(-turn.sin(), turn.cos()) * 10.0;
+        let u = Vec2::new(turn.det_cos(), turn.det_sin()) * 20.0;
+        let v = Vec2::new(-turn.det_sin(), turn.det_cos()) * 10.0;
         let axes = [u, v, -u, -v];
         let quarters: Vec<Seg2> = (0..4)
             .map(|i| Seg2::Conic {

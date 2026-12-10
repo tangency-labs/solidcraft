@@ -16,6 +16,7 @@
 //! The model's own Datum Feature and Feature Control Frame tools (RFC 0025, `model_gdt`) show these
 //! same fields ([`fields`]) on a [`Draft`] of their own: one editor for both.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::{Controls, choices};
@@ -282,7 +283,7 @@ pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &g
                             let points = (0..=steps)
                                 .map(|i| {
                                     let a = start + sweep * i as f64 / steps as f64;
-                                    to(center + Vec2::new(a.cos(), a.sin()) * radius)
+                                    to(center + Vec2::new(a.det_cos(), a.det_sin()) * radius)
                                 })
                                 .collect();
                             painter.add(egui::Shape::line(points, stroke));

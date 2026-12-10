@@ -251,8 +251,11 @@ fn find_inner(
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
     let targets: Vec<(usize, Vec2)> =
         sk.points.iter().enumerate().filter(|(i, p)| !exclude.contains(i) && visible.takes(p)).map(|(i, p)| (i, p.pos)).collect();
-    let free_curves: Vec<usize> =
-        (0..sk.curves.len()).filter(|&c| sk.curves.get(c).is_some_and(|cu| !exclude.iter().any(|&p| cu.kind.uses(p)))).collect();
+    // A projected curve that pieces were cut from (#8979) is hidden: its pieces are the targets.
+    let cut_sources = sk.cut_sources();
+    let free_curves: Vec<usize> = (0..sk.curves.len())
+        .filter(|&c| !cut_sources.get(c).copied().unwrap_or(false) && sk.curves.get(c).is_some_and(|cu| !exclude.iter().any(|&p| cu.kind.uses(p))))
+        .collect();
     let offer = |best: &mut Option<(f64, Snap)>, d: f64, s: Snap| {
         if best.as_ref().is_none_or(|b| d < b.0) {
             *best = Some((d, s));
@@ -623,6 +626,28 @@ mod tests {
         let snap = find(&s, &moving, &ex, 0.1).expect("a snap");
         assert_eq!((snap.point.as_str(), &snap.target), ("p5", &Target::Align), "{snap:?}");
         assert_eq!(snap.at, Vec2::new(30.0, 0.0));
+    }
+
+    /// #8979: a projected line that a piece was cut from is hidden, so a drag snaps neither to its
+    /// midpoint, its trimmed-away end nor the line itself; the piece is still a target.
+    #[test]
+    fn a_dragged_end_skips_the_hidden_source_of_a_cut_piece() {
+        let mut s = sk();
+        if let Some(l1) = s.curves.first_mut() {
+            l1.link = Some("k1".into());
+            l1.construction = true;
+        }
+        let _ = s.add_line(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), None, None, Some("l3"));
+        if let Some(piece) = s.curves.last_mut() {
+            piece.cut_from = Some("l1".into());
+        }
+        let end = s.resolve_point("l2.start").map(|i| s.points[i].id.clone()).unwrap_or_default();
+        for at in [Vec2::new(10.3, 0.4), Vec2::new(5.2, 0.3), Vec2::new(7.5, 0.3)] {
+            let snap = drag(&s, &end, at);
+            assert!(snap.as_ref().is_none_or(|x| !matches!(&x.target, Target::Point(_) | Target::Mid(_) | Target::On(_))), "{at:?}: {snap:?}");
+        }
+        let mid = drag(&s, &end, Vec2::new(2.1, 0.3)).expect("the piece's midpoint");
+        assert_eq!(mid.target, Target::Mid("l3".into()));
     }
 
     #[test]

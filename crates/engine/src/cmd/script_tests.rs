@@ -567,6 +567,44 @@ fn add_resolves_legacy_seed_and_plane_names() {
     assert_eq!(kind["plane"], json!({"type": "construction", "feature": 0}), "{kind}");
 }
 
+/// A script recorded before the point stored with a To construction point stopped naming a face
+/// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
+/// as opening a saved design does, so the From face keeps its own name; a step this build records
+/// replays unchanged.
+#[test]
+fn add_takes_out_the_names_an_older_script_gave_reference_points() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let plate =
+        run(&mut s, "solid.box", json!({"corner": [60, 60, 0], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    let p = json!({"sketch": "Base", "from": [65, 65, 5], "to": {"construct_point": "End"}, "body_name": "Post", "name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    let names = s.doc.find_feature("Post").unwrap().face_names.clone();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
+    let recorded = script(&mut s);
+    for (old, kept) in [(json!(["F2:x0", names[0]]), &names), (json!(names), &names)] {
+        let mut script = recorded.clone();
+        let step = script["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["command"] == "timeline.add" && c["params"]["feature"]["name"] == "Post")
+            .unwrap();
+        step["params"]["feature"]["face_names"] = old;
+        let t = replay(&script);
+        let post = t.doc.find_feature("Post").unwrap();
+        assert_eq!(&post.face_names, kept);
+        assert!(t.model.result(post.id).is_some_and(|r| r.error.is_none()));
+    }
+}
+
 #[test]
 fn a_3d_sketch_with_dimensions_and_constraints_replays() {
     // #10608: a 3D path whose run is dimensioned by parameter `run`, the rise held along Z.

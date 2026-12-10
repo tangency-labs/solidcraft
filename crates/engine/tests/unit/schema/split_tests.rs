@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -372,8 +373,8 @@ fn a_swept_surface_whose_edges_only_touch_the_body_splits_it() {
     for b in &parts {
         assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
     }
-    let half = (x / 75.0).asin();
-    let segment = 75.0 * 75.0 * (2.0 * half - (2.0 * half).sin()) / 2.0;
+    let half = (x / 75.0).det_asin();
+    let segment = 75.0 * 75.0 * (2.0 * half - (2.0 * half).det_sin()) / 2.0;
     let area = (125.0 + 2.0 * x) / 2.0 * (100.0 - y) + segment;
     let total: f64 = parts.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
     assert!((total - area * 60.0).abs() < 1e-6 * total, "{total} vs {}", area * 60.0);
@@ -518,7 +519,7 @@ fn split_body_splits_a_surface_body_into_its_regions() {
         v
     };
     let whole = 2.0 * std::f64::consts::PI * 50.0 * 100.0;
-    let (pad, pad2) = (2000.0 * 0.2f64.asin(), 1500.0 * 0.2f64.asin());
+    let (pad, pad2) = (2000.0 * 0.2f64.det_asin(), 1500.0 * 0.2f64.det_asin());
     let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b);
     assert!(near(&areas(&s), &[whole]));
 
@@ -575,8 +576,8 @@ fn split_body_splits_a_closed_surface_body_into_its_regions() {
     let mut areas: Vec<f64> = rings.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).collect();
     areas.sort_by(f64::total_cmp);
     let pi = std::f64::consts::PI;
-    let segment = |r: f64| r * r * (2.0 / r).acos() - 2.0 * (r * r - 4.0).sqrt();
-    let far = 100.0 * (pi - 2.0 * 0.2f64.asin()) + 50.0 * (pi - 2.0 * 0.4f64.asin()) + 2.0 * (segment(10.0) - segment(5.0));
+    let segment = |r: f64| r * r * (2.0 / r).det_acos() - 2.0 * (r * r - 4.0).sqrt();
+    let far = 100.0 * (pi - 2.0 * 0.2f64.det_asin()) + 50.0 * (pi - 2.0 * 0.4f64.det_asin()) + 2.0 * (segment(10.0) - segment(5.0));
     let mut want = [far, 450.0 * pi - far];
     want.sort_by(f64::total_cmp);
     assert!(areas.len() == 2 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b), "{areas:?} want {want:?}");
@@ -594,7 +595,8 @@ fn split_body_splits_a_closed_surface_body_into_its_regions() {
 fn split_body_splits_a_surface_body_along_sketch_curves() {
     let pi = std::f64::consts::PI;
     let whole = 2.0 * pi * 50.0 * 100.0;
-    for (cut, past) in [("line", 10000.0 * 0.6f64.acos()), ("line extended", 10000.0 * 0.6f64.acos()), ("arc", 10000.0 * 0.82f64.acos())] {
+    for (cut, past) in [("line", 10000.0 * 0.6f64.det_acos()), ("line extended", 10000.0 * 0.6f64.det_acos()), ("arc", 10000.0 * 0.82f64.det_acos())]
+    {
         let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
         let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         run("sketch.create", json!({"plane": "XY", "name": "ShellSketch"}));

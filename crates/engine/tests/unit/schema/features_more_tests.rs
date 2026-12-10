@@ -100,6 +100,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "participants",
             "sketch",
+            "symmetric",
             "thickness",
             "touching",
             "whole_curves",
@@ -155,6 +156,7 @@ fn schemas_and_the_key_check_agree() {
             "end_cut",
             "height",
             "height_measure",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -377,7 +379,6 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     let fill = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]});
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
         (bracket, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
-        (bracket, "solid.rib", with(&rib(), "depth", json!(true)), "depth"),
         (bracket, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
         (boxes, "solid.boundary_fill", with(&fill, "cells", json!([[15, 10, 10], "x"])), "cells"),
         (boxes, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
@@ -389,6 +390,12 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+    // A depth of the wrong kind is refused by the handler too, never read as left out.
+    let p = with(&rib(), "depth", json!(true));
+    for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+        let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`depth`"), "{p}: {error}");
     }
 }
 

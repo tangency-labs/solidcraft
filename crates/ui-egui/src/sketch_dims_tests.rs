@@ -1,5 +1,6 @@
 //! Real keyboard input must stay inside the dimensions of the shape being drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -812,14 +813,18 @@ fn rectangle_boxes_sit_beside_it_between_the_panels_too() {
     h.call("ui.view", json!({"view":"top"}));
     h.settle();
     let layout = h.app.viewport.layout.clone().unwrap();
+    let open = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
+    let at_top = |top: f32| egui::Rect::from_two_pos(egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
+    // One rectangle inside `drawable` and one in the open view outside it, wherever the
+    // panels leave those (the Sketch Options column starts below the navigator).
+    let inside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| open(at_top(*top)) && layout.drawable.contains_rect(at_top(*top)));
+    // Well inside the open view, so a box beside it is never pushed back by the view's edge.
+    let roomy = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(90.0))));
+    let outside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| roomy(at_top(*top)) && !layout.drawable.contains_rect(at_top(*top)));
+    let (inside, outside) = (inside.expect("a rectangle inside drawable"), outside.expect("a rectangle in the open view outside drawable"));
     let mut offsets = Vec::new();
-    for top in [250.0f32, 650.0] {
+    for top in [outside, inside] {
         let (a, b) = (egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
-        let rect = egui::Rect::from_two_pos(a, b);
-        // Both are in the open view; only the lower one is inside `drawable`.
-        let open = layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
-        assert!(open, "{rect:?} is in the open view");
-        assert_eq!(layout.drawable.contains_rect(rect), top > 600.0, "{rect:?} against {:?}", layout.drawable);
         h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
         h.step(&json!({"click": [a.x, a.y]})).unwrap();
         h.step(&json!({"move": [b.x, b.y]})).unwrap();
@@ -1505,7 +1510,7 @@ fn a_lines_length_and_angle_boxes_do_not_overlap_in_an_isometric_view() {
     for length in [4.0, 8.0, 15.0] {
         for deg in (0..360).step_by(15) {
             let t = f64::from(deg).to_radians();
-            h.step(&json!({"move":{"sketch":[length * t.cos(), length * t.sin()]}})).unwrap();
+            h.step(&json!({"move":{"sketch":[length * t.det_cos(), length * t.det_sin()]}})).unwrap();
             h.frames(3);
             let boxes: Vec<_> =
                 (0..2usize).map(|i| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).expect("value box shown")).collect();
@@ -1808,6 +1813,113 @@ fn undo_during_line_keeps_typed_length_input_working() {
     let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sketch.sketch.curves.len(), 1);
     assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 22.0).abs() < 1e-6));
+}
+
+fn right_click(h: &mut Harness, at: [f64; 3]) {
+    h.step(&json!({"click": {"world": at}, "button": "right"})).unwrap();
+    h.frames(2);
+}
+
+fn menu_open(h: &Harness) -> bool {
+    h.app.viewport.context_menu.is_some()
+}
+
+fn switch_item(h: &Harness) -> crate::ui_kit::Item {
+    crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(0)
+}
+
+/// Click the menu's Switch to Radius / Diameter row where it is drawn.
+fn click_switch_row(h: &mut Harness) {
+    assert_eq!(switch_item(h).id, "ui.togglePlacementDiameter");
+    h.step(&json!({"click": {"handle": "menu:ui.togglePlacementDiameter"}})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(h), "the row closes the menu");
+}
+
+fn box_labels(h: &Harness) -> Vec<&'static str> {
+    h.app.tool.as_ref().unwrap().dims.iter().map(|b| b.label).collect()
+}
+
+fn sketch_constraints(h: &Harness) -> Vec<solidcraft_engine::sketch::ConstraintKind> {
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.session.model.state().sketch(sid).unwrap().sketch.constraints.iter().map(|c| c.kind.clone()).collect()
+}
+
+/// #26227: a right-click while a circle is being placed keeps the circle and opens the normal
+/// menu with Switch to Radius on top; the switch turns the Diameter box into a Radius box.
+#[test]
+fn right_click_while_drawing_a_circle_keeps_it_and_offers_radius() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = drawing("sketch.circle.center");
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the tool and its first point stay");
+    assert!(menu_open(&h));
+    assert_eq!(h.app.menu.target, crate::context_menu::Target::Viewport);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert_eq!((menu[0].id.as_str(), menu[0].label.as_str()), ("ui.togglePlacementDiameter", "Switch to Radius"));
+    assert_eq!(menu[1].id, "-");
+    assert!(menu.iter().any(|i| i.id == "ui.finishSketch"), "the whole sketch menu follows");
+    click_switch_row(&mut h);
+    assert_eq!(box_labels(&h), ["Radius"]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the row click places no point");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "the row click placed a circle");
+    assert_eq!(switch_item(&h).label, "Switch to Diameter");
+    type_value(&mut h, "5");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status);
+    assert!(sk.radius(0).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{:?}", sk.radius(0));
+    assert!(sketch_constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { value, .. } if (*value - 5.0).abs() < 1e-6)));
+}
+
+/// #26227: the same for a centre-point arc, whose Radius box switches to Diameter and whose
+/// typed value stays a Diameter dimension once the sweep is placed.
+#[test]
+fn right_click_while_drawing_a_center_arc_offers_diameter() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = drawing("sketch.arc.center_point");
+    assert_eq!(box_labels(&h), ["Radius"]);
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    assert_eq!(switch_item(&h).label, "Switch to Diameter");
+    click_switch_row(&mut h);
+    assert_eq!(box_labels(&h), ["Diameter"]);
+    type_value(&mut h, "10");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(2), "{:?}", h.app.status);
+    h.step(&json!({"click": {"world": [0, 5, 0]}})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status);
+    assert!(sk.radius(0).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{:?}", sk.radius(0));
+    assert!(sketch_constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Diameter { value, .. } if (*value - 10.0).abs() < 1e-6)));
+}
+
+/// #26227: the click that closes the menu only closes it, and Escape closes the menu before it
+/// ends the shape and then the tool.
+#[test]
+fn closing_the_placement_menu_does_not_place_a_point_and_escape_exits_in_steps() {
+    let mut h = drawing("sketch.circle.center");
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert!(menu_open(&h));
+    h.step(&json!({"click": {"world": [-30, -30, 0]}})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&h));
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "no circle was placed");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&h), "Escape closes the menu");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "and only the menu");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.tool.is_none());
 }
 
 /// #28157: clearing a Sketch draw tool's dimension box (Length on Line, Width on Two-Point

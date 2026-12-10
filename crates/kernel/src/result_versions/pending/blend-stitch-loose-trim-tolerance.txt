@@ -1,1 +1,0 @@
-blend: the stitch no longer raises an edge tolerance for a loosely fitted trim

@@ -15,6 +15,8 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
+use cad_geom::det::DetMath;
+
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past;
@@ -927,7 +929,7 @@ impl SurfaceSheet {
                 }
                 // The panel beside, parted from the flange's own by a rip that passes the bend's
                 // end within its reach (its sharp may lie inside the edge it stands on).
-                let reach = (nb.radius + t) * (nb.angle / 2.0).tan() + t;
+                let reach = (nb.radius + t) * (nb.angle / 2.0).det_tan() + t;
                 let passes = |side: &[Vec2]| side.windows(2).any(|w| dist_to_segment(vp, w[0], w[1]) <= reach);
                 let beside = self.sheet.joints.iter().find_map(|x| match &x.kind {
                     JointKind::Rip(r) if x.a.panel == p && passes(&r.edges.0) => Some(x.b.panel),
@@ -1140,13 +1142,13 @@ impl SurfaceSheet {
                     if !(-1.0..=1.0).contains(&c) {
                         return Vec::new();
                     }
-                    let phi = inward.y.atan2(inward.x);
-                    [phi + c.acos(), phi - c.acos()]
+                    let phi = inward.y.det_atan2(inward.x);
+                    [phi + c.det_acos(), phi - c.det_acos()]
                         .into_iter()
-                        .map(|th| Vec2::new(th.cos(), th.sin()))
+                        .map(|th| Vec2::new(th.det_cos(), th.det_sin()))
                         .filter(|&v| crate::sheet_surface_cuts::on_arc(v, from, sweep))
                         .map(|v| {
-                            let t = ((v.y.atan2(v.x) - from) * sweep.signum()).rem_euclid(std::f64::consts::TAU) / sweep.abs();
+                            let t = ((v.y.det_atan2(v.x) - from) * sweep.signum()).rem_euclid(std::f64::consts::TAU) / sweep.abs();
                             (t.min(1.0), center + v * radius)
                         })
                         .collect()
@@ -1499,14 +1501,14 @@ impl SurfaceSheet {
             if !(hi > lo) {
                 return err("a segment of the edge has no length");
             }
-            let half = (angle / 2.0).tan();
+            let half = (angle / 2.0).det_tan();
             // How far inside the edge the bend starts, as a flange-built sheet has it.
             let start = match position {
                 "inside" | "" => (radius + t) * half,
                 "outside" => 0.0,
                 "middle" | "mid" => (radius + t) * half / 2.0,
                 "material_outside" => radius * half,
-                "tangent" if angle < std::f64::consts::FRAC_PI_2 => (radius + t) * angle.sin(),
+                "tangent" if angle < std::f64::consts::FRAC_PI_2 => (radius + t) * angle.det_sin(),
                 "tangent" => radius + t,
                 other => return err(format!("unknown bend position `{other}` (inside, outside, middle, material_outside or tangent)")),
             } - offset;
@@ -1601,7 +1603,7 @@ impl SurfaceSheet {
                     continue;
                 };
                 let Some(c_edge) = cross_lines((a, d), (on_q.origin, on_q.dir)) else { continue };
-                let reach = (ob.radius + t) * (ob.angle / 2.0).tan() + (radius + t) * half + t;
+                let reach = (ob.radius + t) * (ob.angle / 2.0).det_tan() + (radius + t) * half + t;
                 let s_edge = (c_edge - a).dot(d);
                 let at_start = s_edge < edge_len / 2.0;
                 let e_edge = if at_start { 0.0 } else { edge_len };
@@ -2102,7 +2104,7 @@ impl SurfaceSheet {
             "centerline" | "center" | "centre" => l - ba / 2.0,
             "start" => l,
             "end" => l - ba,
-            "mould" | "mold" => l - (bend.radius + self.sheet.thickness) * (bend.angle / 2.0).tan(),
+            "mould" | "mold" => l - (bend.radius + self.sheet.thickness) * (bend.angle / 2.0).det_tan(),
             _ => return planned,
         };
         let Some((outer, origins, notches)) = notches_across(&region.outer, self.panel_origins(i), n, s0, ba) else { return planned };
@@ -2179,7 +2181,7 @@ impl SurfaceSheet {
             "centerline" | "center" | "centre" => l - ba / 2.0,
             "start" => l,
             "end" => l - ba,
-            "mould" | "mold" => l - (bend.radius + t) * (bend.angle / 2.0).tan(),
+            "mould" | "mold" => l - (bend.radius + t) * (bend.angle / 2.0).det_tan(),
             o => return err(format!("unknown fold position `{o}` (centerline, start, end or mould)")),
         };
         // The zone runs from the line `x · n = s0` (on the side that stays) to `s0 + ba`; its
@@ -3698,7 +3700,7 @@ impl SurfaceSheet {
             if v.dot(along).abs() > len * 1e-4 {
                 return err("draw the path flange's path on a plane across the edge (square to it)");
             }
-            let heading = v.dot(up).atan2(v.dot(out));
+            let heading = v.dot(up).det_atan2(v.dot(out));
             // A line straight on from the one before lengthens it.
             match lines.last_mut() {
                 Some((l, h)) if (heading - *h).abs() < 1e-9 => *l += len,
@@ -3909,7 +3911,7 @@ pub(crate) fn close_corners_on(
     };
     let mut left_open = Vec::new();
     let t = sheet.thickness;
-    let reach_of = |b: &Bend| (b.radius + t) * (b.angle / 2.0).tan();
+    let reach_of = |b: &Bend| (b.radius + t) * (b.angle / 2.0).det_tan();
     // A hem: a half turn anchored at its tangent lines, as a half turn has no sharp.
     let hem = |b: &Bend| b.datum == Datum::Tangent && b.angle >= std::f64::consts::PI - 1e-9;
     for k in 0..sheet.joints.len() {
@@ -4145,7 +4147,7 @@ pub(crate) fn close_corners_on(
         // How far the sheet turns across the edge, from the new flange to the other (as
         // Convert reads a rip's turn).
         let (y, into_w) = (pf.z, (-pw.z).cross(way));
-        let turn = into_w.dot(y).atan2(into_w.dot(way.cross(y)));
+        let turn = into_w.dot(y).det_atan2(into_w.dot(way.cross(y)));
         // The flange that reaches past the other keeps the mitre's gap on up its side: set back
         // past the rip's end as far as the rip's lap cuts it below, its side stays one line.
         let lap = Lap::Miter { gap };
@@ -4729,7 +4731,7 @@ fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f6
         let mut turns = vec![turn.0, turn.1];
         for (a, b) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
             // Furthest along the axis and against it, kept where it lies within the turn.
-            for phi in [b.atan2(a), (-b).atan2(-a)] {
+            for phi in [b.det_atan2(a), (-b).det_atan2(-a)] {
                 let past = (phi - turn.0).rem_euclid(TAU);
                 if past <= turn.1 - turn.0 {
                     turns.push(turn.0 + past);
@@ -4758,16 +4760,16 @@ fn bent_max(bent: &solidcraft_feature_sheet_metal::Bent, f: &dyn Fn(Vec3) -> f64
     let ((l0, p0), (l1, p1)) = (bent.wrapped(p), bent.wrapped(q));
     let value = |s: f64| {
         let (along, phi) = (l0 + (l1 - l0) * s, p0 + (p1 - p0) * s);
-        k + c * along + a * phi.cos() + b * phi.sin()
+        k + c * along + a * phi.det_cos() + b * phi.det_sin()
     };
     let mut most = value(0.0).max(value(1.0));
     // c·(l1 - l0) + (p1 - p0)·(b cos φ - a sin φ) = 0, where b cos φ - a sin φ = m cos(φ + δ).
-    let (dl, dp, m) = (l1 - l0, p1 - p0, a.hypot(b));
+    let (dl, dp, m) = (l1 - l0, p1 - p0, a.det_hypot(b));
     if dp.abs() > 0.0 && m > 0.0 {
         let r = -c * dl / (dp * m);
         if r.abs() <= 1.0 {
-            let delta = a.atan2(b);
-            for root in [r.acos(), -r.acos()] {
+            let delta = a.det_atan2(b);
+            for root in [r.det_acos(), -r.det_acos()] {
                 for turns in -2..=2 {
                     let s = (root - delta + f64::from(turns) * TAU - p0) / dp;
                     if s > 0.0 && s < 1.0 {
@@ -5173,7 +5175,7 @@ fn to_line(
             }
             Seg2::Arc { center, radius, start, sweep } => {
                 let near = |angle: f64, to: f64| angle + ((to - angle) / std::f64::consts::TAU).round() * std::f64::consts::TAU;
-                let ang = (p - center).y.atan2((p - center).x);
+                let ang = (p - center).y.det_atan2((p - center).x);
                 if at_start {
                     let a = near(ang, start);
                     Seg2::Arc { center, radius, start: a, sweep: sweep + (start - a) }
@@ -5268,6 +5270,7 @@ pub(crate) mod corner_probe {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -6194,7 +6197,7 @@ mod tests {
         let (Some(Some(bent)), Some(zone)) = (folded.bends.first(), dev.zones.first()) else { panic!("one bend: {dev:?}") };
         let b = bent_box(bent, &zone.region, 2.0);
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
-        let top = 4.0 + 4.0 * (PI / 18.0).sin();
+        let top = 4.0 + 4.0 * (PI / 18.0).det_sin();
         assert!(near(b.min, Vec3::new(0.0, -4.0, 0.0)) && near(b.max, Vec3::new(100.0, 0.0, top)), "{b:?}");
     }
 
@@ -6627,11 +6630,11 @@ mod tests {
     /// sides slanted. Their bends' joints.
     fn flange_together(sheet: &mut crate::SurfaceSheet, edges: &[FreeEdge], height: f64) -> Result<Vec<usize>> {
         let t = sheet.sheet.thickness;
-        let depth = (1.0 + t) * (PI / 4.0).tan() + t;
+        let depth = (1.0 + t) * (PI / 4.0).det_tan() + t;
         // Picked on the sheet's surface, each bends away from the material: its allowance against
         // the setbacks, R tan(θ/2), either side of its sharp.
         let allowance = PI / 2.0 * (1.0 + sheet.sheet.k_factor * t);
-        let edges = sheet.slit_inside_corners(edges, depth, allowance - 2.0 * (PI / 4.0).tan())?;
+        let edges = sheet.slit_inside_corners(edges, depth, allowance - 2.0 * (PI / 4.0).det_tan())?;
         let (mut made, mut square) = (Vec::new(), Vec::new());
         for edge in edges {
             let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, height, PI / 2.0, false)];

@@ -779,12 +779,15 @@ mod tests {
         h.app.run("component.create", json!({"name":"Pin"})).unwrap();
         h.app.run("solid.box", json!({"length":2,"width":2,"height":8})).unwrap();
         h.app.run("component.activate", json!({"component":0})).unwrap();
-        h.call("ui.resize", json!({"width":1280,"height":720}));
+        // Test change: the right column starts below the view navigator, about 124 px lower than
+        // it used to, so the window is that much taller to keep the panel's height (and the
+        // report's share of it) where the widths below were judged.
+        h.call("ui.resize", json!({"width":1280,"height":850}));
         h.step(&json!({"start":"assembly.bom"})).unwrap();
         h.app.bom.as_mut().unwrap().group_children = true;
         for width in [280, 420, 560, 720, 900] {
             if width == 900 {
-                h.call("ui.resize", json!({"width":1600,"height":720}));
+                h.call("ui.resize", json!({"width":1600,"height":850}));
                 h.frames(2);
             }
             h.app

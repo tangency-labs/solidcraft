@@ -13,6 +13,7 @@
 //! stays a revolution, which the import sends as its exact rational B-spline; any other spline
 //! stays a spline.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -158,7 +159,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         let (from, to) = (*span.first()?, *span.get(1)?);
         for i in 1..=SAMPLES_PER_SPAN {
             let q = arc.point(from + (to - from) * f64::from(i) / f64::from(SAMPLES_PER_SPAN))? - center;
-            let mut a = q.dot(y).atan2(q.dot(x));
+            let mut a = q.dot(y).det_atan2(q.dot(x));
             while a - prev > std::f64::consts::PI {
                 a -= TAU;
             }
@@ -309,7 +310,7 @@ fn turn_frame(s: &mut b::Surface, angle: f64) {
         s
     {
         let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = angle.det_sin_cos();
         frame.x_axis = arr(x * cos + y * sin);
         frame.y_axis = arr(y * cos - x * sin);
     }
@@ -338,7 +339,7 @@ fn extent(brep: &b::Brep) -> f64 {
             hi[k] = hi[k].max(v.point[k]);
         }
     }
-    let d = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+    let d = (0..3).map(|k| (hi[k] - lo[k]).det_powi(2)).sum::<f64>().sqrt();
     if d.is_finite() && d > 0.0 { d } else { 1.0 }
 }
 
@@ -461,7 +462,7 @@ impl Revolution {
                     angles.push(q);
                     q += FRAC_PI_2;
                 }
-                let corners: Vec<[f64; 2]> = angles.iter().flat_map(|a| [ra, rb].map(|r| [r * a.cos(), r * a.sin()])).collect();
+                let corners: Vec<[f64; 2]> = angles.iter().flat_map(|a| [ra, rb].map(|r| [r * a.det_cos(), r * a.det_sin()])).collect();
                 let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
                 let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
                 let plane = b::Surface::Plane { origin: arr(foot), u_axis: arr(x), v_axis: arr(y) };
@@ -480,7 +481,7 @@ impl Revolution {
             if r(v[0]) < 0.0 || r(v[1]) < 0.0 {
                 return Err(NOT_ANALYTIC);
             }
-            let cone = b::Surface::Cone { frame: frame(foot), radius_at_origin: r0, half_angle: (dr / dh).atan() };
+            let cone = b::Surface::Cone { frame: frame(foot), radius_at_origin: r0, half_angle: (dr / dh).det_atan() };
             return Ok((cone, [angle, v]));
         }
         // A circular profile.
@@ -493,7 +494,7 @@ impl Revolution {
         // The meridian angle of each sample about the circle's centre in the (x, z) plane, unwrapped.
         let meridian = |p: Vec3| {
             let q = p - center;
-            q.dot(self.z).atan2(q.dot(x))
+            q.dot(self.z).det_atan2(q.dot(x))
         };
         let mut angles = Vec::with_capacity(samples.len());
         for p in &samples {
@@ -554,11 +555,11 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
     let z = x.cross(y);
     let q = p - v3(frame.origin);
     let (qx, qy, qz) = (q.dot(x), q.dot(y), q.dot(z));
-    let u = unwrap(qy.atan2(qx), near[0]);
-    let r = qx.hypot(qy);
+    let u = unwrap(qy.det_atan2(qx), near[0]);
+    let r = qx.det_hypot(qy);
     Some(match s {
-        b::Surface::Sphere { .. } => [u, qz.atan2(r)],
-        b::Surface::Torus { .. } => [u, unwrap(qz.atan2(r - round) - tube, near[1])],
+        b::Surface::Sphere { .. } => [u, qz.det_atan2(r)],
+        b::Surface::Torus { .. } => [u, unwrap(qz.det_atan2(r - round) - tube, near[1])],
         _ => [u, qz],
     })
 }
@@ -665,6 +666,7 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
@@ -673,10 +675,10 @@ mod tests {
         let h = std::f64::consts::FRAC_1_SQRT_2;
         // The trim lies on a short, tilted circle, split once by a simple knot. Its
         // continuation is a quarter circle in the plane normal to the extrusion.
-        let on = |t: f64, w| [100.0 * t.sin() * tilt.cos(), 100.0 * t.cos(), 100.0 * t.sin() * tilt.sin(), w];
+        let on = |t: f64, w| [100.0 * t.det_sin() * tilt.det_cos(), 100.0 * t.det_cos(), 100.0 * t.det_sin() * tilt.det_sin(), w];
         let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| 0.5 * (a[i] + b[i]));
         let p0 = on(a, 1.0);
-        let p1 = on(a / 2.0, (a / 2.0).cos());
+        let p1 = on(a / 2.0, (a / 2.0).det_cos());
         let p2 = [0.0, 100.0, 0.0, 1.0];
         let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.75, 1.75, 1.75];
         let row = [p0, mid(p0, p1), mid(p1, p2), p2, [-100.0 * h, 100.0 * h, 0.0, h], [-100.0, 0.0, 0.0, 1.0]];

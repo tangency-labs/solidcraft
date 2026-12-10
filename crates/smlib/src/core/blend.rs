@@ -202,6 +202,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::EdgeNotBlendable { .. }
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
+        | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::RoundsCross { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),
@@ -531,23 +532,47 @@ fn blend_call(
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`solidcore_ops::chamfer_sides_facing`], on a copy of the body).
 pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first)
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, &[first])
 }
 
 /// [`chamfer_sides`] taking SMLib edge indices directly instead of picking by 3D points.
 pub(crate) fn chamfer_sides_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Native(edges), distance, second, first)
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, &[first])
 }
 
-fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+/// [`chamfer_sides`] with each edge's own `firsts` direction, one per point
+/// ([`solidcore_ops::chamfer_sides_facing_each`]).
+pub(crate) fn chamfer_sides_firsts(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+    second: ChamferSecond,
+    firsts: &[[f64; 3]],
+) -> Result<Body> {
+    if firsts.len() != points.len() {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, firsts)
+}
+
+/// [`chamfer_sides_firsts`] taking SMLib edge indices directly, one direction per edge.
+pub(crate) fn chamfer_sides_firsts_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Body> {
+    if firsts.len() != edges.len() {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, firsts)
+}
+
+/// The chamfer with the first distance along the face facing `firsts` most: one direction for
+/// every edge, or one per edge.
+fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
-    if !edges.is_ok() || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
-        return Err(Error::Argument);
-    }
-    if first.iter().all(|&x| x == 0.0) {
+    let first_ok = |first: &[f64; 3]| first.iter().all(|x| x.is_finite()) && first.iter().any(|&x| x != 0.0);
+    if !edges.is_ok() || !size_ok(distance) || !second_ok || firsts.is_empty() || !firsts.iter().all(first_ok) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_chamfer_sides";
@@ -557,7 +582,14 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
-    ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, first))?;
+    match firsts {
+        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
+        _ => {
+            // an edge picked twice keeps its first pick's direction
+            let each: Vec<[f64; 3]> = picked.first.iter().filter_map(|&i| firsts.get(i).copied()).collect();
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?
+        }
+    }
     Ok(w)
 }
 

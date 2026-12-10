@@ -1,6 +1,8 @@
 //! The snapshot contract: shapes, materials, parameters, determinism, the tagged 3MF, JSON and
 //! hostile input.
 
+use cad_geom::det::DetMath;
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +65,7 @@ fn a_hole_is_a_cylinder_face_with_its_axis_and_radius() {
         assert!((origin[0] - 10.0).abs() < 1e-9 && (origin[1] - 10.0).abs() < 1e-9, "{origin:?}");
         for v in f.triangles.iter().flatten() {
             let p = at(b, *v);
-            assert!(((p[0] - 10.0).hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
+            assert!(((p[0] - 10.0).det_hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
         }
     }
     assert!(cylinders > 0);
@@ -114,7 +116,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
     assert_eq!((cones.len(), planes, b.faces.len()), (1, 2, 3), "{:?}", b.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
     let Surface::Cone { apex: Point(apex), half_angle: Radians(half), .. } = cones[0].surface else { unreachable!() };
     // The side narrows 5 mm over 10: its apex is 20 mm up the axis.
-    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.atan()).abs() < 1e-9, "{apex:?} {half}");
+    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.det_atan()).abs() < 1e-9, "{apex:?} {half}");
 }
 
 #[test]

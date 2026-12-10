@@ -3,6 +3,7 @@
 //!
 //! The bodies are solidcore's own boxes and cylinders.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -120,7 +121,7 @@ fn case(name: &str) -> Case {
         // 2 back along the top, at 30° to it: d tan 30° down the front.
         "chamfer_distance_angle" => c(
             Op::Sides(BLOCK, vec![TOP_FRONT], 2.0, ChamferSecond::Angle(PI / 6.0), [0.0, 0.0, 1.0]),
-            Expect::Volume(ABC - 2.0 * 2.0 * (PI / 6.0).tan() * 30.0 / 2.0),
+            Expect::Volume(ABC - 2.0 * 2.0 * (PI / 6.0).det_tan() * 30.0 / 2.0),
         ),
         // A 5 mm cylinder 10 high, its top rim rounded at 1. Pappus: the spandrel (1 - π/4) r²,
         // its centroid (10 - 3π)/(12 - 3π) r in from the rim, swept round the axis.
@@ -165,7 +166,7 @@ fn case(name: &str) -> Case {
         // u = y - 12 from -√140 to -2: 72 (asin(√140/12) - asin(1/6)) - 2 (√140 - 2).
         "fillet_over_a_cliff" => {
             let w = 140f64.sqrt();
-            let area = 72.0 * ((w / 12.0).asin() - (1.0f64 / 6.0).asin()) - 2.0 * (w - 2.0);
+            let area = 72.0 * ((w / 12.0).det_asin() - (1.0f64 / 6.0).det_asin()) - 2.0 * (w - 2.0);
             c(Op::Blend(Shape::Box([0.0; 3], [10.0; 3]), Blend::Round, vec![[5.0, 0.0, 10.0]], 12.0), Expect::Volume(10.0 * area))
         }
         // A round of 6 on the top rim of a cylinder of radius 5 is wider than the cylinder.
@@ -402,7 +403,7 @@ fn a_refused_round_names_a_size_that_builds() {
 fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     use crate::{FitKind as K, RoomReason as R};
     let union = |a: Shape, b: Shape| boolean(&a.core(), &b.core(), BooleanOp::Union).unwrap().unwrap();
-    let rim = |r: f64, z: f64| [r * 100f64.to_radians().cos(), r * 100f64.to_radians().sin(), z];
+    let rim = |r: f64, z: f64| [r * 100f64.to_radians().det_cos(), r * 100f64.to_radians().det_sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
         // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
@@ -553,8 +554,8 @@ fn a_knife_edge_chamfer_too_large_names_its_distance() {
     // the error is in the chord; each station's Newton stops at `1e-9 * max(1, |m|)`
     // (`fillet_section/section.rs`, `solve_tol`), m the ball's centre (TIP - 2s, -d, z), so the
     // volume moves by at most `solve_tol * hypotenuse * H` (3.5e-9 absolute, 7e-4 of the sliver)
-    let hypotenuse = ((TIP - s).powi(2) + (R * TIP / s - R).powi(2)).sqrt();
-    let centre = ((TIP - 2.0 * s).powi(2) + d * d + H * H).sqrt();
+    let hypotenuse = ((TIP - s).det_powi(2) + (R * TIP / s - R).det_powi(2)).sqrt();
+    let centre = ((TIP - 2.0 * s).det_powi(2) + d * d + H * H).sqrt();
     let solve_tol = 1.0e-9 * centre.max(1.0);
     assert!((v - kept).abs() <= solve_tol * hypotenuse * H, "{v} vs {kept}");
     // the sliver's volume goes as the square of what the named distance falls short of
@@ -651,13 +652,13 @@ fn overlap_refusal(e: &Error) -> bool {
 /// over it too (Simpson on 4000 spans, against a bound of its quartic end edge's tolerance).
 #[test]
 fn overflow_goes_first() {
-    let f = |u: f64| 0.5 * (u * (441.0 - u * u).sqrt() + 441.0 * (u / 21.0).asin());
+    let f = |u: f64| 0.5 * (u * (441.0 - u * u).sqrt() + 441.0 * (u / 21.0).det_asin());
     let w = 440f64.sqrt();
     let alone = 20.0 * (f(w) - f(1.0) - (w - 1.0));
     let strip = |t: f64| {
-        let y = 15.0 + 5.0 * t.sin();
+        let y = 15.0 + 5.0 * t.det_sin();
         let zc = 21.0 - (441.0 - (y - 21.0) * (y - 21.0)).sqrt();
-        5.0 * (1.0 - t.cos()) * (20.0 - zc) * 5.0 * t.cos()
+        5.0 * (1.0 - t.det_cos()) * (20.0 - zc) * 5.0 * t.det_cos()
     };
     let (n, h) = (4000, 0.5 * PI / 4000.0);
     let mut sum = strip(0.0) + strip(0.5 * PI);
@@ -949,7 +950,7 @@ fn a_setback_corner_left_open_returns_its_hole() {
 #[test]
 fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     let r = 2.0;
-    let cut = |alpha: f64| r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0);
+    let cut = |alpha: f64| r * r * (1.0 / (alpha / 2.0).det_tan() - (PI - alpha) / 2.0);
     let chamfered =
         blend(&Shape::Box([0.0; 3], [40.0, 30.0, 20.0]).core(), Blend::Chamfer, &[[20.0, 30.0, 20.0]], &[5.0], TOL, &[], &[], Corners::Filled)
             .unwrap();
@@ -1114,11 +1115,11 @@ fn knife_edge_chamfers() {
         let flat = TIP - (4.0 * R * d).sqrt();
         let (wx, wy) = (TIP - (4.0 * R * d).sqrt() * R / (R + d), -R + (R - d) * R / (R + d));
         let triangle = 0.5 * ((TIP - flat) * wy).abs();
-        let b = ((R - d) / (R + d)).acos();
-        let removed = (triangle - 0.5 * R * R * (b - b.sin())) * H;
+        let b = ((R - d) / (R + d)).det_acos();
+        let removed = (triangle - 0.5 * R * R * (b - b.det_sin())) * H;
         if d == 2.0 {
             assert!((removed - 159.236_450_742_901_18).abs() < 1e-12 * 159.24);
-            assert!(((wx - flat).hypot(wy) - 3.822_132_343_623_634_7).abs() < 1e-12 * 3.83);
+            assert!(((wx - flat).det_hypot(wy) - 3.822_132_343_623_634_7).abs() < 1e-12 * 3.83);
         }
         for mirrored in [false, true] {
             let sx = if mirrored { -1.0 } else { 1.0 };
@@ -1190,7 +1191,7 @@ fn tabbed_plate_rounds_mitred_on_the_arcs_continuation() {
     use super::sweep::extrude;
     use crate::sweeps::{Curve, DraftCorner};
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
-    let theta = (4.0_f64 / 25.0).acos();
+    let theta = (4.0_f64 / 25.0).det_acos();
     let y = 609.0_f64.sqrt();
     let cy = 280.0 / 9.0;
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
@@ -1207,15 +1208,15 @@ fn tabbed_plate_rounds_mitred_on_the_arcs_continuation() {
         let (big, rho) = (25.0 - da, 2.0 - dt);
         let tab = rho * rho * PI + 2.0 * rho * (2.0 + cy) + 4.0 * (cy + rho);
         let yc = (big * big - (4.0 - dt) * (4.0 - dt)).sqrt();
-        let at = yc.atan2(4.0 - dt);
+        let at = yc.det_atan2(4.0 - dt);
         0.5 * (big * big * (PI + 2.0 * at) + tab) + (4.0 - dt) * (cy - yc)
     };
     let (r, dphi) = (0.5, (PI / 2.0) / 8192.0);
     let want: f64 = (0..8192)
         .map(|i| {
             let phi = (f64::from(i) + 0.5) * dphi;
-            let d = r * (1.0 - phi.cos());
-            (area(0.0, 0.0) - area(d, d)) * r * phi.cos() * dphi
+            let d = r * (1.0 - phi.det_cos());
+            (area(0.0, 0.0) - area(d, d)) * r * phi.det_cos() * dphi
         })
         .sum();
     let top = [

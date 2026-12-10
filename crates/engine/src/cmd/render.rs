@@ -306,6 +306,7 @@ fn set_camera(s: &mut Session, params: &Value) -> Result<Value> {
     let setup: RenderSetup = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
     s.camera = Some(setup.camera);
+    s.render_camera = Some(setup.camera);
     typed_reply(cmd, CameraSet { camera: RenderCamera(setup.camera), document_changed: false, param_warnings: Vec::new() })
 }
 
@@ -314,8 +315,9 @@ fn get_camera(s: &mut Session, params: &Value) -> Result<Value> {
     if !params.as_object().is_some_and(|p| p.is_empty()) {
         return Err(bad(cmd, "expected an empty parameter object"));
     }
+    let current = s.effective_render_camera();
     let reply =
-        CameraInfo { camera: s.camera.map(RenderCamera), explicit_view: s.camera.is_some(), document_changed: false, param_warnings: Vec::new() };
+        CameraInfo { camera: current.map(RenderCamera), explicit_view: current.is_some(), document_changed: false, param_warnings: Vec::new() };
     typed_reply(cmd, reply)
 }
 
@@ -334,12 +336,13 @@ fn fit_camera(s: &mut Session, params: &Value) -> Result<Value> {
         }
     };
     let scene = crate::product_scene::extract(s)?;
-    let mut camera = s.camera.unwrap_or_default();
+    let mut camera = s.effective_render_camera().unwrap_or_default();
     // Publish only a valid fitted camera; the previous one stays otherwise.
     if !camera.fit_aspect(&solidcraft_render::view_bounds(&scene.bounds), aspect) && !scene.bounds.is_empty() {
         return Err(bad("render.camera.fit", "the product cannot be framed at this aspect: the fitted camera is out of range"));
     }
     s.camera = Some(camera);
+    s.render_camera = Some(camera);
     let reply = CameraFitted { camera: RenderCamera(camera), empty: scene.bounds.is_empty(), document_changed: false, param_warnings: Vec::new() };
     typed_reply("render.camera.fit", reply)
 }
@@ -396,6 +399,7 @@ fn apply_settings(s: &mut Session, params: &Value) -> Result<Value> {
     setup.validate().map_err(|e| bad("render.settings.apply", e.to_string()))?;
     let camera = setup.camera;
     s.camera = Some(camera);
+    s.render_camera = Some(camera);
     typed_reply("render.settings.apply", CameraApplied { name, camera: RenderCamera(camera), param_warnings: Vec::new() })
 }
 

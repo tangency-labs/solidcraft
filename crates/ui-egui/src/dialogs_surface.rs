@@ -1289,7 +1289,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // A picked direction, else the one the feature was made with (Edit Feature).
             let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let dir = match items(inputs, 2).first() {
-                Some(x) => Some(crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept,
             };
             match (mode, dir) {
@@ -1560,7 +1560,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
-                AxisRef::Construction { name } => (Some(Sel::Axis { name: name.to_string(), feature: None }), None),
+                // By its id, under the name it has now (#28953).
+                AxisRef::Construction { feature } => (s.doc.feature(feature.0).map(solidcraft_engine::browser_find::construction_sel), None),
                 AxisRef::Line { origin, dir } => (None, Some(crate::dialogs::line_axis_value(s, frame, origin, dir.0))),
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } => match crate::dialogs::model_axis_sel(s, geo) {

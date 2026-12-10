@@ -336,6 +336,13 @@ pub(super) fn face_at_state(st: &solidcraft_doc::ModelState, p: Vec3, only: Opti
     let mut best: Option<FacePick> = None;
     let mut tied: Vec<String> = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        // A body out of reach of the best face so far, ties included, holds no face as near: its
+        // triangles are not read.
+        if best.as_ref().is_some_and(|x| super::features::out_of_pick_reach(&b.mesh_bounds(), p, x.2 + 1e-8)) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_body_scan();
         let m = b.mesh();
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {

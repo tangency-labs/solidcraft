@@ -2,6 +2,7 @@
 //! against its revolved volume; the same collar from the foot edge, the side face and a point; a
 //! foot within and beyond the tolerance off the face, a leaning stud; the parts unchanged.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -33,11 +34,11 @@ fn collar_volume(d: f64, c: StudCollar) -> f64 {
         if w < h {
             let cc = (ro * ro - r * r - h * h) / (2.0 * w);
             let rad = ro - cc;
-            (rad * rad - (rho - cc).powi(2)).max(0.0).sqrt()
+            (rad * rad - (rho - cc).det_powi(2)).max(0.0).sqrt()
         } else {
             let k = (h * h - w * w) / (2.0 * h);
             let rad = h - k;
-            k + (rad * rad - (rho - r).powi(2)).max(0.0).sqrt()
+            k + (rad * rad - (rho - r).det_powi(2)).max(0.0).sqrt()
         }
     };
     let n = 200_000;
@@ -192,7 +193,7 @@ fn a_collar_past_the_face_s_edge_is_refused_with_the_diameter_that_fits() {
 fn a_leaning_stud_builds_round_its_axis_with_a_notice() {
     let plate = box_solid(Vec3::new(-15.0, -15.0, -4.0), Vec3::new(15.0, 15.0, 0.0)).unwrap();
     let lean = 2.0_f64.to_radians();
-    let stud = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(lean.sin(), 0.0, lean.cos()), 5.0, 14.0).unwrap();
+    let stud = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(lean.det_sin(), 0.0, lean.det_cos()), 5.0, 14.0).unwrap();
     let foot = stud.edges(0.01).unwrap().iter().find(|e| e.mid.z.abs() < 0.5).unwrap().index;
     let s = stud_site_from_edge(&stud, foot, &plate, top(&plate), StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
     check(&s.body, "leaning");

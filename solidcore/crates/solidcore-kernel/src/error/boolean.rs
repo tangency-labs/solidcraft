@@ -376,6 +376,8 @@ pub enum BooleanFailure {
         edge: crate::topology::EdgeId,
         /// Whether the face and edge are the other operand's.
         in_other: bool,
+        /// Whether the merge had deleted every face of the primary B-rep.
+        result_empty: bool,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.

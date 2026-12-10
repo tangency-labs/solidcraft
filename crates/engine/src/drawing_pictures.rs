@@ -39,7 +39,7 @@ fn rect(place: &SheetImage) -> Aabb2 {
 /// picture, whose pixels a [`Provider`] has under the placement's id.
 pub fn groups(d: &Drawing, sheet: u64) -> Vec<Group> {
     let group = |place: &SheetImage| {
-        let picture = Picture { source: place.id, rect: rect(place), opacity: 1.0 };
+        let picture = Picture { source: place.id, rect: rect(place), opacity: 1.0, clip: None };
         Group { object: place.id, kind: ObjectKind::SheetImage, items: vec![Item::Picture(picture)] }
     };
     on_sheet(d, sheet).map(group).collect()
@@ -83,7 +83,7 @@ fn logos(d: &Drawing, sheet: u64) -> Vec<Logo<'_>> {
 /// Each logo on sheet `sheet` of `d` as a picture, for its block's group, whose pixels a [`Provider`]
 /// has under the same source.
 pub fn logo_items(d: &Drawing, sheet: u64) -> Vec<Item> {
-    logos(d, sheet).iter().map(|logo| Item::Picture(Picture { source: logo.source, rect: logo.rect, opacity: 1.0 })).collect()
+    logos(d, sheet).iter().map(|logo| Item::Picture(Picture { source: logo.source, rect: logo.rect, opacity: 1.0, clip: None })).collect()
 }
 
 /// One image on a sheet, placed or a logo.

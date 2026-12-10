@@ -1,6 +1,7 @@
 //! #13455: a plate joined to a tube whose outer wall one of the plate's arcs lies on, the
 //! plate's straight sides meeting that wall tangentially.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -25,8 +26,8 @@ fn tube() -> Body {
 /// tube's outer circle: the tangent line p2 p3, an arc of the big circle from angle theta
 /// sweeping `big_sweep(theta)`, the tangent line p6 p5 and the tube circle's near arc.
 fn tangent_outline(big_sweep: fn(f64) -> f64) -> Loop2 {
-    let theta = (-(R_BIG - R_BOSS) / BOSS.x.abs()).acos();
-    let at = |c: Vec2, r: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * r;
+    let theta = (-(R_BIG - R_BOSS) / BOSS.x.abs()).det_acos();
+    let at = |c: Vec2, r: f64, a: f64| c + Vec2::new(a.det_cos(), a.det_sin()) * r;
     let (p2, p3) = (at(BOSS, R_BOSS, theta), at(Vec2::ZERO, R_BIG, theta));
     let (p5, p6) = (at(BOSS, R_BOSS, -theta), at(Vec2::ZERO, R_BIG, -theta));
     let segs = vec![

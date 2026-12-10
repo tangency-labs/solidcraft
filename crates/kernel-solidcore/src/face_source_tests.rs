@@ -1,4 +1,5 @@
 use crate::{FaceSource, extrude, transform_matrix};
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -267,7 +268,7 @@ fn constructed_annulus_sides_follow_exact_source_edges() {
                     continue;
                 }
                 for point in mesh.tri(triangle).unwrap() {
-                    assert!((point.x.hypot(point.y) - radius).abs() < 1e-8, "face {index}, source {radius}, {point:?}");
+                    assert!((point.x.det_hypot(point.y) - radius).abs() < 1e-8, "face {index}, source {radius}, {point:?}");
                     vertices += 1;
                 }
             }
@@ -318,7 +319,7 @@ fn constructed_large_arc_split_and_reversal_preserve_one_source_segment() {
         let mesh = body.mesh(&crate::MeshTolerance::chord(0.001)).unwrap();
         for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
             if matches!(sources[*face as usize], Some(FaceSource::ExtrudeSide { segment: Seg2::Arc { .. }, .. })) {
-                assert!(mesh.tri(triangle).unwrap().iter().all(|point| (point.x.hypot(point.y) - 10.).abs() < 1e-7));
+                assert!(mesh.tri(triangle).unwrap().iter().all(|point| (point.x.det_hypot(point.y) - 10.).abs() < 1e-7));
             }
         }
     }
@@ -392,7 +393,7 @@ fn union_with_a_surface_crossing_a_certified_face_keeps_the_circle_it_meets_it_a
         r.record()
             .vertices
             .iter()
-            .filter(|v| (v.point[2] - z).abs() <= v.tolerance && (v.point[0].hypot(v.point[1]) - radius).abs() <= v.tolerance)
+            .filter(|v| (v.point[2] - z).abs() <= v.tolerance && (v.point[0].det_hypot(v.point[1]) - radius).abs() <= v.tolerance)
             .count()
     };
     assert_eq!((on(10., 6.4), on(100., 10.)), (2, 1), "{:?}", r.record().vertices);

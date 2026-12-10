@@ -1,6 +1,7 @@
 //! Dimensions on drawing views found again in the model (W19b, #4896): an 80 x 40 x 30 box from
 //! the origin (length along X, width along Y, height along Z), every value worked by hand.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
@@ -531,7 +532,7 @@ fn a_filleted_edge_is_lost_with_its_blend_and_never_measured() {
     };
     let lines: Vec<&Vec<Vec3>> = leads.iter().skip(1).map_while(edge).collect();
     let along = |y: f64, z: f64| lines.iter().any(|l| l.iter().all(|p| (p.y - y).abs() < 1e-6 && (p.z - z).abs() < 1e-6));
-    let on_arc = |p: &Vec3| ((p.y - 5.0).hypot(p.z - 25.0) - 5.0).abs() < 1e-6;
+    let on_arc = |p: &Vec3| ((p.y - 5.0).det_hypot(p.z - 25.0) - 5.0).abs() < 1e-6;
     let round = |x: f64| lines.iter().any(|l| l.iter().all(|p| (p.x - x).abs() < 1e-6 && on_arc(p)));
     assert!(along(0.0, 25.0) && along(5.0, 30.0) && round(0.0) && round(80.0), "the blend's edges next: {leads:?}");
     let faces: Vec<usize> = leads[1 + lines.len()..]
@@ -734,7 +735,7 @@ fn a_cylinders_diameter_is_found_through_all_its_faces() {
     let mut f = boxed();
     run(&mut f.s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [80, 20, 15], "axis": "X", "operation": "join", "targets": ["Box"]}));
     let boss = f.s.doc.features.last().unwrap().name.clone();
-    let face = f.face([90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().cos()]);
+    let face = f.face([90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().det_cos()]);
     let (front, right) =
         (f.add(f.front, DimensionKind::Cylinder { face: face.clone() }, None), f.add(f.right, DimensionKind::Cylinder { face }, None));
     let r = f.resolve(front);
@@ -758,7 +759,7 @@ fn a_cylinders_diameter_is_found_through_all_its_faces() {
 
 /// The point `degrees` from the top of the sphere at `centre` of `radius`, off its seams.
 fn on_sphere(centre: [f64; 3], radius: f64, degrees: f64) -> [f64; 3] {
-    let (up, out) = (degrees.to_radians().cos(), degrees.to_radians().sin() * FRAC_1_SQRT_2);
+    let (up, out) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin() * FRAC_1_SQRT_2);
     [centre[0] + radius * out, centre[1] - radius * out, centre[2] + radius * up]
 }
 
@@ -840,14 +841,14 @@ fn a_spheres_narrow_cap_reads_on_an_arc_as_wide_as_it() {
     for degrees in [11.0f64, 12.0] {
         let mut f = boxed();
         let half = (degrees / 2.0).to_radians();
-        let centre = [40.0, 20.0, 30.0 - 12.0 * half.cos()];
+        let centre = [40.0, 20.0, 30.0 - 12.0 * half.det_cos()];
         run(&mut f.s, "solid.sphere", json!({"radius": 12, "center": centre, "operation": "join", "targets": ["Box"]}));
         let cap = f.face(on_sphere(centre, 12.0, degrees / 4.0));
         let id = f.add(f.front, DimensionKind::Sphere { face: cap }, None);
         let r = f.resolve(id);
         assert_eq!(r.text.as_deref(), Some("SR12.00"), "{degrees}°: {r:?}");
         let [c, start, _, stop] = r.points.as_slice() else { panic!("{r:?}") };
-        let spans = (*start - *c).normalized().unwrap().dot((*stop - *c).normalized().unwrap()).acos();
+        let spans = (*start - *c).normalized().unwrap().dot((*stop - *c).normalized().unwrap()).det_acos();
         assert!((spans - degrees.to_radians()).abs() < 1e-6, "{degrees}°: spans {}°", spans.to_degrees());
     }
 }
@@ -868,7 +869,7 @@ fn two_cylinders_silhouettes_are_found_on_their_faces() {
         );
     }
     let small = f.s.doc.features.last().unwrap().name.clone();
-    let below = |r: f64, z: f64| [90.0, 20.0 - r * 0.5, z - r * 30f64.to_radians().cos()];
+    let below = |r: f64, z: f64| [90.0, 20.0 - r * 0.5, z - r * 30f64.to_radians().det_cos()];
     let a = Silhouette { face: f.face(below(5.0, 15.0)), side: SilhouetteSide::Near };
     let b = Silhouette { face: f.face(below(3.0, 25.0)), side: SilhouetteSide::Far };
     let kind = DimensionKind::Silhouettes { a, b, direction: LinearDirection::Aligned };
@@ -948,7 +949,7 @@ fn a_cones_angle_reads_between_its_silhouettes_where_its_faces_are() {
     let on_cone = [40.0 + 5.0 * FRAC_1_SQRT_2, 20.0 - 5.0 * FRAC_1_SQRT_2, 40.0];
     let face = f.face(on_cone);
     let kind = || DimensionKind::Cone { face: face.clone() };
-    let angle = 2.0 * 0.5f64.atan();
+    let angle = 2.0 * 0.5f64.det_atan();
     // A new dimension of `kind` in `view`, read.
     let added = |f: &mut Fixture, view: u64, kind: DimensionKind| {
         let id = f.add(view, kind, None);

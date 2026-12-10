@@ -8,17 +8,19 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{Hold, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
+use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded,
-    RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteTurn, RouteUnresolved, RouteUnrounded,
+    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
+    RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
+    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded,
 };
 use crate::{Result, Session, Vec3};
 
@@ -26,11 +28,15 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      cable may round past this corner at its radius, instead of passing through it (only a corner between two spans, and it needs a radius: the \
      anchor's own or the call's)}…] (2…64, in order along the route) — one of the two, not both; radius?: the bend radius every anchor \
      without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0), \
-     only with against: [parts] the tube around the route is checked against. With `against`, a saved route's own diameter stands in \
+     only with against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
+     checked for overlap. With either, a saved route's own diameter stands in \
      when `od` is left out (the parts the anchors sit \
-     on usually stay out: the cable passes through their glands); cut_length?: the length the cable is cut to (mm, above 0): the \
-     spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance check runs for \
-     (above 0, at most 86400; past it it stops with what it found); study: id|name, or joint: id|name with from and to (degrees for \
+     on usually stay out: the cable passes through their glands); against: [parts] the tube around the anchor polyline is checked \
+     against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
+     each reached pose is checked for overlap against (needs the lengths; poses not reached, shapes not solved and bodies not built \
+     are reported as not checked, never as clear; not with `against` — call twice to compare); cut_length?: the length the cable is cut to (mm, above 0): the \
+     spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
+     (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
      or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
      length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
@@ -45,10 +51,19 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      the curve of least bending through the anchors that holds the lengths, solved at every pose from the one before) \
      {samples: [{result: solved, sample, tightest_mm} | {result: too_short, sample, first, last, deficit_mm} | {result: unsettled, \
      sample, residual_mm}], tightest: {sample, span, radius_mm, at}, poses_below_radius? (with `radius`), self_contact? (with an \
-     od: {sample, distance_mm, at} or null)} (the design is not changed)";
+     od: {sample, distance_mm, at} or null)}, solved_interference? (with `solved_against`) {samples: [{sample, requested: [{joint, \
+     values}], reached: [{joint, values}], unbuilt?: why no cable body stands at the pose, parts: [{part, body, result: overlap|no_overlap|\
+     uncertain|unchecked, reason?, volume_mm3?}]}] (every pose the motion reached; past `stopped_at` none were visited), decided, \
+     undecided} (the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
+/// The most bodies `solved_against` lists, expanded to everything under its parts.
+const MAX_SOLVED_TARGETS: usize = 32;
+/// The most pose-and-part overlap queries the solved-cable check starts: one a body a pose
+/// checks. Past it the pairs left are reported as unchecked, and any overlap already found
+/// stands.
+const MAX_SOLVED_QUERIES: usize = 512;
 /// Vertices the clearance check places over the whole motion, the tube's and the checked
 /// parts', before it stops with what it found: a work budget, as a contact sweep's.
 const MAX_PLACED: usize = 500_000_000;
@@ -197,10 +212,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let model_keys = params.motion.study.is_some()
         && params.motion.joint.is_none()
         && s.doc.assembly.studies.get(super::study_index(s, p, cmd)?).is_some_and(|m| m.has_model_keys());
-    // Only `against` asks for clearance. Saved OD is a fallback for that check, not a request
-    // on its own. An explicitly supplied OD still needs targets as it does for an ad-hoc route.
+    // Only `against` asks for clearance, and only `solved_against` for the solved body's
+    // overlap. Saved OD is a fallback for either check, not a request on its own. An explicitly
+    // supplied OD still needs targets as it does for an ad-hoc route.
     let clearance = match p.get("against") {
         Some(raw) => {
+            if p.get("solved_against").is_some() {
+                return Err(bad(cmd, "give `against` or `solved_against`, not both: check the sketch tube and the solved cable in two calls"));
+            }
             let od = explicit_od.or(saved.and_then(|route| route.od));
             let Some(od) = radius(od, cmd, "`od`")? else {
                 return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
@@ -225,8 +244,43 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
             Some(Clearance { radius, chord, bodies, sets, verts, deadline })
         }
-        None if explicit_od.is_some() => {
-            return Err(bad(cmd, "give `od` and `against` together: the tube's size, and the parts it is checked against"));
+        None if explicit_od.is_some() && p.get("solved_against").is_none() => {
+            return Err(bad(cmd, "give `od` and `against` or `solved_against` together: the check's size, and the parts it is checked against"));
+        }
+        None => None,
+    };
+    // The solved cable's body, checked for overlap against these parts at every pose the motion
+    // reaches. The bodies and their exact boxes are read now, where the design places them; each
+    // pose then places them by its own frame.
+    let solved_targets = match p.get("solved_against") {
+        Some(raw) => {
+            let od = explicit_od.or(saved.and_then(|route| route.od));
+            let Some(od) = radius(od, cmd, "`od`")? else {
+                return Err(bad(cmd, "give `od` and `solved_against` together: the swept body's size, and the parts it is checked against"));
+            };
+            if lengths.is_none() {
+                return Err(bad(
+                    cmd,
+                    "`solved_against` checks the body the route's `lengths` solve: give `lengths`, or check a saved route that holds them",
+                ));
+            }
+            if model_keys {
+                return Err(bad(
+                    cmd,
+                    "solved_against does not follow a study that rebuilds parts: give a study without model keys, or drive a `joint` from `from` to `to`",
+                ));
+            }
+            let ids = super::occurrences(s, &json!({"occurrences": raw}), cmd)?;
+            let bodies = super::contact_sweep::against_bodies(s, &ids)?;
+            if bodies.is_empty() {
+                return Err(bad(cmd, "`solved_against` lists no parts with bodies"));
+            }
+            if bodies.len() > MAX_SOLVED_TARGETS {
+                return Err(bad(cmd, format!("`solved_against` lists {} bodies; at most {MAX_SOLVED_TARGETS}", bodies.len())));
+            }
+            let deadline =
+                budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
+            Some((bodies, od, deadline))
         }
         None => None,
     };
@@ -274,9 +328,22 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut clearance_best: Option<(usize, String, [f64; 3], f64)> = None;
     let mut clearance_work = 0usize;
     let mut clearance_stop: Option<usize> = None;
+    // What the solved-cable check reads at each pose the motion reaches: where the pose places
+    // every checked part, and what the drive asked for and reached (the joints' own values, in
+    // the drive's coordinates — a pose the motion stops short of holds at its stop). Poses past
+    // a stop are never visited, so they are absent here as they are from `sampled`.
+    let mut solved_frames: Vec<Vec<solidcraft_doc::Mat>> = Vec::new();
+    let mut solved_requested: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
+    let mut solved_reached: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
     for k in 0..n {
         let want = plan(&mut t, k, n)?;
         let (r, _) = super::drive_with_contact(&mut t, &want, &given)?;
+        if let Some((targets, _, _)) = &solved_targets {
+            solved_requested.push(want.iter().map(|(joint, values)| (*joint, values.clone())).collect());
+            let placed = crate::cmd::joints::active_joint_values(&t.doc);
+            solved_reached.push(want.iter().map(|(joint, _)| (*joint, placed.get(joint).cloned().unwrap_or_default())).collect());
+            solved_frames.push(targets.iter().map(|b| super::contact_sweep::path_frame(&t.doc, &b.path, &b.offset)).collect::<Result<Vec<_>>>()?);
+        }
         let at = match saved {
             Some(route) if model_keys => saved_points(&t, route)?,
             Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
@@ -338,6 +405,38 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
 
+    // The shapes the motion's poses solve: the reply's `shape` block, and the same solved shapes
+    // for the overlap check, so both speak about one cable a pose.
+    // Where the user accepted an installation, the chain follows it: the first pose is seeded
+    // from the accepted shape, and the reply says it did. A saved centreline that does not read
+    // back says so too, and the chain starts cold.
+    let accepted = saved.and_then(|route| route.accepted.as_ref());
+    let accepted_seed = accepted.and_then(|accepted| accepted.seed());
+    let followed_accepted = accepted.map(|_| accepted_seed.is_some());
+    let (shape, solved_at) = match lengths.as_ref() {
+        Some(lengths) => {
+            let (shape, solved) = shapes(
+                &sampled,
+                &sampled_directions,
+                &flags,
+                lengths,
+                default_radius,
+                explicit_od.or(saved.and_then(|r| r.od)),
+                accepted_seed.as_ref(),
+                followed_accepted,
+                cmd,
+            )?;
+            (Some(shape), Some(solved))
+        }
+        None => (None, None),
+    };
+    let solved_interference = match (&solved_targets, solved_at.as_deref()) {
+        (Some((targets, od, deadline)), Some(solved)) => {
+            Some(solved_interference(solved, targets, &solved_frames, &solved_requested, &solved_reached, *od, *deadline, cmd)?)
+        }
+        _ => None,
+    };
+
     super::typed_reply(
         cmd,
         RouteChecked {
@@ -366,10 +465,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 at: clearance_best.as_ref().map(|&(_, _, at, _)| at),
                 stopped_at: clearance_stop,
             }),
-            shape: lengths
-                .as_ref()
-                .map(|lengths| shapes(&sampled, &sampled_directions, &flags, lengths, default_radius, explicit_od.or(saved.and_then(|r| r.od)), cmd))
-                .transpose()?,
+            shape,
+            solved_interference,
             param_warnings: Vec::new(),
         },
     )
@@ -384,10 +481,16 @@ fn shapes(
     lengths: &[f64],
     radius: Option<f64>,
     od: Option<f64>,
+    initial: Option<&Shape>,
+    followed_accepted: Option<bool>,
     cmd: &str,
-) -> Result<RouteShape> {
+) -> Result<(RouteShape, Vec<std::result::Result<Shape, ShapeError>>)> {
     let world = |v: Vec3| [v.x, v.y, v.z];
-    let mut seed: Option<Shape> = None;
+    // The last pose that solved: the next pose is seeded from it, over any that failed between,
+    // as the loop follows one cable. The chain starts from the accepted installation where the
+    // route holds one.
+    let mut seed: Option<Shape> = initial.cloned();
+    let mut solved_at = Vec::with_capacity(sampled.len());
     let mut samples = Vec::with_capacity(sampled.len());
     let mut tightest: Option<RouteBend> = None;
     let mut below = 0;
@@ -416,15 +519,242 @@ fn shapes(
                     contact = Some(RouteSelfContact { sample, distance_mm: touch.distance_mm, at: world(touch.at) });
                 }
                 samples.push(RouteShapeSample::Solved { sample, tightest_mm: bend.map(|b| b.radius_mm) });
-                seed = Some(solved);
+                seed = Some(solved.clone());
+                solved_at.push(Ok(solved));
             }
-            Err(ShapeError::TooShort { first, last, deficit_mm }) => samples.push(RouteShapeSample::TooShort { sample, first, last, deficit_mm }),
-            Err(ShapeError::Unsettled { residual_mm, .. }) => samples.push(RouteShapeSample::Unsettled { sample, residual_mm }),
-            Err(ShapeError::Straightened { span, anchor }) => samples.push(RouteShapeSample::Straightened { sample, span, anchor }),
-            Err(ShapeError::Invalid(why)) => return Err(bad(cmd, why)),
+            Err(e) => {
+                let entry = match &e {
+                    ShapeError::TooShort { first, last, deficit_mm } => {
+                        RouteShapeSample::TooShort { sample, first: *first, last: *last, deficit_mm: *deficit_mm }
+                    }
+                    ShapeError::Unsettled { residual_mm, .. } => RouteShapeSample::Unsettled { sample, residual_mm: *residual_mm },
+                    ShapeError::Straightened { span, anchor } => RouteShapeSample::Straightened { sample, span: *span, anchor: *anchor },
+                    ShapeError::Invalid(why) => return Err(bad(cmd, *why)),
+                };
+                samples.push(entry);
+                solved_at.push(Err(e));
+            }
         }
     }
-    Ok(RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact) })
+    Ok((RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact), followed_accepted }, solved_at))
+}
+
+/// Why no cable body stands at a pose, from the shape that did not solve. The same failure is in
+/// `shape.samples`; this stands on its own, for the overlap check's reader.
+fn unbuilt_reason(e: &ShapeError) -> String {
+    match e {
+        ShapeError::TooShort { first, last, deficit_mm } => {
+            format!("the cable is {deficit_mm:.1} mm too short to reach from anchor {} to anchor {} at this pose", first + 1, last + 2)
+        }
+        ShapeError::Straightened { span, anchor } => {
+            format!(
+                "the cable is pulled straight from anchor {} to anchor {} at this pose, so it cannot leave anchor {} along its direction",
+                span + 1,
+                span + 2,
+                anchor + 1
+            )
+        }
+        ShapeError::Unsettled { .. } => "the cable's shape did not settle at this pose".into(),
+        ShapeError::Invalid(why) => (*why).into(),
+    }
+}
+
+/// The solved cable's body against the parts in `solved_against`, at every pose the motion
+/// reached. The shape each pose solved — the same one `shape` reports — is swept into one body,
+/// and every part's body is placed where the pose leaves it. Both verdicts need evidence: an
+/// overlap is a shared volume above the app's noise floor (as `inspect.interference` takes it)
+/// or interiors the kernel proves overlap; a no-overlap is interiors certified apart (pure
+/// contact counts) or exact boxes apart. A pair the kernel cannot decide is `uncertain`, a pair
+/// the check did not reach `unchecked`; neither is clear, and any overlap already found stands
+/// when the budget runs out.
+#[allow(clippy::too_many_arguments)]
+fn solved_interference(
+    solved_at: &[std::result::Result<Shape, ShapeError>],
+    targets: &[super::contact_sweep::AgainstBody],
+    frames: &[Vec<solidcraft_doc::Mat>],
+    requested: &[Vec<(u64, Vec<f64>)>],
+    reached: &[Vec<(u64, Vec<f64>)>],
+    od: f64,
+    deadline: Option<web_time::Instant>,
+    cmd: &str,
+) -> Result<RouteSolvedInterference> {
+    let apart = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| {
+        a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y || a.max.z < b.min.z || b.max.z < a.min.z
+    };
+    let mut samples = Vec::with_capacity(solved_at.len());
+    let mut decided = 0usize;
+    let mut undecided = 0usize;
+    let mut queries = 0usize;
+    for (sample, solved) in solved_at.iter().enumerate() {
+        let as_values = |list: &[Vec<(u64, Vec<f64>)>]| {
+            list.get(sample)
+                .map(|joints| joints.iter().map(|(joint, values)| RouteJointValues { joint: *joint, values: values.clone() }).collect())
+                .unwrap_or_default()
+        };
+        let requested = as_values(requested);
+        let reached = as_values(reached);
+        // The budget is looked at before the body is built: past it, no pose pays for a sweep
+        // whose pairs cannot be queried anyway.
+        let budget_out = queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d);
+        // One swept body a pose: every part's verdict reads the same cable `shape` reports.
+        let mut unbuilt = None;
+        let body = if budget_out {
+            None
+        } else {
+            match solved {
+                Ok(shape) => match shape.arcs(SWEEP_ARC_TURN) {
+                    Some(segs) => match solidcraft_doc::swept_cable_body(od / 2.0, &segs) {
+                        Ok(body) => Some(body),
+                        Err(e) => {
+                            unbuilt = Some(format!("the solved cable's body could not be built at this pose: {e}"));
+                            None
+                        }
+                    },
+                    None => {
+                        unbuilt = Some("the solved cable turns too sharply at this pose to sweep its body along".into());
+                        None
+                    }
+                },
+                Err(e) => {
+                    unbuilt = Some(unbuilt_reason(e));
+                    None
+                }
+            }
+        };
+        let cable_box = match &body {
+            Some(body) => Some(body.exact_bounds().map_err(|e| bad(cmd, e.to_string()))?),
+            None => None,
+        };
+        let mut parts = Vec::with_capacity(targets.len());
+        if body.is_none() && unbuilt.is_none() {
+            // The budget ran out before this pose: the shape solved, the check did not reach its
+            // body. Every part's pair is unchecked, with the reason.
+            for target in targets {
+                parts.push(RouteSolvedVerdict {
+                    part: target.name.clone(),
+                    body: target.body_name.clone(),
+                    result: RouteOverlap::Unchecked,
+                    reason: Some("the check's work or time budget ran out before this pose".into()),
+                    volume_mm3: None,
+                });
+            }
+            undecided += targets.len();
+        } else if body.is_none() {
+            // No body stands: every part's pair at this pose is unchecked, and the reason says why.
+            undecided += targets.len();
+        }
+        for (j, target) in targets.iter().enumerate() {
+            let Some(body) = &body else { break };
+            let Some(frame) = frames.get(sample).and_then(|poses| poses.get(j)) else {
+                parts.push(RouteSolvedVerdict {
+                    part: target.name.clone(),
+                    body: target.body_name.clone(),
+                    result: RouteOverlap::Unchecked,
+                    reason: Some("the pose the motion reached was not captured for this part".into()),
+                    volume_mm3: None,
+                });
+                undecided += 1;
+                continue;
+            };
+            // Exact boxes apart: the bodies share nothing at all.
+            if cable_box.as_ref().is_some_and(|cable| apart(cable, &super::contact_sweep::world_box(target.exact_box, frame))) {
+                parts.push(RouteSolvedVerdict {
+                    part: target.name.clone(),
+                    body: target.body_name.clone(),
+                    result: RouteOverlap::NoOverlap,
+                    reason: None,
+                    volume_mm3: None,
+                });
+                decided += 1;
+                continue;
+            }
+            if queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+                parts.push(RouteSolvedVerdict {
+                    part: target.name.clone(),
+                    body: target.body_name.clone(),
+                    result: RouteOverlap::Unchecked,
+                    reason: Some("the check's work or time budget ran out before this part".into()),
+                    volume_mm3: None,
+                });
+                undecided += 1;
+                continue;
+            }
+            queries += 1;
+            let placed = match solidcraft_kernel::transform_matrix(&target.body, *frame) {
+                Ok(placed) => placed,
+                Err(e) => {
+                    parts.push(RouteSolvedVerdict {
+                        part: target.name.clone(),
+                        body: target.body_name.clone(),
+                        result: RouteOverlap::Unchecked,
+                        reason: Some(format!("the part's body could not be placed at this pose: {e}")),
+                        volume_mm3: None,
+                    });
+                    undecided += 1;
+                    continue;
+                }
+            };
+            let threshold = 1e-9 * body.size().max(placed.size()).max(1.0).det_powi(3);
+            match crate::cmd::interference::measure_overlap(
+                body,
+                &placed,
+                solidcraft_kernel::measure_mass,
+                |m| crate::cmd::interference::impossible_overlap(m, body, &placed),
+                |v| v > threshold,
+                true,
+                || deadline.is_some_and(|d| web_time::Instant::now() >= d),
+            ) {
+                crate::cmd::interference::OverlapOutcome::Empty => {
+                    parts.push(RouteSolvedVerdict {
+                        part: target.name.clone(),
+                        body: target.body_name.clone(),
+                        result: RouteOverlap::NoOverlap,
+                        reason: None,
+                        volume_mm3: None,
+                    });
+                    decided += 1;
+                }
+                crate::cmd::interference::OverlapOutcome::Measured(m) if m.volume > threshold => {
+                    parts.push(RouteSolvedVerdict {
+                        part: target.name.clone(),
+                        body: target.body_name.clone(),
+                        result: RouteOverlap::Overlap,
+                        reason: None,
+                        volume_mm3: Some(m.volume),
+                    });
+                    decided += 1;
+                }
+                // A shared volume under the app's noise floor: real, but too small to count as
+                // an overlap — and not a certified separation either. The pair is left
+                // undecided, with what was measured.
+                crate::cmd::interference::OverlapOutcome::Measured(m) => {
+                    parts.push(RouteSolvedVerdict {
+                        part: target.name.clone(),
+                        body: target.body_name.clone(),
+                        result: RouteOverlap::Uncertain,
+                        reason: Some(format!(
+                            "the bodies share {:.1e} mm³, under the app's noise floor for their size: too small to count as an overlap, and not a certified separation",
+                            m.volume
+                        )),
+                        volume_mm3: Some(m.volume),
+                    });
+                    undecided += 1;
+                }
+                crate::cmd::interference::OverlapOutcome::Unchecked { reason, .. } => {
+                    parts.push(RouteSolvedVerdict {
+                        part: target.name.clone(),
+                        body: target.body_name.clone(),
+                        result: RouteOverlap::Uncertain,
+                        reason: Some(reason),
+                        volume_mm3: None,
+                    });
+                    undecided += 1;
+                }
+            }
+        }
+        samples.push(RouteSolvedSample { sample, requested, reached, unbuilt, parts });
+    }
+    Ok(RouteSolvedInterference { samples, decided, undecided })
 }
 
 fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3> {

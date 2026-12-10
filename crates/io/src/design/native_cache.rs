@@ -887,18 +887,31 @@ pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut Package
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
 fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
-    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
-    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
-        return Err(invalid("container version"));
-    }
-    let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
-    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
         VALIDATED.with(|n| n.set(n.get() + 1));
         Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
     }
+    Ok((decode_geometry(reader, manifest)?, standing))
+}
+
+/// The model cache's manifest and how it stands for `document`, its bodies not read yet
+/// ([`decode_geometry`]).
+pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(Value, CacheStanding)> {
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
+    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+        return Err(invalid("container version"));
+    }
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
+    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    Ok((manifest, standing))
+}
+
+/// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
+/// payload.
+pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
     let data = reader.limited_part(PAYLOAD, max_design())?;
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
@@ -952,7 +965,7 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    Ok((SavedModel { records, bodies }, standing))
+    Ok(SavedModel { records, bodies })
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.

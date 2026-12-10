@@ -478,7 +478,7 @@ export class Compiler {
     if (n.tag === "polarPattern") {
       const axis = ((p.axis as string) ?? "z").toLowerCase();
       const dir = axis === "x" ? [1, 0, 0] : axis === "y" ? [0, 1, 0] : [0, 0, 1];
-      const params: Record<string, unknown> = { features, axis: { origin: this.pt(ctx0.off, "pattern axis"), dir }, count: this.ex(p.count, "count", "polarPattern.count"), name };
+      const params: Record<string, unknown> = { features, axis: { origin: this.pt(ctx.off, "pattern axis"), dir }, count: this.ex(p.count, "count", "polarPattern.count"), name };
       if (p.angle !== undefined && lin(p.angle, "angle").v !== 360) params.angle = this.ex(p.angle, "angle", "polarPattern.angle");
       await this.run("solid.pattern.circular", params, n);
     } else {

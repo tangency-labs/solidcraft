@@ -2,6 +2,7 @@
 //! A wall swept along a spiral has a flat top and bottom that are B-spline faces: a join of two
 //! such walls, whose tops and bottoms coincide.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -17,7 +18,7 @@ const PITCH: f64 = 22.0;
 /// The centreline of the spiral that starts `start` radians round from +X at `radius`, `t` radians along.
 fn centre(radius: f64, start: f64, t: f64) -> Vec3 {
     let (r, a) = (radius + PITCH / TAU * t, start + t);
-    Vec3::new(r * a.cos(), r * a.sin(), 0.0)
+    Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
 }
 
 /// A wall `WALL` thick and `HEIGHT` tall along that spiral for `turn` radians, in `stations` steps,

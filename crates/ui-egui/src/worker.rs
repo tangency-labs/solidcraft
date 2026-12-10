@@ -3,22 +3,22 @@
 
 /// Start `work` on a thread called `name`, detached. An error when the operating system gives no
 /// thread: the caller says so, or goes on without the work.
-pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    start(name, work).map(drop)
+pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    start(name, None, work).map(drop)
 }
 
 /// Start `work` on a thread called `name`: the handle to wait for it on. For work that must not
 /// be skipped (ending a process we started): when the operating system gives no thread, `work`
 /// runs here, before this returns, and there is nothing to wait for.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn spawn_or_run(name: &str, work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+pub fn spawn_or_run(name: &str, work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
     fn take<W>(slot: &std::sync::Mutex<Option<W>>) -> Option<W> {
         slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
     // A refused thread drops what it was given, so the work is kept where both sides reach it.
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(work)));
     let theirs = slot.clone();
-    let started = start(name, move || {
+    let started = start(name, None, move || {
         if let Some(work) = take(&theirs) {
             work();
         }
@@ -34,13 +34,23 @@ pub(crate) fn spawn_or_run(name: &str, work: impl FnOnce() + Send + 'static) -> 
     }
 }
 
-/// [`spawn`], with the thread's handle.
-fn start(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+/// [`spawn`] on a thread with the window thread's 8 MiB of stack (`apps/solidcraft/build.rs`), for
+/// work that recurses as deep as the window's code does.
+pub fn spawn_with_main_stack(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    start(name, Some(8 * 1024 * 1024), work).map(drop)
+}
+
+/// [`spawn`], with the thread's handle and, if given, its stack size.
+fn start(name: &str, stack: Option<usize>, work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
     #[cfg(test)]
     if REFUSE.with(std::cell::Cell::get) {
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
     }
-    std::thread::Builder::new().name(name.into()).spawn(work)
+    let mut builder = std::thread::Builder::new().name(name.into());
+    if let Some(size) = stack {
+        builder = builder.stack_size(size);
+    }
+    builder.spawn(work)
 }
 
 #[cfg(test)]

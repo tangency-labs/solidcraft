@@ -26,6 +26,7 @@
 //! the sketch's profile detection splits them where they cross, and the faces inside the wall
 //! are merged into regions. Walls that cross or meet come out as one region where they touch.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, regions_apart};
 use std::collections::{BTreeMap, HashMap};
@@ -254,7 +255,7 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
         let vertex = first.1;
         let Some(bisector) = (efirst + esecond).normalized() else { continue };
         let half = 0.5 * (if gap < PI { gap } else { TAU - gap });
-        let along_bisector = vertex + bisector * (thickness / half.sin().max(1e-9));
+        let along_bisector = vertex + bisector * (thickness / half.det_sin().max(1e-9));
         // The walls' inner sides: left of `first`'s direction, right of `second`'s.
         let inner = |band: &Band, at_start: bool, left_of_direction: bool| -> Option<Shape> {
             let to_left_of_seg = at_start == left_of_direction;

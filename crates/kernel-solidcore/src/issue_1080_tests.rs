@@ -5,6 +5,7 @@
 //! large, and the largest size that fits is found by searching ([`crate::fillet_max`],
 //! [`crate::chamfer_max`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 
 use crate::{Body, BoolOp, ChamferSide, KernelError, build::box_solid, ops::boolean};
@@ -67,7 +68,7 @@ fn chamfer_into_a_pocket_is_cut_by_it() {
 #[test]
 fn fillet_into_a_pocket_is_cut_by_it_and_one_that_fits_builds() {
     let p = pocketed();
-    let over = 5.0 - (24f64.sqrt() / 2.0 + 12.5 * (0.2f64).asin());
+    let over = 5.0 - (24f64.sqrt() / 2.0 + 12.5 * (0.2f64).det_asin());
     let want = POCKETED - ((1.0 - std::f64::consts::FRAC_PI_4) * 25.0 * 20.0 - over * 10.0);
     let b = crate::fillet(&p, &[EDGE], 5.0).unwrap();
     assert!(b.validity().is_empty(), "{:?}", b.validity());

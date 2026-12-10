@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -370,7 +371,7 @@ fn perforated_sheet_inertia_removes_analytic_hole_cylinders_and_turns_with_the_s
     let mut expected = [[0.0; 3]; 3];
     let dimensions: [f64; 3] = [20.0, 10.0, 0.8];
     for i in 0..3 {
-        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].powi(2) + dimensions[(i + 2) % 3].powi(2)) / 12.0;
+        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].det_powi(2) + dimensions[(i + 2) % 3].det_powi(2)) / 12.0;
     }
     let hole_volume = std::f64::consts::PI * 0.8;
     let own = [hole_volume * (3.0 + 0.64) / 12.0, hole_volume * (3.0 + 0.64) / 12.0, hole_volume / 2.0];

@@ -6,6 +6,7 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
@@ -94,6 +95,55 @@ fn locked(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
     crate::length_input::eval_optional(&app.session.doc, definition(&b.value).map_or(b.value.as_str(), |(_, rhs)| rhs), b.kind)?
         .ok()
         .filter(|v| v.is_finite())
+}
+
+/// The radius a typed Radius or Diameter box gives a circle or arc.
+fn radius_of(app: &SolveApp, t: &Tool) -> Option<f64> {
+    locked(app, t, "Radius").or_else(|| locked(app, t, "Diameter").map(|d| d * 0.5))
+}
+
+/// The tools whose size box is a radius or a diameter that the right-click menu can switch.
+fn has_radial_box(cmd: &str) -> bool {
+    matches!(cmd, "sketch.circle.center" | "sketch.circle.two_point" | "sketch.arc.center_point" | "sketch.arc.three_point")
+}
+
+/// Whether the tool's size box reads a diameter (`Some(true)`) or a radius, once a point is
+/// placed; `None` when the tool has no such box now.
+pub(crate) fn radial_box(t: &Tool) -> Option<bool> {
+    if !matches!(t.kind, crate::tools::Kind::Draw(_)) || t.pts.is_empty() || !has_radial_box(t.cmd) {
+        return None;
+    }
+    t.dims.iter().find_map(|b| match b.label {
+        "Diameter" => Some(true),
+        "Radius" => Some(false),
+        _ => None,
+    })
+}
+
+/// Swap the size box between Radius and Diameter; what was typed stays as typed.
+pub(crate) fn toggle_radial(t: &mut Tool) -> bool {
+    let Some(diameter) = radial_box(t) else { return false };
+    t.radial = Some(!diameter);
+    for b in t.dims.iter_mut().filter(|b| matches!(b.label, "Diameter" | "Radius")) {
+        b.label = if diameter { "Radius" } else { "Diameter" };
+    }
+    true
+}
+
+/// `live` measures a circle's size as a diameter and an arc's as a radius: the box shows the one its label names.
+fn radial_live(t: &Tool, mut lv: Vec<(f64, Vec2)>) -> Vec<(f64, Vec2)> {
+    if t.radial.is_none() || !has_radial_box(t.cmd) {
+        return lv;
+    }
+    let circle = t.cmd.starts_with("sketch.circle.");
+    for (b, v) in t.dims.iter().zip(&mut lv) {
+        match (b.label, circle) {
+            ("Radius", true) => v.0 *= 0.5,
+            ("Diameter", false) => v.0 *= 2.0,
+            _ => {}
+        }
+    }
+    lv
 }
 
 /// A box value's size. `name = expression` is the right-hand side's: the size the parameter
@@ -204,10 +254,11 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
             }
             None => h,
         },
-        ("sketch.circle.center", 1) => a + dir_or_x(h - a) * lk("Diameter").map_or((h - a).len(), |d| d * 0.5),
-        ("sketch.circle.two_point", 1) => a + dir_or_x(h - a) * lk("Diameter").unwrap_or((h - a).len()),
+        ("sketch.circle.center", 1) => a + dir_or_x(h - a) * radius_of(app, t).unwrap_or((h - a).len()),
+        ("sketch.circle.two_point", 1) => a + dir_or_x(h - a) * radius_of(app, t).map_or((h - a).len(), |r| r * 2.0),
         ("sketch.slot.center_point", 1) => a + dir_or_x(h - a) * lk("Length").map_or((h - a).len(), |l| l * 0.5),
-        ("sketch.arc.center_point" | "sketch.slot.arc_center", 1) => a + dir_or_x(h - a) * lk("Radius").unwrap_or((h - a).len()),
+        ("sketch.arc.center_point", 1) => a + dir_or_x(h - a) * radius_of(app, t).unwrap_or((h - a).len()),
+        ("sketch.slot.arc_center", 1) => a + dir_or_x(h - a) * lk("Radius").unwrap_or((h - a).len()),
         ("sketch.ellipse", 1) => a + dir_or_x(h - a) * lk("Major radius").unwrap_or((h - a).len()),
         // A typed minor radius puts the third point on the minor axis, on the cursor's side.
         ("sketch.ellipse", 2) => lk("Minor radius").map_or(h, |r| {
@@ -226,10 +277,10 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
         // A typed radius or sweep puts the third point on the arc of that size nearest the cursor.
         ("sketch.arc.three_point", 2) => {
             let Some(start) = t.pts.first().map(|p| p.0) else { return h };
-            if lk("Radius").is_none() && lk("Sweep").is_none() {
+            if radius_of(app, t).is_none() && lk("Sweep").is_none() {
                 return h;
             }
-            arc_through(start, a, h, lk("Radius"), lk("Sweep")).unwrap_or(h)
+            arc_through(start, a, h, radius_of(app, t), lk("Sweep")).unwrap_or(h)
         }
         ("sketch.polygon.edge", 1) => a + dir_or_x(h - a) * lk("Length").unwrap_or((h - a).len()),
         ("sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point", 2) => match lk("Width") {
@@ -372,7 +423,7 @@ const SNAP_REACH: f64 = 7.0;
 fn reach_mm(app: &SolveApp) -> f64 {
     let Some(rect) = app.viewport.rect else { return f64::INFINITY };
     let fov = app.view_fov();
-    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).tan() } else { app.cam.distance * 0.4 };
+    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).det_tan() } else { app.cam.distance * 0.4 };
     let per_point = 2.0 * half / f64::from(rect.height().max(1.0));
     if per_point.is_finite() && per_point > 0.0 { SNAP_REACH * per_point } else { f64::INFINITY }
 }
@@ -495,7 +546,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             let u = dir_or_x(a - first);
             let d = e - first;
             let y = u.cross(d).abs();
-            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).powi(2);
+            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).det_powi(2);
             let r = if k > 1e-12 { y / k.sqrt() } else { y };
             vec![(r, e + u.perp() * (sign(u.perp().dot(d)) * 2.5 * off))]
         }
@@ -632,6 +683,11 @@ fn construction_offset_live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Optio
 /// side, and a box on that click would take it.
 fn boxes_now(t: &Tool) -> Vec<DimBox> {
     let mut boxes = boxes_for(t.cmd, t.pts.len());
+    if let (Some(diameter), true) = (t.radial, has_radial_box(t.cmd)) {
+        for b in boxes.iter_mut().filter(|b| matches!(b.label, "Diameter" | "Radius")) {
+            b.label = if diameter { "Diameter" } else { "Radius" };
+        }
+    }
     // The 3-Point Arc's Radius and Sweep boxes belong to its tangent mode (#20719).
     if t.cmd == "sketch.arc.three_point" && !t.arc_modes {
         boxes.clear();
@@ -708,6 +764,7 @@ pub fn reset(t: &mut Tool) {
     t.dims_stage = usize::MAX;
     t.dims_focus = false;
     t.square = false;
+    t.radial = None;
 }
 
 /// After a draw-drag press that only placed the first point, a short release (or one that lands
@@ -782,7 +839,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
         && let (Some(start), Some(end)) = (t.pts.first(), t.pts.get(1))
     {
         let chord = start.0.dist(end.0);
-        let (radius, sweep) = (locked(app, t, "Radius"), locked(app, t, "Sweep"));
+        let (radius, sweep) = (radius_of(app, t), locked(app, t, "Sweep"));
         if radius.is_some_and(|r| r * 2.0 < chord - 1e-9) {
             return Err("Radius must be at least half the distance between the arc's ends".into());
         }
@@ -790,7 +847,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
             return Err("Sweep must be greater than zero and less than 360 degrees".into());
         }
         if let (Some(r), Some(sw)) = (radius, sweep)
-            && (2.0 * r * (sw * 0.5).sin() - chord).abs() > 1e-6 * (1.0 + chord)
+            && (2.0 * r * (sw * 0.5).det_sin() - chord).abs() > 1e-6 * (1.0 + chord)
         {
             return Err("Radius and Sweep do not fit the distance between the arc's ends: type one of them".into());
         }
@@ -845,7 +902,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
     // Esc in a box ends the shape (the box had the keyboard, so the shortcut didn't see it).
     let in_box =
         app.tool.as_ref().is_some_and(|t| (0..t.dims.len()).any(|i| ui.ctx().memory(|m| m.had_focus_last_frame(egui::Id::unique(("sc_dim", i))))));
-    if in_box && !app.esc_handled && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if in_box && app.viewport.context_menu.is_none() && !app.esc_handled && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.esc_handled = true;
         crate::tools::finish(app);
         return;
@@ -927,7 +984,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     let hover = t.hover.clone().or_else(|| t.pts.last().map(|(p, id)| (*p + Vec2::X, id.clone())));
     let e = shown(app, t, hover.as_ref()?);
     let px = 2.0 * app.cam.half_height() / f64::from(proj.rect.height().max(1.0));
-    let lv = live(app, t, e, px);
+    let lv = radial_live(t, live(app, t, e, px));
     // The 3-Point Arc's centre, a small cross while its third point is placed, in the arc's
     // tangent mode only. Only a marker: no geometry is added (#20719).
     if t.cmd == "sketch.arc.three_point"
@@ -1125,6 +1182,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         && ui.ctx().memory(|m| m.focused().is_none())
         && !egui::Popup::is_any_open(ui.ctx())
         && !crate::ui_kit::Menu::any_open(ui.ctx())
+        && app.viewport.context_menu.is_none()
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open

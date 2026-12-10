@@ -674,10 +674,8 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
         GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             prereqs.insert(*sketch);
         }
-        GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-            if let Some(&id) = name_to_id.get(name.as_ref()) {
-                prereqs.insert(id);
-            }
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+            prereqs.insert(feature.0);
         }
         GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => {
             if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
@@ -754,6 +752,9 @@ fn collect_link_source_prereqs(
             if let Some(&id) = name_to_id.get(name.as_str()) {
                 prereqs.insert(id);
             }
+        }
+        LinkSource::ConstructionPlane { feature } => {
+            prereqs.insert(*feature);
         }
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }

@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 #[test]
 fn projected_ground_shadow_preserves_gaps_and_display_opacity() {
@@ -100,7 +101,7 @@ fn projected_shadow_keeps_the_grouped_ellipse_fallback_and_ground_preference() {
                 assert!(!fallback.is_empty());
                 assert_eq!(fallback, &ellipse.shadow, "unsupported adapters retain main's grouped ellipses");
                 let plane = if follows_model { bottom } else { bottom.min(0.0) };
-                let expected = plane - 1e-3 * (1.0 + (33.0_f64.powi(2) + 4.0_f64.powi(2) + 12.0_f64.powi(2)).sqrt());
+                let expected = plane - 1e-3 * (1.0 + (33.0_f64.det_powi(2) + 4.0_f64.det_powi(2) + 12.0_f64.det_powi(2)).sqrt());
                 for vertex in fallback.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
                     let read = |i| f64::from(f32::from_le_bytes(vertex[i..i + 4].try_into().unwrap()));
                     let point = app.cam.to_frame(Vec3::new(read(0), read(4), read(8)));

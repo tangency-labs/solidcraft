@@ -5,6 +5,7 @@
 //! cone (#24230). A hole, a cylinder or a cone may instead go on the centre of a round edge, moved
 //! by an offset on its face (#18047).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -33,7 +34,7 @@ fn bore_at(s: &Session, x: f64, y: f64, top: f64) {
     let at = Vec3::new(x, y, top - 2.0);
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r;
         assert!(!solid_at(s, p(0.0)) && !solid_at(s, p(2.0)), "the bore about ({x}, {y}) is empty {a} rad from +x");
         assert!(solid_at(s, p(3.0)), "the wall about ({x}, {y}) is solid {a} rad from +x");
     }
@@ -344,7 +345,7 @@ fn pin_at(s: &Session, x: f64, y: f64) {
     let at = Vec3::new(x, y, 12.5);
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r;
         assert!(solid_at(s, p(0.0)) && solid_at(s, p(2.0)), "the cylinder about ({x}, {y}) is solid {a} rad from +x");
         assert!(!solid_at(s, p(4.0)), "beside the cylinder about ({x}, {y}) is empty {a} rad from +x");
     }
@@ -556,7 +557,7 @@ fn wide_bore_at(s: &Session, x: f64, y: f64) {
     let at = Vec3::new(x, y, 10.0);
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r;
         assert!(!solid_at(s, p(0.0)) && !solid_at(s, p(8.0)), "the bore about ({x}, {y}) is empty {a} rad from +x");
         assert!(solid_at(s, p(12.0)), "the wall about ({x}, {y}) is solid {a} rad from +x");
     }
@@ -805,7 +806,7 @@ fn cone_at(s: &Session, x: f64, y: f64) {
     let at = Vec3::new(x, y, 11.0);
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r;
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r;
         assert!(solid_at(s, p(0.0)) && solid_at(s, p(2.0)), "the cone about ({x}, {y}) is solid {a} rad from +x");
         assert!(!solid_at(s, p(3.5)), "beside the cone about ({x}, {y}) is empty {a} rad from +x");
     }

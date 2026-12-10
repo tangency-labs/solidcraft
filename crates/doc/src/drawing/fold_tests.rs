@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, ViewFrame, basis_looking, projected_basis};
 
@@ -91,7 +92,7 @@ fn axonometric_shows_the_axes_at_the_isometric_and_dimetric_ratios() {
     let f = front();
     let shown = |k: [f64; 3], e: Vec3| {
         let got = axonometric(&f, k).unwrap();
-        e.dot(got.x).hypot(e.dot(got.y))
+        e.dot(got.x).det_hypot(e.dot(got.y))
     };
     let depth = -Vec3::Y;
     for e in [Vec3::X, Vec3::Z, depth] {
@@ -249,7 +250,7 @@ fn a_pictorial_view_looks_from_its_corner() {
 /// How long model direction `e` shows in `view`, and its angle on paper from paper x, in degrees.
 fn on_paper(view: &Plane, e: Vec3) -> (f64, f64) {
     let (x, y) = (e.dot(view.x), e.dot(view.y));
-    (x.hypot(y), y.atan2(x).to_degrees())
+    (x.det_hypot(y), y.det_atan2(x).to_degrees())
 }
 
 /// The dimetric view above right of the front view is ISO 5456-3's (§5.2, Figures 7 and 8): the
@@ -263,8 +264,8 @@ fn a_dimetric_view_is_iso_5456_3s() {
     let (full, half) = ((8.0f64 / 9.0).sqrt(), (2.0f64 / 9.0).sqrt());
     assert!((x - full).abs() < EPS && (z - full).abs() < EPS && (y - half).abs() < EPS, "{x} {y} {z}");
     assert!((z_at - 90.0).abs() < 1e-12, "{z_at}");
-    assert!((x_at + (1.0 / (3.0 * 7f64.sqrt())).atan().to_degrees()).abs() < 1e-12, "{x_at}");
-    assert!((y_at - (7f64.sqrt() / 3.0).atan().to_degrees()).abs() < 1e-12, "{y_at}");
+    assert!((x_at + (1.0 / (3.0 * 7f64.sqrt())).det_atan().to_degrees()).abs() < 1e-12, "{x_at}");
+    assert!((y_at - (7f64.sqrt() / 3.0).det_atan().to_degrees()).abs() < 1e-12, "{y_at}");
     assert!((x_at + 7.180_755_781_458).abs() < 1e-9 && (y_at - 41.409_622_109_271).abs() < 1e-9, "{x_at} {y_at}");
 }
 
@@ -530,7 +531,7 @@ fn an_auxiliary_view_of_a_line_shows_its_true_length() {
             let view = auxiliary_basis(&f, q, Projection::Third).unwrap();
             let ((a, b), (c, d)) = (seen(&view, start), seen(&view, end));
             let length = (end - start).len();
-            assert!(((c - a).hypot(d - b) - length).abs() <= 1e-12 * length.max(1.0), "{start:?} {end:?}");
+            assert!(((c - a).det_hypot(d - b) - length).abs() <= 1e-12 * length.max(1.0), "{start:?} {end:?}");
             let ((a, b), (c, d)) = (seen(&f, start), seen(&f, end));
             assert!((((c - a) * q.x + (d - b) * q.y) / length).abs() <= 1e-12, "square to the image");
             assert!((q.len() - 1.0).abs() <= 1e-15);
@@ -551,7 +552,7 @@ fn an_auxiliary_view_of_an_edge_on_face_shows_its_true_shape() {
     assert!((q.x - s).abs() < 1e-15 && (q.y - c).abs() < 1e-15, "{q:?}");
     let view = auxiliary_basis(&f, q, Projection::Third).unwrap();
     let (o, a, b) = (seen(&view, corner), seen(&view, corner + down * 40.0), seen(&view, corner + across * 25.0));
-    let side = |p: (f64, f64)| (p.0 - o.0).hypot(p.1 - o.1);
+    let side = |p: (f64, f64)| (p.0 - o.0).det_hypot(p.1 - o.1);
     assert!((side(a) - 40.0).abs() < EPS && (side(b) - 25.0).abs() < EPS);
     assert!(((a.0 - o.0) * (b.0 - o.0) + (a.1 - o.1) * (b.1 - o.1)).abs() < EPS);
 }

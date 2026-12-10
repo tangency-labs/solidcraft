@@ -543,9 +543,15 @@ impl Session {
         let st = self.model.state();
         let components = self.doc.model_body_components(&st);
         let names = solidcraft_doc::WorldNames::new(&self.doc, &st);
+        // The bodies each placement shows, in the model's order: naming every placement reads
+        // its own bodies once, not every body of the design for each placement (#1147).
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (body, component) in st.bodies.iter().zip(&components) {
+            by_component.entry(*component).or_default().push(&body.name);
+        }
         let mut out = PlacedNames::new();
         for (component, path, _) in self.doc.placements() {
-            for body in st.bodies.iter().zip(&components).filter(|(_, c)| **c == component).map(|(b, _)| b.name.as_str()) {
+            for body in by_component.get(&component).into_iter().flatten().copied() {
                 out.insert((body.to_string(), path.clone()), names.name(body, component, &path));
             }
         }

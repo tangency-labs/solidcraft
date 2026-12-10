@@ -1,6 +1,7 @@
 //! Independent current-geometry intervals for uniform prisms, read off the body's schema 4
 //! record. These are not mesh measurements or certificates of construction history.
 use crate::prism_curve::{Run, segment};
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -188,7 +189,7 @@ fn wall_error(surface: &Surface, d: Vec3, height: f64, work: &mut usize) -> Opti
         // Positive weights turn the control hull into a positional bound.
         // Rank-one weight error perturbs the normalized convex coefficients;
         // the positive minimum weight prevents an unbounded denominator.
-        let error = 2. * variation + 8. * magnitude * rank_error / min_w.powi(2) + 2048. * f64::EPSILON * magnitude / min_w.powi(2);
+        let error = 2. * variation + 8. * magnitude * rank_error / min_w.det_powi(2) + 2048. * f64::EPSILON * magnitude / min_w.det_powi(2);
         best = best.min(error);
     }
     best.is_finite().then_some(best)
@@ -203,8 +204,8 @@ fn segment_same(a: &Seg2, b: &Seg2, tolerance: f64) -> bool {
             center.dist(c) <= tolerance
                 && (radius - r).abs() <= tolerance
                 && (sweep.abs() - s.abs()).abs() * radius <= tolerance
-                && ((Vec2::new(start.cos(), start.sin()) * radius).dist(Vec2::new(t.cos(), t.sin()) * r) <= tolerance
-                    || (Vec2::new(start.cos(), start.sin()) * radius).dist(Vec2::new((t + s).cos(), (t + s).sin()) * r) <= tolerance)
+                && ((Vec2::new(start.det_cos(), start.det_sin()) * radius).dist(Vec2::new(t.det_cos(), t.det_sin()) * r) <= tolerance
+                    || (Vec2::new(start.det_cos(), start.det_sin()) * radius).dist(Vec2::new((t + s).det_cos(), (t + s).det_sin()) * r) <= tolerance)
         }
         _ => false,
     }
@@ -782,7 +783,7 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
             };
             let x = b - a;
             let y = next.end() - next.start();
-            turn += x.cross(y).atan2(x.dot(y));
+            turn += x.cross(y).det_atan2(x.dot(y));
             angular_error += clearance * 8. / x.len() + 256. * f64::EPSILON;
             for (j, t) in outer.segments.iter().enumerate() {
                 if i != j && a.dist(t.start()) <= clearance {
@@ -831,6 +832,7 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn drilled(radius: f64, shift: f64) -> crate::Body {
         use solidcore_record::{Loop2, Region2};
@@ -1035,7 +1037,7 @@ mod tests {
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let corner = |i: usize| {
             let a = i as f64 * std::f64::consts::FRAC_PI_2;
-            Vec3::new(r * a.cos(), r * a.sin(), 0.)
+            Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.)
         };
         // Four quarter circles as rational quadratic splines.
         let curves: Vec<Curve> = (0..4)

@@ -1,3 +1,6 @@
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
 #[test]
 fn secondary_alignment_panel_is_available_for_joint_creation() {
     let mut app = two_boxes();
@@ -725,6 +728,16 @@ fn secondary_alignment_filter_covers_construction_sketch_and_nested_occurrences(
         ] {
             assert!(!alignment_accepts(&app.session, &d, &sel));
         }
+    }
+    // A pick with an id is the construction it names, though an older design calls it after an
+    // origin axis or plane.
+    for (name, origin, axis) in [("BAxis", "X", true), ("BPlane", "XY", false)] {
+        let id = app.session.doc.find_feature(name).unwrap().id;
+        app.session.doc_mut().features.iter_mut().find(|f| f.id == id).unwrap().name = origin.into();
+        let sel = if axis { Sel::Axis { name: origin.into(), feature: Some(id) } } else { Sel::Plane { name: origin.into(), feature: Some(id) } };
+        let pick = alignment_pick(&app.session, &sel, false).unwrap();
+        assert_eq!(pick["reference"], json!({"type": if axis { "construction" } else { "construction_plane" }, "feature": id}));
+        assert_eq!(pick["occurrence"], json!(occ(&app, "B")));
     }
     d.active = 2;
     let a = occ(&app, "A");
@@ -2366,8 +2379,10 @@ fn body_of_a_further_instance_is_its_own_occurrence() {
 /// Round edges snap to their centre; straight ones are not circles.
 #[test]
 fn circles_from_edge_polylines() {
-    let pts: Vec<Vec3> =
-        (0..=24).map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU).map(|t| Vec3::new(5.0 + 3.0 * t.cos(), 2.0 + 3.0 * t.sin(), 7.0)).collect();
+    let pts: Vec<Vec3> = (0..=24)
+        .map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU)
+        .map(|t| Vec3::new(5.0 + 3.0 * t.det_cos(), 2.0 + 3.0 * t.det_sin(), 7.0))
+        .collect();
     let (c, n) = circle_of(&pts).unwrap();
     assert!(c.dist(Vec3::new(5.0, 2.0, 7.0)) < 1e-9 && n.cross(Vec3::Z).len() < 1e-9);
     let line: Vec<Vec3> = (0..10).map(|i| Vec3::new(f64::from(i), 0.0, 0.0)).collect();
@@ -3467,7 +3482,7 @@ fn four_bar() -> SolveApp {
     let (p0, o4) = ([0.0, 20.0], [45.0, 0.0]);
     // The rocker pin: where the coupler (50 from the crank pin) meets the rocker (40 from O4).
     let (dx, dy) = (o4[0] - p0[0], o4[1] - p0[1]);
-    let l = f64::hypot(dx, dy);
+    let l = det::hypot(dx, dy);
     let a = (2500.0 - 1600.0 + l * l) / (2.0 * l);
     let h = (2500.0 - a * a).sqrt();
     let q0 = [p0[0] + dx * a / l - dy * h / l, p0[1] + dy * a / l + dx * h / l];
@@ -4072,8 +4087,8 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the dialog stays open") };
     // The door's face 4 mm off its hinge line meets the block's corner (80, 30) opening, and the
     // face through its hinge line the corner (60, 50) a turn back the other way.
-    let max = (30f64.atan2(80.0) - (4.0 / 80f64.hypot(30.0)).asin()).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let max = (30f64.det_atan2(80.0) - (4.0 / 80f64.det_hypot(30.0)).det_asin()).to_degrees();
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let (lo, hi) = (((min * 10.0) - 1e-6).ceil() / 10.0, ((max * 10.0) + 1e-6).floor() / 10.0);
     assert_eq!(f.limits[0], (true, num(lo, "deg"), num(hi, "deg")), "{:?}", f.found);
     assert!(f.found[0].contains("Door:1") && f.found[0].contains("Block:1") && f.found[0].lines().count() == 2, "{:?}", f.found);
@@ -5483,4 +5498,165 @@ fn interference_window_copies_its_results() {
     h.step(&json!({"widget": "Copy as CSV"})).unwrap();
     h.settle();
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
+}
+
+/// The Motion Trace dialog's preview, a frame of its rows at a time.
+mod motion_trace_preview {
+    use super::*;
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+    use std::time::{Duration, Instant};
+
+    /// Notes whether the rows asked for another frame.
+    #[derive(Default)]
+    struct Host(std::cell::Cell<bool>);
+
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, _: Vec<Field<'_>>) {}
+        fn request_frame_after(&self, _: Duration) {
+            self.0.set(true);
+        }
+    }
+
+    /// The dialog on the four-bar's crank.
+    struct Opened {
+        app: Box<SolveApp>,
+        f: Box<TraceForm>,
+        inputs: Vec<SelInput>,
+        host: Host,
+    }
+
+    impl Opened {
+        fn new() -> Opened {
+            let mut app = Box::new(four_bar());
+            app.start("motion.trace");
+            let mut d = app.dialog.take().unwrap();
+            d.pick(&app.session, face_sel(&app.session, Vec3::new(1.0, 21.0, -3.0)).unwrap());
+            let Kind::Assembly(Asm::Trace(f)) = d.kind else { panic!("no Motion Trace") };
+            let mut o = Opened { app, f, inputs: d.inputs, host: Host::default() };
+            o.frame();
+            o.assert_shows_its_trace();
+            o
+        }
+
+        fn frame(&mut self) {
+            self.host.0.set(false);
+            trace::rows(&mut self.app, &mut self.host, &mut self.f, &self.inputs);
+        }
+
+        fn to(&mut self, value: &str) {
+            self.f.to = value.into();
+            self.frame();
+        }
+
+        /// Trace off the window thread, each trace held until the sender goes.
+        fn hold(&mut self) -> std::sync::mpsc::Sender<()> {
+            let (release, gate) = std::sync::mpsc::channel();
+            self.app.apply_off_thread = Some(Duration::ZERO);
+            self.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+            release
+        }
+
+        /// Frames until none asks for another. The one a trace comes in asks: the viewport draws
+        /// it in the next.
+        fn settle(&mut self) {
+            let until = Instant::now() + Duration::from_secs(60);
+            while self.host.0.get() {
+                assert!(Instant::now() < until, "the trace never came in");
+                std::thread::yield_now();
+                let shown = self.f.shown.clone();
+                self.frame();
+                assert!(self.f.shown == shown || self.host.0.get());
+            }
+        }
+
+        fn stop(&self) -> solidcraft_engine::kernel::Stop {
+            self.f.tracing.as_ref().unwrap().stop.clone()
+        }
+
+        fn params(&self) -> Value {
+            trace::preview_params(trace::params(&self.app.session, &self.f, &self.inputs).unwrap())
+        }
+
+        fn assert_shows_its_trace(&self) {
+            let direct = self.app.session.scratch().execute("motion.trace", &self.params()).unwrap();
+            assert_eq!(self.f.shown.as_ref().map(|(_, r)| r), Some(&Ok(direct)));
+        }
+
+        fn edit_the_design(&mut self) {
+            self.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
+            self.frame();
+        }
+    }
+
+    #[test]
+    fn selecting_and_hiding_trace_nothing_again() {
+        let mut o = Opened::new();
+        let (shown, runs, revision) = (o.f.shown.clone(), trace::STARTED.get(), o.app.session.revision);
+        let (face, rocker) = (face_sel(&o.app.session, Vec3::new(46.0, 1.0, -3.0)).unwrap(), occ(&o.app, "Rocker"));
+        o.app.run("select.set", json!({ "items": [face] })).unwrap();
+        o.frame();
+        o.app.run("browser.visibility", json!({"visible": false, "paths": [[rocker]]})).unwrap();
+        o.frame();
+        assert!(o.app.session.revision >= revision + 2);
+        assert_eq!((trace::STARTED.get(), &o.f.shown), (runs, &shown));
+        o.edit_the_design();
+        assert_eq!(trace::STARTED.get(), runs + 1, "an edit traces again");
+    }
+
+    /// Typing while a trace is under way: no frame waits, the curve before stays, and only the
+    /// last range is traced next, here the first one again, whose trace the second one stopped.
+    #[test]
+    fn only_the_last_range_typed_is_traced_next() {
+        let mut o = Opened::new();
+        let (before, runs) = (o.f.shown.clone(), trace::STARTED.get());
+        let release = o.hold();
+        for to in ["9 deg", "90 deg", "9 deg"] {
+            o.to(to);
+            assert!(o.f.shown == before && o.host.0.get(), "{to}");
+        }
+        let stop = o.stop();
+        assert!(stop.is_stopped() && trace::STARTED.get() == runs + 1);
+        drop(release);
+        o.settle();
+        assert_eq!(trace::STARTED.get(), runs + 2);
+        o.assert_shows_its_trace();
+        assert!(o.app.session.scratch_until(stop).execute("motion.trace", &o.params()).is_err(), "a stopped trace ends early");
+    }
+
+    /// A trace of a design changed since is dropped, with the curve shown; closing the dialog
+    /// stops the one under way.
+    #[test]
+    fn a_trace_of_another_design_is_dropped() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.to("90 deg");
+        let stop = o.stop();
+        o.edit_the_design();
+        assert!(stop.is_stopped() && o.f.shown.is_none());
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+        let _release = o.hold();
+        o.to("45 deg");
+        let stop = o.stop();
+        drop(o.f);
+        assert!(stop.is_stopped());
+    }
+
+    #[test]
+    fn a_trace_that_panics_is_an_error() {
+        let mut o = Opened::new();
+        let _release = o.hold();
+        let gate = o.app.apply_gate.clone().unwrap();
+        let _ = std::thread::spawn(move || {
+            let _held = gate.lock();
+            panic!("leaves the gate poisoned, and the trace panics on it");
+        })
+        .join();
+        o.to("90 deg");
+        o.settle();
+        assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+    }
 }

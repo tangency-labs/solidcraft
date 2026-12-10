@@ -1,10 +1,11 @@
 //! Coincident accepts clicked line bodies as well as explicit sketch points: two lines become collinear (#18232).
 
 use crate::support;
+use cad_geom::det::DetMath;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::ConstraintKind;
+use solidcraft_engine::sketch::{ConstraintKind, WireConstraintKind};
 use solidcraft_ui_egui::scenario::Harness;
 
 fn setup() -> Harness {
@@ -32,7 +33,7 @@ fn clicked_lines_become_collinear_in_both_orders() {
         let (first, second) = if reverse { ("l2", "l1") } else { ("l1", "l2") };
         let end = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
         let (a, b) = (end(&format!("{first}.start")), end(&format!("{first}.end")));
-        let len = (b.x - a.x).hypot(b.y - a.y);
+        let len = (b.x - a.x).det_hypot(b.y - a.y);
         let dir = ((b.x - a.x) / len, (b.y - a.y) / len);
         for q in [end(&format!("{second}.start")), end(&format!("{second}.end"))] {
             let off = q - a;
@@ -61,6 +62,45 @@ fn fixed_line_pair_rejects_without_changing_document_or_history() {
     assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
     assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before);
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A drawn 3D line's end is a point of its own in Coincident (#29210). With 3D curve points
+/// selectable, clicking that end holds it to the 2D point, instead of the whole 3D line swinging
+/// so that it passes through that point.
+#[test]
+fn clicking_a_3d_lines_end_holds_that_end_to_the_2d_point() {
+    let mut h = Harness::new();
+    h.run(&json!([
+        {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
+        {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[10,10],[30,10]],"infer":false}}},
+        {"call":"engine.execute","params":{"command":"sketch.options","params":{"sketch_3d":true}}},
+        {"call":"engine.execute","params":{"command":"sketch.line3d","params":{"points":[[40,40,0],[60,50,20]]}}},
+        {"call":"ui.prefs","params":{"select_3d_curve_points":true}},
+        {"call":"ui.view","params":{"view":"top"}},
+        {"call":"ui.view","params":{"view":"fit"}},
+        {"frames":2},
+        {"start":"sketch.constraint.coincident"},
+        {"click":{"world":[60,50,20]}},
+        {"click":{"sketch":[30,10]}}
+    ]))
+    .unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let sk = &ss.sketch;
+    assert!(
+        !sk.wire_constraints.iter().any(|c| matches!(c.kind, WireConstraintKind::PointOnLine { .. })),
+        "the whole 3D line is not swung onto the 2D point: {:?}",
+        sk.wire_constraints
+    );
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(c.kind, WireConstraintKind::Coincident { .. })),
+        "the clicked end is held to the 2D point: {:?}",
+        sk.wire_constraints
+    );
+    let wire = sk.wires.iter().find(|w| w.fit.len() == 2).expect("the drawn 3D line");
+    let target = ss.plane.to_world(sk.point(sk.resolve_point("l1.end").unwrap()).unwrap());
+    assert!(wire.fit[1].dist(target) < 1e-5, "the clicked end is at the 2D point: {:?} vs {:?}", wire.fit[1], target);
 }
 
 /// The middle of a line is a pick of its own in Coincident: it takes `{midpoint: line}`, so the

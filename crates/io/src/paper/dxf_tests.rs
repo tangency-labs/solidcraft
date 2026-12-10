@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
@@ -73,7 +74,7 @@ fn each_kind_of_line_is_on_its_own_layer() {
         stroke(30.0, 0.25, Some(vec![3.0, 0.75])),
         stroke(40.0, 0.25, Some(vec![12.0, 3.0, 0.5, 3.0])),
         Item::Fill { region: Region2 { outer: square, holes: vec![] } },
-        Item::Picture(Picture { source: 1, rect: Aabb2 { min: p(150.0, 10.0), max: p(170.0, 30.0) }, opacity: 1.0 }),
+        Item::Picture(Picture { source: 1, rect: Aabb2 { min: p(150.0, 10.0), max: p(170.0, 30.0) }, opacity: 1.0, clip: None }),
     ];
     let scene = Scene::new(p(297.0, 210.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     let (text, report) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
@@ -291,8 +292,8 @@ fn a_sheet_of_dense_text_within_the_scene_budget_is_written() {
     // A ring: two circles of four cubic quarters each, the inner one reversed.
     let circle = |r: f64, turn: f64| {
         let (c, k) = (p(300.0, 350.0), 0.552_284_749_830_793_6 * r);
-        let at = |a: f64| c + Vec2::new(a.cos(), a.sin() * turn) * r;
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos() * turn) * k;
+        let at = |a: f64| c + Vec2::new(a.det_cos(), a.det_sin() * turn) * r;
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos() * turn) * k;
         Loop2 {
             segs: (0..4)
                 .map(|i| {

@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
@@ -272,7 +273,7 @@ fn view_dxf_draws_a_bends_arcs_once() {
         let lines = lines(&export(&mut s, c, "omit"));
         // The bend's axis, 4 mm (radius and thickness) above the plate's underside, where the flange's
         // outside meets the edge flanged: on the view, less the camera's target.
-        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().tan() - 30., 4. - 5.);
+        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().det_tan() - 30., 4. - 5.);
         for radius in [2., 4.] {
             let on = |p: Vec2| (p.dist(axis) - radius).abs() < 1e-3;
             let drawn: f64 = lines.iter().filter(|&&(a, b)| on(a) && on(b)).map(|(a, b)| a.dist(*b)).sum();
@@ -466,7 +467,7 @@ fn view_dxf_zero_origin_puts_the_model_origin_at_the_drawing_zero() {
 fn ring(c: Vec2, r: f64, n: usize, from: f64, to: f64) -> Vec<(Vec2, Vec2)> {
     let at = |i: usize| {
         let t = from + (to - from) * i as f64 / n as f64;
-        Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+        Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
     };
     (0..n).map(|i| (at(i), at(i + 1))).collect()
 }
@@ -483,7 +484,7 @@ fn view_dxf_sketch_arcs_keep_projected_centers_radii_angles_and_rectangle_corner
     run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
     run(&mut s, "sketch.arc.center_point", json!({"center":[45,20],"start":[51,20],"end":[45,26]}));
     let top = camera(StandardView::Top);
-    let (sin, cos) = top.pitch.sin_cos();
+    let (sin, cos) = top.pitch.det_sin_cos();
     let projected_y = |world_y: f64| (world_y - 15.) * sin - 5. * cos;
     let center_y = projected_y(20.);
     let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;

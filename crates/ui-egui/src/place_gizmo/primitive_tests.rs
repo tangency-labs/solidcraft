@@ -1,6 +1,7 @@
 //! The primitives' handle: the marker places a new primitive on a face while its dialog is open,
 //! moves one from Edit Feature, and an edit opened again finds it where it was moved.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -73,7 +74,7 @@ fn reopened_at(h: &mut Harness, name: &str, world: [f64; 3]) {
     h.settle();
     let at = h.at(&json!({"handle": "primitive:position"})).expect("the marker is published again");
     let expect = h.at(&json!({"world": world})).unwrap();
-    assert!((at[0] - expect[0]).hypot(at[1] - expect[1]) < 2.0, "the edit opens with the marker where it was moved: {at:?} {expect:?}");
+    assert!((at[0] - expect[0]).det_hypot(at[1] - expect[1]) < 2.0, "the edit opens with the marker where it was moved: {at:?} {expect:?}");
 }
 
 #[test]
@@ -126,7 +127,7 @@ fn marker_moves_a_box_placed_by_its_centre_through_its_centre_fields() {
     // Edit Feature reads the stored centre back with Center chosen (#14487).
     let at = h.at(&json!({"handle": "primitive:position"})).unwrap();
     let expect = h.at(&json!({"world": [20, 15, 10]})).unwrap();
-    assert!((at[0] - expect[0]).hypot(at[1] - expect[1]) < 2.0, "the marker stands under the centre, on the bottom: {at:?} {expect:?}");
+    assert!((at[0] - expect[0]).det_hypot(at[1] - expect[1]) < 2.0, "the marker stands under the centre, on the bottom: {at:?} {expect:?}");
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.extra.contains_key("center") && !d.extra.contains_key("corner")));
     drag(&mut h, [60.0, 35.0, 10.0]);
     let d = h.app.dialog.as_ref().expect("the dialog is open");
@@ -570,7 +571,7 @@ fn a_typed_box_dropped_on_a_round_wall_stands_out_from_it() {
     // take it (as a tilted face does not), rather than stand buried on +Z at the point.
     let before = typed(&h, "corner");
     let a = std::f64::consts::FRAC_PI_4;
-    assert!(!drop_on(&mut h, [40.0 + 10.0 * a.cos(), 25.0 + 10.0 * a.sin(), 20.0]), "45 degrees round the wall does not take it");
+    assert!(!drop_on(&mut h, [40.0 + 10.0 * a.det_cos(), 25.0 + 10.0 * a.det_sin(), 20.0]), "45 degrees round the wall does not take it");
     assert!(typed(&h, "corner").dist(before) < 1e-9, "the box stays where it was: {:?}", typed(&h, "corner"));
 }
 

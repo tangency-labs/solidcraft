@@ -1022,3 +1022,28 @@ fn calls_locking_two_bodies_in_opposite_orders_both_finish() {
     );
     assert!(forward.iter().all(|v| v.is_some() && *v == forward[0]));
 }
+
+/// A ring offset counts its ring as it commits it (#27064); the call around it may still not be
+/// kept (refused, cancelled, out of fuel), and its edit then goes. The ring goes with it: a
+/// refused call counts none, a kept one counts its own (from the review of #28584).
+#[test]
+fn a_call_not_kept_takes_back_the_rings_it_counted() {
+    use solidcore::kernel::WorkCounters;
+    let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("on purpose: refused after a ring", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(Err::<(), Error>(Error::Argument))
+        })
+    });
+    assert_eq!(r, Ok(Err(Error::Argument)));
+    assert_eq!(rings, 0, "the refused call's ring");
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("a ring kept", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(())
+        })
+    });
+    assert_eq!(r, Ok(()));
+    assert_eq!(rings, 1, "the kept call's ring");
+}

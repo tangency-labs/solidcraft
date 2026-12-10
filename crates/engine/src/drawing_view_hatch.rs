@@ -282,7 +282,7 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
 
 /// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly
 /// where the last one ends; a point repeated in a row once.
-fn polygonal(region: &Region2) -> Region2 {
+pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
         points.dedup();

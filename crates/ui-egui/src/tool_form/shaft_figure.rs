@@ -1,4 +1,5 @@
 //! Analytical shaft and hub section from the command preview, including its millimetre scale.
+use cad_geom::det::DetMath;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use solidcraft_engine::cmd::{SplineCircle, SplinePart, SplinePreview};
 use solidcraft_theme::Tokens;
@@ -63,14 +64,14 @@ pub(crate) struct Place {
 impl Place {
     fn at(&self, p: [f64; 2]) -> Pos2 {
         let (dx, dy) = (p[0] - self.centre[0], p[1] - self.centre[1]);
-        let (s, c) = (FRAC_PI_2 - self.up).sin_cos();
+        let (s, c) = (FRAC_PI_2 - self.up).det_sin_cos();
         let (x, y) = (dx * c - dy * s, dx * s + dy * c);
         pos2(self.middle.x + (x * self.scale) as f32, self.middle.y - (y * self.scale) as f32)
     }
 }
 
 fn polar(r: f64, a: f64) -> [f64; 2] {
-    [r * a.cos(), r * a.sin()]
+    [r * a.det_cos(), r * a.det_sin()]
 }
 
 /// The radius of a circle of the preview.
@@ -215,7 +216,7 @@ fn scale_bar(painter: &egui::Painter, rect: Rect, place: &Place, look: &Look<'_>
     if !(want.is_finite() && want > 0.0) {
         return;
     }
-    let power = 10f64.powf(want.log10().floor());
+    let power = 10f64.det_powf(want.det_log10().floor());
     let step = [1.0, 2.0, 5.0].into_iter().rev().find(|m| m * power <= want).unwrap_or(1.0) * power;
     let pixels = (step * mm_per_unit * place.scale) as f32;
     let left = pos2(rect.left() + t.space_8, rect.bottom() - t.space_8);

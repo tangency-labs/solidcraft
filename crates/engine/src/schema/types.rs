@@ -257,15 +257,24 @@ macro_rules! target_point {
 }
 
 target_point!(
-    /// Extrude's `to2` and Surface Extrude's `to`: a [`Point3`], with the handler's message.
+    /// Surface Extrude's `to`: a [`Point3`], with the handler's message.
     ToPoint,
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point the extent follows
-/// (#8527), as `extent_param` reads them. Kept as given, for the handler.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
+/// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
+        object_target!(
+            $(#[$doc])* $name,
+            $message,
+            "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused.",
+            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."
+        );
+    };
+    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Value);
@@ -300,8 +309,8 @@ macro_rules! object_target {
                 json_schema!({
                     "anyOf": [
                         point,
-                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused."},
-                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."},
+                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
+                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
                         {"type": "string", "description": "A plane's name, as {plane: name}."}
                     ]
                 })
@@ -320,11 +329,20 @@ object_target!(
     FromObject,
     "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
 );
+object_target!(
+    /// Extrude's `to2`: a point, a plane or a construction point, with the handler's message.
+    ToObject2,
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
+);
 
-target_point!(
-    /// Revolve's `to`: a [`Point3`], with the handler's message.
+object_target!(
+    /// Revolve's `to`: a point, a plane or a construction point, with the handler's message.
     RevolveToPoint,
-    "must be a point [x, y, z] to turn to"
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves."
 );
 
 target_point!(
@@ -1201,15 +1219,21 @@ impl JsonSchema for DirectionParam {
     }
 }
 
-/// The `extent` keyword: only `through_all` (ignoring case) is meaningful.
+/// The `extent` keyword: `through_all` or `to_next` (ignoring case).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ExtentKeyword;
+pub enum ExtentKeyword {
+    /// The same as `through_all: true`.
+    ThroughAll,
+    /// The same as `to_next: true`.
+    ToNext,
+}
 
 impl<'de> Deserialize<'de> for ExtentKeyword {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword),
-            _ => Err(D::Error::custom("must be through_all")),
+            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
+            Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
+            _ => Err(D::Error::custom("must be through_all or to_next")),
         }
     }
 }
@@ -1219,7 +1243,7 @@ impl JsonSchema for ExtentKeyword {
         "ExtentKeyword".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        enum_schema(&["through_all"], "\"through_all\" (any case) is the same as through_all: true.")
+        enum_schema(&["through_all", "to_next"], "\"through_all\" (any case) is the same as through_all: true, \"to_next\" as to_next: true.")
     }
 }
 

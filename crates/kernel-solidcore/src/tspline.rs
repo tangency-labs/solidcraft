@@ -6,6 +6,7 @@
 //! Every edge is an exact piece of its patch's side (a Bézier segment of the side's control
 //! points) and its pcurve on each face it bounds a straight line in that patch's parameters.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use solidcore_record::brep as b;
@@ -64,7 +65,7 @@ fn recharted(surface: &NurbsSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f6
         surface
             .derivs([u, v])
             .and_then(|(_, a, c)| solidcore_ops::form_curves::transverse_sine(a, c))
-            .is_none_or(|angle| angle < 0.5_f64.to_radians().sin())
+            .is_none_or(|angle| angle < 0.5_f64.to_radians().det_sin())
     });
     if singular { crate::fill::rechart_tensor(&body, surface, boundaries, tolerance) } else { Ok((body, 0.0)) }
 }

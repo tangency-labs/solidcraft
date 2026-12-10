@@ -51,6 +51,7 @@
 //! and a stack whose width changes along the path (each piece takes the width at its start) give a
 //! notice. Past the standard's own limit for a proud end the notice names it (Q135).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use solidcraft_kernel::curves as curve;
@@ -359,7 +360,7 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
         let (_, b) = laid[joint - 1].ends();
         let (_, t1) = laid[joint - 1].tangents();
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
-        let r = wide * (1.0 + (angle.abs() / 2.0).tan()) + height + 1.0;
+        let r = wide * (1.0 + (angle.abs() / 2.0).det_tan()) + height + 1.0;
         for (k, way) in [(joint - 1, middle), (joint, scale(middle, -1.0))] {
             if let Some(body) = pieces[k].take() {
                 let cut = past(b, way, affine::apply_point(&quarter, middle), n, r)?;
@@ -443,7 +444,7 @@ pub fn edge_weld_folded(legs: &[EdgeWeld], ends: [EdgeEnd; 2], corner: EdgeCorne
         }
         let middle = affine::apply_point(&affine::rotation([0.0; 3], left_a, fold / 2.0)?, ta);
         let up = affine::apply_point(&affine::rotation([0.0; 3], left_a, FRAC_PI_2)?, middle);
-        let slope = (fold.abs() / 2.0).tan();
+        let slope = (fold.abs() / 2.0).det_tan();
         let r = lo.abs().max(hi.abs()) + height * (1.0 + slope) + 1.0;
         if fold < 0.0 {
             // in a fold each leg's cap stops at the mitre
@@ -698,7 +699,7 @@ fn mitre(secs: [Section; 2], b: [f64; 3], ways: [[f64; 3]; 2], angle: f64, quart
     let (part, outer): (Part, fn(&Section) -> f64) = if angle > 0.0 { (Part::Right, |s| -s.lo) } else { (Part::Left, |s| s.hi) };
     let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, ways[0]);
     let across = affine::apply_point(quarter, middle);
-    let slope = (angle.abs() / 2.0).tan();
+    let slope = (angle.abs() / 2.0).det_tan();
     let mut bodies = Vec::new();
     for (k, sec) in secs.iter().enumerate() {
         let reach = outer(sec);
@@ -826,7 +827,7 @@ pub fn edge_weld_on_as(
         if cos <= 0.0 {
             return Err(EdgeRefusal::EndNotSquare { plate: i });
         }
-        tilt = tilt.max(cos.min(1.0).acos().to_degrees());
+        tilt = tilt.max(cos.min(1.0).det_acos().to_degrees());
     }
     let laid = lay(start, path, n, tol)?;
     let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;

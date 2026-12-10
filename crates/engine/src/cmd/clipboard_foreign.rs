@@ -271,7 +271,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
         // Nonliteral unitless length inputs are interpreted in their design's display units.
-        // Make that unit explicit before moving the expressions to a design with other units.
+        // Make that unit explicit before moving the expressions to a design with other units. A
+        // formula's `=` (`=w`, #4681) is read only at the start, so it stays out of `(…)`.
         if copy.doc.units != s.doc.units {
             for (_, e, kind) in feature.kind.inputs_mut() {
                 if kind == solidcraft_doc::expr::Kind::Length
@@ -282,7 +283,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     })?
                     .unitless()
                 {
-                    *e = format!("({e}) * {scale} mm").into();
+                    *e = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e.as_str())).into();
                 }
             }
         }

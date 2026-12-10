@@ -1414,6 +1414,7 @@ impl Summary {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use super::{THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};
@@ -1425,15 +1426,15 @@ mod tests {
 
     #[test]
     fn command_state_tracks_persistent_effects_and_transient_analyses() {
-        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, StateOverlay, command_state, ribbon_pressed};
+        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, SURFACE_TYPES, StateOverlay, command_state, ribbon_pressed};
         let mut s = Session::default();
         boxed(&mut s, 10.0);
         let overlay = StateOverlay::default();
-        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS]) {
+        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS, &SURFACE_TYPES]) {
             let (on, off) = match id {
                 "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
                 "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
-                COMPONENT_COLORS => (json!({"enabled": true}), json!({"enabled": false})),
+                COMPONENT_COLORS | SURFACE_TYPES => (json!({"enabled": true}), json!({"enabled": false})),
                 _ => (json!({}), json!({"clear": true})),
             };
             for (params, active) in [(on, true), (off, false)] {
@@ -2303,9 +2304,9 @@ mod tests {
         let [x, y] = [thinnest["point"][0].as_f64().unwrap(), thinnest["point"][1].as_f64().unwrap()];
         // On the hole's wall, on the side toward the end face, and within 20 degrees of facing it
         // (any display of a 3 mm circle has a point that close).
-        assert!((((x - 8.0).powi(2) + (y - 10.0).powi(2)).sqrt() - 3.0).abs() < 1e-6, "{thinnest}");
+        assert!((((x - 8.0).det_powi(2) + (y - 10.0).det_powi(2)).sqrt() - 3.0).abs() < 1e-6, "{thinnest}");
         let cos = (8.0 - x) / 3.0;
-        assert!(cos > 20f64.to_radians().cos(), "{thinnest}");
+        assert!(cos > 20f64.to_radians().det_cos(), "{thinnest}");
         assert!((t - (8.0 / cos - 3.0)).abs() < 1e-6, "{t} at {x}, {y}");
         assert!(t < 5.5);
         assert!(body["below_min"].as_u64().unwrap() > 0);

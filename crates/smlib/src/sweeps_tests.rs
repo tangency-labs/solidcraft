@@ -1,5 +1,6 @@
 //! The sweeps against analytic volumes, each result a valid closed solid.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::*;
@@ -29,7 +30,7 @@ fn extrusions_straight_and_drafted() {
     let b = Brep::extrude(&rect, [0.0, 0.0, 1.0], 5.0, 0.0, DraftCorner::default(), true).unwrap();
     assert_close(solid_volume(&b, "prism"), 300.0, 1e-9, "prism");
     // A disc drafted 5 degrees in over 4 mm: a frustum of radii 5 and 5 - 4 tan 5.
-    let r2 = 5.0 - 4.0 * 5f64.to_radians().tan();
+    let r2 = 5.0 - 4.0 * 5f64.to_radians().det_tan();
     let b = Brep::extrude(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 1.0], 4.0, 5f64.to_radians(), DraftCorner::default(), true).unwrap();
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
 }
@@ -85,7 +86,7 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
     // for the cubics' area, the circles' closed forms for theirs).
     let nodes: Vec<(f64, f64)> = (1..=16)
         .map(|i| {
-            let mut x = (PI * (f64::from(i) - 0.25) / 16.5).cos();
+            let mut x = (PI * (f64::from(i) - 0.25) / 16.5).det_cos();
             let mut dp = 1.0;
             for _ in 0..100 {
                 let (mut p0, mut p1) = (1.0, x);
@@ -110,19 +111,19 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
             let at = |c: &[f64; 4], i: usize| c.iter().zip(&p).map(|(c, q)| c * q[i]).sum::<f64>();
             let (x, y, dx, dy) = (at(&b, 0), at(&b, 1), at(&db, 0), at(&db, 1));
             area += w * 0.5 * (x * dy - y * dx);
-            length += w * dx.hypot(dy);
+            length += w * dx.det_hypot(dy);
         }
     }
     // The half circles about (cx, cy) from angle a over pi: 0.5 (r^2 pi + r (cx (sin b - sin a) - cy (cos b - cos a))).
     for (c, a) in [([end[0], end[1] - r], PI / 2.0), ([start[0], start[1] - r], 1.5 * PI)] {
         let b2 = a + PI;
-        area += 0.5 * (r * r * PI + r * (c[0] * (b2.sin() - a.sin()) - c[1] * (b2.cos() - a.cos())));
+        area += 0.5 * (r * r * PI + r * (c[0] * (b2.det_sin() - a.det_sin()) - c[1] * (b2.det_cos() - a.det_cos())));
         length += r * PI;
     }
     let (y0, x0, x1) = (end[1] - 2.0 * r, end[0], start[0]);
     area += 0.5 * (x0 * (start[1] - 2.0 * r) - y0 * x1);
-    length += (x1 - x0).hypot(start[1] - end[1]);
-    let t = taper.tan();
+    length += (x1 - x0).det_hypot(start[1] - end[1]);
+    let t = taper.det_tan();
     let want = z * area + length * t * z * z / 2.0 + PI * t * t * z * z * z / 3.0;
     assert_close(solid_volume(&b, "drafted stadium"), want, 1e-6, "drafted stadium");
 }
@@ -423,7 +424,7 @@ fn a_closed_rounded_sweep_inner_edge_8e_6_to_1_2e_5_inside_builds() {
 
 /// `x` turned by `a` about z, then lifted `z`.
 fn turn_up(a: f64, k: f64, z: f64) -> Affine {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     Affine { m: [[k * c, k * s, 0.0], [-k * s, k * c, 0.0], [0.0, 0.0, 1.0]], t: [0.0, 0.0, z] }
 }
 
@@ -459,14 +460,20 @@ fn sweeps_through_stations() {
 /// check passes and the faces on cylinders. With `hole` the D is a hole in a 40 square.
 fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
     let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
-    let at = |a: f64| [8.0 * a.cos(), 8.0 * a.sin(), 0.0];
-    let reference = [a0.cos(), a0.sin(), 0.0];
+    let at = |a: f64| [8.0 * a.det_cos(), 8.0 * a.det_sin(), 0.0];
+    let reference = [a0.det_cos(), a0.det_sin(), 0.0];
     let arc = Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, 1.0], reference, radius: 8.0, start: 0.0, end: a1 - a0 };
     let d = vec![arc, Curve::Line { start: at(a1), end: at(a0) }];
     let profile = if hole {
         // the hole runs the other way: its arc clockwise about z
-        let back =
-            Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, -1.0], reference: [a1.cos(), a1.sin(), 0.0], radius: 8.0, start: 0.0, end: a1 - a0 };
+        let back = Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, -1.0],
+            reference: [a1.det_cos(), a1.det_sin(), 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: a1 - a0,
+        };
         let mut p = polygon(&[[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]]);
         p.extend([Curve::Line { start: at(a0), end: at(a1) }, back]);
         p
@@ -492,7 +499,7 @@ fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
 #[test]
 fn a_twisted_arc_about_the_axis_sweeps_its_cylinder() {
     let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
-    let area = 32.0 * (a1 - a0) + 32.0 * (TAU - (a1 - a0)).sin();
+    let area = 32.0 * (a1 - a0) + 32.0 * (TAU - (a1 - a0)).det_sin();
     for twist in [PI / 4.0, -PI / 4.0, 0.0] {
         let (volume, cylinders) = d_through_stations(twist, 1.0, false);
         assert_eq!(cylinders, 1, "twist {twist}");

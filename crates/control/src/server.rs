@@ -1007,8 +1007,8 @@ impl Hub {
             if reader.get_ref().stop_requested() {
                 break;
             }
-            let line = match input {
-                Ok(Some(l)) => String::from_utf8_lossy(&l).into_owned(),
+            let raw = match input {
+                Ok(Some(l)) => l,
                 Ok(None) => break,
                 // Closed without a word: a client that connected early and only now sends its first
                 // request would read a line here as the reply to it. It finds the connection closed
@@ -1019,6 +1019,10 @@ impl Hub {
                     break;
                 }
             };
+            // Bytes that are not UTF-8 are replaced only to find a blank line and the token, so a
+            // request in another encoding is told what is wrong with it, not that it is
+            // unauthorized. The request itself is read from the bytes, below.
+            let line = String::from_utf8_lossy(&raw);
             if line.trim().is_empty() {
                 continue;
             }
@@ -1037,7 +1041,14 @@ impl Hub {
                     }
                 }
             }
-            let reply = match serde_json::from_str::<Value>(&line) {
+            // A line that is not UTF-8 is not JSON. Read with its other bytes replaced it was run
+            // with text the client never sent: `file.save_as` with a path in a legacy code page
+            // saved under another name.
+            let request = match std::str::from_utf8(&raw) {
+                Ok(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string()),
+                Err(_) => Err("the request is not UTF-8".to_string()),
+            };
+            let reply = match request {
                 Ok(msg) => {
                     let id = msg.get("id").cloned().unwrap_or(Value::Null);
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2220,6 +2231,52 @@ mod tests {
         let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
+    }
+
+    /// A request line that is not UTF-8 is not JSON: it is refused as any other bad line, and
+    /// the connection goes on serving. Read with its other bytes replaced it was run instead, so
+    /// `file.save_as` with a path in a legacy code page (`café` as Latin-1) saved under a name
+    /// the client never sent.
+    #[test]
+    fn a_request_that_is_not_utf8_is_refused_not_run_with_its_text_changed() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = ran.clone();
+        std::thread::spawn(move || {
+            for req in rx {
+                seen.lock().unwrap().push(req.method.clone());
+                let _ = req.reply.send(json!({"ok": true, "result": null}));
+            }
+        });
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let save = json!({"id": 1, "method": "engine.execute", "token": token, "params": {"command": "file.save_as", "params": {"path": "caf?.sc"}}});
+        // 0xE9 is `é` in Latin-1, and on its own it is not UTF-8.
+        let mut bytes: Vec<u8> = save.to_string().bytes().map(|b| if b == b'?' { 0xE9 } else { b }).collect();
+        bytes.push(b'\n');
+        s.write_all(&bytes).unwrap();
+        writeln!(s, "{}", json!({"id": 2, "method": "ui.inspect"})).unwrap();
+        let mut reader = BufReader::new(s);
+        let mut read_reply = || {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let refused = read_reply();
+        assert_eq!((&refused["ok"], &refused["error"]), (&json!(false), &json!("bad JSON: the request is not UTF-8")), "{refused}");
+        let next = read_reply();
+        assert_eq!((&next["id"], &next["ok"]), (&json!(2), &json!(true)), "the connection keeps serving: {next}");
+        assert_eq!(*ran.lock().unwrap(), ["ui.inspect"], "the request that was not UTF-8 never reached the app");
     }
 
     /// A request longer than the cap is refused instead of allocated.

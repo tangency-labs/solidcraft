@@ -9,6 +9,7 @@
 //! Coordinates are read as they are stored in millimetres (KiCad models are authored in its
 //! 3D frame); the footprint transform is applied by the caller.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -677,7 +678,7 @@ impl Reader {
             for lon in 0..n {
                 let p0 = std::f64::consts::TAU * lon as f64 / n as f64;
                 let p1 = std::f64::consts::TAU * (lon + 1) as f64 / n as f64;
-                let at = |t: f64, p: f64| Vec3::new(r * t.sin() * p.cos(), r * t.cos(), r * t.sin() * p.sin());
+                let at = |t: f64, p: f64| Vec3::new(r * t.det_sin() * p.det_cos(), r * t.det_cos(), r * t.det_sin() * p.det_sin());
                 self.quad(at(t0, p0), at(t1, p0), at(t1, p1), at(t0, p1), transform);
             }
         }
@@ -692,7 +693,7 @@ impl Reader {
         let z1 = h * 0.5;
         let ring = |z: f64, radius: f64, i: usize| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            Vec3::new(radius * a.cos(), z, radius * a.sin())
+            Vec3::new(radius * a.det_cos(), z, radius * a.det_sin())
         };
         for i in 0..n {
             let (a0, a1) = (ring(z0, r, i), ring(z0, r, i + 1));

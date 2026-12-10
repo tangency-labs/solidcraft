@@ -57,6 +57,30 @@ fn a_cylinder_axis_is_its_expressions_evaluated() {
     assert_eq!(*axis, Direction::new([0.0, 0.0, -1.0]));
 }
 
+/// A mirror across the box's bottom face (a plane through z = 0, normal −Z) gives the reflection
+/// with no translation, and the JSON writes that 0 as 0, not -0 (docs/formats/exchange-snapshot.md).
+#[test]
+fn a_mirror_through_the_origin_writes_no_negative_zero() {
+    let mut doc = box_doc("20 mm");
+    let bottom = cad_values::Plane { origin: cad_values::Vec3::new(5.0, 5.0, 0.0), x: cad_values::Vec3::X, y: cad_values::Vec3::new(0.0, -1.0, 0.0) };
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: solidcraft_doc::PlaneRef::Custom { plane: bottom },
+            bodies: vec![solidcraft_doc::BodyName("Body1".into())],
+            combine: false,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let s = snap_with(&doc, Vec::new()).unwrap();
+    let FeatureKind::Mirror { transform: Some(t), .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };
+    assert_eq!(t.0, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let json = to_json(&s).unwrap();
+    assert!(!json.contains("-0.0"), "a -0 in {}", serde_json::to_string(&s.features[1].kind).unwrap());
+}
+
 /// Suppressing the hole fills it: six planes, the full volume; the design itself keeps it.
 #[test]
 fn suppressing_a_feature_rebuilds_without_it() {

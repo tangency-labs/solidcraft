@@ -16,6 +16,7 @@
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
+use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1058,8 +1059,8 @@ fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.acos();
-    let radius = length / half.tan();
+    let half = w.det_acos();
+    let radius = length / half.det_tan();
     let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
@@ -1360,12 +1361,12 @@ mod tests {
     #[test]
     fn an_edge_on_circle_draws_end_to_end_over_its_whole_diameter() {
         let (r, phase, w) = (2.0, 20_f64.to_radians(), FRAC_1_SQRT_2);
-        let on = |angle: f64| Vec2::new(3.0 + r * (angle - phase).cos(), 5.0);
+        let on = |angle: f64| Vec2::new(3.0 + r * (angle - phase).det_cos(), 5.0);
         let mut path: Vec<Seg2> = Vec::new();
         let mut turned = 0;
         for k in 0..4 {
             let (from, to) = (f64::from(k) * FRAC_PI_2, f64::from(k + 1) * FRAC_PI_2);
-            let apex = Vec2::new(3.0 + r * ((from + to) / 2.0 - phase).cos() / w, 5.0);
+            let apex = Vec2::new(3.0 + r * ((from + to) / 2.0 - phase).det_cos() / w, 5.0);
             let segs = edge_on(on(from), apex, on(to), w).unwrap();
             assert!(segs.iter().all(|seg| matches!(seg, Seg2::Line { .. })), "{segs:?}");
             if segs.len() == 2 {

@@ -2352,6 +2352,11 @@ fn insert_design_configuration_picker_refuses_a_row_replaced_after_it_was_offere
     let identity = ask.rows.row_identity(row);
 
     source.execute("edit.undo", &json!({})).unwrap();
+    // SolidCraft never gives a row id twice (#28014): the counter set back, as in a file another
+    // program wrote, gives the replacement the offered row's id.
+    let mut design = (*source.doc).clone();
+    design.next_id = row;
+    source = Session::new(design);
     source.execute("config.row", &json!({"name": "Replacement", "values": {"L": "35 mm"}})).unwrap();
     assert_eq!(source.doc.configs.rows.iter().find(|choice| choice.name == "Replacement").unwrap().id, row);
     assert_ne!(source.doc.configs.row_identity(row), identity);

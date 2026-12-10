@@ -12,6 +12,7 @@ use crate::{
     SolveApp,
     browser::{Row, Spec, node_row},
     context_menu::Target,
+    i18n::LocaleNames as _,
     ui_kit::browser::Rows,
 };
 
@@ -27,43 +28,57 @@ pub(crate) fn has_links(app: &SolveApp, sketch: u64) -> bool {
 /// A link's source in the interface language. The engine's `describe()` stays English (its text
 /// is part of command results and error messages); only this browser/history label is localized.
 fn source_label(app: &SolveApp, src: &LinkSource) -> String {
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let name = |text: &str| locale.given_name(text);
     match src {
         LinkSource::Edge { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.edge_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.edge", body = body)
+                tr!(app, "ui.sketch_link_source.edge", body = &name(body))
             }
         }
         LinkSource::Face { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.face_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.face", body = body)
+                tr!(app, "ui.sketch_link_source.face", body = &name(body))
             }
         }
-        LinkSource::Body { body } => body.clone(),
+        LinkSource::Body { body } => name(body),
         LinkSource::Vertex { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.vertex_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.vertex", body = body)
+                tr!(app, "ui.sketch_link_source.vertex", body = &name(body))
             }
         }
         LinkSource::ViewEdge { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.view_edge_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.view_edge", body = body)
+                tr!(app, "ui.sketch_link_source.view_edge", body = &name(body))
             }
         }
         LinkSource::SketchCurve { curve, .. } => tr!(app, "ui.sketch_link_source.sketch_curve", curve = curve),
         LinkSource::SketchPoint { point, .. } => tr!(app, "ui.sketch_link_source.sketch_point", point = point),
         LinkSource::Origin => tr!(app, "ui.sketch_link_source.origin").to_string(),
-        LinkSource::ConstructionPoint { name } => tr!(app, "ui.sketch_link_source.construction_point", name = name),
-        LinkSource::Axis { name } => tr!(app, "ui.sketch_link_source.axis", name = name),
-        LinkSource::SketchAxis { name } => tr!(app, "ui.sketch_link_source.sketch_axis", name = name),
-        LinkSource::Plane { name } => tr!(app, "ui.sketch_link_source.plane", name = name),
+        // A construction feature, by the name it has now (#28953).
+        LinkSource::ConstructionPoint { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.construction_point", name = &name(&label))
+        }
+        LinkSource::ConstructionAxis { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.axis", name = &name(&label))
+        }
+        LinkSource::ConstructionPlane { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.plane", name = &name(&label))
+        }
+        LinkSource::Axis { name: n } => tr!(app, "ui.sketch_link_source.axis", name = &name(n)),
+        LinkSource::SketchAxis { name: n } => tr!(app, "ui.sketch_link_source.sketch_axis", name = &name(n)),
+        LinkSource::Plane { name: n } => tr!(app, "ui.sketch_link_source.plane", name = &name(n)),
         LinkSource::OnSurface { curve, .. } => tr!(app, "ui.sketch_link_source.on_surface", curve = curve),
         LinkSource::Intersection { a, b } => {
             let a = source_label(app, a);
@@ -74,14 +89,14 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.spun_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.spun", body = body)
+                tr!(app, "ui.sketch_link_source.spun", body = &name(body))
             }
         }
         LinkSource::Iso { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.iso_named").to_string()
             } else {
-                tr!(app, "ui.sketch_link_source.iso", body = body)
+                tr!(app, "ui.sketch_link_source.iso", body = &name(body))
             }
         }
         LinkSource::FaceOffset { body, distance, .. } => {
@@ -89,7 +104,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.face_offset_named", distance = &distance)
             } else {
-                tr!(app, "ui.sketch_link_source.face_offset", body = body, distance = &distance)
+                tr!(app, "ui.sketch_link_source.face_offset", body = &name(body), distance = &distance)
             }
         }
         LinkSource::Text { text, .. } => {
@@ -270,11 +285,19 @@ mod tests {
         }
         assert_eq!(label(&h.app, &lowercase_body), "Face of plate");
 
+        let mut default_body = face_link.clone();
+        default_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut default_body.source {
+            *body = "Body1".into();
+        }
+        assert_eq!(label(&h.app, &default_body), "Face of Body1");
+
         h.app.preferences.language = "zh".into();
         let _scope = solidcraft_ui_text::scope("zh");
         assert_eq!(label(&h.app, &face_link), "Plate 的面 (A:2)");
         assert_eq!(label(&h.app, &sketch_curve), "草图曲线 c4");
         assert_eq!(label(&h.app, &lowercase_body), "plate 的面");
+        assert_eq!(label(&h.app, &default_body), "实体1 的面");
     }
 
     #[test]

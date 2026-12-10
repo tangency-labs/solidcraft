@@ -1948,6 +1948,7 @@ fn cpu_saved_closed_optics_do_not_broaden_geometry_or_guess_stale_targets() {
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
 fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offline() {
+    use cad_geom::det::DetMath;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("solidcraft-cpu-saved-sheet-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -1986,11 +1987,11 @@ fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offl
     assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status.error);
     let frame = handle.frame().unwrap().unwrap();
     let decoded = image::load_from_memory(frame.png()).unwrap().to_rgba8();
-    let f = ((1.0f64 - 1.51) / (1.0 + 1.51)).powi(2);
+    let f = ((1.0f64 - 1.51) / (1.0 + 1.51)).det_powi(2);
     let rgb = [0.1f64, 0.2, 0.0].map(|sigma| {
-        let a = (-sigma * 2.0).exp();
+        let a = (-sigma * 2.0).det_exp();
         let denominator = 1.0 - f * f * a * a;
-        let scene = f + (1.0 - f).powi(2) * (f * a * a + a) / denominator;
+        let scene = f + (1.0 - f).det_powi(2) * (f * a * a + a) / denominator;
         solidcraft_color::srgb::encode8(scene / (1.0 + scene))
     });
     assert_eq!(decoded.get_pixel(0, 0).0, [rgb[0], rgb[1], rgb[2], 255]);
@@ -2684,6 +2685,7 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         let channel = |i: usize| f32::from_bits(word(bytes, offset + 8 + i * 4));
         [channel(3), channel(2), channel(1), channel(0)]
     }
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_doc::render_coat::SavedCoat;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
@@ -2731,13 +2733,13 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         assert_eq!(raw[3], 1.0);
         // Closed-form normal-incidence coat over an IOR1 Lambert substrate.
         // The model's conservative entry/exit factor uses its45-degree bound.
-        let f0 = ((1.7_f64 - 1.0) / (1.7 + 1.0)).powi(2);
-        let bound = f0 + (1.0 - f0) * (1.0 - 1.0 / SQRT_2).powi(5);
-        let attenuation = (1.0 - 0.63 * bound).powi(2);
-        let highlight = 0.63 * f0 / (4.0 * 0.61_f64.powi(4));
+        let f0 = ((1.7_f64 - 1.0) / (1.7 + 1.0)).det_powi(2);
+        let bound = f0 + (1.0 - f0) * (1.0 - 1.0 / SQRT_2).det_powi(5);
+        let attenuation = (1.0 - 0.63 * bound).det_powi(2);
+        let highlight = 0.63 * f0 / (4.0 * 0.61_f64.det_powi(4));
         let expected = [128_u8, 64, 32].map(|code| {
             let encoded = f64::from(code) / 255.0;
-            let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).powf(2.4) };
+            let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).det_powf(2.4) };
             linear * attenuation + highlight
         });
         for (actual, expected) in raw[..3].iter().zip(expected) {
@@ -3073,13 +3075,11 @@ mod bounded_render_preparation {
     use crate::render_preparation::{Kind, finish, prepare};
     use solidcraft_render::job::{CancelToken, CpuHost, JobId};
 
-    fn camera_bits(camera: Option<solidcraft_viewport::Camera>) -> Option<(solidcraft_viewport::UpAxis, [u64; 8])> {
-        camera.map(|camera| {
-            (
-                camera.up,
-                [camera.target.x, camera.target.y, camera.target.z, camera.yaw, camera.pitch, camera.roll, camera.distance, camera.fov]
-                    .map(f64::to_bits),
-            )
+    fn camera_bits(
+        camera: Option<solidcraft_viewport::Camera>,
+    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
+        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
+            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
         })
     }
     fn fixture() -> (Session, CpuHost) {
@@ -3137,8 +3137,11 @@ mod bounded_render_preparation {
 
     #[test]
     fn cancelled_or_unverified_source_host_and_owner_changes_never_publish_a_prepared_job() {
-        for change in 0..5 {
+        for change in 0..6 {
             let (mut session, host) = fixture();
+            if change == 5 {
+                session.render_camera = Some(solidcraft_viewport::Camera::default());
+            }
             let cancel = CancelToken::default();
             let prepared = prepare(session.scratch(), Kind::Start, params(), cancel.clone()).unwrap();
             match change {
@@ -3151,6 +3154,11 @@ mod bounded_render_preparation {
                     assert!(finish(&mut unrelated, prepared).is_err());
                     assert_eq!(host.admitted_bytes(), 0);
                     continue;
+                }
+                5 => {
+                    let frame = solidcraft_viewport::ViewFrame::new(cad_values::Vec3::X, cad_values::Vec3::Z);
+                    assert!(frame.is_some());
+                    session.render_camera = Some(solidcraft_viewport::Camera { frame, ..Default::default() });
                 }
                 _ => panic!("unexpected prepared-source rejection fixture"),
             }
@@ -4152,4 +4160,55 @@ fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
 
     let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
     assert!(raster["admission"].get("estimated_work_units").is_none());
+}
+
+#[test]
+fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consumes_request() {
+    let (mut s, host) = session();
+    s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    let fitted = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(1.0, 2.0, 3.0),
+        yaw: 0.7,
+        pitch: -0.3,
+        roll: 0.15,
+        distance: 42.0,
+        fov: 0.5,
+        ..Default::default()
+    };
+    assert_ne!(json!(custom), fitted);
+    s.execute("render.camera.set", &json!({"camera": custom})).unwrap();
+
+    // Simulate desktop `follow_view_request` consuming the transient viewport camera request.
+    assert_eq!(s.camera.take(), Some(custom));
+    assert!(s.camera.is_none());
+
+    let inspected = s.execute("render.camera.get", &json!({})).unwrap();
+    assert_eq!(inspected["explicit_view"], json!(true));
+    assert_eq!(inspected["camera"], json!(custom));
+
+    let no_settings = s.execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(no_settings["request"]["camera"], json!(custom));
+
+    let settings_without_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(settings_without_camera["request"]["camera"], json!(custom));
+
+    let other = solidcraft_viewport::Camera { yaw: -0.8, pitch: 0.4, distance: 75.0, ..Default::default() };
+    let explicit_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48, "camera": other}})).unwrap();
+    assert_eq!(explicit_camera["request"]["camera"], json!(other));
+
+    let started_default = s.execute("render.start", &json!({})).unwrap();
+    let default_id: JobId = serde_json::from_value(started_default["job"].clone()).unwrap();
+    let default_status = s.execute("render.status", &json!({"job": default_id})).unwrap();
+    assert_eq!(default_status["request"]["camera"], json!(custom));
+    s.execute("render.cancel", &json!({"job": default_id})).unwrap();
+    finish(&host);
+
+    let started_small = s.execute("render.start", &json!({"settings": {"width": 16, "height": 16}})).unwrap();
+    let small_id: JobId = serde_json::from_value(started_small["job"].clone()).unwrap();
+    finish(&host);
+    let small_status = s.execute("render.status", &json!({"job": small_id})).unwrap();
+    assert_eq!(small_status["progress"]["phase"], "completed");
+    assert_eq!(small_status["request"]["camera"], json!(custom));
 }

@@ -1,5 +1,6 @@
 //! The instantaneous motion a joint value gives a selected occurrence. Probe the same
 //! placement graph and loop solver as a drive, including reversed joints and motion links.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -125,12 +126,12 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
 fn axis_of(delta: Mat, step: f64, reference: Vec3, joint: u64, index: usize) -> Option<MotionAxis> {
     let (x, y, z) = (apply_vector(&delta, Vec3::X), apply_vector(&delta, Vec3::Y), apply_vector(&delta, Vec3::Z));
     let sine = Vec3::new(y.z - z.y, z.x - x.z, x.y - y.x);
-    let angle = sine.len().atan2(x.x + y.y + z.z - 1.0);
+    let angle = sine.len().det_atan2(x.x + y.y + z.z - 1.0);
     let translation = apply_point(&delta, Vec3::ZERO);
     let (origin, axis, angular, scale) = if angle > 1e-8 {
         let axis = sine.normalized()? * step.signum();
         let transverse = translation - axis * translation.dot(axis);
-        let centre = (transverse + axis.cross(transverse) / (angle * step.signum() * 0.5).tan()) * 0.5;
+        let centre = (transverse + axis.cross(transverse) / (angle * step.signum() * 0.5).det_tan()) * 0.5;
         (centre + axis * reference.dot(axis), axis, true, angle / step.abs())
     } else {
         (reference, (translation / step).normalized()?, false, translation.len() / step.abs())

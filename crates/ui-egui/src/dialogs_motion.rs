@@ -156,6 +156,9 @@ pub enum Mo {
         name: String,
         /// The last collision check.
         check: Option<Value>,
+        /// Opened by Edit Contact Set (#29458): the sets that exist, with no name or components
+        /// for a new one.
+        edit: bool,
     },
     MotionStudy {
         name: String,
@@ -397,7 +400,12 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         (1..).map(|k| format!("{prefix}{k}")).find(|c| !taken.contains(c)).unwrap_or_default()
     };
     let (mo, inputs) = match id {
-        "contact.create" => (Mo::ContactSet { name: n("Contact Set", "contact.list"), check: None }, vec![SelInput::new("Components", BODIES, true)]),
+        "contact.create" => {
+            (Mo::ContactSet { name: n("Contact Set", "contact.list"), check: None, edit: false }, vec![SelInput::new("Components", BODIES, true)])
+        }
+        // (#29458: `contact.edit` needs the set it edits; from the ribbon it opens the list of
+        // sets, whose rows run it with their set)
+        "contact.edit" => (Mo::ContactSet { name: String::new(), check: None, edit: true }, Vec::new()),
         "motion.study" => (
             Mo::MotionStudy {
                 name: n("Motion Study", "motion.list"),
@@ -1039,11 +1047,13 @@ pub fn window_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo) {
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
     let mut enter = false;
     match k {
-        Mo::ContactSet { name, check } => {
+        Mo::ContactSet { name, check, edit } => {
             let list = app.session.execute("contact.list", &json!({})).unwrap_or(Value::Null);
             let was_enabled = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let mut enabled = was_enabled;
-            host.show([Field::text("contact_name", "Name", name, "")]);
+            if !*edit {
+                host.show([Field::text("contact_name", "Name", name, "")]);
+            }
             host.show([Field::toggle("contact_enabled", "Contact", &mut enabled)]);
             if enabled != was_enabled {
                 let _ = app.run("contact.enable_sets", json!({ "enabled": enabled }));
@@ -1486,6 +1496,35 @@ mod tests {
         assert!(crate::scenario::handle_at(&format!("contact:{}:suppress", before[0].id)).is_some());
         h.step(&json!({"click": {"handle": format!("contact:{second}:delete")}})).unwrap();
         assert_eq!(h.app.session.doc.assembly.contact_sets, vec![before[0].clone()]);
+    }
+
+    /// #29458: Edit Contact Set from the ribbon needs the set it edits, so it opens the list of
+    /// sets (headed by Edit Contact Set, with no name or components for a new set) instead of
+    /// running with none and failing. A row's Suppress edits its set, and OK makes no new set.
+    #[test]
+    fn edit_contact_set_from_the_ribbon_opens_the_sets_and_edits_the_one_clicked() {
+        let mut h = crate::scenario::Harness::new();
+        for name in ["A", "B"] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+        }
+        h.app.run("contact.create", json!({"name": "Pair", "occurrences": ["A", "B"]})).unwrap();
+        let before = h.app.session.doc.assembly.contact_sets.clone();
+        let id = before[0].id;
+        h.app.start("contact.edit");
+        h.frames(3);
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        let dialog = h.app.dialog.as_ref().expect("the list of contact sets opens");
+        assert!(matches!(dialog.kind, Kind::Motion(Mo::ContactSet { edit: true, .. })));
+        assert_eq!(dialog.command(), Some("contact.edit"), "headed by Edit Contact Set");
+        assert!(dialog.inputs.is_empty(), "no components to pick for a new set");
+        h.step(&json!({"click": {"handle": format!("contact:{id}:suppress")}})).unwrap();
+        let sets = &h.app.session.doc.assembly.contact_sets;
+        assert_eq!(sets.len(), 1);
+        assert!(sets[0].suppressed, "the clicked set is suppressed");
+        let dialog = h.app.dialog.as_ref().expect("the list stays open");
+        let Kind::Motion(k) = &dialog.kind else { panic!("not the contact set list") };
+        assert_eq!(commands(&h.app, k, &dialog.inputs).unwrap(), Vec::new(), "OK makes no new set");
     }
 
     /// Playback runs on, starts over at the end when looping, else stops on the last step.

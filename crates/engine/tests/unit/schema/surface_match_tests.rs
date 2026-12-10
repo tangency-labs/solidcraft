@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
@@ -19,7 +20,7 @@ fn picks(s: &Session) -> Vec<Vec3> {
         .edges(boss.size() * 1e-2)
         .unwrap_or_default()
         .into_iter()
-        .find(|e| e.length > 25.0 && (e.mid.x.hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
+        .find(|e| e.length > 25.0 && (e.mid.x.det_hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
         .unwrap_or_else(|| panic!("the cylinder has a straight vertical wall seam"));
     let (a, b) = (e.points.first().copied().unwrap_or(e.mid), e.points.last().copied().unwrap_or(e.mid));
     vec![a + (b - a) * 0.25, a + (b - a) * 0.75]
@@ -33,8 +34,8 @@ fn boss_and_skirt(s: &mut Session) -> [f64; 3] {
     run(s, "sketch.finish", json!({}));
     run(s, "solid.extrude", json!({"sketch": "Round", "distance": 30, "body_name": "Boss"}));
     let seam = picks(s)[0];
-    let a = seam.y.atan2(seam.x);
-    let at = |t: f64| json!([11.0 * t.cos(), 11.0 * t.sin()]);
+    let a = seam.y.det_atan2(seam.x);
+    let at = |t: f64| json!([11.0 * t.det_cos(), 11.0 * t.det_sin()]);
     run(s, "sketch.create", json!({"plane": "XY", "name": "Skirt sketch"}));
     let arc = run(s, "sketch.arc.three_point", json!({"start": at(a), "end": at(a + 60f64.to_radians()), "through": at(a + 30f64.to_radians())}))
         ["created"]["curves"][0]
@@ -42,7 +43,7 @@ fn boss_and_skirt(s: &mut Session) -> [f64; 3] {
     run(s, "sketch.finish", json!({}));
     run(s, "surface.extrude", json!({"sketch": "Skirt sketch", "curves": [arc], "distance": 30, "body_name": "Skirt"}));
     let mid = a + 30f64.to_radians();
-    [11.0 * mid.cos(), 11.0 * mid.sin(), 15.0]
+    [11.0 * mid.det_cos(), 11.0 * mid.det_sin(), 15.0]
 }
 
 #[test]

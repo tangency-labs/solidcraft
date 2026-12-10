@@ -215,7 +215,7 @@ fn star(n: usize, k: usize) -> Vec<(f64, f64)> {
     (0..n)
         .map(|i| {
             let angle = std::f64::consts::TAU * (i * k % n) as f64 / n as f64;
-            (100.0 * angle.cos(), 100.0 * angle.sin())
+            (100.0 * angle.det_cos(), 100.0 * angle.det_sin())
         })
         .collect()
 }

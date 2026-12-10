@@ -66,6 +66,7 @@ impl Sketch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn periodic_c2_unequal_chords_and_legacy_natural_are_distinct() {
         let p = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(3.0, 2.0), Vec2::new(-1.0, 1.0), Vec2::new(0.0, 0.0)];
@@ -226,7 +227,7 @@ mod tests {
             let Seg2::Cubic { p0, p1, p2, p3 } = *s else { panic!("a cubic closed spline gives cubic pieces") };
             for step in 0..=20 {
                 let t = step as f64 / 20.0;
-                let exact = p0 * (1.0 - t).powi(3) + p1 * (3.0 * t * (1.0 - t).powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.powi(3);
+                let exact = p0 * (1.0 - t).det_powi(3) + p1 * (3.0 * t * (1.0 - t).det_powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.det_powi(3);
                 assert!((exact - cyclic_cubic(&cv, (k + 1) % cv.len(), t)).len() < 1e-9, "piece {k} at t = {t}");
             }
         }

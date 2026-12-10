@@ -277,6 +277,10 @@ impl NameCell {
     pub(crate) fn retains_ancestors(&self) -> bool {
         self.origin.is_some() || self.copy_of.is_some()
     }
+    /// The model state before the feature that made this body, if retained for naming.
+    pub(crate) fn origin_before(&self) -> Option<&Arc<ModelState>> {
+        self.origin.as_ref().map(|origin| &origin.before)
+    }
     /// The body this cell copies its names from, if any.
     pub(crate) fn copy_source(&self) -> Option<&Arc<ModelBody>> {
         self.copy_of.as_ref()

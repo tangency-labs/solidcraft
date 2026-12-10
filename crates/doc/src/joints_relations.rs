@@ -83,6 +83,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::joints::{JointKind, JointOrigin, Snap};
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
 
     fn joint(kind: JointKind) -> Joint {
@@ -104,6 +105,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         }
@@ -127,7 +129,7 @@ mod tests {
         // Perpendicular: z square to A's.
         assert!(z_of(&at(JointKind::Perpendicular)).z.abs() < 1e-12);
         // Angle: 0.6 from mated.
-        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.cos()).abs() < 1e-12);
+        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.det_cos()).abs() < 1e-12);
         // Point on plane: the origin on A's plane.
         assert!(at(JointKind::PointOnPlane)[3][2].abs() < 1e-12);
         // Point on line: on A's z axis.

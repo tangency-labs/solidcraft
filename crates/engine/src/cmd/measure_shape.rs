@@ -3,6 +3,7 @@
 //! sketch's own geometry. Round items report their diameter and radius, and a pair with a
 //! round item measures from its centre or axis, with the closest and farthest distances too.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::UnitVec3;
@@ -113,7 +114,7 @@ pub(crate) fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
         .filter_map(|p| {
             let d = *p - center;
             let r = d - axis * d.dot(axis);
-            (r.len() > 1e-12).then(|| r.dot(y).atan2(r.dot(x)))
+            (r.len() > 1e-12).then(|| r.dot(y).det_atan2(r.dot(x)))
         })
         .collect();
     if angles.len() < 2 {
@@ -214,8 +215,8 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                     let gap = (loa.max(b0) - hia.min(b1)).max(0.0);
                     let reach = (hia - b0).abs().max((b1 - loa).abs());
                     let (near, far) = rims(d, ra, rb);
-                    min = Some(near.hypot(gap));
-                    max = Some(far.hypot(reach));
+                    min = Some(near.det_hypot(gap));
+                    max = Some(far.det_hypot(reach));
                 }
             }
             Centre { distance: from.dist(to), from, to, min, max }
@@ -245,7 +246,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 let offset = to - ca;
                 let height = offset.dot(na);
                 let radial = (offset - na * height).len();
-                let min = (full_a && across && radial >= ra).then(|| (radial - ra).hypot(height));
+                let min = (full_a && across && radial >= ra).then(|| (radial - ra).det_hypot(height));
                 Centre { distance: ca.dist(to), from: ca, to, min, max: None }
             } else {
                 let (p, q) = line_line(ca, na, la, dir);
@@ -387,6 +388,7 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec2;
 
     fn circle(c: Vec3, r: f64) -> Shape {
@@ -407,8 +409,8 @@ mod tests {
         let c = centre(&circle(a, 4.0), &circle(b, 4.0)).unwrap();
         assert_eq!((c.from, c.to), (a, b));
         assert!((c.distance - 2001_f64.sqrt()).abs() < 1e-12);
-        assert!((c.min.unwrap() - (1517_f64.sqrt() - 8.0).hypot(22.0)).abs() < 1e-12);
-        assert!((c.max.unwrap() - (1517_f64.sqrt() + 8.0).hypot(22.0)).abs() < 1e-12);
+        assert!((c.min.unwrap() - (1517_f64.sqrt() - 8.0).det_hypot(22.0)).abs() < 1e-12);
+        assert!((c.max.unwrap() - (1517_f64.sqrt() + 8.0).det_hypot(22.0)).abs() < 1e-12);
         let swapped = centre(&circle(b, 4.0), &circle(a, 4.0)).unwrap();
         assert_eq!((swapped.from, swapped.to, swapped.distance), (b, a, c.distance));
     }
@@ -476,9 +478,9 @@ mod tests {
             let round = Shape::Round { center: Vec3::new(34.0, 25.0, 20.0), axis: UnitVec3::Z, radius: 12.0, angle, planar: true, lo: 0.0, hi: 0.0 };
             let c = centre(&round, &edge).unwrap();
             assert_eq!((c.from, c.to), (Vec3::new(34.0, 25.0, 20.0), Vec3::new(34.0, 0.0, 6.0)));
-            assert!((c.distance - 25_f64.hypot(14.0)).abs() < 1e-12);
+            assert!((c.distance - 25_f64.det_hypot(14.0)).abs() < 1e-12);
             if angle == TAU {
-                assert!((c.min.unwrap() - 13_f64.hypot(14.0)).abs() < 1e-12);
+                assert!((c.min.unwrap() - 13_f64.det_hypot(14.0)).abs() < 1e-12);
             } else {
                 assert!(c.min.is_none());
             }
@@ -514,7 +516,7 @@ mod tests {
     #[test]
     fn coverage_of_a_half_and_a_whole_ring() {
         let ring = |n: usize, span: f64| -> Vec<Vec3> {
-            (0..=n).map(|i| Vec3::new((span * i as f64 / n as f64).cos(), (span * i as f64 / n as f64).sin(), 0.0)).collect()
+            (0..=n).map(|i| Vec3::new((span * i as f64 / n as f64).det_cos(), (span * i as f64 / n as f64).det_sin(), 0.0)).collect()
         };
         assert!((coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, PI)) - PI).abs() < 1e-9);
         assert_eq!(coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, TAU)), TAU);

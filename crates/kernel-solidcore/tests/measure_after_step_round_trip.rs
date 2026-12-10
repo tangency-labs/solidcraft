@@ -5,6 +5,8 @@
 //! its last quarter was off the form: the tube measured 14 % over.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
@@ -23,12 +25,12 @@ fn a_tube_measures_the_same_after_a_step_round_trip() {
         let built = measure_mass(&tube).unwrap();
         let read = step_import(&step_export(&[&tube], "test").unwrap()).unwrap();
         let back = measure_mass(&read.bodies[0].body).unwrap();
-        let exact = std::f64::consts::PI * (21.2_f64.powi(2) - 18.6_f64.powi(2)) * len;
+        let exact = std::f64::consts::PI * (21.2_f64.det_powi(2) - 18.6_f64.det_powi(2)) * len;
         assert!((built.volume - exact).abs() < 1e-6 * exact, "built at {base:?}: {} against {exact}", built.volume);
         assert!((back.volume - exact).abs() < 1e-6 * exact, "read back at {base:?}: {} against {exact}", back.volume);
         assert!((back.area - built.area).abs() < 1e-6 * built.area, "read back at {base:?}: area {} against {}", back.area, built.area);
         let (c, b) = (back.centroid, built.centroid);
-        let off = ((c.x - b.x).powi(2) + (c.y - b.y).powi(2) + (c.z - b.z).powi(2)).sqrt();
+        let off = ((c.x - b.x).det_powi(2) + (c.y - b.y).det_powi(2) + (c.z - b.z).det_powi(2)).sqrt();
         // At the measure's accuracy (1e-6 of the tube's length); unfixed, thousands of mm off.
         assert!(off < 1e-6 * len, "read back at {base:?}: centre {:?} against {:?}", back.centroid, built.centroid);
     }

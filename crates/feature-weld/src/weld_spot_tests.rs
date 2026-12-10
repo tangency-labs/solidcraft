@@ -5,6 +5,7 @@
 //! that does not take it. Moved from solidcore's `weld_spot`, `weld_spot_site` and ops'
 //! `weld_spot_looks` tests (#18409).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;
@@ -81,7 +82,7 @@ fn dish_zone(a: f64, b: f64, rim: f64, middle: f64, ro: f64) -> f64 {
     let c = rim - middle;
     let rs = (ro * ro + c * c) / (2.0 * c);
     let zc = middle + rs;
-    PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).powf(1.5) - (rs * rs - a * a).powf(1.5))
+    PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).det_powf(1.5) - (rs * rs - a * a).det_powf(1.5))
 }
 
 /// The marks' three zone volumes (core, band, edge) on one face.
@@ -100,7 +101,7 @@ fn style_volume(s: &SpotStyle, (t_u, t_l, d): (f64, f64, f64)) -> f64 {
     let mut v = 0.0;
     let ball = s.ball.map(|b| b.diameter * d / 2.0);
     if let Some(r) = ball {
-        v += 4.0 / 3.0 * PI * r.powi(3);
+        v += 4.0 / 3.0 * PI * r.det_powi(3);
     }
     if let Some(p) = s.pin {
         let r = p.diameter * d / 2.0;
@@ -362,7 +363,7 @@ fn a_spot_through_a_stack_reaches_both_outer_faces() {
         for (i, style) in STYLES.iter().enumerate().filter(|(_, s)| s.ball.is_none()) {
             let got = pieces(&SpotWeld { thicknesses: t.to_vec(), diameter: d, ..spot(*style) });
             // the two outer sheets as a two-sheet spot, plus the pin through the middle
-            let pin = style.pin.map_or(0.0, |p| PI * (p.diameter * d / 2.0).powi(2) * (above - last));
+            let pin = style.pin.map_or(0.0, |p| PI * (p.diameter * d / 2.0).det_powi(2) * (above - last));
             let want = style_volume(style, (last, first, d)) + pin;
             let mut sum = 0.0;
             for piece in &got {
@@ -594,14 +595,14 @@ fn a_tilted_sheet_builds_as_found_with_its_marks_on_the_tilted_face() {
         assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
     }
     let (_, n) = found.fit.upper.expect("the outer face is tilted");
-    assert!(near(n, [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()]), "{n:?}");
+    assert!(near(n, [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()]), "{n:?}");
     let got = spot_weld_fitted(&on_site(&found.site, STYLES[0]), &found.fit).unwrap();
     let edge = |side| got.iter().find(|p| p.side == side && p.zone == SpotZone::Edge).expect("an edge ring");
     let (up, down) = (edge(SpotSide::Upper), edge(SpotSide::Lower));
     check(&up.body, "tilted edge ring");
     close(volume(&up.body), volume(&down.body), "tilted edge ring");
     let (lo, hi) = extent(&up.body);
-    assert!(hi - lo >= 1.05 * D * 5f64.to_radians().sin(), "{lo} {hi}");
+    assert!(hi - lo >= 1.05 * D * 5f64.to_radians().det_sin(), "{lo} {hi}");
     let ball = solidcraft_kernel::profiles::ball([0.0, 0.0, 10.0], 5.0, None).unwrap();
     assert_eq!(spot_site_as_found(&[&ball, &lower], 0, 0, [0.0, 0.0, 15.0], D), Err(SpotRefusal::FaceNotFlat { sheet: 0, face: 0 }));
 }
@@ -740,7 +741,7 @@ fn dome(ri: f64, ro: f64, cap: f64) -> Body {
         start: 0.0,
         end: cap,
     };
-    let at = |r: f64| [r * cap.sin(), 0.0, r * cap.cos()];
+    let at = |r: f64| [r * cap.det_sin(), 0.0, r * cap.det_cos()];
     let p = [pline([0.0, 0.0, ri], [0.0, 0.0, ro]), arc(ro), pline(at(ro), at(ri)), arc(ri)];
     solidcraft_kernel::profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::TAU, true, None).unwrap()
 }
@@ -760,7 +761,7 @@ fn shell(ri: f64, ro: f64, angle: f64) -> Body {
 /// The near-side volume between the spheres of radii `a < b` about the origin within `rho` of a
 /// line through the origin.
 fn sphere_disc(a: f64, b: f64, rho: f64) -> f64 {
-    let cap = |r: f64| r.powi(3) - (r * r - rho * rho).powf(1.5);
+    let cap = |r: f64| r.det_powi(3) - (r * r - rho * rho).det_powf(1.5);
     std::f64::consts::TAU / 3.0 * (cap(b) - cap(a))
 }
 
@@ -772,7 +773,7 @@ fn first_hit(b: &Body, from: [f64; 3], dir: [f64; 3]) -> (usize, [f64; 3]) {
 
 /// The unit direction at polar angle `polar` from +Z, `azimuth` round it.
 fn radial(polar: f64, azimuth: f64) -> [f64; 3] {
-    [polar.sin() * azimuth.cos(), polar.sin() * azimuth.sin(), polar.cos()]
+    [polar.det_sin() * azimuth.det_cos(), polar.det_sin() * azimuth.det_sin(), polar.det_cos()]
 }
 
 /// Two flat, square sheets: the curved site is the flat site and the bodies on it are
@@ -840,14 +841,14 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     let ball = spot_weld_on(both, &site, D, SpotLook::Ball.style()).unwrap();
     let inside: Vec<_> = ball.iter().filter(|x| x.zone == SpotZone::Inside).collect();
     assert_eq!(inside.len(), 1);
-    close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).powi(3), "dome ball");
+    close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).det_powi(3), "dome ball");
 }
 
 /// `∫ 2πρ h dρ` from `a` to `b` of the height `h(ρ) = s (√(rf² - ρ²) - rf)` off its tangent plane
 /// at the axis of a sphere of radius `rf` crossed by the axis: `s = 1` for a convex face (seen
 /// from outside), `-1` for a concave one.
 fn sag_volume(rf: f64, s: f64, a: f64, b: f64) -> f64 {
-    s * (2.0 * PI / 3.0 * ((rf * rf - a * a).powf(1.5) - (rf * rf - b * b).powf(1.5)) - PI * rf * (b * b - a * a))
+    s * (2.0 * PI / 3.0 * ((rf * rf - a * a).det_powf(1.5) - (rf * rf - b * b).det_powf(1.5)) - PI * rf * (b * b - a * a))
 }
 
 /// What a dished end of depth `c` takes off a pin of radius `r` whose end is a sphere of radius
@@ -869,7 +870,7 @@ fn dished_end(rf: f64, s: f64, r: f64, c: f64) -> f64 {
         lo
     };
     // ∫ 2πρ (rp - c - √(rp² - ρ²)) dρ from 0 to edge, the cap's heights
-    let cap = PI * (rp - c) * edge * edge - 2.0 * PI / 3.0 * (rp.powi(3) - (rp * rp - edge * edge).powf(1.5));
+    let cap = PI * (rp - c) * edge * edge - 2.0 * PI / 3.0 * (rp.det_powi(3) - (rp * rp - edge * edge).det_powf(1.5));
     sag_volume(rf, s, 0.0, edge) - cap
 }
 
@@ -922,7 +923,7 @@ fn dished_marks_a_concave_face_curves_into_are_refused_with_a_diameter_that_buil
     let lower = shell(2.0, 2.8, 2.5);
     let upper = shell(2.8, 3.6, 2.5);
     let both: &[&Body] = &[&lower, &upper];
-    let dir = [1.25_f64.cos(), 1.25_f64.sin(), 0.0];
+    let dir = [1.25_f64.det_cos(), 1.25_f64.det_sin(), 0.0];
     let (face, p) = first_hit(&lower, [0.0; 3], dir);
     let d = 1.2;
     let site = spot_site_curved(both, 0, face, p, d).unwrap();
@@ -957,7 +958,7 @@ fn a_spot_near_a_dome_s_rim_is_refused_with_the_distance_to_the_line() {
         panic!("{got:?}");
     };
     assert_eq!(diameter, D);
-    let want = 2.0 * 50.0 * 0.03_f64.sin();
+    let want = 2.0 * 50.0 * 0.03_f64.det_sin();
     assert!((fits - want).abs() < 1e-6, "fits {fits} != {want}");
     assert!(spot_site_curved(both, 1, face, p, 0.99 * want).is_ok());
 }
@@ -975,7 +976,7 @@ fn near_a_dome_s_rim_the_marks_held_to_the_room_build() {
     let both: &[&Body] = &[&lower, &upper];
     // the line 1.02 d / 2 from the upper shell's inner rim (R 51.5, 0.5 from the pole)
     let room = 1.02 * D / 2.0;
-    let dir = radial(0.5 - (room / 51.5).asin(), 1.0);
+    let dir = radial(0.5 - (room / 51.5).det_asin(), 1.0);
     let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
     let site = spot_site_curved(both, 1, face, p, D).unwrap();
     assert!((site.room - room).abs() < 1e-6, "room {} != {room}", site.room);
@@ -1039,7 +1040,7 @@ fn marks_thicker_than_a_concave_face_curves_are_refused_with_a_diameter_that_bui
     let lower = shell(2.0, 2.8, 2.5);
     let upper = shell(2.8, 3.6, 2.5);
     let both: &[&Body] = &[&lower, &upper];
-    let dir = [1.25_f64.cos(), 1.25_f64.sin(), 0.0];
+    let dir = [1.25_f64.det_cos(), 1.25_f64.det_sin(), 0.0];
     let (face, p) = first_hit(&lower, [0.0; 3], dir);
     let d = 1.2;
     let site = spot_site_curved(both, 0, face, p, d).unwrap();

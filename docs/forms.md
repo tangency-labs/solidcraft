@@ -217,6 +217,33 @@ and are not counted. Two cage faces that share a creased and an uncreased edge
 are not told apart by edge, so all their seams are counted by their kind, as
 are the seams of a sharp cage point (a vertex crease).
 
+Finish fits each patch on its own. At a smooth star point (other than four cage
+edges meet there, none of them creased for good) the patches then meet with
+normals a few degrees apart, and an inward offset gaps there. A Shell with the
+direction Inside, and a Surface Thicken to one side, therefore fit the Form
+again, from its definition, with one tangent plane at each such point. They
+offset that fit under the body's own face and edge names. Both fits lie within
+the Form's tolerance of the subdivision surface, so the outside of the wall can
+differ from the Form's body by a little: 0.018 mm was measured at a tolerance of
+0.02 mm. The Form itself stays as Finish fitted it, whatever comes after it.
+
+This holds wherever Moves and components have put the body. Offset as they are:
+
+- a body whose shape a feature changed after the Form, and a copy of it;
+- a Form with a point where only two cage edges meet, with refined faces, a
+  Match, a pipe or a surface filling;
+- a Shell with the direction Outside or Both, and a symmetric Thicken.
+
+If an Inside Shell or a one-sided Thicken of another Form with star points fails,
+the error says whether the Form was fitted again, and if not, why. The wall still
+has to fit the Form: beside a tightly curved star point its offset folds and is
+refused.
+
+An open Form thickens if at most two patches meet at each point of its rim, as
+after deleting a whole side of a box. Where three or more meet, as after deleting
+one of several patches of a side, the surface bends too sharply at the rim for
+the fit, and Thicken is refused.
+
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement
 and extrusion steps using the same CAD conversion as the desktop command.

@@ -1,6 +1,7 @@
 //! A loft between straight sections has planar side faces, so a lofted duct converts to sheet
 //! metal (#13331).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -58,7 +59,7 @@ fn a_loft_between_parallel_squares_converts_to_sheet_metal() {
     let flat = run(&mut s, "sheet.flat_pattern", json!({"body": "Hopper"}));
     let bends = flat["bends"].as_array().cloned().unwrap_or_default();
     assert_eq!(bends.len(), 3, "{flat}");
-    let turn = (0.140625f64 / 1.140625).acos().to_degrees();
+    let turn = (0.140625f64 / 1.140625).det_acos().to_degrees();
     for b in &bends {
         assert!((b["radius"].as_f64().unwrap_or(f64::NAN) - 1.5).abs() < 1e-9, "{b}");
         assert!((b["angle_deg"].as_f64().unwrap_or(f64::NAN).abs() - turn).abs() < 1e-6, "{b} vs {turn}");

@@ -379,3 +379,59 @@ mod tests {
         );
     }
 }
+
+/// A rectangle lies in its support plane. If the entire retained glass AABB
+/// is provably on one side, their overlapping axis-aligned bounds cannot
+/// indicate contact. Refuse nearly touching cases, invalid bases and points.
+#[must_use]
+pub fn rectangle_plane_separates_box(
+    position: [f32; 3],
+    half_u: [f32; 3],
+    half_v: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> bool {
+    use crate::{UnitVec3, vec_geom::Vec3Geom as _};
+    use cad_values::Vec3;
+
+    let v = |[x, y, z]: [f32; 3]| Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+    let (p, u, w) = (v(position), v(half_u), v(half_v));
+    let Some(n) = UnitVec3::new(u.cross(w)).map(UnitVec3::vec) else {
+        return false;
+    };
+    let (lo, hi) = (v(lo), v(hi));
+    let center = (lo + hi) * 0.5;
+    let extent = (hi - lo) * 0.5;
+    // The projected radius is the support function of an axis-aligned box.
+    let radius = extent.x * n.x.abs() + extent.y * n.y.abs() + extent.z * n.z.abs();
+    let distance = (center - p).dot(n).abs();
+    let scale = [p, lo, hi, u, w]
+        .into_iter()
+        .flat_map(|x| [x.x.abs(), x.y.abs(), x.z.abs()])
+        .fold(1.0_f64, f64::max);
+    // Geometry and light data are represented in f32 on the GPU. Keep a
+    // conservative margin for constructing a point from center and bases.
+    let clearance = (64. * f64::from(f32::EPSILON) * scale).max(0.001);
+    distance - radius > clearance
+}
+
+#[cfg(test)]
+mod rectangle_clearance_tests {
+    use super::*;
+    #[test]
+    fn rotated_rectangle_plane_separates_overlapping_aabbs() {
+        let q = |lo, hi| rectangle_plane_separates_box([0.; 3], [5., 5., 0.], [0., 0., 4.], lo, hi);
+        assert!(q([3., -4., -1.], [4., -3., 1.]));
+        assert!(q([-4., 3., -1.], [-3., 4., 1.]));
+        assert!(!q([0., 0., -1.], [1., 1., 1.]));
+        assert!(!q([0., -0.01, -1.], [1., 0.00001, 1.]));
+        assert!(!q([0., -0.001, -1.], [1., -0.0001, 1.]));
+        assert!(!rectangle_plane_separates_box(
+            [0.; 3],
+            [1., 1., 1.],
+            [2., 2., 2.],
+            [3.; 3],
+            [4.; 3]
+        ));
+    }
+}

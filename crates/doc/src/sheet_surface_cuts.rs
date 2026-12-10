@@ -42,6 +42,7 @@
 //! chart: each piece folds and lies flat where the panel does. A cut that leaves the sheet in
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -103,7 +104,7 @@ pub struct Countersink {
 impl Countersink {
     /// The cone's radius where it ends `depth` into the thickness.
     pub fn inner_radius(&self) -> f64 {
-        (self.outer_radius - self.depth * self.half_angle.tan()).max(0.0)
+        (self.outer_radius - self.depth * self.half_angle.det_tan()).max(0.0)
     }
 
     /// The outer opening circle in the panel's chart (counter-clockwise).
@@ -235,7 +236,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 }
                 let far = a.z > 0.0;
                 let apex_p = inv.point(apex);
-                let tan_h = half_angle.tan();
+                let tan_h = half_angle.det_tan();
                 let outer_radius = if far { (t - apex_p.z) * tan_h } else { apex_p.z * tan_h };
                 if !(outer_radius.is_finite() && outer_radius > tol) {
                     continue;
@@ -266,7 +267,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 let concave = pts_3d.iter().find_map(|p| {
                     let uv = q.face_uv(f, *p, z_tol)?;
                     let n = inv.vector(q.face_normal(f, uv)?);
-                    Some(if far { n.z > 0.5 * half_angle.sin() } else { n.z < -0.5 * half_angle.sin() })
+                    Some(if far { n.z > 0.5 * half_angle.det_sin() } else { n.z < -0.5 * half_angle.det_sin() })
                 });
                 if concave != Some(true) {
                     continue;
@@ -335,7 +336,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         let (head_clearance, outer_radius, raw_depth) = if raw_hc <= z_tol {
             (0.0, g.outer_radius, if g.far { t - g.z_min } else { g.z_max })
         } else {
-            let r_top = g.outer_radius - raw_hc * g.half_angle.tan();
+            let r_top = g.outer_radius - raw_hc * g.half_angle.det_tan();
             if r_top <= tol {
                 continue;
             }
@@ -358,7 +359,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         if depth <= z_tol {
             continue;
         }
-        let inner_radius = outer_radius - depth * g.half_angle.tan();
+        let inner_radius = outer_radius - depth * g.half_angle.det_tan();
         if inner_radius <= tol {
             continue;
         }
@@ -806,7 +807,7 @@ fn disjoint(list: Vec<Region2>, tol: f64) -> std::result::Result<Vec<Region2>, S
 /// with `k = 1 / tan(half_angle)`. Exact circle when coaxial, exact 4-conic ellipse when their
 /// half-angles match, and a smooth fitted closed oval otherwise.
 fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> std::result::Result<Vec<Region2>, String> {
-    let (tan_a, tan_b) = (a.half_angle.tan(), b.half_angle.tan());
+    let (tan_a, tan_b) = (a.half_angle.det_tan(), b.half_angle.det_tan());
     if !(tan_a > 0.0 && tan_b > 0.0 && tan_a.is_finite() && tan_b.is_finite()) {
         return Ok(Vec::new());
     }
@@ -887,7 +888,7 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
     const N: usize = 64;
     let mut pts = Vec::with_capacity(N + 1);
     for k in 0..N {
-        let (sin_t, cos_t) = (TAU * k as f64 / N as f64).sin_cos();
+        let (sin_t, cos_t) = (TAU * k as f64 / N as f64).det_sin_cos();
         let dir = u * cos_t + v * sin_t;
         let (mut lo, mut hi) = (0.0, r_hi);
         for _ in 0..52 {
@@ -1254,7 +1255,7 @@ pub(crate) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Whether the way `v` from an arc's center lies within the arc, from angle `start` round
 /// `sweep` (counter-clockwise where above 0).
 pub(crate) fn on_arc(v: Vec2, start: f64, sweep: f64) -> bool {
-    sweep.abs() >= TAU || ((v.y.atan2(v.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
+    sweep.abs() >= TAU || ((v.y.det_atan2(v.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
 }
 
 /// How far point `p` lies from the arc round `center`, `radius` from it, from `start` round
@@ -1531,7 +1532,7 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
             let y_at = |t: f64| match t {
                 t if t <= 0.0 => start_y,
                 t if t >= 1.0 => end.y,
-                t => center.y + radius * (start + sweep * t).sin(),
+                t => center.y + radius * (start + sweep * t).det_sin(),
             };
             let count_stops = |stops: &mut [f64]| {
                 stops.sort_by(f64::total_cmp);
@@ -1540,8 +1541,8 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
                     .filter(|w| {
                         let &[t0, t1] = *w else { return false };
                         // Along a piece the way across from the center keeps its side: x is on it.
-                        let side = (start + sweep * 0.5 * (t0 + t1)).cos().signum();
-                        let x = center.x + side * (radius * radius - (p.y - center.y).powi(2)).max(0.0).sqrt();
+                        let side = (start + sweep * 0.5 * (t0 + t1)).det_cos().signum();
+                        let x = center.x + side * (radius * radius - (p.y - center.y).det_powi(2)).max(0.0).sqrt();
                         counts(y_at(t0), y_at(t1)) && x > p.x
                     })
                     .count()
@@ -2638,6 +2639,7 @@ fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -2820,14 +2822,14 @@ mod tests {
             let y_at = |t: f64| match t {
                 t if t <= 0.0 => s.start().y,
                 t if t >= 1.0 => end.y,
-                t => center.y + radius * (start + sweep * t).sin(),
+                t => center.y + radius * (start + sweep * t).det_sin(),
             };
             stops
                 .windows(2)
                 .filter(|w| {
                     let &[t0, t1] = *w else { return false };
-                    let side = (start + sweep * 0.5 * (t0 + t1)).cos().signum();
-                    let x = center.x + side * (radius * radius - (p.y - center.y).powi(2)).max(0.0).sqrt();
+                    let side = (start + sweep * 0.5 * (t0 + t1)).det_cos().signum();
+                    let x = center.x + side * (radius * radius - (p.y - center.y).det_powi(2)).max(0.0).sqrt();
                     counts(y_at(t0), y_at(t1)) && x > p.x
                 })
                 .count()

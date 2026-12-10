@@ -1075,6 +1075,8 @@ pub(crate) fn with_body_proof<T: Answer>(
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
+        // (#27064) a ring offset counts itself; an edit not kept made no ring
+        let rings_before = k.work_counters.cylinder_rings();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
             brep.with_rollback(
@@ -1087,6 +1089,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            k.work_counters.set_cylinder_rings(rings_before);
         } else {
             b.keep_proof(made);
         }

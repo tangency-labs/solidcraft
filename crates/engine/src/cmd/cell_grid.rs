@@ -151,7 +151,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
         None => return Err(bad(cmd, "`shape: sketch` needs `cell_sketch`, the sketch holding the cell")),
         Some(v) => sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`cell_sketch` must be an id or name"))?,
     };
-    let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no cell sketch `{key}`")))?;
+    let f = super::features::sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no cell sketch `{key}`")))?;
     if !matches!(f.kind, FeatureKind::Sketch { .. }) {
         return Err(bad(cmd, format!("`{key}` is not a sketch")));
     }

@@ -15,6 +15,7 @@ use cad_geom::bezier::split as subdivide;
 pub use cad_geom::bezier::{HPoint, bezier_point};
 pub use solidcore_nurbs::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 mod curve;
@@ -393,7 +394,7 @@ pub fn bernstein(p: usize, i: usize, x: f64) -> f64 {
     if i > p {
         return 0.0;
     }
-    binomial(p, i) * x.powi(i as i32) * (1.0 - x).powi((p - i) as i32)
+    binomial(p, i) * x.det_powi(i as i32) * (1.0 - x).det_powi((p - i) as i32)
 }
 
 /// One row of a B-spline (degree `p`, knots, homogeneous control points) clamped on its domain
@@ -1141,7 +1142,7 @@ pub(crate) mod tests {
         assert!(insert_knot(p, &KNOTS, &ctrl, f64::NAN).is_err());
         // Beside a weight of 10¹², α = (1.5 − 2⁻⁵²)/1.5 is so near 1 that `1 − α` keeps a
         // quarter of the other factor wrong; from knot differences it stays on the curve.
-        let ub = 1.5 - 2f64.powi(-52);
+        let ub = 1.5 - 2f64.det_powi(-52);
         let heavy = [
             HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
             HPoint::weighted(Vec3::new(10.0, 20.0, 0.0), 1e12),
@@ -1379,7 +1380,7 @@ mod curve_n_tests {
     fn interpolates_its_points_and_their_slope() {
         // A helix with a fourth coordinate rising linearly: the cubic passes through every
         // point and follows the curve between them.
-        let at = |t: f64| [t.cos(), t.sin(), 0.3 * t, 2.0 * t];
+        let at = |t: f64| [t.det_cos(), t.det_sin(), 0.3 * t, 2.0 * t];
         let params: Vec<f64> = (0..=24).map(|k| f64::from(k) * 0.25).collect();
         let points: Vec<[f64; 4]> = params.iter().map(|&t| at(t)).collect();
         let Ok(c) = CurveN::interpolate(&params, &points, 3) else { panic!("interpolates") };

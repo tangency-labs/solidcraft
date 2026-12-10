@@ -1,8 +1,10 @@
 //! The Forms editor's maths the router answers, as `solidcraft_kernel::form_maths`: directions
 //! and components along them ([`segment_direction`], [`component_along`]), the roundoff check of a
 //! continued subdivision control ([`continued_control_within_roundoff`]), a preview's vertex
-//! normals ([`vertex_normals`]), the numeric point transform ([`numeric`]) and the rigid or affine
-//! map that fits moved controls ([`fit_between`], [`mapped_axes`], [`vector`]).
+//! normals ([`vertex_normals`]), the point transforms ([`numeric`], [`translate`], [`rotate`],
+//! [`scale`]), the rigid or affine map that fits moved controls ([`fit_between`], [`mapped_axes`],
+//! [`vector`]) and the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
+//! [`ring_angle`], [`pixel_distance`], [`pixel_component`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -138,6 +140,118 @@ pub fn vector(matrix: &Matrix, vector: Vec3) -> Vec3 {
     }
 }
 
+/// `point` moved by `delta` weighted by `weight` (a Form translation).
+pub fn translate(point: Vec3, delta: Vec3, weight: f64) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::translate(point, delta, weight),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::translate", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// `point` turned about the line through `pivot` along `axis` by `angle` (radians) weighted by
+/// `weight`; `None` for an axis the kernel does not turn about.
+pub fn rotate(point: Vec3, pivot: Vec3, axis: Vec3, angle: f64, weight: f64) -> Option<Vec3> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::rotate(point, pivot, axis, angle, weight),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// `point` scaled by `factors` along the orthonormal axes `basis` at `pivot`, weighted by `weight`.
+pub fn scale(point: Vec3, pivot: Vec3, basis: [Vec3; 3], factors: [f64; 3], weight: f64) -> Vec3 {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::scale(point, pivot, basis, factors, weight),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::scale", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    }
+}
+
+/// The two axes of the plane facing a viewport ray along `direction`, the first near `right`;
+/// `None` when they cannot be made.
+pub fn view_plane_basis(direction: Vec3, right: Vec3) -> Option<[Vec3; 2]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::view_plane_basis(direction, right),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// A fixed axis or plane for one translation gesture, quantising its moves ([`SnapFrame::quantise`]).
+pub struct SnapFrame {
+    #[cfg(feature = "solidcore")]
+    frame: services::form_transform::SnapFrame,
+}
+
+impl SnapFrame {
+    /// The line along `direction`; `None` for a direction the kernel does not take (none in the
+    /// stub build).
+    pub fn axis(direction: Vec3) -> Option<Self> {
+        match which(OpKind::Affine) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => services::form_transform::SnapFrame::axis(direction).map(|frame| Self { frame }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+
+    /// The plane of two orthogonal `axes`; `None` for axes the kernel does not take (none in the
+    /// stub build).
+    pub fn plane(axes: [Vec3; 2]) -> Option<Self> {
+        match which(OpKind::Affine) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => services::form_transform::SnapFrame::plane(axes).map(|frame| Self { frame }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+
+    /// `delta` quantised to multiples of `step` in this frame.
+    pub fn quantise(&self, delta: Vec3, step: f64) -> Option<Vec3> {
+        match which(OpKind::Affine) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => self.frame.quantise(delta, step),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+}
+
+/// The angle of `delta` around a manipulation ring with in-plane axes `x` and `y`.
+pub fn ring_angle(delta: Vec3, x: Vec3, y: Vec3) -> f64 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::ring_angle(delta, x, y),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::ring_angle", f64::NAN),
+    }
+}
+
+/// The distance in pixels between two screen points.
+pub fn pixel_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::pixel_distance(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::pixel_distance", f32::NAN),
+    }
+}
+
+/// The component in pixels of a screen displacement along a screen direction.
+pub fn pixel_component(vector: [f32; 2], direction: [f32; 2]) -> f32 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::pixel_component(vector, direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::pixel_component", f32::NAN),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +277,17 @@ mod tests {
             assert_eq!(mapped_axes(&m, axes), Some(axes));
             assert_eq!(vector(&m, x), x);
         }
+        assert_eq!(translate(x, x, 0.5), Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(scale(x, Vec3::ZERO, axes, [2.0, 1.0, 1.0], 1.0), Vec3::new(4.0, 0.0, 0.0));
+        let turned = rotate(x, Vec3::ZERO, axes[2], std::f64::consts::FRAC_PI_2, 1.0).map(|p| [p.x, p.y - 2.0, p.z]);
+        assert!(turned.is_some_and(|d| d.iter().all(|c| c.abs() < 1e-12)), "{turned:?}");
+        assert!(view_plane_basis(axes[2], axes[0]).is_some());
+        let snapped = SnapFrame::axis(axes[0]).and_then(|frame| frame.quantise(Vec3::new(1.4, 0.0, 0.0), 1.0));
+        assert_eq!(snapped, Some(Vec3::new(1.0, 0.0, 0.0)));
+        assert!(SnapFrame::plane([axes[0], axes[1]]).is_some());
+        assert!((ring_angle(axes[1], axes[0], axes[1]) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(pixel_distance([0.0, 0.0], [3.0, 4.0]), 5.0);
+        assert_eq!(pixel_component([3.0, 4.0], [0.0, 1.0]), 4.0);
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -177,5 +302,12 @@ mod tests {
         assert!(refused.contains(NO_KERNEL), "{refused}");
         assert_eq!(numeric(x, x, [x; 3], [0.0; 3], [0.0; 3], [1.0; 3], 1.0), None);
         assert_eq!(fit_between(&[x], &[x]), None);
+        assert!(translate(x, x, 1.0).x.is_nan());
+        assert!(scale(x, x, [x; 3], [1.0; 3], 1.0).x.is_nan());
+        assert_eq!(rotate(x, x, x, 1.0, 1.0), None);
+        assert_eq!(view_plane_basis(x, x), None);
+        assert!(SnapFrame::axis(x).is_none() && SnapFrame::plane([x, x]).is_none());
+        assert!(ring_angle(x, x, x).is_nan());
+        assert!(pixel_distance([0.0; 2], [1.0; 2]).is_nan() && pixel_component([0.0; 2], [1.0; 2]).is_nan());
     }
 }

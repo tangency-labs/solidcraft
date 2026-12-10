@@ -499,7 +499,7 @@ fn a_view_at_a_scale_of_its_own_leaves_the_sheet_its_main_scale() {
     d.add_views([
         view(front, first, base(NamedView::Front), Some("1:1")),
         view(section, second, ViewKind::Section { parent: front, line }, None),
-        view(detail, second, ViewKind::Detail { parent: front, boundary }, Some("4:1")),
+        view(detail, second, ViewKind::Detail { parent: front, boundary, border: false }, Some("4:1")),
         view(top, third, base(NamedView::Top), Some("1:1")),
         view(side, third, base(NamedView::Right), Some("1:1")),
         view(enlarged, third, base(NamedView::Bottom), Some("4:1")),

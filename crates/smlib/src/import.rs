@@ -16,6 +16,7 @@
 //! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
@@ -480,7 +481,7 @@ fn quarter_param(phi: f64) -> f64 {
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let angle = |s: f64| {
         let (b0, b1, b2) = ((1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s) * c, s * s);
-        (b1 + b2).atan2(b0 + b1)
+        (b1 + b2).det_atan2(b0 + b1)
     };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..64 {
@@ -548,11 +549,11 @@ fn revolution(
         let x0 = sub(*p, centre);
         let y0 = cross(z, x0);
         // Start at the face's first angle.
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = a0.det_sin_cos();
         let (x, y) = (add(scale(x0, c0), scale(y0, s0)), sub(scale(y0, c0), scale(x0, s0)));
         let row = (0..9)
             .map(|k| {
-                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).det_sin_cos();
                 let (f, wk) = if k % 2 == 1 { (1.0 / c, c) } else { (1.0, 1.0) };
                 (place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))), w * wk)
             })

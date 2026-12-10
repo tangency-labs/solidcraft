@@ -41,6 +41,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 
@@ -153,7 +154,7 @@ mod tests {
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
                 let t = std::f64::consts::TAU * (i % 8) as f64 / 8.0;
-                Vec3::new(25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
+                Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
         let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };

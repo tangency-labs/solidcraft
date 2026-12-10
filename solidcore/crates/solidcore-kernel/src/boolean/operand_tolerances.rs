@@ -17,7 +17,9 @@ use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::{coincidence_tol_3d, size_estimate_to_zone_tol_3d};
+use crate::geom::tol::{
+    coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT, ZONE_TOL_3D,
+};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
@@ -442,23 +444,52 @@ pub fn sized_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()
     let Some(size) = small_joint_size(k, a, b)? else {
         return Ok(());
     };
-    let need = size_estimate_to_zone_tol_3d(size);
     for body in [a, b] {
-        if need.partial_cmp(&body.tolerance()) != Some(core::cmp::Ordering::Less) {
-            continue;
-        }
-        let mut trial = brep_copy(k, body)?;
-        trial.set_this_model_size_estimate(size);
-        tightened(k, &mut trial, need)?;
-        let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
-            Ok(c) => c.is_valid(),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => false,
-        };
-        if valid {
-            body.set_this_model_size_estimate(size);
-            tightened(k, body, need)?;
-        }
+        sized_operand(k, body, size)?;
+    }
+    Ok(())
+}
+
+/// Size a default operand to the joint model when its peer already carries a
+/// finer model-size tolerance. The peer keeps its own estimate and tolerances.
+pub(super) fn size_default_peer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let defaults = |body: &Brep| {
+        body.tolerance() == ZONE_TOL_3D && body.this_model_size_estimate(k, false) == USE_DEFAULT
+    };
+    let (sized, peer) = match (defaults(a), defaults(b)) {
+        (true, false) => (b, a),
+        (false, true) => (a, b),
+        _ => return Ok(()),
+    };
+    let estimate = sized.this_model_size_estimate(k, false);
+    if !(estimate > 0.0
+        && estimate < NORMAL_SIZE
+        && sized.tolerance() == size_estimate_to_zone_tol_3d(estimate))
+    {
+        return Ok(());
+    }
+    if let Some(joint) = small_joint_size(k, sized, peer)? {
+        sized_operand(k, peer, joint.max(estimate))?;
+    }
+    Ok(())
+}
+
+fn sized_operand(k: &mut Kernel, body: &mut Brep, size: f64) -> Result<()> {
+    let need = size_estimate_to_zone_tol_3d(size);
+    if need.partial_cmp(&body.tolerance()) != Some(core::cmp::Ordering::Less) {
+        return Ok(());
+    }
+    let mut trial = brep_copy(k, body)?;
+    trial.set_this_model_size_estimate(size);
+    tightened(k, &mut trial, need)?;
+    let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
+        Ok(c) => c.is_valid(),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    if valid {
+        body.set_this_model_size_estimate(size);
+        tightened(k, body, need)?;
     }
     Ok(())
 }

@@ -1,1 +1,0 @@
-blend: parallel planar bands order their roots on the binary64 lattice, so a blend that stopped with an arithmetic-range error now builds or names the largest size that fits (#15984)

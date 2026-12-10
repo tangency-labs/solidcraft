@@ -2,6 +2,7 @@
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
@@ -156,11 +157,11 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
                     return None;
                 }
                 if y.abs() < 1.0 {
-                    let angle = y.asin();
+                    let angle = y.det_asin();
                     for theta in [angle, std::f64::consts::PI - angle] {
                         let off = (theta - start).rem_euclid(TAU);
                         if seam_only || off < sweep {
-                            let x = c.x + r * theta.cos();
+                            let x = c.x + r * theta.det_cos();
                             if (x - p.x).abs() <= tol {
                                 return None;
                             }
@@ -318,6 +319,51 @@ pub(super) fn meets_at_corner(curves: &[LCurve], points: usize) -> bool {
         }
     }
     ends.iter().any(|n| *n > 2)
+}
+
+/// How deep the loop each curve of a face's boundary is on lies: 0 for the outer loop, 1 for a
+/// hole. `None` when the loops can't be told apart. One loop alone is the outer one whatever its
+/// curves are, also the free-form ones [`boundaries`] does not read.
+pub(super) fn depths(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<usize>> {
+    let mut depths = vec![0; curves.len()];
+    if let Some(loops) = boundaries(curves, pts) {
+        for loop_ in &loops {
+            for i in &loop_.curves {
+                *depths.get_mut(*i)? = loop_.depth;
+            }
+        }
+        return Some(depths);
+    }
+    one_chain(curves, pts.len()).then_some(depths)
+}
+
+/// Whether the curves hang together end to end. A circle or an ellipse has no ends, so it is a
+/// loop of its own.
+fn one_chain(curves: &[LCurve], points: usize) -> bool {
+    let ends = |curve: &LCurve| match *curve {
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
+        LCurve::Circle(..) | LCurve::Ellipse(..) => None,
+    };
+    let mut at = vec![Vec::new(); points];
+    for (i, curve) in curves.iter().enumerate() {
+        for p in ends(curve).into_iter().flatten() {
+            if let Some(here) = at.get_mut(p) {
+                here.push(i);
+            }
+        }
+    }
+    let mut reached = vec![false; curves.len()];
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        let (Some(seen), Some(curve)) = (reached.get_mut(i), curves.get(i)) else { continue };
+        if !std::mem::replace(seen, true) {
+            // Each point hands on its curves once.
+            for p in ends(curve).into_iter().flatten() {
+                pending.extend(at.get_mut(p).map(std::mem::take).unwrap_or_default());
+            }
+        }
+    }
+    reached.iter().all(|seen| *seen)
 }
 
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {

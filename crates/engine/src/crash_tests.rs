@@ -711,6 +711,24 @@ fn a_dead_session_says_what_its_copy_lacks() {
 }
 
 #[test]
+fn different_exit_codes_between_commands_keep_separate_reports() {
+    let d = fresh_dir("exit-codes");
+    fs::create_dir_all(&d).unwrap();
+    let journal = d.join("session.jsonl");
+    fs::write(&journal, r#"{"version":"9.9.9"}"#).unwrap();
+    // The same idle session context, once closed by End task, twice by an access violation.
+    for code in [1_i32, 0xC000_0005_u32.cast_signed(), 0xC000_0005_u32.cast_signed()] {
+        fs::write(journal.with_extension("exit.json"), json!({ "code": code }).to_string()).unwrap();
+        unclean_exit(&d, &build(), &journal);
+    }
+    let reports = list(&d);
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().any(|s| s.count == 1 && s.message.contains("exit code 1)")));
+    assert!(reports.iter().any(|s| s.count == 2 && s.message.contains("exit code 0xC0000005")));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let d = fresh_dir("abort");
     let (started, ok) = run_child(&d, "abort");
@@ -926,6 +944,7 @@ fn a_crash_signal_is_reported_with_its_thread_and_its_walk_up_the_stack() {
     assert_eq!(s.kind, "unclean_exit");
     assert!(s.message.contains("segmentation fault (SIGSEGV) in libAGXMetalG13X.dylib+0x1A2B3C during startup (device creation"), "{}", s.message);
     assert_eq!(v["native"]["signal"], "SIGSEGV");
+    assert_eq!(v["exit_status"], json!({ "signal": 11 }));
     let bt: Vec<&str> = v["backtrace"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert_eq!(bt[0], "SIGSEGV segmentation fault (read of 0x0000000000000010 (SEGV_MAPERR))");
     assert_eq!(bt[2], "on thread 4242 (main)");

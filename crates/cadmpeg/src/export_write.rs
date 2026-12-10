@@ -17,6 +17,7 @@
 //! - FreeCAD `.FCStd`: refused. cadmpeg 0.6.12's FreeCAD writer only writes back a FreeCAD file it
 //!   read (it patches the file's own `Document.xml` and makes none), so it cannot write a design.
 
+use cad_geom::det::DetMath;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_registry::{Format as Codec, build_encoder};
@@ -155,7 +156,7 @@ pub(crate) fn mesh_only_rounds(ir: &CadIr) -> bool {
                 far = far.max(v.abs());
             }
         }
-        let size = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+        let size = (0..3).map(|k| (hi[k] - lo[k]).det_powi(2)).sum::<f64>().sqrt();
         size.is_finite() && far * f64::from(f32::EPSILON) * 0.5 > solidcraft_geom::weld_distance(size)
     })
 }

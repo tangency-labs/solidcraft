@@ -4,6 +4,7 @@
 //! (`FaceCertificate::Lineage`), follow the face through parameter edits and survive a save.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::FaceAttachmentStatus;
@@ -728,7 +729,7 @@ fn transform_face_patterns_carry_the_pivot_and_mirror_the_rotation() {
         no_errors(&s);
         let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
         // Stock minus the slot, plus two triangular prisms (width 15, depth 30).
-        let want = 40. * 30. * 10. - 10. * 30. * 5. + 30. * 15. * 15. * 10_f64.to_radians().tan();
+        let want = 40. * 30. * 10. - 10. * 30. * 5. + 30. * 15. * 15. * 10_f64.to_radians().det_tan();
         assert!((measured - want).abs() < 1e-5, "{command}: {measured} vs {want}");
     }
 }

@@ -15,6 +15,7 @@
 //! drawn triangles (#1064). Display only: the reference mesh the model reads, exports and the
 //! B-rep never change.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -86,7 +87,7 @@ impl Lens {
     /// The view of `cam` in a viewport `height_px` physical pixels high.
     pub fn new(cam: &solidcraft_viewport::Camera, height_px: f64) -> Lens {
         let perspective = cam.fov > 0.0;
-        let scale = if perspective { height_px / (2.0 * (cam.fov * 0.5).tan()) } else { height_px / (2.0 * cam.half_height()) };
+        let scale = if perspective { height_px / (2.0 * (cam.fov * 0.5).det_tan()) } else { height_px / (2.0 * cam.half_height()) };
         Lens { eye: cam.eye(), back: cam.back(), scale, perspective, near: (cam.distance * 1e-2).max(1e-3) }
     }
 

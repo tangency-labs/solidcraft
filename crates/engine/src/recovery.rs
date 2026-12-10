@@ -243,7 +243,7 @@ pub fn form_revision(session: &Session) -> Option<FormRevision> {
 /// Encode one coherent autosave for a host that supplies its own file storage.
 pub fn capture_bytes(session: &Session) -> Result<Vec<u8>> {
     let draft = capture_draft(session);
-    encode(&session.design(), draft)
+    encode(&session.design(), draft, None)
 }
 
 /// Write the accepted Form without history for a preview on an isolated host.
@@ -261,9 +261,14 @@ fn base_is_dirty(s: &Session) -> bool {
     s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
 }
 
-fn encode(doc: &Document, draft: Option<Draft>) -> Result<Vec<u8>> {
+/// `previous`: the copy this one replaces, whose unchanged import parts are copied as they are
+/// stored instead of deflated again; the bytes are the same either way.
+fn encode(doc: &Document, draft: Option<Draft>, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = draft.map(Draft::encode).transpose()?;
-    Ok(solidcraft_io::write_recovery_container(doc, draft.as_deref())?)
+    Ok(match previous {
+        Some(previous) => solidcraft_io::write_recovery_container_reusing(doc, draft.as_deref(), previous)?,
+        None => solidcraft_io::write_recovery_container(doc, draft.as_deref())?,
+    })
 }
 
 /// Build a complete recovered session before replacing the live one. A damaged
@@ -601,8 +606,15 @@ impl Snapshot {
         if !self.source.linked_bodies {
             design.to_mut().linked_bodies_left_out = true;
         }
-        let bytes = encode(&design, self.draft)?;
-        solidcraft_io::write_atomic(&file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT), &bytes, false).map_err(io)?;
+        let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
+        // An import's STEP is the slowest part to deflate and rarely changes: the copy this one
+        // replaces holds it as this writer stores it, so it is read here (on the writer's thread)
+        // and its part copied. The first copy has none to read.
+        let imported = design.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }));
+        let previous = imported.then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
+        let bytes = encode(&design, self.draft, previous.as_deref())?;
+        drop(previous);
+        solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
         let entry = Entry {
             id: self.id.clone(),
             path: self.source.path,
@@ -970,6 +982,42 @@ mod tests {
         a.discard();
         fs::remove_dir_all(d).unwrap();
         assert!(comparisons <= 1, "10 checks of an unchanged edit compared the documents {comparisons} times");
+    }
+
+    #[test]
+    fn plugin_data_autosave_recovers_edits_and_still_protects_the_original() {
+        let d = dir("plugin-data");
+        fs::create_dir_all(&d).unwrap();
+        let source = d.join("original.json");
+        let copy = d.join("copy.sc");
+        let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Partial").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/good.bin": "a2VwdA==", "tool/missing.bin": "!"});
+        let original = raw.to_string().into_bytes();
+        fs::write(&source, &original).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": source.to_string_lossy()})).unwrap();
+        s.execute("parameters.add", &json!({"name":"width", "expression":"10 mm"})).unwrap();
+        let recovery_dir = d.join("recovery");
+        let mut autosave = Autosaver::new(&recovery_dir, Duration::ZERO).unwrap();
+        assert!(autosave.save(&s).unwrap(), "missing plugin data must never disable autosave");
+        let id = autosave.id.clone();
+        drop(autosave);
+        let (bytes, entry) = load_package(&recovery_dir, &id).unwrap();
+        let mut recovered = restore_bytes(&bytes, entry.path.as_deref()).unwrap();
+        assert_eq!(recovered.doc.params.len(), 1);
+        assert_eq!(recovered.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        assert_eq!(recovered.doc.plugin_data.warnings(), s.doc.plugin_data.warnings());
+        assert!(recovered.execute("file.save_as", &json!({"path": source.to_string_lossy(), "overwrite": true})).is_err());
+        recovered.execute("file.save_as", &json!({"path": copy.to_string_lossy()})).unwrap();
+        recovered.execute("parameters.add", &json!({"name":"height", "expression":"20 mm"})).unwrap();
+        assert!(capture_bytes(&recovered).is_ok(), "autosave remains available after Save As");
+        let mut second = restore_bytes(&capture_bytes(&recovered).unwrap(), Some(&copy.to_string_lossy())).unwrap();
+        assert_eq!(second.doc.params.len(), 2);
+        second.execute("file.save", &json!({})).unwrap();
+        assert!(second.execute("file.save_as", &json!({"path": source.to_string_lossy(), "overwrite": true})).is_err());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        remove(&recovery_dir, &id).unwrap();
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1524,5 +1572,155 @@ mod tests {
         next.discard();
         live.discard();
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A session whose design holds one import of `step` (not evaluated: an autosave never is).
+    fn with_import(step: &str) -> Session {
+        let mut doc = Document::new("Reuse");
+        let kind = solidcraft_doc::FeatureKind::Import {
+            file: "large.step".into(),
+            step: step.to_owned().into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        doc.add_feature(kind, None).unwrap();
+        Session { doc: Arc::new(doc), ..Default::default() }
+    }
+
+    /// An edit: the design under another name.
+    fn renamed(s: &mut Session, name: String) {
+        let mut doc = (*s.doc).clone();
+        doc.name = name;
+        s.doc = Arc::new(doc);
+    }
+
+    /// A copy after the first copies an import's STEP from the copy it replaces instead of
+    /// deflating it again, and writes the same bytes as a copy with nothing to copy from (#29329);
+    /// a damaged copy is not copied from.
+    #[test]
+    fn an_autosave_copies_an_unchanged_import_from_the_copy_it_replaces() {
+        use std::io::{Cursor, Write as _};
+        let step: String = (0..4000).map(|i| format!("#{i}=CARTESIAN_POINT('',({}.{},{}.5,0.));\n", i % 97, i % 13, i % 31)).collect();
+        let stored = |bytes: &[u8]| {
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let name = archive.file_names().map(|n| n.unwrap().into_owned()).find(|n| n.ends_with(".step")).unwrap();
+            archive.by_name(&name).unwrap().compressed_size()
+        };
+        // The same copy with its STEP deflated at another level.
+        let recompressed = |bytes: &[u8]| {
+            let mut source = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for i in 0..source.len() {
+                let entry = source.by_index_raw(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                if !name.ends_with(".step") {
+                    out.raw_copy_file(entry).unwrap();
+                    continue;
+                }
+                drop(entry);
+                let level9 = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(9));
+                out.start_file(name, level9).unwrap();
+                out.write_all(step.as_bytes()).unwrap();
+            }
+            out.finish().unwrap().into_inner()
+        };
+        let d = dir("reuse");
+        let mut s = with_import(&step);
+        // `kept` keeps the copy it replaces; `fresh` has its copy removed before each one.
+        let mut kept = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let mut fresh = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let (kept_path, fresh_path) = (file(&d, &kept.id, solidcraft_io::DESIGN_EXT), file(&d, &fresh.id, solidcraft_io::DESIGN_EXT));
+        for (round, case) in ["first", "kept", "damaged", "planted"].into_iter().enumerate() {
+            renamed(&mut s, format!("Reuse {round}"));
+            let _ = fs::remove_file(&fresh_path);
+            let planted = match case {
+                "damaged" => {
+                    fs::write(&kept_path, b"PK\x03\x04 cut short").unwrap();
+                    None
+                }
+                "planted" => {
+                    let planted = recompressed(&fs::read(&kept_path).unwrap());
+                    fs::write(&kept_path, &planted).unwrap();
+                    Some(planted)
+                }
+                _ => None,
+            };
+            assert!(kept.save(&s).unwrap() && fresh.save(&s).unwrap(), "{case}");
+            let (k, f) = (fs::read(&kept_path).unwrap(), fs::read(&fresh_path).unwrap());
+            match planted {
+                None => assert_eq!(k, f, "{case}: the same bytes as a copy with nothing to copy from"),
+                Some(planted) => {
+                    assert_ne!(stored(&planted), stored(&f), "the planted part is stored otherwise");
+                    assert_eq!(stored(&k), stored(&planted), "the part was copied from the copy it replaced");
+                    let read = |bytes: &[u8]| solidcraft_io::read_recovery_container(bytes).unwrap();
+                    assert_eq!(read(&k), read(&f), "and it reads back as the same design");
+                }
+            }
+        }
+        kept.discard();
+        fresh.discard();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// One timed copy: `remove` takes away the copy it replaces first (each copy before #29329).
+    fn timed_copy(a: &mut Autosaver, s: &Session, remove: Option<&Path>) -> f64 {
+        if let Some(path) = remove {
+            let _ = fs::remove_file(path);
+        }
+        let began = Instant::now();
+        assert!(a.save(s).unwrap());
+        began.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Wall time of a recovery copy of a design holding a large import, alternated in one process:
+    /// with the copy it replaces to copy the STEP from (this change), and without it (every copy
+    /// before). `SOLIDCRAFT_BENCH_STEP=<file.step> cargo test --profile profiling -p solidcraft-engine
+    /// --lib recovery::tests::bench_recovery_copy_of_a_large_import -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_recovery_copy_of_a_large_import() {
+        use sha2::{Digest, Sha256};
+        let Some(step) = std::env::var_os("SOLIDCRAFT_BENCH_STEP") else {
+            println!("RECOVERY_COPY skipped: SOLIDCRAFT_BENCH_STEP is not set");
+            return;
+        };
+        let step = fs::read_to_string(step).unwrap();
+        let sha = |path: &Path| Sha256::digest(fs::read(path).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let d = dir("bench");
+        let mut s = with_import(&step);
+        drop(step);
+        let mut before = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let mut after = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let (before_path, after_path) = (file(&d, &before.id, solidcraft_io::DESIGN_EXT), file(&d, &after.id, solidcraft_io::DESIGN_EXT));
+        let (mut before_ms, mut after_ms) = (Vec::new(), Vec::new());
+        // Round 0 writes `after`'s first copy (nothing to copy from yet); rounds 1..=5 are timed.
+        for round in 0..=5 {
+            renamed(&mut s, format!("Bench {round}"));
+            let (b, a) = if round % 2 == 0 {
+                let b = timed_copy(&mut before, &s, Some(&before_path));
+                (b, timed_copy(&mut after, &s, None))
+            } else {
+                let a = timed_copy(&mut after, &s, None);
+                (timed_copy(&mut before, &s, Some(&before_path)), a)
+            };
+            let (bs, a_s) = (sha(&before_path), sha(&after_path));
+            println!("RECOVERY_COPY round {round}: without the previous copy {b:.1} ms, with it {a:.1} ms; sha256 {bs} / {a_s}");
+            assert_eq!(bs, a_s, "round {round}: the same copy");
+            if round > 0 {
+                before_ms.push(b);
+                after_ms.push(a);
+            }
+        }
+        let summary = |ms: &mut [f64]| {
+            ms.sort_by(f64::total_cmp);
+            format!("{:.1} ms ({:.1}-{:.1})", ms[ms.len() / 2], ms[0], ms[ms.len() - 1])
+        };
+        println!("RECOVERY_COPY copy size {} bytes", fs::metadata(&after_path).unwrap().len());
+        println!("RECOVERY_COPY median (range), 5 runs: without {}, with {}", summary(before_ms.as_mut_slice()), summary(after_ms.as_mut_slice()));
+        before.discard();
+        after.discard();
+        let _ = fs::remove_dir_all(&d);
     }
 }

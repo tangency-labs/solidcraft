@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, ProfileSel};
@@ -240,12 +241,12 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     // round adds in a corner. Cap is the part above the top line of the circle of the arc's centre
     // and radius less gap. Ring is the rectangle less the one offset inwards all round.
     let solids = |session: &Session, gap: f64| {
-        let radius = (10f64.powi(2) + 6.2f64.powi(2)) / (2. * 6.2);
+        let radius = (10f64.det_powi(2) + 6.2f64.det_powi(2)) / (2. * 6.2);
         let below = radius - 6.2;
         let r = radius - gap;
         let frame = 400. - (20. - 2. * gap) * (20. - gap) + (1. - std::f64::consts::FRAC_PI_4) * 0.25;
-        let cap = r * r * (below / r).acos() - below * (r * r - below * below).sqrt();
-        let ring = 400. - (20. - 2. * gap).powi(2);
+        let cap = r * r * (below / r).det_acos() - below * (r * r - below * below).sqrt();
+        let ring = 400. - (20. - 2. * gap).det_powi(2);
         for (name, area) in [("Frame", frame), ("Cap", cap), ("Ring", ring)] {
             let body = session.model.state().bodies.iter().find(|b| b.name == name).unwrap().clone();
             let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;

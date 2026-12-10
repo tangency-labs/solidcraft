@@ -321,25 +321,6 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
 }
 
 #[test]
-fn app_bar_switch_is_a_pill_like_report_a_bug_or_a_round_button() {
-    let ctx = crate::test_support::context();
-    let _ = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |_| {});
-    for (labelled, on) in [(true, true), (true, false), (false, true), (false, false)] {
-        let control = Control::Switch { icon: "style", label: "Creative", labelled, on };
-        if labelled {
-            let report = Control::Report { label: "Creative", labelled };
-            assert_eq!(control_size(&ctx, control), control_size(&ctx, report));
-        } else {
-            assert_eq!(control_size(&ctx, control), vec2(20.0, 20.0));
-        }
-        let painted = item_rect(Rect::from_center_size(pos2(100.0, 17.0), vec2(80.0, 12.0)), control);
-        assert_eq!(painted.height(), 20.0);
-        assert_eq!(painted.center(), pos2(100.0, 17.0));
-        assert_eq!(control_radius(control), 10);
-    }
-}
-
-#[test]
 fn app_bar_hover_lift_snaps_converges_and_handles_hostile_elapsed_time() {
     for (from, to) in [(0.0_f32, -2.0_f32), (-2.0, 0.0)] {
         let mut previous = from;
@@ -3536,6 +3517,15 @@ fn layout_menu_shows_sections_for_current_window_and_views() {
     let mut web = layout_test_data(1, 1);
     web.native = false;
     assert!(!sections(&web).detach);
+}
+
+#[test]
+fn the_clean_window_key_hint_is_hidden_in_a_browser_and_kept_on_the_desktop() {
+    // F11 toggles the browser's own fullscreen and the page leaves it to the browser (#26128),
+    // so the layout menu must not offer it as Clean Window's shortcut there.
+    assert!(!crate::key_reaches_the_app("F11", true), "the browser never delivers F11 to the app");
+    assert!(crate::key_reaches_the_app("F11", false), "the desktop keeps F11 for Clean Window");
+    assert!(crate::key_reaches_the_app("Ctrl+Alt+O", true), "only F11 is the browser's own");
 }
 
 #[test]

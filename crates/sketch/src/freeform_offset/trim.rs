@@ -12,6 +12,7 @@
 //! to its source.
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
@@ -58,7 +59,7 @@ enum Src {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    v * angle.cos() + v.perp() * angle.sin()
+    v * angle.det_cos() + v.perp() * angle.det_sin()
 }
 
 /// The plain offset of a chain, by a global parameter `u = piece index + local parameter`.
@@ -130,7 +131,7 @@ impl Raw {
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        Ok(Some((v, v.cross(a) / speed.powi(3))))
+        Ok(Some((v, v.cross(a) / speed.det_powi(3))))
     }
     /// Velocity of the plain offset. On a piece it is the source velocity scaled by
     /// `1 - d·k`, negative where the offset runs backwards inside a fold.
@@ -250,9 +251,9 @@ fn exact_pieces(seg: Seg2) -> Result<Vec<Seg2>> {
                     let half = step / 2.0;
                     Seg2::Conic {
                         a: center + Vec2::from_angle(a0) * radius,
-                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.cos()),
+                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.det_cos()),
                         b: center + Vec2::from_angle(a0 + step) * radius,
-                        w: half.cos(),
+                        w: half.det_cos(),
                     }
                 })
                 .collect())
@@ -316,11 +317,11 @@ fn corner(a: &Seg2, b: &Seg2, d: f64) -> Result<Option<Src>> {
     let at = a.point_at(1.0);
     let ta = a.derivative(1.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
     let tb = b.derivative(0.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
-    let sweep = ta.cross(tb).atan2(ta.dot(tb));
+    let sweep = ta.cross(tb).det_atan2(ta.dot(tb));
     if sweep.abs() > std::f64::consts::PI - 1e-6 {
         return Err(bad("the offset source turns back on itself at a joint"));
     }
-    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).sin();
+    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).det_sin();
     if step <= KINK {
         return Ok(None);
     }
@@ -1077,7 +1078,7 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        let curvature = v.cross(a) / speed.powi(3);
+        let curvature = v.cross(a) / speed.det_powi(3);
         let velocity = v * (1.0 - raw.d * curvature);
         // A span the offset runs backwards over (inside a fold) is not a span of this curve.
         if !(1.0 - raw.d * curvature > 0.0) {
@@ -1288,7 +1289,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 return None;
             }
             let (u, v) = (first - center, last - center);
-            let mut sweep = u.cross(v).atan2(u.dot(v));
+            let mut sweep = u.cross(v).det_atan2(u.dot(v));
             if ccw && sweep <= 0.0 {
                 sweep += std::f64::consts::TAU;
             } else if !ccw && sweep >= 0.0 {
@@ -1300,7 +1301,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 .filter_map(|(i, from, to)| match raw.piece(*i) {
                     Ok(Src::Seg(Seg2::Conic { a, b, .. })) => {
                         let (p, q) = (*a - center, *b - center);
-                        Some(p.cross(q).atan2(p.dot(q)).abs() * (to - from))
+                        Some(p.cross(q).det_atan2(p.dot(q)).abs() * (to - from))
                     }
                     _ => None,
                 })
@@ -1439,16 +1440,29 @@ enum Prim {
     },
 }
 
+/// At most four points (a hull, or some of its points), kept on the stack: the first `len`.
+#[derive(Clone, Copy)]
+struct Points {
+    points: [Vec2; 4],
+    len: usize,
+}
+
+impl Points {
+    fn as_slice(&self) -> &[Vec2] {
+        self.points.get(..self.len).unwrap_or(&self.points)
+    }
+}
+
 impl Prim {
-    fn hull(&self) -> Vec<Vec2> {
+    fn hull(&self) -> Points {
         match *self {
-            Prim::Cubic(c) => c.to_vec(),
+            Prim::Cubic(c) => Points { points: c, len: 4 },
             Prim::Arc { center, radius, start_angle, sweep, p0, p1 } => {
                 // The tangents at the ends meet at the apex; a little slack covers the
                 // nodes' rounding off the exact circle.
                 let half = sweep / 2.0;
-                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.cos() * (1.0 + 1e-9) + 1e-9);
-                vec![p0, apex, p1]
+                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.det_cos() * (1.0 + 1e-9) + 1e-9);
+                Points { points: [p0, apex, p1, p1], len: 3 }
             }
         }
     }
@@ -1481,25 +1495,34 @@ impl Prim {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`apart`], subdivisions included (test counter).
+    static APART_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Do the convex hulls of two pieces meet nowhere except (when given) at the one node
 /// they share? Proven by bounding boxes, separating axes, and a separating line through
 /// the shared node, subdividing where those are not yet decisive.
 fn apart(a: &Prim, b: &Prim, depth: u8, work: &mut usize) -> bool {
+    #[cfg(test)]
+    APART_CALLS.with(|n| n.set(n.get() + 1));
     if *work == 0 {
         return false;
     }
     *work -= 1;
     let (ha, hb) = (a.hull(), b.hull());
+    let (ha, hb) = (ha.as_slice(), hb.as_slice());
     let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (ha.first(), ha.last(), hb.first(), hb.last()) else { return false };
     let shared = [a0, a1].into_iter().find(|p| *p == b0 || *p == b1);
-    let (la, ua) = bounds(&ha);
-    let (lb, ub) = bounds(&hb);
+    let (la, ua) = bounds(ha);
+    let (lb, ub) = bounds(hb);
     if shared.is_none() && (ua.x < lb.x || ub.x < la.x || ua.y < lb.y || ub.y < la.y) {
         return true;
     }
     let apart_along = |n: Vec2| {
         let range = |h: &[Vec2]| h.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.dot(n)), hi.max(p.dot(n))));
-        let ((alo, ahi), (blo, bhi)) = (range(&ha), range(&hb));
+        let ((alo, ahi), (blo, bhi)) = (range(ha), range(hb));
         ahi < blo || bhi < alo
     };
     match shared {
@@ -1509,8 +1532,18 @@ fn apart(a: &Prim, b: &Prim, depth: u8, work: &mut usize) -> bool {
             }
         }
         Some(x) => {
-            let others = |h: &[Vec2]| h.iter().copied().filter(|p| *p != x).collect::<Vec<_>>();
-            let (oa, ob) = (others(&ha), others(&hb));
+            let others = |h: &[Vec2]| {
+                let mut others = Points { points: [x; 4], len: 0 };
+                for p in h.iter().filter(|p| **p != x) {
+                    if let Some(slot) = others.points.get_mut(others.len) {
+                        *slot = *p;
+                        others.len += 1;
+                    }
+                }
+                others
+            };
+            let (oa, ob) = (others(ha), others(hb));
+            let (oa, ob) = (oa.as_slice(), ob.as_slice());
             // Both ends at the shared node means the pieces close a loop on themselves.
             if oa.len() + 1 < ha.len() || ob.len() + 1 < hb.len() || oa.is_empty() || ob.is_empty() {
                 return false;
@@ -1520,7 +1553,7 @@ fn apart(a: &Prim, b: &Prim, depth: u8, work: &mut usize) -> bool {
                 let p = if h.first() == Some(&x) { h.get(1) } else { h.len().checked_sub(2).and_then(|i| h.get(i)) };
                 p.and_then(|p| (*p - x).normalized())
             };
-            let candidates = [leg(&ob).zip(leg(&oa)).map(|(b, a)| b - a), near(&hb).zip(near(&ha)).map(|(b, a)| b - a)];
+            let candidates = [leg(ob).zip(leg(oa)).map(|(b, a)| b - a), near(hb).zip(near(ha)).map(|(b, a)| b - a)];
             let separates = |n: Vec2| {
                 n.normalized().is_some_and(|n| {
                     let scale = 1e-12 * (1.0 + x.len());
@@ -1578,18 +1611,44 @@ fn verify_trimmed(fitted: &[Fitted]) -> Result<()> {
     if prims.iter().any(|p| !p.locally_simple()) {
         return Err(bad("trimmed offset spline cannot be certified locally simple"));
     }
-    let mut work = MAX_PAIR_WORK;
-    for i in 0..prims.len() {
-        for j in i + 1..prims.len() {
-            let (Some(a), Some(b)) = (prims.get(i), prims.get(j)) else { continue };
-            if !apart(a, b, 0, &mut work) {
-                return Err(bad(if work == 0 {
-                    "trimmed offset certificate work limit exceeded"
-                } else {
-                    "trimmed offset self-intersection or ambiguous close contact"
-                }));
+    pairs_apart(&prims, MAX_PAIR_WORK)
+}
+
+/// Whether every two pieces are [`apart`], tried in order within `budget` units of work in all.
+fn pairs_apart(prims: &[Prim], budget: usize) -> Result<()> {
+    const LIMIT: &str = "trimmed offset certificate work limit exceeded";
+    let mut work = budget;
+    let check = |i: usize, j: usize, work: &mut usize| {
+        let (Some(a), Some(b)) = (prims.get(i), prims.get(j)) else { return Ok(()) };
+        if apart(a, b, 0, work) {
+            return Ok(());
+        }
+        Err(bad(if *work == 0 { LIMIT } else { "trimmed offset self-intersection or ambiguous close contact" }))
+    };
+    // A pair whose hull boxes are apart shares no node (one would lie in both boxes): `apart`
+    // passes it on its first test, for one unit of work. The sweep skips such pairs and only
+    // spends that work. With more pairs than the budget the scan fails within it anyway: it then
+    // runs pair by pair as before (as on non-finite boxes), so the sweep never holds more pairs
+    // than the budget.
+    let boxes: Vec<(Vec2, Vec2)> = prims.iter().map(|p| bounds(p.hull().as_slice())).collect();
+    let pairs = prims.len().saturating_mul(prims.len().saturating_sub(1)) / 2;
+    let Some(rows) = (pairs <= budget).then(|| overlapping_boxes(&boxes)).flatten() else {
+        for i in 0..prims.len() {
+            for j in i + 1..prims.len() {
+                check(i, j, &mut work)?;
             }
         }
+        return Ok(());
+    };
+    for (i, row) in rows.iter().enumerate() {
+        // `next`: the first pair of this row not yet accounted for.
+        let mut next = i + 1;
+        for &j in row.iter().filter(|&&j| j > i) {
+            work = work.checked_sub(j - next).ok_or_else(|| bad(LIMIT))?;
+            check(i, j, &mut work)?;
+            next = j + 1;
+        }
+        work = work.checked_sub(prims.len() - next).ok_or_else(|| bad(LIMIT))?;
     }
     Ok(())
 }
@@ -1639,7 +1698,7 @@ fn samples(raw: &Raw) -> Vec<f64> {
         let mut stack = vec![(a, b, 0u8)];
         while let Some((lo, hi, depth)) = stack.pop() {
             let turn = match (direction(lo), direction(hi)) {
-                (Some(p), Some(q)) => p.cross(q).atan2(p.dot(q)).abs(),
+                (Some(p), Some(q)) => p.cross(q).det_atan2(p.dot(q)).abs(),
                 _ => f64::INFINITY,
             };
             if turn <= 0.35 || depth >= 16 || budget == 0 {
@@ -2655,6 +2714,135 @@ mod tests {
         sk.freeform_chain_offsets[0].distance = 2.0;
         sk.refresh_freeform_chain_offsets().unwrap();
         check_offset(&sk, &source, &curves, 2.0, true);
+    }
+
+    /// `pairs_apart` as it was, the reference for its box sweep: every pair, in order.
+    fn old_pairs_apart(prims: &[Prim], budget: usize) -> Result<()> {
+        let mut work = budget;
+        for i in 0..prims.len() {
+            for j in i + 1..prims.len() {
+                if !apart(&prims[i], &prims[j], 0, &mut work) {
+                    return Err(bad(if work == 0 {
+                        "trimmed offset certificate work limit exceeded"
+                    } else {
+                        "trimmed offset self-intersection or ambiguous close contact"
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A pair scan's outcome, and how many times it called `apart`.
+    fn scan(f: fn(&[Prim], usize) -> Result<()>, prims: &[Prim], budget: usize) -> (String, usize) {
+        APART_CALLS.with(|n| n.set(0));
+        let outcome = format!("{:?}", f(prims, budget));
+        (outcome, APART_CALLS.with(std::cell::Cell::get))
+    }
+
+    /// `n` pieces end to end round a circle on shared nodes, as a fit makes them: cubics, and
+    /// every third piece an arc.
+    fn ring(n: usize, r: f64) -> Vec<Prim> {
+        let step = std::f64::consts::TAU / n as f64;
+        let node = |k: usize| Vec2::from_angle((k % n) as f64 * step) * r;
+        let handle = 4.0 / 3.0 * (step / 4.0).det_tan() * r;
+        (0..n)
+            .map(|k| {
+                let (a, b) = (k as f64 * step, (k + 1) as f64 * step);
+                let (p0, p1) = (node(k), node(k + 1));
+                if k % 3 == 2 {
+                    Prim::Arc { center: Vec2::ZERO, radius: r, start_angle: a, sweep: step, p0, p1 }
+                } else {
+                    Prim::Cubic([p0, p0 + Vec2::from_angle(a).perp() * handle, p1 - Vec2::from_angle(b).perp() * handle, p1])
+                }
+            })
+            .collect()
+    }
+
+    fn rng(state: &mut u64) -> f64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// The box sweep against the full scan, on rings (some with a piece pulled across its
+    /// neighbours), scattered pieces, and hostile ones (a duplicate, a point-like piece, boxes
+    /// that just touch, NaN, infinity), at budgets from none to past the work the scan needs:
+    /// the same outcome every time, the same error first, and never more calls of `apart`.
+    #[test]
+    fn pairs_apart_matches_the_full_scan() {
+        let mut state = 0x2865_3000_9E37_79B9_u64;
+        let line = |a: Vec2, b: Vec2| Prim::Cubic([a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b]);
+        // Ok, a contact, the work limit.
+        let mut outcomes = [0usize; 3];
+        for case in 0..160 {
+            let n = 6 + case % 30;
+            let mut prims = if case % 2 == 0 {
+                ring(n, 10.0 + 40.0 * rng(&mut state))
+            } else {
+                (0..n)
+                    .map(|_| {
+                        let p0 = Vec2::new(60.0 * rng(&mut state), 60.0 * rng(&mut state));
+                        let s = 20.0 * rng(&mut state);
+                        let mut c = [p0; 4];
+                        for p in c.iter_mut().skip(1) {
+                            *p = p0 + Vec2::new(s * rng(&mut state), s * (rng(&mut state) - 0.5));
+                        }
+                        Prim::Cubic(c)
+                    })
+                    .collect()
+            };
+            // A ring's first piece is a cubic: pull a handle across its neighbours.
+            if let (2, Some(Prim::Cubic(c))) = (case % 4, prims.first_mut()) {
+                c[1] = c[1] * (1.0 + rng(&mut state));
+            }
+            let at = (rng(&mut state) * n as f64) as usize;
+            let p = Vec2::new(60.0 * rng(&mut state), 60.0 * rng(&mut state));
+            match case % 7 {
+                1 => {
+                    prims.insert(at, line(p + Vec2::new(1.0, 0.0), p + Vec2::new(2.0, 1.0)));
+                    prims.insert(at, line(p, p + Vec2::new(1.0, 1.0)));
+                }
+                2 => prims.insert(at, prims[0]),
+                3 => prims.insert(at, Prim::Cubic([p; 4])),
+                4 => prims.insert(at, Prim::Cubic([p, Vec2::new(f64::NAN, p.y), p + Vec2::new(1.0, 0.0), p + Vec2::new(2.0, 0.0)])),
+                5 => prims.insert(at, line(p, Vec2::new(f64::INFINITY, p.y))),
+                _ => {}
+            }
+            let pairs = prims.len() * (prims.len() - 1) / 2;
+            let (reference, needed) = scan(old_pairs_apart, &prims, MAX_PAIR_WORK);
+            let step = (needed.saturating_sub(pairs) / 40).max(1);
+            for budget in [0, 1, pairs - 1].into_iter().chain((pairs..=needed + 1).step_by(step)).chain([needed, MAX_PAIR_WORK]) {
+                let (old, old_calls) = scan(old_pairs_apart, &prims, budget);
+                let (new, new_calls) = scan(pairs_apart, &prims, budget);
+                assert_eq!(new, old, "case {case}, budget {budget}");
+                assert!(new_calls <= old_calls, "case {case}, budget {budget}: {new_calls} calls, {old_calls} before");
+                let outcome = match old.as_str() {
+                    "Ok(())" => 0,
+                    error if error.contains("work limit") => 2,
+                    _ => 1,
+                };
+                outcomes[outcome] += 1;
+            }
+            assert_eq!(scan(pairs_apart, &prims, MAX_PAIR_WORK).0, reference, "case {case}");
+        }
+        assert!(outcomes.iter().all(|&count| count > 0), "{outcomes:?}");
+    }
+
+    /// A ring of 1200 pieces, as a long fitted offset makes: the full scan compares all 719 400
+    /// pairs, the sweep only pieces whose boxes overlap.
+    #[test]
+    fn pairs_apart_compares_only_pieces_whose_boxes_overlap() {
+        let prims = ring(1200, 100.0);
+        let (old, old_calls) = scan(old_pairs_apart, &prims, MAX_PAIR_WORK);
+        BOX_TESTS.with(|n| n.set(0));
+        let (new, new_calls) = scan(pairs_apart, &prims, MAX_PAIR_WORK);
+        let boxes = BOX_TESTS.with(std::cell::Cell::get);
+        eprintln!("calls of apart: {old_calls} before, {new_calls} after ({boxes} box pairs tested)");
+        assert_eq!(old, "Ok(())");
+        assert_eq!(new, old);
+        assert!(new_calls * 100 <= old_calls, "{new_calls} calls of apart, {old_calls} before");
     }
 
     /// #28654: `nearer_than_offset` measures only the source samples whose run's box reaches the

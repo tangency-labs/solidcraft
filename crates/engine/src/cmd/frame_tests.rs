@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -62,7 +63,7 @@ fn properties_fill_defaults_and_give_mass_per_metre() {
     let area = 40.0 * 40.0 - 34.0 * 34.0;
     assert!(rel(f(&r["area"]), area) < 1e-12, "{r}");
     assert!(rel(f(&r["mass_per_m"]), area * 1e-6 * 7850.0) < 1e-12, "{r}");
-    assert!(rel(f(&r["ixx"]), (40f64.powi(4) - 34f64.powi(4)) / 12.0) < 1e-12, "{r}");
+    assert!(rel(f(&r["ixx"]), (40f64.det_powi(4) - 34f64.det_powi(4)) / 12.0) < 1e-12, "{r}");
     let r = run(&mut s, "frame.profile.properties", json!({"profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}));
     assert_eq!(r["profile"]["outer_radius"], json!(6.0), "{r}");
     assert!(r.get("mass_per_m").is_none(), "{r}");
@@ -887,7 +888,7 @@ fn a_mitred_rectangle_meets_at_its_corners() {
 #[test]
 fn mitres_at_30_70_110_and_140_degrees() {
     for deg in [30.0f64, 70.0, 110.0, 140.0] {
-        let (c, sn) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * c, 300.0 * sn]]), "mitre");
         r.unwrap_or_else(|e| panic!("{deg}: {e}"));
         let bs = bodies(&mut s);
@@ -896,7 +897,7 @@ fn mitres_at_30_70_110_and_140_degrees() {
             assert!(rel(b.1, tube_area() * 300.0) < MEASURED, "{deg}: {b:?} vs {}", tube_area() * 300.0);
         }
         // The member along X runs past the corner on its outer side, to where the mitre meets y = -20.
-        let reach = -20.0 / (deg.to_radians() / 2.0).tan();
+        let reach = -20.0 / (deg.to_radians() / 2.0).det_tan();
         assert!(bs.iter().any(|b| (b.2[0] - reach).abs() < 1e-6), "{deg}: {reach} {bs:?}");
     }
 }
@@ -904,7 +905,7 @@ fn mitres_at_30_70_110_and_140_degrees() {
 #[test]
 fn a_corner_sharper_than_five_degrees_fails() {
     let a = 4.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * a.cos(), 300.0 * a.sin()]]), "mitre");
+    let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * a.det_cos(), 300.0 * a.det_sin()]]), "mitre");
     let e = r.unwrap_err();
     assert!(e.contains("Corner at (0, 0, 0) is too sharp to finish"), "{e}");
     assert!(bodies(&mut s).is_empty());
@@ -1385,7 +1386,7 @@ fn a_coped_member_too_short_to_reach_is_refused() {
 #[test]
 fn a_short_coped_brace_keeps_its_own_side() {
     let deg = 30.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [70.0 * deg.cos(), 70.0 * deg.sin()]]), "coped_butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [70.0 * deg.det_cos(), 70.0 * deg.det_sin()]]), "coped_butt");
     r.unwrap_or_else(|e| panic!("{e}"));
     let bs = bodies(&mut s);
     assert_eq!(bs.len(), 2, "{bs:?}");
@@ -1619,7 +1620,7 @@ fn a_coped_that_is_not_true_or_false_is_refused() {
 #[test]
 fn butts_at_70_and_110_degrees_meet_flush() {
     for deg in [70.0f64, 110.0] {
-        let (c, sn) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * c, 300.0 * sn]]), "butt");
         r.unwrap_or_else(|e| panic!("{deg}: {e}"));
         let bs = bodies(&mut s);
@@ -1634,16 +1635,16 @@ fn butts_at_70_and_110_degrees_meet_flush() {
 #[test]
 fn a_butt_at_150_degrees_is_flush() {
     let deg = 150.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.cos(), 300.0 * deg.sin()]]), "butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.det_cos(), 300.0 * deg.det_sin()]]), "butt");
     r.unwrap();
     let bs = bodies(&mut s);
     let t = bs.iter().find(|b| b.3[0] > 300.0).unwrap_or_else(|| panic!("{bs:?}"));
-    let want = tube_area() * (400.0 + 20.0 / deg.sin());
+    let want = tube_area() * (400.0 + 20.0 / deg.det_sin());
     assert!(rel(t.1, want) < MEASURED, "{t:?} vs {want}");
     // T is cut on U's outer face: the plane 20 from the corner along m = (−sin 30°, −cos 30°),
     // facing −m. T's face y = +20 meets it furthest back: 0.5 (x + 10) + 0.866 (20 + 17.32) = 0,
     // so x = −20 (1 + cos 30°) / sin 150° = −74.641.
-    let min_x = -20.0 * (1.0 + 30f64.to_radians().cos()) / deg.sin();
+    let min_x = -20.0 * (1.0 + 30f64.to_radians().det_cos()) / deg.det_sin();
     assert!((t.2[0] - min_x).abs() < 1e-6, "{t:?} vs {min_x}");
 }
 
@@ -1651,7 +1652,7 @@ fn a_butt_at_150_degrees_is_flush() {
 fn a_nearly_straight_butt_is_refused() {
     // At 175° T would run back 458 mm, past the far end of the 300 mm U.
     let deg = 175.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.cos(), 300.0 * deg.sin()]]), "butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.det_cos(), 300.0 * deg.det_sin()]]), "butt");
     let e = r.unwrap_err();
     assert!(e.contains("Corner at (0, 0, 0) is too flat to butt"), "{e}");
     assert!(bodies(&mut s).is_empty());
@@ -2517,7 +2518,7 @@ fn removing_a_tube_drops_the_corner_overrides_that_name_it() {
 /// A `polyline_frame` of a 400 line along +X to the origin and a 300 line out of it at `theta` degrees, "auto".
 fn auto_vee(theta: f64) -> (Session, Result<Value, String>) {
     let t = theta.to_radians();
-    polyline_frame(json!([[400, 0], [0, 0], [300.0 * t.cos(), 300.0 * t.sin()]]), "auto")
+    polyline_frame(json!([[400, 0], [0, 0], [300.0 * t.det_cos(), 300.0 * t.det_sin()]]), "auto")
 }
 
 /// The long (400, reaching x > 300) and the short member of an `auto_vee`.
@@ -2563,7 +2564,7 @@ fn auto_at_45_and_140_degrees_mitres() {
         assert!(rel(short.1, tube_area() * 300.0) < MEASURED, "{swing}: {short:?} vs {}", tube_area() * 300.0);
         // The inside angle is 180 − swing; the 400 runs past the corner on its outer side (y = −20) to where the
         // bisecting plane meets it: x = −20 / tan(inside / 2): −8.284 at 45°, −54.950 at 140°.
-        let reach = -20.0 / ((180.0 - swing).to_radians() / 2.0).tan();
+        let reach = -20.0 / ((180.0 - swing).to_radians() / 2.0).det_tan();
         assert!((long.2[0] - reach).abs() < 1e-6, "{swing}: {reach} {long:?}");
     }
     // A swing of 176° (4° inside) is a mitre too sharp to finish, as stage 1 says.
@@ -2581,7 +2582,7 @@ fn auto_at_70_90_110_degrees_butts_and_fits() {
         let (long, short) = long_and_short(&mut s);
         // T, the 400, runs through to U's outer face: h / sin φ = 20 / sin φ past the corner along its line
         // (21.28 at 70° and 110°, 20 at 90°).
-        let sn = swing.to_radians().sin();
+        let sn = swing.to_radians().det_sin();
         let t = tube_area() * (400.0 + 20.0 / sn);
         assert!(rel(long.1, t) < MEASURED, "{swing}: T {long:?} vs {t}");
         // U, the 300, is fitted to T's squared-off box: flat on T's near face, a plane 20 from T's line which meets
@@ -5632,7 +5633,7 @@ fn an_auto_angled_butt_sets_only_the_short_member_back() {
         let t = 160f64.to_radians();
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
-        run(&mut s, "sketch.line", json!({"points": [[400, 0], [0, 0], [300.0 * t.cos(), 300.0 * t.sin()]]}));
+        run(&mut s, "sketch.line", json!({"points": [[400, 0], [0, 0], [300.0 * t.det_cos(), 300.0 * t.det_sin()]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "frame.member", json!({"sketch": "V", "profile": bar45(), "corner": "auto", "gap": gap}));
         let (long, short) = long_and_short(&mut s);
@@ -5641,7 +5642,7 @@ fn an_auto_angled_butt_sets_only_the_short_member_back() {
     let a = 2025.0;
     let (plain, gapped) = (vee(0.0), vee(2.0));
     assert!(rel(plain.0, a * 400.0) < 1e-6 && rel(plain.1, a * 300.0) < 1e-6, "{plain:?}");
-    let short = a * (300.0 - 2.0 / 20f64.to_radians().cos());
+    let short = a * (300.0 - 2.0 / 20f64.to_radians().det_cos());
     assert!(rel(gapped.0, plain.0) < 1e-9, "the long bar: {gapped:?} vs {plain:?}");
     assert!(rel(gapped.1, short) < 1e-6, "the short bar: {} vs {short}", gapped.1);
 }
@@ -5949,6 +5950,48 @@ fn multi_trim_replaces_and_removes() {
     let e = s.execute("frame.multi_trim", &json!({"feature": "Rect", "members": [bottom, left], "remove": true})).unwrap_err().to_string();
     assert!(e.contains("no override"), "{e}");
     assert_eq!(frame_entries(&s), 1);
+}
+
+/// A corner's gap set by Multi-Trim is an input of the frame, as when the frame is made with
+/// it: it has a parameter name, so it can be changed by name, and the design opens as it was
+/// saved. Taken away again, the name goes with it.
+#[test]
+fn multi_trim_names_the_gap_it_sets() {
+    let (mut s, bottom, left) = named_bar_rectangle("auto", json!({}));
+    let frame = |s: &Session| s.doc.features.iter().find(|f| f.name == "Rect").unwrap().clone();
+    let reopens = |s: &Session| {
+        let saved = s.doc.to_json();
+        assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved, "the design opens as it was saved");
+    };
+    let before = frame(&s).param_names;
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "kind": "mitre", "gap": "2 mm"}));
+    let names = frame(&s).param_names;
+    assert_eq!(names.len(), frame(&s).kind.inputs().len(), "{names:?}");
+    assert_eq!(names.len(), before.len() + 1, "the gap has a name: {names:?}");
+    assert_eq!(names[..before.len()], before[..], "the frame's other names stay");
+    reopens(&s);
+    // Gap 4: B's centre line set back 2·√2 at the mitred corner (see `multi_trim_sets_a_corner`).
+    run(&mut s, "parameters.change", json!({"name": names[before.len()], "expression": "4 mm"}));
+    let want = 2025.0 * (600.0 + 22.5 - 2.0 * 2f64.sqrt());
+    let got = blrt(&mut s)[0];
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+    // A second corner's gap gets its own name; taking the first corner away leaves the second's
+    // name on the second's gap.
+    let (top, right) = (line_at_y(&s, "Frame", 400.0), line_at_x(&s, "Frame", 600.0));
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "kind": "mitre", "gap": "3 mm"}));
+    let both = frame(&s).param_names;
+    assert_eq!(both.len(), before.len() + 2, "{both:?}");
+    let second = both[before.len() + 1].clone();
+    assert_ne!(second, names[before.len()]);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "remove": true}));
+    let kept = frame(&s);
+    assert_eq!(kept.param_names, [before.clone(), vec![second.clone()]].concat(), "the second corner keeps its name");
+    let gap = kept.kind.inputs().into_iter().zip(&kept.param_names).find(|(_, n)| **n == second).map(|((_, e, _), _)| e);
+    assert_eq!(gap.as_deref(), Some("3 mm"), "the name is on the second corner's gap");
+    reopens(&s);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "remove": true}));
+    assert_eq!(frame(&s).param_names, before);
+    reopens(&s);
 }
 
 #[test]
@@ -6298,7 +6341,7 @@ fn profile_dimensions_follow_parameters() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
-    let square = |t: f64| (1600.0 - (40.0 - 2.0 * t).powi(2)) * 1000.0;
+    let square = |t: f64| (1600.0 - (40.0 - 2.0 * t).det_powi(2)) * 1000.0;
     let sharp = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": "T", "outer_radius": 0});
     let props = run(&mut s, "frame.profile.properties", json!({"profile": sharp}));
     assert!(rel(f(&props["area"]), square(3.0) / 1000.0) < 1e-12, "{props}");
@@ -6924,7 +6967,7 @@ fn brace_at(anchor: &str) -> Session {
 fn brace_side(s: &Session, deg: f64) -> Value {
     let t = deg.to_radians();
     let y = [-1.0 / 2f64.sqrt(), 0.0, 1.0 / 2f64.sqrt()];
-    let n = [t.sin() * y[0], t.cos(), t.sin() * y[2]];
+    let n = [t.det_sin() * y[0], t.det_cos(), t.det_sin() * y[2]];
     face_pick(s, "Brace", [150.0 + 20.0 * n[0], 20.0 * n[1], 150.0 + 20.0 * n[2]], n)
 }
 
@@ -7097,7 +7140,7 @@ fn an_end_cap_follows_a_turned_member() {
     let post = measured(&mut s, "Post");
     let cap = measured(&mut s, "Post End Cap");
     // Turned 30°, the 40 × 40 section spans 20 (cos 30° + sin 30°) each side in X and Y.
-    let half = 20.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let half = 20.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     assert!(near3(post.2, [-half, -half, 0.0]) && near3(post.3, [half, half, 300.0]), "{post:?}");
     assert!(near3([cap.2[0], cap.2[1], 0.0], [post.2[0], post.2[1], 0.0]), "{cap:?} vs {post:?}");
     assert!(near3([cap.3[0], cap.3[1], 0.0], [post.3[0], post.3[1], 0.0]), "{cap:?} vs {post:?}");
@@ -7117,7 +7160,7 @@ fn a_turned_member_keeps_its_face_names() {
     // The same side, turned 30° about Z with the member.
     let t = 30f64.to_radians();
     let n = post.body.planar_face(now).unwrap().normal();
-    assert!(near3([n.x, n.y, n.z], [t.cos(), t.sin(), 0.0]), "{name}: {n:?}");
+    assert!(near3([n.x, n.y, n.z], [t.det_cos(), t.det_sin(), 0.0]), "{name}: {n:?}");
 }
 
 /// A Rotate step whose angle can't be worked out reports it itself; its Frame Member builds as
@@ -8285,7 +8328,7 @@ fn a_member_is_coped_to_a_curved_face() {
         let r: f64 = 50.0 + gap;
         let far = y0.abs().max(y1.abs());
         assert!(lo[0].abs() < 1e-6 && (hi[0] - (300.0 - (r * r - far * far).sqrt())).abs() < 1e-4, "gap {gap}: {lo:?} {hi:?}");
-        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).asin()) / 2.0;
+        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin()) / 2.0;
         let want = (b.max.z - b.min.z) * (300.0 * (y1 - y0) - (arc(y1) - arc(y0)));
         assert!(rel(volume, want) < MEASURED, "gap {gap}: {volume} against {want}");
     }
@@ -9753,7 +9796,7 @@ fn gusset_nonorthogonal_faces_use_the_actual_included_angle() {
     run(&mut s, "solid.box", json!({"corner":[-40,-20,-100],"length":40,"width":40,"height":400,"body_name":"Post"}));
     run(&mut s, "solid.box", json!({"corner":[-20,-20,-40],"length":320,"width":40,"height":40,"body_name":"Rail"}));
     run(&mut s, "solid.move", json!({"bodies":["Rail"],"axis":[0,1,0],"angle":"30 deg"}));
-    let c = 30f64.to_radians().cos();
+    let c = 30f64.to_radians().det_cos();
     let p = json!({"supports":[gusset_pick(&s,"Post",[0.,0.,100.],[1.,0.,0.]),gusset_pick(&s,"Rail",[100.*c,0.,-50.],[0.5,0.,c])],"leg1":80,"leg2":100,"thickness":6,"body_name":"Gusset"});
     run(&mut s, "frame.gusset", p);
     assert!(rel(gusset_volume(&s), 24000. * c) < 1e-7);
@@ -10164,7 +10207,7 @@ fn dxf_entities(text: &str) -> Vec<(String, String, Vec<[f64; 2]>, Option<i32>)>
 }
 
 fn polyline_length(points: &[[f64; 2]]) -> f64 {
-    points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
+    points.windows(2).map(|w| (w[1][0] - w[0][0]).det_hypot(w[1][1] - w[0][1])).sum()
 }
 
 /// A cope template, exported without a path, against its closed form: the datum, the segment
@@ -10180,12 +10223,12 @@ fn check_cope(s: &Session, member: &str, out: &Value, stock: (f64, f64, f64), ma
     assert!((f(&out["outer_diameter"]) - 2.0 * r).abs() < 1e-12 && (f(&out["circumference"]) - TAU * r).abs() < 1e-9);
     // The radial frame: seam_direction = x*cos(seam) + y*sin(seam), with y = axis x x.
     let (seam, d) = (f(&out["seam"]), v3(&out["seam_direction"]));
-    let x = combine(&[(seam.cos(), d), (-seam.sin(), cross(axis, d))]);
+    let x = combine(&[(seam.det_cos(), d), (-seam.det_sin(), cross(axis, d))]);
     let y = cross(axis, x);
-    let radial = |rho: f64, theta: f64| combine(&[(rho * theta.cos(), x), (rho * theta.sin(), y)]);
+    let radial = |rho: f64, theta: f64| combine(&[(rho * theta.det_cos(), x), (rho * theta.det_sin(), y)]);
     // |dt/dtheta| <= r*(1 + |cos|)/sin for each mate, so n = ceil(2*pi*max(that)/tolerance) keeps
     // the axial error within half the tolerance (the radial sag bound does not bind here).
-    let lipschitz = mates.iter().map(|&(m, _)| r * (1.0 + dot(axis, m).abs()) / (1.0 - dot(axis, m).powi(2)).sqrt()).fold(0.0, f64::max);
+    let lipschitz = mates.iter().map(|&(m, _)| r * (1.0 + dot(axis, m).abs()) / (1.0 - dot(axis, m).det_powi(2)).sqrt()).fold(0.0, f64::max);
     let n = (TAU * lipschitz / tolerance).ceil() as usize;
     assert_eq!(out["segments"].as_u64(), Some(n as u64));
     let profile: Vec<[f64; 2]> = out["profile"].as_array().unwrap().iter().map(|p| [f(&p[0]), f(&p[1])]).collect();
@@ -11007,7 +11050,7 @@ fn plane_of(e: &solidcraft_doc::frame_corners::EndCut) -> ([f64; 3], [f64; 3]) {
 fn rectangle_side(s: &mut Session, name: &str) -> usize {
     let c = measured(s, name).4;
     let middles = [[300.0, 0.0], [600.0, 200.0], [300.0, 400.0], [0.0, 200.0]];
-    let far = |k: usize| (c[0] - middles[k][0]).hypot(c[1] - middles[k][1]);
+    let far = |k: usize| (c[0] - middles[k][0]).det_hypot(c[1] - middles[k][1]);
     (0..4).min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap()
 }
 
@@ -11284,7 +11327,7 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
 /// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` of the 40 tube ([`tube`]),
 /// Butt and Fit Ends, its line from (500, 0) on the beam's, `degrees` off it, 400 long.
 fn tube_onto(beam: Value, degrees: f64) -> Session {
-    let end = [500.0 + 400.0 * degrees.to_radians().cos(), 400.0 * degrees.to_radians().sin()];
+    let end = [500.0 + 400.0 * degrees.to_radians().det_cos(), 400.0 * degrees.to_radians().det_sin()];
     tubes_onto(beam, "XY", &[[[500.0, 0.0], end]])
 }
 
@@ -11328,7 +11371,7 @@ fn a_tube_fitted_at_an_angle_to_an_earlier_i_beam_butts_its_web_across_the_open_
     // x = 500 − 20 sin 50° − (20 cos 50° − 2.25) / tan 50°; before, only the square end was cut, its corner left at
     // x = 500 − 20 sin 50°, 10.6 off the web.
     let mut s = tube_onto(i_beam_100(), 50.0);
-    let (sn, c) = (50f64.to_radians().sin(), 50f64.to_radians().cos());
+    let (sn, c) = (50f64.to_radians().det_sin(), 50f64.to_radians().det_cos());
     let b = measured(&mut s, "B");
     let x = 500.0 - 20.0 * sn - (20.0 * c - 2.25) * c / sn;
     assert!((b.2[1] - 2.25).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end is not all on the web (x {x}, y 2.25): {b:?}");
@@ -11415,7 +11458,7 @@ fn an_angled_tube_ending_in_an_i_beams_open_side_clear_of_it_is_left_as_drawn() 
     // low corner, 30 − 20 cos 60° = 20, dips into the open side between the flanges (y < 25, z ±20 against the flanges'
     // ±43…±50), clear of the web (y 2.25). It touches nothing, though its box overlaps the beam's, so it is left as
     // drawn: its whole length, as main left it.
-    let (sn, c) = (60f64.to_radians().sin(), 60f64.to_radians().cos());
+    let (sn, c) = (60f64.to_radians().det_sin(), 60f64.to_radians().det_cos());
     let mut s = tubes_onto(i_beam_100(), "XY", &[[[500.0, 30.0], [500.0 + 400.0 * c, 30.0 + 400.0 * sn]]]);
     let b = measured(&mut s, "B");
     assert!((b.2[1] - 20.0).abs() < 1e-6 && (b.2[0] - (500.0 - 20.0 * sn)).abs() < 1e-6, "B's end moved: {b:?}");
@@ -11447,7 +11490,7 @@ fn a_tube_meeting_only_an_earlier_box_tube_beside_an_i_beam_is_not_built_on() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l1"], "profile": box_25_60(), "corner": "butt", "body_name": "Beam"}));
     run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l2"], "profile": i_beam_100(), "corner": "butt", "body_name": "IBeam"}));
-    let end = [500.0 + 400.0 * 40f64.to_radians().cos(), 400.0 * 40f64.to_radians().sin()];
+    let end = [500.0 + 400.0 * 40f64.to_radians().det_cos(), 400.0 * 40f64.to_radians().det_sin()];
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
     run(&mut s, "sketch.line", json!({"points": [[500, 0], end]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -11465,7 +11508,7 @@ fn box_25_60() -> Value {
 /// x = 500 − 20 sin 40°, and its volume and faces' names as main gave them (measured there, not worked out).
 fn assert_box_tube_fit_as_on_main(s: &mut Session, feature: &str) {
     let b = measured(s, "B");
-    let x = 500.0 - 20.0 * 40f64.to_radians().sin();
+    let x = 500.0 - 20.0 * 40f64.to_radians().det_sin();
     assert!((b.2[1] - 12.5).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end corner moved off (x {x}): {b:?}");
     // Its volume and its faces' names as main built them (measured there, not worked out).
     assert!(rel(b.1, 159_874.407_687_141_36) < 1e-9, "{b:?}");

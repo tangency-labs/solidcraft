@@ -4,6 +4,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 
@@ -143,7 +144,7 @@ fn compare_totals(c: &mut Checks, got: &Got, want: &Value) {
     let only: Option<Vec<String>> = want["compare"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     let wanted = |k: &str| want.get(k).is_some_and(|v| !v.is_null()) && only.as_ref().is_none_or(|o| o.iter().any(|x| x == k));
     let rel = want["tolerance"]["rel"].as_f64().unwrap_or(REL_TOL);
-    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
+    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).det_powi(2) + (b.1[1] - b.0[1]).det_powi(2) + (b.1[2] - b.0[2]).det_powi(2)).sqrt();
     let want_bbox = v3(&want["bbox"]["min"]).zip(v3(&want["bbox"]["max"]));
     let abs = want["tolerance"]["abs_mm"].as_f64().unwrap_or_else(|| ABS_FRAC * want_bbox.map(diag).unwrap_or_else(|| diag(got.bbox)).max(1.0));
     if wanted("body_count") {

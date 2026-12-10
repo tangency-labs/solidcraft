@@ -201,6 +201,67 @@ pub(crate) fn work_beside<T: Send>(
     }
 }
 
+/// An answer [`work_out_beside`] worked out on a worker, with the work it counted there.
+#[derive(Debug)]
+pub struct Beside<T> {
+    answer: T,
+    counted: Counted,
+}
+
+impl<T> Beside<T> {
+    /// The answer, its counts not yet added to any kernel.
+    pub fn answer(&self) -> &T {
+        &self.answer
+    }
+
+    /// The answer, its counts added to `k`'s, as if `k` had worked it out itself. A caller
+    /// takes exactly the answers it would have worked out itself.
+    pub fn take(self, k: &Kernel) -> T {
+        k.work_counters.add_counted(&self.counted);
+        self.answer
+    }
+
+    /// The answer, its counts dropped: for an item whose caller does the work it counted
+    /// again itself, and which keeps the answers it may take with their own counts
+    /// ([`count_apart`]).
+    pub fn uncounted(self) -> T {
+        self.answer
+    }
+}
+
+/// `work_beside` for the kernel's other crates: each item's [`Beside`] answer, in item
+/// order; `None` where the caller works the items out itself (as `work_beside`).
+pub fn work_out_beside<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Option<Vec<Beside<T>>> {
+    Some(
+        work_beside(k, n, work)?
+            .into_iter()
+            .map(|(answer, counted)| Beside { answer, counted })
+            .collect(),
+    )
+}
+
+/// Whether [`work_out_beside`] works nothing out beside each other for `k`
+/// (as `declines`): a caller asks first, before it lists its items.
+pub fn works_alone(k: &Kernel) -> bool {
+    declines(k)
+}
+
+/// `work(k)` with the work it counts on `k` kept apart, as a [`Beside`] answer: an item
+/// of [`work_out_beside`] that works out several answers, of which its caller may take
+/// some and not others, keeps each one's counts with it. The counts `k` held before are
+/// left on it.
+pub fn count_apart<R>(k: &Kernel, work: impl FnOnce(&Kernel) -> R) -> Beside<R> {
+    let before = k.work_counters.take_counted();
+    let answer = work(k);
+    let counted = k.work_counters.take_counted();
+    k.work_counters.add_counted(&before);
+    Beside { answer, counted }
+}
+
 /// The items on `workers` threads started for this call, joined before it returns: whether
 /// every one started and finished without a panic.
 #[cfg(not(target_arch = "wasm32"))]

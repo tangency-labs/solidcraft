@@ -4748,3 +4748,34 @@ fn output_children_focus_survives_clearing_an_object_pick() {
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     }
 }
+
+#[test]
+fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_window() {
+    let mut h = fixture();
+    h.app.run("render.camera.fit", json!({})).unwrap();
+    h.app.follow_view_request(false);
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(2.0, -3.0, 4.0),
+        yaw: 0.85,
+        pitch: 0.25,
+        roll: 0.0,
+        distance: 55.0,
+        fov: 0.55,
+        up: solidcraft_viewport::UpAxis::Z,
+        ..Default::default()
+    };
+    h.app.run("render.camera.set", json!({"camera": custom})).unwrap();
+    h.app.follow_view_request(false);
+    assert!(h.app.session.camera.is_none(), "follow_view_request consumes transient viewport camera");
+
+    let got = h.app.run("render.camera.get", json!({})).unwrap();
+    assert_eq!(got["explicit_view"], json!(true));
+    assert_eq!(got["camera"], json!(custom));
+
+    let scratch_preflight = h.app.session.scratch().execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(scratch_preflight["request"]["camera"], json!(custom));
+
+    let no_camera_settings = h.app.run("render.preflight", json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(no_camera_settings["request"]["camera"], json!(custom));
+}

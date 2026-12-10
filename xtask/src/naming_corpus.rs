@@ -43,7 +43,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
     }
     let report = report.unwrap_or_else(|| crate::root().join(format!("target/naming-corpus-{kernel}.txt")));
     let mut c = crate::cargo();
-    c.args(["test", "--profile", "ci", "-p", "solidcraft-cli", "--test", "naming_corpus", "--features", feature, "--", "--nocapture"])
+    c.args(["test", "--profile", "ci", "-p", "solidcraft-cli", "--test", "naming_corpus", "--features", feature, "--"])
+        // The whole corpus, not the sample every merge checks.
+        .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
         .env_remove("SOLIDCRAFT_KERNEL")
         .env("NAMING_CORPUS_KERNEL", kernel)
         .env("NAMING_CORPUS_KERNEL_REPORT", &report);

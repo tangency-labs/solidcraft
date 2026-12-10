@@ -11,10 +11,19 @@
 //! and parts of it that come nearer each other than the cable's diameter (self-contact).
 
 use cad_geom::arc_fit::biarc;
+use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
+
+/// How far the cable turns between two points the swept arcs pass through, radians: the finest
+/// the fitted arcs resolve a solved centreline for sweeping. Exact arcs sweep to tori, which
+/// hold for any bend wider than the cable's radius; a spline's swept control net folds back on
+/// the inside of a bend several times wider. The Cable feature's body and a route check's
+/// overlap analysis both read this, so one solved cable is swept the same way wherever its
+/// body is asked for. See [`Shape::arcs`].
+pub const SWEEP_ARC_TURN: f64 = 0.2;
 
 /// How an anchor holds the cable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +75,14 @@ pub struct SpanShape {
 }
 
 impl SpanShape {
+    /// A span of `length_mm` along `points`, one a segment end, its tangents the segments' unit
+    /// directions: the shape a saved centreline stands up as, to seed a solve from. `None`
+    /// where two points a segment apart coincide, or fewer than two points are given.
+    pub fn from_points(length_mm: f64, points: Vec<Vec3>) -> Option<SpanShape> {
+        let tangents = points.windows(2).map(|pair| unit_direction(pair[1] - pair[0])).collect::<Option<Vec<_>>>()?;
+        (points.len() >= 2 && points.len() == tangents.len() + 1).then_some(SpanShape { length_mm, points, tangents })
+    }
+
     /// Whether the span lies straight between its anchors: its length their distance.
     fn pulled_straight(&self) -> bool {
         match (self.points.first(), self.points.last()) {
@@ -254,8 +271,8 @@ impl Shape {
             let h = span.length_mm / span.tangents.len().max(1) as f64;
             for (i, &t) in span.tangents.iter().enumerate() {
                 if let Some((before, h_before)) = previous {
-                    let turn = before.cross(t).len().atan2(before.dot(t));
-                    let half = (0.5 * turn).sin();
+                    let turn = before.cross(t).len().det_atan2(before.dot(t));
+                    let half = (0.5 * turn).det_sin();
                     if half > 0.0
                         && let Some(&at) = span.points.get(i)
                     {
@@ -600,6 +617,14 @@ impl Problem {
             Some(sh) => sh.spans.iter().map(|sp| sp.tangents.len()).collect(),
             None => held.iter().map(|l| if total > 0.0 { ((options.segments as f64 * l / total).round() as usize).max(4) } else { 4 }).collect(),
         };
+        // The cap is on the segments the solve takes, which is not what was asked for: rounding
+        // moves each span's share by less than one, and the floor of 4 a span has no limit of
+        // its own (a route of 1,025 anchors took 4,096 segments: a matrix 11,264 square, 1 GB).
+        // Nor is a share a count where the request times a length is more than a double holds:
+        // it comes out as the largest count there is, so the sum must not wrap.
+        if n.iter().fold(0usize, |sum, &k| sum.saturating_add(k)) > MAX_SEGMENTS + spans {
+            return Err(ShapeError::Invalid("the route's spans take more than 1024 segments between them, at least 4 each"));
+        }
         let fixed_start: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s]).collect();
         let fixed_end: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s + 1]).collect();
         let mut col = 0;
@@ -627,15 +652,22 @@ impl Problem {
             .collect();
         let floor = 1e-9 * scale;
         let mut pairs = Vec::new();
+        // A span of no length (two anchors at one point) has no direction of its own: the cable
+        // bends from the span before it straight into the span after, whichever way the route
+        // lies. Joined to its directions, it pulled the cable towards world +X there.
+        let mut before: Option<(usize, f64)> = None;
         for s in 0..spans {
+            if !(held[s] > 0.0) {
+                continue;
+            }
             let h = (held[s] / n[s] as f64).max(floor);
             for i in 0..n[s] - 1 {
                 pairs.push(Pair { a: (s, i), b: (s, i + 1), inv_h: 1.0 / h });
             }
-            if s + 1 < spans {
-                let next = (held[s + 1] / n[s + 1] as f64).max(floor);
-                pairs.push(Pair { a: (s, n[s] - 1), b: (s + 1, 0), inv_h: 2.0 / (h + next) });
+            if let Some((b, h_b)) = before {
+                pairs.push(Pair { a: (b, n[b] - 1), b: (s, 0), inv_h: 2.0 / (h_b + h) });
             }
+            before = Some((s, h));
         }
         Ok(Self {
             anchors: points,
@@ -698,7 +730,8 @@ impl Problem {
         let chord = self.chords[s];
         let d = chord.len();
         let h = self.lengths[s] / n as f64;
-        let incoming = self.fixed_start[s].or_else(|| if s > 0 { self.chords[s - 1].normalized() } else { None });
+        // The way it came in: past spans of no length, which have no direction.
+        let incoming = self.fixed_start[s].or_else(|| self.chords[..s].iter().rev().find_map(|c| c.normalized()));
         let fallback = Vec3::new(0.0, 0.0, 1.0);
         let (c, b) = match chord.normalized() {
             Some(c) => {
@@ -718,7 +751,7 @@ impl Problem {
         let (mut lo, mut hi) = (0.0_f64, std::f64::consts::PI);
         for _ in 0..80 {
             let mid = 0.5 * (lo + hi);
-            let ratio = if mid == 0.0 { n as f64 } else { mid.sin() / (mid / n as f64).sin() };
+            let ratio = if mid == 0.0 { n as f64 } else { mid.det_sin() / (mid / n as f64).det_sin() };
             if ratio > want {
                 lo = mid;
             } else {
@@ -729,7 +762,7 @@ impl Problem {
         (0..n)
             .map(|i| {
                 let angle = theta - (2 * i + 1) as f64 * theta / n as f64;
-                c * angle.cos() + b * angle.sin()
+                c * angle.det_cos() + b * angle.det_sin()
             })
             .collect()
     }
@@ -857,7 +890,7 @@ impl Problem {
             let mut alpha: f64 = 1.0;
             for cols in &self.tangent_col {
                 for &ci in cols.iter().flatten() {
-                    let turn = dx[ci].hypot(dx[ci + 1]);
+                    let turn = dx[ci].det_hypot(dx[ci + 1]);
                     if turn > 0.5 {
                         alpha = alpha.min(0.5 / turn);
                     }
@@ -894,7 +927,7 @@ impl Problem {
                 damping = 0.0;
             }
             let largest_turn =
-                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].hypot(dx[ci + 1])));
+                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].det_hypot(dx[ci + 1])));
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             if step == 1.0 && largest_turn < 1e-10 && miss < 1e-9 * self.scale {
                 if escapes < 6
@@ -1058,6 +1091,18 @@ impl Problem {
             }
             spans.push(SpanShape { length_mm: self.lengths[s], points, tangents: st.t[s].clone() });
         }
+        // A span of no length runs the way the cable does there, so its directions add no turn
+        // to the arcs swept along it.
+        for s in 0..spans.len() {
+            if spans[s].length_mm > 0.0 {
+                continue;
+            }
+            let before = spans[..s].iter().rev().find(|sp| sp.length_mm > 0.0).and_then(|sp| sp.tangents.last().copied());
+            let after = || spans[s + 1..].iter().find(|sp| sp.length_mm > 0.0).and_then(|sp| sp.tangents.first().copied());
+            if let Some(along) = before.or_else(after) {
+                spans[s].tangents.iter_mut().for_each(|t| *t = along);
+            }
+        }
         Shape { spans, energy: self.energy(st), iterations, taut: self.taut }
     }
 }
@@ -1124,7 +1169,7 @@ fn segment_distance(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, Vec3) {
 /// Leave a saddle along `away` (scaled to turn a direction by at most 0.05 rad), whichever way
 /// bends less once back on the closures.
 fn continue_from(problem: &Problem, st: &mut State, away: &[f64]) {
-    let turn = problem.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(away[ci].hypot(away[ci + 1])));
+    let turn = problem.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(away[ci].det_hypot(away[ci + 1])));
     if !(turn > 0.0) {
         return;
     }
@@ -1262,6 +1307,7 @@ fn lu_solve(a: &mut [f64], n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
@@ -1319,7 +1365,7 @@ mod tests {
         // The end slope, read from the first segment's direction half a segment in: the
         // elastica's angle there is within its curvature (0 at a pinned end) of α.
         let first = span.tangents[0];
-        let angle = first.cross(v(1.0, 0.0, 0.0)).len().atan2(first.x).to_degrees();
+        let angle = first.cross(v(1.0, 0.0, 0.0)).len().det_atan2(first.x).to_degrees();
         assert!((angle - 60.0).abs() < 0.05, "end angle {angle}");
         // Symmetric about the middle, and flat at the pins (no bending moment there).
         let n = span.tangents.len();
@@ -1439,7 +1485,7 @@ mod tests {
     fn a_clip_that_folds_the_cable_back_bends_it_tighter_than_slack_can_open() {
         let hinge = |p: Vec3, a: f64| {
             let a = a.to_radians();
-            v(p.x, p.y * a.cos() - p.z * a.sin(), p.y * a.sin() + p.z * a.cos())
+            v(p.x, p.y * a.det_cos() - p.z * a.det_sin(), p.y * a.det_sin() + p.z * a.det_cos())
         };
         // The tightest bend over the opening and the most steps a pose took, for a cable the
         // longest chord plus `slack`; every pose must settle.
@@ -1495,6 +1541,16 @@ mod tests {
         // The dense Newton matrix is bounded before it is made.
         let many = ShapeOptions { segments: MAX_SEGMENTS + 1, ..ShapeOptions::default() };
         assert!(matches!(shape(&a, &[2.0], None, many), Err(ShapeError::Invalid(_))));
+        // It is the segments the solve takes that are bounded, not only the ones asked for: at
+        // the floor of 4 a span, 400 spans take 1,600 whatever was asked. The most anchors the
+        // route commands take (64) are far inside.
+        let chain: Vec<ShapeAnchor> = (0..=400).map(|i| tied(v(f64::from(i), 0.0, 0.0))).collect();
+        assert!(matches!(shape(&chain, &[1.0; 400], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        assert!(shape(&chain[..64], &[1.0; 63], None, ShapeOptions::default()).is_ok());
+        // Nor may the count wrap. 160 times a length of 2e306 is more than a double holds, so
+        // that span's share comes out as the largest count there is, and two of those and a 4
+        // add up to 2.
+        assert!(matches!(shape(&chain[..4], &[2e306, 2e306, 1.0], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
     }
 
     #[test]
@@ -1597,6 +1653,36 @@ mod tests {
         let arcs = solved.arcs(0.2).unwrap();
         assert!(!arcs.is_empty() && arcs.iter().all(|p| !matches!(p, PathSpan::Line { a, b } if a == b)), "{arcs:?}");
         assert_eq!(arcs.first().map(|p| end_of(p).0.y > 0.0), Some(true), "{arcs:?}");
+    }
+
+    #[test]
+    fn a_span_of_no_length_in_the_middle_changes_nothing_whichever_way_the_route_lies() {
+        // A slack cable through a clip at (0, 10, 0), given once or twice: the cable is the same,
+        // and turned a quarter about z it bends as much. Before, the doubled clip pulled the
+        // cable towards world +X: its tightest bend went from 4.5 mm to 2.2 mm, or to 0.5 mm and
+        // out of its plane with the route turned.
+        let points = [v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 20.0, 0.0)];
+        let mut tightest = None;
+        for turn in [false, true] {
+            let at = |p: Vec3| if turn { v(-p.y, p.x, p.z) } else { p };
+            let once = shape(&points.map(|p| tied(at(p))), &[12.0, 12.0], None, ShapeOptions::default()).unwrap();
+            let twice = [tied(at(points[0])), tied(at(points[1])), tied(at(points[1])), tied(at(points[2]))];
+            let solved = shape(&twice, &[12.0, 0.0, 12.0], None, ShapeOptions::default()).unwrap();
+            assert!((solved.energy - once.energy).abs() < 1e-9 * once.energy, "turned {turn}: {} against {}", solved.energy, once.energy);
+            let bend = solved.tightest().unwrap().radius_mm;
+            let want = *tightest.get_or_insert(once.tightest().unwrap().radius_mm);
+            assert!((bend - want).abs() < 1e-6 * want, "turned {turn}: {bend} against {want}");
+            // The span of no length adds only points at its anchor.
+            let mut got = solved.points();
+            got.dedup();
+            let want = once.points();
+            assert_eq!(got.len(), want.len());
+            for (p, q) in got.iter().zip(&want) {
+                assert!((*p - *q).len() < 1e-6, "turned {turn}: {p:?} against {q:?}");
+            }
+            // Its arcs turn no more than the cable's do.
+            assert_eq!(solved.arcs(0.2).map(|a| a.len()), once.arcs(0.2).map(|a| a.len()), "turned {turn}");
+        }
     }
 }
 

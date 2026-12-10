@@ -1,5 +1,6 @@
 //! Public path conversion and DXF readback acceptance, using original analytic fixtures.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};
@@ -266,8 +267,8 @@ fn half_turn_boundary_splits_only_larger_arcs_and_keeps_signed_bulges() {
                 .map(|i| {
                     let angle = start + sweep * i as f64 / count as f64;
                     DxfVertex {
-                        at: center + Vec2::new(angle.cos(), angle.sin()) * radius,
-                        bulge: if i == count { 0.0 } else { (sweep / (4.0 * count as f64)).tan() },
+                        at: center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius,
+                        bulge: if i == count { 0.0 } else { (sweep / (4.0 * count as f64)).det_tan() },
                     }
                 })
                 .collect();
@@ -499,7 +500,7 @@ fn bulged_arc_extents_include_cardinal_points_between_its_vertices() {
     // The arc crosses pi/2, pi and 3pi/2. None of the two-piece polyline's interior
     // vertices supplies all three extremes; the rightmost point is its original start.
     point_near(bound("$EXTMIN"), Vec2::new(3.0, -16.0));
-    point_near(bound("$EXTMAX"), Vec2::new(12.0 + 9.0 * 0.2_f64.cos(), 2.0));
+    point_near(bound("$EXTMAX"), Vec2::new(12.0 + 9.0 * 0.2_f64.det_cos(), 2.0));
 }
 
 // Resource-boundary fixtures retain small exact-integer coordinates and do not serialize
@@ -606,7 +607,7 @@ fn assert_budget_run_geometry(shapes: &[DxfShape], segments: &[Seg2]) -> usize {
                 for edge in vertices.windows(2) {
                     assert!(edge[0].bulge > 0.0 && edge[0].bulge <= 1.0);
                     assert_arc_support(&edge[0], &edge[1], *center, *radius);
-                    sweep += 4.0 * edge[0].bulge.atan();
+                    sweep += 4.0 * edge[0].bulge.det_atan();
                 }
                 number_near(sweep, 1.5 * PI, BULGE_EPS);
                 vertex_count += vertices.len();
@@ -735,7 +736,7 @@ fn large_translation_cannot_turn_a_three_quarter_unit_radius_into_a_unit_radius(
                 let support_epsilon = 1e-9;
                 assert!(recovered_center.len() <= support_epsilon, "local center {recovered_center:?}");
                 assert!((recovered_radius - radius).abs() <= support_epsilon, "radius {recovered_radius}, expected {radius}");
-                sweep += 4.0 * bulge.atan();
+                sweep += 4.0 * bulge.det_atan();
             }
             number_near(sweep, FRAC_PI_2, 1e-11);
         }
@@ -1084,7 +1085,7 @@ fn nonzero_edge_or_arc_and_disjoint_or_conic_sliver_edge_cases_in_dxf_export() {
     let verts = one_polyline(&shapes, false);
     assert_eq!(verts.len(), 5);
     assert_eq!(verts[0].at, arc.start());
-    number_near(verts[0].bulge, (FRAC_PI_2 * 0.25).tan(), BULGE_EPS);
+    number_near(verts[0].bulge, (FRAC_PI_2 * 0.25).det_tan(), BULGE_EPS);
     assert_eq!(&verts[1..], &[v(arc_p2), v(arc_p2), v(arc_p2), v(q)]);
     assert_readback(&strict_drawing(&shapes), &[arc, line(arc_end, q)]);
 

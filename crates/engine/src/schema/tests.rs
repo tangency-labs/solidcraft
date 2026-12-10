@@ -324,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");
@@ -1306,6 +1307,18 @@ fn revolve_keywords_match_the_handler() {
         assert_eq!(parse::<RevolveConventionParam>(v.clone()).is_some(), accepted, "{v}");
     }
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
+}
+
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
 }
 
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The

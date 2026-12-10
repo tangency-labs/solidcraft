@@ -6,14 +6,14 @@
 //! index, and the route is never silently shortened or re-bound to another copy.
 
 use serde_json::Value;
-use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor};
 use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
 use crate::schema::routes::{
-    RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams,
-    RouteEdited, RouteListed, RouteShown,
+    RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated,
+    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -38,6 +38,11 @@ pub(super) const BODY_DOC: &str = "route: id|name (a route with its od); name?, 
 cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape route.check solves; \
 one without, its anchors with their rounded corners. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
+pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
+solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
+and the Cable body's rebuild are seeded from it, so a cable with two mirror shapes follows the installed side instead of \
+whichever side a cold solve lands on; Route Check's reply says which it did (shape.followed_accepted). Editing the route's \
+anchors or lengths clears the acceptance. One undo step";
 
 /// Why a saved anchor cannot be read.
 pub(super) enum Broken {
@@ -351,7 +356,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths });
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, accepted: None });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -390,6 +395,10 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                     })
                     .collect(),
                 lengths: route.lengths.clone(),
+                accepted: route.accepted.as_ref().map(|accepted| RouteAcceptedListed {
+                    spans: accepted.spans.len(),
+                    length_mm: accepted.spans.iter().map(|span| span.length_mm).sum(),
+                }),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -401,6 +410,9 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let params: RouteEditParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
+    // What the edit replaces, read before the params are moved: an acceptance answers the
+    // anchors and lengths as they were.
+    let (re_anchored, re_lengthed) = (params.anchors.is_some(), params.lengths.is_some() || params.cut_length.is_some());
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
     let anchors = params
         .anchors
@@ -438,17 +450,43 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
+    // An acceptance answers the route's anchors and lengths as they were: replacing either
+    // clears it (a name or diameter edit keeps it, and so does an edit that changes nothing).
+    let accepted = if re_anchored || re_lengthed { None } else { route.accepted.clone() };
     let updated = CableRoute {
         id: route.id,
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
         anchors,
         od: od.unwrap_or(route.od),
         lengths,
+        accepted,
     };
     let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
     // An identical edit must leave the document shared, or it adds an empty undo step.
     if updated != *route {
         s.doc_mut().cable_routes[index] = updated;
+    }
+    super::typed_reply(cmd, reply)
+}
+
+/// `route.accept`: solve the route's cable where the parts are placed now and keep that
+/// installation on the route, for later solves to follow.
+pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "route.accept";
+    let params: RouteAcceptParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let index = route_index(s, &key, cmd)?;
+    let (solved, placed) = solidcraft_doc::installation_now(&s.doc, &s.doc.cable_routes[index])?;
+    let length_mm: f64 = solved.spans.iter().map(|span| span.length_mm).sum();
+    let accepted = AcceptedInstallation {
+        spans: solved.spans.iter().map(|span| AcceptedSpan { length_mm: span.length_mm, points: span.points.clone() }).collect(),
+        anchors: placed.iter().map(|&(point, _)| point).collect(),
+        directions: placed.iter().map(|&(_, direction)| direction).collect(),
+    };
+    let route = &s.doc.cable_routes[index];
+    let reply = RouteAccepted { route: route.id, name: route.name.clone(), spans: accepted.spans.len(), length_mm, param_warnings: Vec::new() };
+    if route.accepted.as_ref() != Some(&accepted) {
+        s.doc_mut().cable_routes[index].accepted = Some(accepted);
     }
     super::typed_reply(cmd, reply)
 }

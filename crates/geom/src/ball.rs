@@ -147,6 +147,7 @@ fn shuffle(p: &mut [Vec3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Points from a fixed generator in the cube [-1, 1]³.
     fn cloud(n: usize, seed: u64) -> Vec<Vec3> {
@@ -223,7 +224,7 @@ mod tests {
     fn the_size_does_not_move_with_the_points_or_their_crowding() {
         let p = cloud(200, 7);
         let d = Ball::enclosing(&p).unwrap().diameter();
-        let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+        let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
         let moved: Vec<Vec3> = p.iter().map(|q| Vec3::new(c * q.x - s * q.y + 30.0, s * q.x + c * q.y - 12.0, q.z + 5.0)).collect();
         assert!((Ball::enclosing(&moved).unwrap().diameter() - d).abs() <= 1e-12 * d);
         let mut crowded = vec![Vec3::ZERO; 99];

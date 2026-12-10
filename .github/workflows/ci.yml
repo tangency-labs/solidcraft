@@ -12,7 +12,8 @@
 # checks (no archive to upload and download). The GPU path tracer's tests run one at a time
 # (.config/nextest.toml), so they have a job of their own in four shards (GPU path tests). A few
 # heavy tests (see .config/nextest.toml) are skipped on pull requests and run on pushes to main and
-# nightly. The reference tests and the doc tests run in the merge queue, on main and nightly, not
+# nightly; the slowest geometry tests and the whole naming corpus run only nightly and in Run
+# workflow (the `ci-merge` profile there). The reference tests and the doc tests run in the merge queue, on main and nightly, not
 # on pull requests (the fast lane, in Select checks); a break there is fixed forward on main. The
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
 # that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
@@ -1039,21 +1040,27 @@ jobs:
           GPU_SHARDS: ${{ needs.changes.outputs.gpu }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
-          # Pull requests skip the heavy tests (default-filter in .config/nextest.toml); `default()`
-          # below is that filter, so a pull request still runs only what it ran before.
+          # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
+          # .config/nextest.toml); `default()` below is the profile's filter, so a pull request
+          # still runs only what it ran before. The merge queue and pushes to main skip only the
+          # nightly tests (the `ci-merge` profile); the nightly run and Run workflow run them all.
+          profile=ci
           base='default()'
           if [ "$EVENT_NAME" = pull_request ]; then
             # The action matrix sample (about 6 minutes on all cores) runs in the merge queue, on
             # main and nightly, not on every pull request push.
             base='default() & not (binary(action_matrix) & test(=action_matrix_sample))'
-          fi
-          if [ "$EVENT_NAME" != pull_request ]; then
+          else
             # The boolean property tests draw new random inputs every run; they run only in the
             # nightly property-tests job, so a known kernel bug cannot turn main red at random.
             base='not (package(solidcraft-kernel-solidcore) & binary(boolean_props))'
+            if [ "$EVENT_NAME" != schedule ] && [ "$EVENT_NAME" != workflow_dispatch ]; then
+              profile=ci-merge
+              base="default() & $base"
+            fi
           fi
-          junit=${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml
-          rm -f "$junit"
+          junit=${CARGO_TARGET_DIR:-target}/nextest/$profile/junit.xml
+          rm -f "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
           # Pull requests test the affected packages (scripts/ci/affected.py). They build the whole
           # workspace and select the packages' tests with a filter: `-p` for a few packages resolves
           # features for those alone, so most crates got other metadata than main's build and were
@@ -1085,9 +1092,14 @@ jobs:
           # Test targets only (--lib --bins --tests): no example has tests, and building the
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
-          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile ci --no-tests=pass \
+          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          # The timings are uploaded from the `ci` profile's place, whichever profile ran.
+          if [ "$profile" != ci ] && [ -f "$junit" ]; then
+            mkdir -p "${CARGO_TARGET_DIR:-target}/nextest/ci"
+            cp "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
+          fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the

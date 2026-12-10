@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_geom::drawing_view::NamedView;
 
@@ -63,7 +64,7 @@ fn a_line_along_a_paper_axis_gives_the_parent_turned_about_it() {
 #[test]
 fn a_slanted_line_looks_the_arrows_way() {
     let parent = Plane { origin: Vec3::new(3.0, -2.0, 7.0), ..NamedView::IsoFrontRight.basis() };
-    let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(1.0 + 30f64.to_radians().cos() * 20.0, 2.0 + 30f64.to_radians().sin() * 20.0));
+    let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(1.0 + 30f64.to_radians().det_cos() * 20.0, 2.0 + 30f64.to_radians().det_sin() * 20.0));
     for arrows in [ArrowSide::Left, ArrowSide::Right] {
         let cut = CuttingLine::new(SectionKind::Full, vec![a, b], arrows).unwrap();
         let basis = cut.basis(&parent).unwrap();
@@ -151,13 +152,13 @@ fn the_kept_region_holds_the_arrows_side() {
 fn an_aligned_sections_second_arm_turns_onto_the_first() {
     let quarter = line(SectionKind::Aligned, &[(-10.0, 0.0), (0.0, 0.0), (0.0, 10.0)], ArrowSide::Left).unwrap();
     assert!((quarter.turn().unwrap() + std::f64::consts::FRAC_PI_2).abs() < 1e-15);
-    let (s, c) = 120f64.to_radians().sin_cos();
+    let (s, c) = 120f64.to_radians().det_sin_cos();
     let wide = line(SectionKind::Aligned, &[(-10.0, 0.0), (0.0, 0.0), (10.0 * c, 10.0 * s)], ArrowSide::Left).unwrap();
     let turn = wide.turn().unwrap();
     assert!((turn + 120f64.to_radians()).abs() < 1e-12, "{turn}");
     // Turned, the arm lies along the first arm's way.
     let arm = Vec2::new(10.0 * c, 10.0 * s);
-    let laid = Vec2::new(arm.x * turn.cos() - arm.y * turn.sin(), arm.x * turn.sin() + arm.y * turn.cos());
+    let laid = Vec2::new(arm.x * turn.det_cos() - arm.y * turn.det_sin(), arm.x * turn.det_sin() + arm.y * turn.det_cos());
     assert!((laid - Vec2::new(10.0, 0.0)).len() < 1e-12);
     assert_eq!(full((0.0, 0.0), (1.0, 0.0), ArrowSide::Left).turn(), None);
 }
@@ -186,7 +187,7 @@ fn hostile_lines_are_refused() {
     assert!(line(Half, &[(-1.0, 0.0), (0.0, 0.0), (1e-9, -1.0)], Left).is_ok());
     let square = "a half section's cutting line turns a square corner";
     assert_eq!(refused(Half, &[(-1.0, 0.0), (0.0, 0.0), (1.1e-9, -1.0)]), square);
-    let (s, c) = 89f64.to_radians().sin_cos();
+    let (s, c) = 89f64.to_radians().det_sin_cos();
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (1.0 + c, -s)]), square);
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (0.5, 0.0)]), square);
     // It turns away from its arrows, so the quarter it takes is inside its corner: a right turn for arrows on its
@@ -227,7 +228,7 @@ fn seeded_lines_keep_their_arrows_side() {
     let mut rng = Lcg(0x5ec7);
     let mut made = [0usize; 4];
     for _ in 0..4000 {
-        let scale = 10f64.powf(rng.unit() * 8.0 - 3.0);
+        let scale = 10f64.det_powf(rng.unit() * 8.0 - 3.0);
         let mut at = Vec2::new(rng.unit() - 0.5, rng.unit() - 0.5) * scale;
         let first = Vec2::from_angle(rng.unit() * std::f64::consts::TAU);
         let arrows = if rng.unit() < 0.5 { ArrowSide::Left } else { ArrowSide::Right };

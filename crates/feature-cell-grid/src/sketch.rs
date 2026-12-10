@@ -39,6 +39,7 @@
 //! exactly (the same trimming as the built-in cells, which needs no convexity). [`Clip::Snap`] is
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
@@ -50,11 +51,16 @@ use super::free::{self, Cell as FreeCell};
 use super::gap;
 use super::region::{Bounds, EPS, Loop, Prim, Region, keepout_loops, poly_area, poly_centroid, rotate};
 use super::{
-    CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, SketchCell, check_seg, lattice_loops, push,
+    CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, MAX_CELLS, MAX_COORD, MAX_SIDES, MIN_SIZE, OPEN_TOL, SketchCell, check_seg,
+    lattice_loops, push,
 };
 
 /// Most segments in a cell's profile.
 pub const MAX_CELL_SEGMENTS: usize = 256;
+/// Most pieces the cells of one grid hold together: as many as the largest built-in grid
+/// ([`MAX_CELLS`] polygons of [`MAX_SIDES`] sides). A cell of more pieces gets fewer cells, so
+/// that the plan's size follows the cells' pieces, not only their count.
+const MAX_PLAN_PIECES: usize = MAX_CELLS * MAX_SIDES as usize;
 /// Farthest (mm) any point of a cell may be from its origin.
 pub const MAX_CELL_REACH: f64 = 1e6;
 /// Most lattice offsets a cell is tested against.
@@ -170,10 +176,10 @@ fn centroid(prims: &[Prim]) -> Vec2 {
                 continue;
             }
             let s = 0.5 * r * r * flat * sweep.signum();
-            let dist = 4.0 * r * ((theta / 2.0).sin()).powi(3) / (3.0 * flat);
+            let dist = 4.0 * r * ((theta / 2.0).det_sin()).det_powi(3) / (3.0 * flat);
             let mid = a0 + sweep / 2.0;
             area += s;
-            moment += (c + Vec2::new(mid.cos(), mid.sin()) * dist) * s;
+            moment += (c + Vec2::new(mid.det_cos(), mid.det_sin()) * dist) * s;
         }
     }
     if area.abs() > 1e-300 { moment / area } else { poly_centroid(&pts) }
@@ -187,7 +193,7 @@ fn theta_minus_sin(theta: f64) -> f64 {
         let t2 = theta * theta;
         theta * t2 / 6.0 * (1.0 - t2 / 20.0 * (1.0 - t2 / 42.0 * (1.0 - t2 / 72.0)))
     } else {
-        theta - theta.sin()
+        theta - theta.det_sin()
     }
 }
 
@@ -198,7 +204,7 @@ fn reach_of(prims: &[Prim]) -> f64 {
     for p in prims {
         m = m.max(p.start().length()).max(p.end().length());
         if let Prim::Arc { c, r, .. } = *p
-            && p.contains_angle(c.y.atan2(c.x), 0.0)
+            && p.contains_angle(c.y.det_atan2(c.x), 0.0)
         {
             m = m.max(c.length() + r);
         }
@@ -463,11 +469,18 @@ pub fn sketch_cell_center(spec: &CellGridSpec, cell: &SketchCell, i: i64, j: i64
     Ok(spec.anchor + rotate(a * (i as f64) + b * (j as f64), spec.angle))
 }
 
+/// The most cells a grid of this cell may reach: [`MAX_CELLS`], fewer for a cell of more pieces
+/// than a built-in cell has, so that the cells together hold at most [`MAX_PLAN_PIECES`] pieces.
+fn most_cells(prep: &Prepared) -> usize {
+    let pieces = prep.loops.iter().map(|l| l.prims.len()).max().unwrap_or(1).max(1);
+    MAX_CELLS.min(MAX_PLAN_PIECES / pieces)
+}
+
 /// The lattice cells `(i, j)` whose origin is within `reach` of `b`, or an error when there are
-/// more than [`MAX_CELLS`] (counted in floats first, so nothing overflows).
+/// more than [`most_cells`] (counted in floats first, so nothing overflows).
 fn cells_in(prep: &Prepared, b: &Bounds) -> Result<Vec<(i64, i64)>, CellGridError> {
-    let too_many =
-        |n: f64| CellGridError::TooManyCells { cells: if n.is_finite() && n < u64::MAX as f64 { n as u64 } else { u64::MAX }, max: MAX_CELLS };
+    let max = most_cells(prep);
+    let too_many = |n: f64| CellGridError::TooManyCells { cells: if n.is_finite() && n < u64::MAX as f64 { n as u64 } else { u64::MAX }, max };
     let r = prep.reach;
     let j0 = ((b.y0 - r) / prep.b.y).ceil();
     let j1 = ((b.y1 + r) / prep.b.y).floor();
@@ -486,7 +499,7 @@ fn cells_in(prep: &Prepared, b: &Bounds) -> Result<Vec<(i64, i64)>, CellGridErro
         let i1 = ((b.x1 + r - shift) / prep.a.x).floor();
         let n = i1 - i0 + 1.0;
         if n >= 1.0 {
-            if !(out.len() as f64 + n <= MAX_CELLS as f64) {
+            if !(out.len() as f64 + n <= max as f64) {
                 return Err(too_many(out.len() as f64 + n));
             }
             let mut i = i0;
@@ -542,7 +555,9 @@ fn hit_kinds(region: &Region, cell: &[Prim], pieces: &[(Vec<Prim>, f64)]) -> (bo
 /// [`CellGridError::Profile`] for a profile or layout number that is refused,
 /// [`CellGridError::Layout`] when a cell overlaps a neighbour or comes nearer than the web,
 /// [`CellGridError::Field`] for a field that is refused, [`CellGridError::TooManyCells`] when the
-/// field reaches more than [`MAX_CELLS`] lattice cells.
+/// field reaches more than [`MAX_CELLS`] lattice cells, or fewer for a cell of more than
+/// [`crate::MAX_SIDES`] pieces: the cells together hold at most as many pieces as the largest
+/// built-in grid.
 pub fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     let prep = prepare(cell, spec)?;
     let mut warnings = Vec::new();

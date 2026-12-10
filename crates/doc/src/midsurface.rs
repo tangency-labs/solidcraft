@@ -3311,6 +3311,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -4046,7 +4047,7 @@ mod tests {
         // frame (parallel to the shared face) they touch. Neither needs a decision.
         let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
         let plate = a.pairs[0].clone();
-        let (c, s5) = (5.0_f64.to_radians().cos(), 5.0_f64.to_radians().sin());
+        let (c, s5) = (5.0_f64.to_radians().det_cos(), 5.0_f64.to_radians().det_sin());
         let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
             outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
             holes: vec![],
@@ -4774,7 +4775,7 @@ mod tests {
         // degrees from z: the halfway plane z = 1 cuts it in an ellipse of semi-axes 3 and
         // 3 / cos 30, centred at (20, 15). The sheet is 1200 - 9 pi / cos 30. The two faces'
         // openings are that ellipse moved 1 tan 30 either way; what they share is smaller.
-        let (s30, c30) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let (s30, c30) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
         let axis = Vec3::new(s30, 0.0, c30);
         let drill = solidcraft_kernel::cylinder(Vec3::new(20.0, 15.0, 1.0) - axis * 10.0, axis, 3.0, 20.0).unwrap();
         let part = cut(&block(40.0, 30.0, 2.0), &drill);
@@ -5245,7 +5246,7 @@ mod tests {
     /// A plate 40 tall standing on XY, its profile a wedge: the face y = 0 and a face from (0, 2)
     /// to (`len`, 2 + `len` tan `deg`), drafted `deg` against it.
     fn wedge(len: f64, deg: f64) -> Body {
-        let rise = len * deg.to_radians().tan();
+        let rise = len * deg.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0), Vec2::new(len, 2.0 + rise), Vec2::new(0.0, 2.0)];
         extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap()
     }
@@ -5262,8 +5263,8 @@ mod tests {
         assert_eq!(a.pairs.len(), 1, "{a:?}");
         let p = &a.pairs[0];
         let d = deg.to_radians();
-        let (big_d, c, h) = (2.0 / d.tan(), (d / 2.0).cos(), (d / 2.0).tan());
-        let (s0, s1) = (big_d * c / d.cos(), (len + big_d) * c);
+        let (big_d, c, h) = (2.0 / d.det_tan(), (d / 2.0).det_cos(), (d / 2.0).det_tan());
+        let (s0, s1) = (big_d * c / d.det_cos(), (len + big_d) * c);
         assert!((p.draft - deg).abs() < 1e-9, "{p:?}");
         assert!((p.thinnest - 2.0 * s0 * h).abs() < 1e-6, "{p:?}");
         assert!((p.thickest - 2.0 * s1 * h).abs() < 1e-6, "{p:?}");
@@ -5283,14 +5284,14 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((area(&s[0].corners) - p.overlap_area).abs() < 1e-3, "{s:?}");
         let n = s[0].normal;
-        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).sin()).abs() < 1e-9, "{n:?}");
+        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).det_sin()).abs() < 1e-9, "{n:?}");
         assert!((s[0].thickness - p.thickness).abs() < 1e-12);
         assert!(s[0].notes.iter().any(|x| x.starts_with("a drafted wall")), "{s:?}");
         let said = report(&a, &s);
         assert_eq!(said.iter().filter(|n| n.contains("is a drafted wall (3.00 degrees between its faces)")).count(), 1, "{said:?}");
         // Its corners are as far behind one face as behind the other.
         let behind_bottom = |q: [f64; 3]| q[1];
-        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.tan() - q[1]) * d.cos();
+        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.det_tan() - q[1]) * d.det_cos();
         for q in &s[0].corners {
             assert!((behind_bottom(*q) - behind_top(*q)).abs() < 1e-9, "{q:?}");
         }
@@ -5352,12 +5353,12 @@ mod tests {
         assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High), "{a:?}");
         let leg = a.pairs.iter().find(|p| p.draft > 0.0).unwrap();
         let base = a.pairs.iter().find(|p| p.draft == 0.0).unwrap();
-        let d = (1.0_f64 / 28.0).atan();
+        let d = (1.0_f64 / 28.0).det_atan();
         assert!((leg.draft - d.to_degrees()).abs() < 1e-9, "{leg:?}");
         // On the bisector the wall is twice the distance to x = 0 over cos(d / 2): 3 at the base's
         // top corner (3, 2), 2 at the leg's inner tip (2, 30), whose ends bound the sheet.
-        assert!((leg.thickest - 3.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
-        assert!((leg.thinnest - 2.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thickest - 3.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thinnest - 2.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
         assert!((base.thickness - 2.0).abs() < 1e-9);
         // The base's halfway plane y = 1 meets the leg's bisector, -x = (28 (x - 3) + (y - 2)) /
         // sqrt 785, at x = 85 / (28 + sqrt 785). Both sheets reach that line.
@@ -5377,7 +5378,7 @@ mod tests {
     fn a_frame_with_one_drafted_wall_joins_all_four_sheets_at_its_corners() {
         // A frame 60 x 40, 3 thick, 20 deep, its top wall's inner face drafted from (57, 37) to
         // (3, 37 - 54 tan 2 degrees): 3 thick at the right, about 4.9 at the left.
-        let t = 2.0_f64.to_radians().tan();
+        let t = 2.0_f64.to_radians().det_tan();
         let outer = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 40.0), Vec2::new(0.0, 40.0)];
         let inner = [Vec2::new(3.0, 3.0), Vec2::new(3.0, 37.0 - 54.0 * t), Vec2::new(57.0, 37.0), Vec2::new(57.0, 3.0)];
         let region = Region2 { outer: Loop2::polygon(&outer).ccw(), holes: vec![Loop2::polygon(&inner).ccw().reversed()] };
@@ -5410,7 +5411,7 @@ mod tests {
         // (x = 200) the drafted plane is about 12.5 away, past three times the 3 mm limit; the
         // drafted face's (x = -190) lies below the bottom's plane, with no material between. The
         // first look must read the faces' whole extents, not one point of either.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5455,8 +5456,8 @@ mod tests {
         let p = drafted[0];
         assert_eq!(p.confidence, Confidence::High, "{p:?}");
         let half = 1.5_f64.to_radians();
-        let d = (2.0 + 30.0 * 3.0_f64.to_radians().tan()) * half.sin();
-        let lens = PI * 16.0 * half.cos() - 2.0 * 4.0 * d;
+        let d = (2.0 + 30.0 * 3.0_f64.to_radians().det_tan()) * half.det_sin();
+        let lens = PI * 16.0 * half.det_cos() - 2.0 * 4.0 * d;
         assert!((whole - p.overlap_area - lens).abs() < 0.1, "{whole} - {} against {lens}", p.overlap_area);
         let s = sheets(&drilled, std::slice::from_ref(p)).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
@@ -5514,7 +5515,7 @@ mod tests {
         // round edge and skips the first look. Where they come closest (x = 0 and x = -1) they
         // stand 2 apart: past the thinnest asked for (1), so they are a gap without overlap, not
         // a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5544,7 +5545,7 @@ mod tests {
         // closest, beside a 4 mm plate, analysed up to 5. The two faces are said as a miss at
         // 5.5 (past the limit), but no limit could make them a wall: the suggested limit is the
         // plate's, 4 x 1.5 = 6, not halfway to 5.5 (4.75).
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 5.5 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5574,7 +5575,7 @@ mod tests {
         // like one drafted wall 4 to 6.1 thick, past a limit of 5. The probe finds the plates'
         // inner faces between them: said as too thick, but no limit could make it one wall, so
         // the thinnest wall left out is no longer 6.1.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let lower = cuboid([0.0, 0.0, 0.0], [40.0, 1.0, 40.0]);
         let pts = [Vec2::new(0.0, 3.0), Vec2::new(40.0, 3.0), Vec2::new(40.0, 4.0 + 40.0 * t), Vec2::new(0.0, 4.0)];
         let upper = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
@@ -5588,7 +5589,7 @@ mod tests {
         // straight-edged, analysed up to 5: past three times the limit, the first look passes
         // them over before their overlap (none) is read. They are said as too far, but the
         // thinnest wall left out is the part's own 30 between its bottom and top, not 16.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 16.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5616,7 +5617,7 @@ mod tests {
         // thickest at the sheet's two ends, a distance (thickest - thinnest) / 2 tan 1.5 apart.
         let p = analyze(&wedge(60.0, 3.0), &opts(10.0)).unwrap().pairs[0].clone();
         let g = Vec3::new(p.thickness_gradient[0], p.thickness_gradient[1], p.thickness_gradient[2]);
-        let rate = 2.0 * 1.5_f64.to_radians().tan();
+        let rate = 2.0 * 1.5_f64.to_radians().det_tan();
         assert!((g.len() - rate).abs() < 1e-9 && g.z.abs() < 1e-12 && g.x > 0.0, "{g:?}");
         // The centroid lies halfway across the sheet's length, where the linear thickness is the
         // mean of its ends.
@@ -5704,7 +5705,7 @@ mod tests {
         // own edges out leaves no room, so it says so, and the pair needs a decision. The same
         // wedge from 2 thick is checked everywhere.
         let loose = Options { tolerance: 0.03, ..opts(10.0) };
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         for (start, unchecked) in [(0.1, true), (2.0, false)] {
             let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, start + 60.0 * t), Vec2::new(0.0, start)];
             let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
@@ -5721,7 +5722,7 @@ mod tests {
         // 0.1201 thick at its thinnest (the wedge 0.1197 at x = 0; the faces share from a little
         // in) is thicker than twice the margin (0.12), but the insets leave it no room there.
         let loose = Options { tolerance: 0.03, ..opts(15.0) };
-        let t = 9.5_f64.to_radians().tan();
+        let t = 9.5_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 0.1197 + 60.0 * t), Vec2::new(0.0, 0.1197)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5738,7 +5739,7 @@ mod tests {
         // tolerances (0.5) leaves no room for. Nothing was looked for between the faces, so
         // whether they bound one wall is not known: unchecked, not too steep.
         let loose = Options { tolerance: 0.125, ..opts(1.0) };
-        let t = 11.0_f64.to_radians().tan();
+        let t = 11.0_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.1 + 2.0 * t), Vec2::new(0.0, 0.1)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5770,7 +5771,7 @@ mod tests {
         // would span void inside the wall there: the sphere's edges inside the wall are read, and
         // the pair needs a decision.
         let plate = wedge(60.0, 3.0);
-        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().tan());
+        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().det_tan());
         let ball = solidcraft_kernel::sphere(Vec3::new(30.0, middle, 20.0), 6.0).unwrap();
         let cut = solidcraft_kernel::boolean(&plate, &ball, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&cut, &opts(10.0)).unwrap();
@@ -5786,7 +5787,7 @@ mod tests {
         // underside, drafted 3 degrees (y = 2 + x tan 3), runs x = -390 to -1 over air: the two face
         // each other across air and share nothing. Joined by a spine and a base so the part is one
         // solid. With a thinnest of 1 they are no wall, not a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(-400.0, -40.0),
@@ -5824,7 +5825,7 @@ mod tests {
         // plate's top lean 15 degrees apart within the limits (2 to 20), but the plates' own faces
         // and the air lie between them: not one steep wall. Each plate is 1 thick, under the
         // thinnest asked for.
-        let (t, c) = (15.0_f64.to_radians().tan(), 15.0_f64.to_radians().cos());
+        let (t, c) = (15.0_f64.to_radians().det_tan(), 15.0_f64.to_radians().det_cos());
         let low = |x: f64| 3.0 + x * t;
         let high = |x: f64| low(x) + 1.0 / c;
         // Plane::XZ reads (u, v) as (x, -z) and extrudes along +y.
@@ -5930,7 +5931,7 @@ mod tests {
         let body = solidcraft_kernel::boolean(&wedge(20.0, 15.0), &ring, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&body, &opts(10.0)).unwrap();
         assert!(a.pairs.is_empty(), "{:?}", a.pairs);
-        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().tan(), 10.0]] {
+        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().det_tan(), 10.0]] {
             let f = face_at(&body, at).unwrap();
             let reason = a.leftovers.iter().find(|l| l.face == f).map(|l| l.reason.clone());
             assert!(matches!(&reason, Some(Reason::Unchecked { why }) if why.contains("could not be tested")), "{at:?}: {reason:?}");

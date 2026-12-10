@@ -37,14 +37,26 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
         return Err(bad(cmd, "select the bodies to send, or give `bodies`"));
     }
     // A slicer drops every 3MF object onto the bed on its own, so the bodies sent together from one
-    // placed component are one object with parts: they stay where they are to each other (#27495).
+    // placed component are one object: they stay where they are to each other (#27495). It is one
+    // mesh with each body a shell of its own, not an object with components, which SuperSlicer
+    // splits into its parts and drops onto the bed one by one (#28199).
     let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { sent_component_parts(s, &bodies) } else { Vec::new() };
     let mut doc = s.doc.painted(&*s.world_state()?);
     let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
     // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
     let write = |format| {
         let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { parts.as_slice() } else { &[] };
-        solidcraft_io::export_with_parts_noted(&doc, &bodies, parts, format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
+        solidcraft_io::export_with_parts_as_noted(
+            &doc,
+            &bodies,
+            parts,
+            solidcraft_io::PartsAs::OneMesh,
+            format,
+            &s.doc.name,
+            &s.doc.metadata,
+            solidcraft_io::MeshQuality::Standard,
+            None,
+        )
     };
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {

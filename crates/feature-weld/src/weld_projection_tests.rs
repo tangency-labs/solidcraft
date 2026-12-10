@@ -7,8 +7,12 @@
 //! projections on lapped cylinder shells as spots at their own sites (following the shells turned,
 //! moved and read back), and rings and ovals there following the faces, as much as the flat weld's
 //! (also following the shells turned, moved and read back), with a dimple refused as not built yet,
-//! and an edge zone held to a hair past the band left out.
+//! and an edge zone held to a hair past the band left out. On sheets as found (W24): a round
+//! projection across a gap, with and without its dimple, and a ring and an oval on a tilted sheet,
+//! with their notices and the marks on the real faces; a round projection on curved shells as
+//! found, touching (built) and apart (refused with the gap and the fix).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;
@@ -55,14 +59,14 @@ impl Dish {
 
     /// The area under the dish from `a` to `b` across (`0 <= a < b <= ro`).
     fn area(&self, a: f64, b: f64) -> f64 {
-        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).asin();
+        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).det_asin();
         self.zc * (b - a) - (f(b) - f(a))
     }
 
     /// The volume under the dish turned a whole turn about its centre, between radii `a` and `b`.
     fn turned(&self, a: f64, b: f64) -> f64 {
         let (rs, zc) = (self.rs, self.zc);
-        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).powf(1.5) - (rs * rs - a * a).powf(1.5))
+        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).det_powf(1.5) - (rs * rs - a * a).det_powf(1.5))
     }
 }
 
@@ -362,6 +366,143 @@ fn on_flat_sheets_the_weld_from_the_picks_is_the_site_s_weld() {
     }
 }
 
+/// Whether `mark` lies on the outside of `sheet` against its face with unit outward normal `n`:
+/// clear of the sheet, and into it once moved 0.01 against `n` (a mark on another face of the
+/// sheet moves away from it, or was in it already).
+fn on_face_outside(mark: &Body, sheet: &Body, n: [f64; 3]) -> bool {
+    let into = |b: &Body| solidcraft_kernel::boolean(b, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_some();
+    let moved = solidcraft_kernel::transform_matrix(mark, solidcraft_kernel::affine::translation(n.map(|v| -0.01 * v)).unwrap()).unwrap();
+    !into(mark) && into(&moved)
+}
+
+/// The volume of every piece of `pieces` on `side` in `zone`.
+fn zone_volume(pieces: &[SpotPiece], side: SpotSide, zone: SpotZone) -> f64 {
+    pieces.iter().filter(|p| p.side == side && p.zone == zone).map(|p| volume(&p.body)).sum()
+}
+
+/// As found (W24, #23629 for projections), a round projection under a sheet 0.5 above the picked
+/// one builds as the as-found spot and tells the gap: its far marks lie on the far sheet's real
+/// face (z = 3), the dimple's too. On flush sheets nothing is told and the bodies are
+/// [`projection_weld_on`]'s, for a round, a ring and an oval, and for an oval on a strip 6 wide,
+/// whose length would not fit across it.
+#[test]
+fn a_round_projection_on_sheets_apart_builds_as_found_with_the_gap_named() {
+    let lower = sheet(0.0, 1.5);
+    let face = face_at(&lower, [0.0; 3]);
+    let round = [Projection { at: [5.0, 0.0, 0.0], shape: ProjectionShape::Round { d1: 4.0 } }];
+    let apart = sheet(2.0, 1.0);
+    for dimple in [None, Some(SpotSide::Upper)] {
+        let got = projection_weld_as_found(&[&lower, &apart], 0, face, &round, dimple).unwrap();
+        let [ProjectionNotice { projection: 0, notice: SpotNotice::Gap { sheet: 1, gap } }] = got.notices[..] else {
+            panic!("{:?}", got.notices);
+        };
+        assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+        let [pieces] = &got.pieces[..] else {
+            panic!("one projection");
+        };
+        assert_eq!(pieces.len(), 6);
+        for piece in pieces {
+            check(&piece.body, "a round projection across a gap");
+            let bb = piece.body.exact_bounds().unwrap();
+            match piece.side {
+                SpotSide::Lower => assert!(bb.max.z <= 1e-9, "{bb:?}"),
+                SpotSide::Upper => assert!(bb.min.z >= 3.0 - 1e-9, "{bb:?}"),
+                SpotSide::Through => panic!("no ball or pin"),
+            }
+        }
+    }
+    let upper = sheet(1.5, 1.0);
+    let strip = solidcraft_kernel::box_solid(Vec3::new(-20.0, -3.0, 0.0), Vec3::new(20.0, 3.0, 1.5)).unwrap();
+    let oval = |at| Projection { at, shape: ProjectionShape::Elongated { b1: 3.2, l1: 8.0, along: [1.0, 0.0, 0.0] } };
+    let mixed = [round[0], oval([-10.0, 0.0, 0.0]), Projection { at: [0.0, 10.0, 0.0], shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } }];
+    for (below, picked) in [(&lower, &round[..]), (&lower, &mixed[..]), (&strip, &[oval([0.0; 3])][..])] {
+        let face = face_at(below, [0.0; 3]);
+        let flush = projection_weld_as_found(&[below, &upper], 0, face, picked, None).unwrap();
+        assert!(flush.notices.is_empty(), "{:?}", flush.notices);
+        let want = projection_weld_on(&[below, &upper], 0, face, picked, None).unwrap();
+        assert_eq!(flush.pieces.len(), want.len());
+        for (g, w) in flush.pieces.iter().zip(&want) {
+            assert_eq!(g.len(), w.len());
+            for (a, b) in g.iter().zip(w) {
+                assert_eq!((a.zone, a.side), (b.zone, b.side));
+                close(volume(&a.body), volume(&b.body), "flush as found against the weld from the picks");
+            }
+        }
+    }
+}
+
+/// As found, a ring and an oval under a sheet 100 above the picked one build with the gap named:
+/// the far marks reach that sheet's real face (z = 102.5), however far it is.
+#[test]
+fn a_ring_and_an_oval_on_sheets_far_apart_reach_the_far_sheet() {
+    let lower = sheet(0.0, 1.5);
+    let far = sheet(101.5, 1.0);
+    let face = face_at(&lower, [0.0; 3]);
+    let ring = Projection { at: [5.0, 0.0, 0.0], shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } };
+    let oval = Projection { at: [-5.0, 5.0, 0.0], shape: ProjectionShape::Elongated { b1: 3.2, l1: 8.0, along: [1.0, 0.0, 0.0] } };
+    let got = projection_weld_as_found(&[&lower, &far], 0, face, &[ring, oval], None).unwrap();
+    assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
+    for n in &got.notices {
+        let SpotNotice::Gap { sheet: 1, gap } = n.notice else {
+            panic!("{n:?}");
+        };
+        assert!((gap - 100.0).abs() < 1e-9, "gap {gap}");
+    }
+    for piece in got.pieces.iter().flatten() {
+        check(&piece.body, "a mark across a wide gap");
+        let bb = piece.body.exact_bounds().unwrap();
+        match piece.side {
+            SpotSide::Lower => assert!(bb.max.z <= 1e-9, "{bb:?}"),
+            SpotSide::Upper => assert!(bb.min.z >= 102.5 - 1e-9, "{bb:?}"),
+            SpotSide::Through => panic!("no ball or pin"),
+        }
+    }
+}
+
+/// As found, a ring and an oval on a sheet tilted 5° about y through (0, 0, 1.5) build with their
+/// marks on its tilted top face, outside the sheet: each zone the picked face's zone over cos 5°. Each projection is
+/// told its overlap (5 tan 5° at x = 5) and both tilted faces; an oval's dimple there is not built
+/// yet.
+#[test]
+fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, 1.5), Vec3::new(20.0, 20.0, 2.5)).unwrap();
+    let turn = solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap();
+    let tilted = solidcraft_kernel::transform_matrix(&tilted, turn).unwrap();
+    let face = face_at(&lower, [0.0; 3]);
+    let ring = Projection { at: [5.0, 0.0, 0.0], shape: ProjectionShape::Ring { d1: 4.5, di: 2.0 } };
+    let oval = Projection { at: [-5.0, 5.0, 0.0], shape: ProjectionShape::Elongated { b1: 3.2, l1: 8.0, along: [1.0, 0.0, 0.0] } };
+    let got = projection_weld_as_found(&[&lower, &tilted], 0, face, &[ring, oval], None).unwrap();
+    for (i, x) in [(0, 5.0_f64), (1, -5.0)] {
+        let told: Vec<SpotNotice> = got.notices.iter().filter(|n| n.projection == i).map(|n| n.notice).collect();
+        let off = x.abs() * 5f64.to_radians().det_tan();
+        assert_eq!(told.len(), 3, "{told:?}");
+        for notice in told {
+            match notice {
+                SpotNotice::Overlap { sheet: 1, overlap } if x > 0.0 => assert!((overlap - off).abs() < 1e-9, "{overlap}"),
+                SpotNotice::Gap { sheet: 1, gap } if x < 0.0 => assert!((gap - off).abs() < 1e-9, "{gap}"),
+                SpotNotice::Tilted { sheet: 1, angle, .. } => assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}"),
+                n => panic!("projection {i}: {n:?}"),
+            }
+        }
+    }
+    assert_eq!(got.pieces.len(), 2);
+    for pieces in &got.pieces {
+        let n = [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()];
+        for piece in pieces {
+            check(&piece.body, "a ring or an oval on a tilted face");
+            let (sheet, out) = if piece.side == SpotSide::Upper { (&tilted, n) } else { (&lower, [0.0, 0.0, -1.0]) };
+            assert!(on_face_outside(&piece.body, sheet, out), "{:?} {:?} not on its face", piece.side, piece.zone);
+        }
+        for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
+            let (up, down) = (zone_volume(pieces, SpotSide::Upper, zone), zone_volume(pieces, SpotSide::Lower, zone));
+            close(up, down / 5f64.to_radians().det_cos(), "a zone on the tilted face");
+        }
+    }
+    let dimpled = projection_weld_as_found(&[&lower, &tilted], 0, face, &[oval], Some(SpotSide::Upper));
+    assert!(matches!(dimpled, Err(ProjectionRefusal::DimpleNotBuilt { projection: 0 })), "{dimpled:?}");
+}
+
 /// Two round projections picked on the outside of two lapped cylinder shells (R 50 to 51.5 inside,
 /// 51.5 to 52.5 outside): each is the spot of its diameter at its own site, look A marks on both
 /// outer faces, or the dimple dished on the inner face; every mark outside its sheet. An oval among
@@ -521,4 +662,26 @@ fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
             assert!((p.x - q.x).abs() < 1e-5 && (p.y - q.y).abs() < 1e-5 && (p.z - q.z).abs() < 1e-5, "{a:?} against {b:?}");
         }
     }
+}
+
+/// W24 on curved sheets: a round projection as found on lapped shells touching is
+/// [`projection_weld_on`]'s, with nothing to tell; on shells 0.5 apart (the outer from 52 to 53) it
+/// is refused with the gap measured and the fix, as curved sheets as found come later.
+#[test]
+fn a_projection_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
+    let inner = shell(50.0, 51.5);
+    let round = |r: f64| [Projection { at: on_shell(r, 0.0), shape: ProjectionShape::Round { d1: 4.0 } }];
+    let touching = shell(51.5, 52.5);
+    let face = outer_face(&touching);
+    let got = projection_weld_as_found(&[&inner, &touching], 1, face, &round(52.5), None).unwrap();
+    assert!(got.notices.is_empty(), "{:?}", got.notices);
+    let want = projection_weld_on(&[&inner, &touching], 1, face, &round(52.5), None).unwrap();
+    assert_eq!(got.pieces.iter().map(Vec::len).collect::<Vec<_>>(), want.iter().map(Vec::len).collect::<Vec<_>>());
+
+    let apart = shell(52.0, 53.0);
+    let got = projection_weld_as_found(&[&inner, &apart], 1, outer_face(&apart), &round(53.0), None);
+    let Err(ProjectionRefusal::AtProjection { projection: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
+        panic!("{got:?}");
+    };
+    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
 }

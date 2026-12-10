@@ -4050,8 +4050,9 @@ pub fn heal_short_edges_and_slivers(
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
+    let edges = b.edge_list().to_vec();
     (healed.tightened_edges, healed.tightened_vertices) =
-        super::bad_gaps::tighten_wide_tolerances(k, b)?;
+        super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
     Ok(healed)
 }
 

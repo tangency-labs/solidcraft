@@ -2,6 +2,7 @@
 //! that show the pairs tested drop. The old body is kept here verbatim as the reference.
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {
@@ -85,7 +86,7 @@ impl Rng {
 
 /// `m` turned about `n` by `angle` radians (stays unit).
 fn turned(m: Vec3, n: Vec3, angle: f64) -> Vec3 {
-    (m * angle.cos() + n.cross(m) * angle.sin()).unitized().expect("unit")
+    (m * angle.det_cos() + n.cross(m) * angle.det_sin()).unitized().expect("unit")
 }
 
 fn plane_of(normal: Vec3, offset: f64) -> Plane {

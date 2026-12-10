@@ -39,6 +39,7 @@
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
 //!   failure is an error. The limit is for uncompressed content, not total export memory.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
@@ -793,8 +794,8 @@ impl Content {
         };
         let n = cubics_for(radius, sweep).ok_or_else(|| IoError::Invalid("the sheet PDF: an arc needs too many cubics".into()))?;
         let h = sweep / n as f64;
-        let k = 4.0 / 3.0 * (h / 4.0).tan() * radius;
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        let k = 4.0 / 3.0 * (h / 4.0).det_tan() * radius;
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
         for i in 0..n {
             let (a0, a1) = (start + h * i as f64, start + h * (i + 1) as f64);
             let (p0, p3) = (center + Vec2::from_angle(a0) * radius, center + Vec2::from_angle(a1) * radius);
@@ -817,7 +818,7 @@ impl Content {
 /// point rounded onto the grid moves the curve at most half a step's diagonal more.
 fn cubics_for(radius: f64, sweep: f64) -> Option<usize> {
     let tolerance = ARC_TOLERANCE_MM * PER_MM - std::f64::consts::FRAC_1_SQRT_2;
-    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).sin().powi(6) / (theta / 4.0).cos().powi(2);
+    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).det_sin().det_powi(6) / (theta / 4.0).det_cos().det_powi(2);
     // A quarter turn or less starts at one cubic, as it always has, so those arcs write the same bytes.
     let least = (sweep.abs() / FRAC_PI_2 - 1e-9).ceil().max(1.0);
     (sweep.is_finite() && sweep.abs() <= std::f64::consts::PI + 1e-9 && radius.is_finite())

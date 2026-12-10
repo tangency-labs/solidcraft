@@ -1,4 +1,6 @@
 use crate::*;
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 fn cube_mesh(s: f64) -> Mesh {
@@ -25,15 +27,15 @@ fn cube_mesh(s: f64) -> Mesh {
 fn crease_normals_respect_angles_groups_and_duplicate_vertex_seams() {
     let theta = 30f64.to_radians();
     let mesh = Mesh {
-        positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -theta.cos(), theta.sin())],
+        positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -theta.det_cos(), theta.det_sin())],
         triangles: vec![[0, 1, 2], [1, 0, 3]],
         ..Default::default()
     };
     let flat = mesh.crease_corner_normals(20f64.to_radians(), None).unwrap();
     assert!((flat[0][0] - Vec3::Z).len() < 1e-12);
-    assert!((flat[1][1] - Vec3::new(0., theta.sin(), theta.cos())).len() < 1e-12);
+    assert!((flat[1][1] - Vec3::new(0., theta.det_sin(), theta.det_cos())).len() < 1e-12);
     let smooth = mesh.crease_corner_normals(40f64.to_radians(), None).unwrap();
-    let expected = Vec3::new(0., (theta / 2.).sin(), (theta / 2.).cos());
+    let expected = Vec3::new(0., (theta / 2.).det_sin(), (theta / 2.).det_cos());
     assert!((smooth[0][0] - expected).len() < 1e-12);
     assert_eq!(smooth[0][0], smooth[1][1]);
     assert_eq!(mesh.crease_corner_normals(1., Some(&[1, 2])).unwrap(), flat);
@@ -62,7 +64,7 @@ fn crease_normals_respect_angles_groups_and_duplicate_vertex_seams() {
 fn crease_normals_skip_degenerate_faces_without_breaking_valid_fans() {
     let theta = 30f64.to_radians();
     let mut mesh = Mesh {
-        positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -theta.cos(), theta.sin())],
+        positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -theta.det_cos(), theta.det_sin())],
         triangles: vec![[0, 1, 2], [1, 0, 3]],
         ..Default::default()
     };
@@ -225,10 +227,10 @@ fn ray_crossings_keep_small_triangles_and_shared_vertices_under_scale_and_transl
     // Four triangles meet at the square's centre. Interior, shared-edge and shared-vertex
     // crossings each count once, even when the triangles are much smaller than a model epsilon.
     for (scale, offset) in [
-        (2.0_f64.powi(-40), Vec3::ZERO),
-        (2.0_f64.powi(-30), Vec3::new(1024.0, -2048.0, 4096.0)),
+        (2.0_f64.det_powi(-40), Vec3::ZERO),
+        (2.0_f64.det_powi(-30), Vec3::new(1024.0, -2048.0, 4096.0)),
         (1.0, Vec3::ZERO),
-        (2.0_f64.powi(20), Vec3::new(-1073741824.0, 2147483648.0, 4294967296.0)),
+        (2.0_f64.det_powi(20), Vec3::new(-1073741824.0, 2147483648.0, 4294967296.0)),
     ] {
         let point = |x, y, z| offset + Vec3::new(x, y, z) * scale;
         let mesh = Mesh {
@@ -292,7 +294,7 @@ fn tangent_chains_follow_smooth_edges() {
     let arc: Vec<Vec3> = (0..=16)
         .map(|k| {
             let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_2 * k as f64 / 16.0;
-            Vec3::new(10.0 + 5.0 * a.cos(), 5.0 + 5.0 * a.sin(), 0.0)
+            Vec3::new(10.0 + 5.0 * a.det_cos(), 5.0 + 5.0 * a.det_sin(), 0.0)
         })
         .collect();
     m.edges.push(arc);
@@ -324,7 +326,7 @@ fn a_mesh_chain_runs_through_one_and_a_half_degrees_and_stops_at_three() {
         let mut m = Mesh { positions: vec![Vec3::ZERO, Vec3::X], ..Default::default() };
         let (mut p, mut a) = (Vec3::ZERO, 0.0f64);
         for _ in 0..4 {
-            let q = p + Vec3::new(a.cos(), a.sin(), 0.0) * 5.0;
+            let q = p + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * 5.0;
             m.edges.push(vec![p, q]);
             (p, a) = (q, a + turn.to_radians());
         }
@@ -339,7 +341,7 @@ fn a_mesh_chain_runs_through_one_and_a_half_degrees_and_stops_at_three() {
 
 /// A helix of `pieces` edge pieces (a thread's crest), each five points long.
 fn helix(pieces: usize) -> Mesh {
-    let at = |t: f64| Vec3::new(4.0 * t.cos(), 4.0 * t.sin(), 0.2 * t);
+    let at = |t: f64| Vec3::new(4.0 * t.det_cos(), 4.0 * t.det_sin(), 0.2 * t);
     let step = 0.05;
     let mut m = Mesh::default();
     for k in 0..pieces {
@@ -399,7 +401,7 @@ fn tangent_chain_indexed_fallback_matches_unindexed_seam_queries() {
         };
         let size = mesh.bounds().diagonal().max(1e-9);
         let tol = size * 1e-7;
-        let cos = max_angle.cos();
+        let cos = max_angle.det_cos();
         let mut chain = vec![e];
         if mesh.tangent_join(e, max_angle) {
             return chain;
@@ -435,7 +437,7 @@ fn tangent_chain_indexed_fallback_matches_unindexed_seam_queries() {
     // Dense-face mesh mixing sharp creases, boundary, non-manifold, same-face, 2-point half-sharp,
     // equal-distance tie-breaking, G1 fillet smooth seams, and a multi-edge vertex for memoization.
     let mut m = Mesh::default();
-    let tilt_1deg = Vec3::new(0.0, 1f64.to_radians().sin(), 1f64.to_radians().cos());
+    let tilt_1deg = Vec3::new(0.0, 1f64.to_radians().det_sin(), 1f64.to_radians().det_cos());
     // Face 0 (+Z) and Face 1 (+Y): sharp 90° crease.
     push_tri(&mut m, 0, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
     push_tri(&mut m, 1, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
@@ -529,7 +531,7 @@ fn bench_tangent_chain_g1_unflagged_scaling() {
 
     let radius = 100.0;
     let total_angle = std::f64::consts::FRAC_PI_2;
-    let at = |t: f64| Vec3::new(radius * t.cos(), radius * t.sin(), 0.0);
+    let at = |t: f64| Vec3::new(radius * t.det_cos(), radius * t.det_sin(), 0.0);
 
     let mut m = Mesh::default();
     let total_tris = FACES * TRIS_PER_FACE;
@@ -571,7 +573,7 @@ fn bench_tangent_chain_g1_unflagged_scaling() {
         let k = (j * 3 + 1).min(CHAIN_EDGES - 1);
         let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
         let p0 = at(t0);
-        let dir = Vec3::new(-t0.sin(), t0.cos(), 0.0);
+        let dir = Vec3::new(-t0.det_sin(), t0.det_cos(), 0.0);
         m.edges.push(vec![p0, p0 + dir * 0.15, p0 + dir * 0.3]);
         let fa = (j as u32) % half_faces;
         let fb = (fa + 1) % half_faces;
@@ -601,7 +603,7 @@ fn circular_rims_group_only_closed_cocircular_edges() {
         (0..=32)
             .map(|i| {
                 let a = start + sweep * i as f64 / 32.0;
-                Vec3::new(10.0 * a.cos(), yscale * 10.0 * a.sin(), 5.0)
+                Vec3::new(10.0 * a.det_cos(), yscale * 10.0 * a.det_sin(), 5.0)
             })
             .collect()
     };
@@ -635,7 +637,7 @@ fn circular_rims_keep_pieces_between_different_faces_apart() {
         (0..=32)
             .map(|i| {
                 let a = start + sweep * i as f64 / 32.0;
-                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+                Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 0.0)
             })
             .collect()
     };
@@ -802,7 +804,7 @@ fn circular_rim_matches_reference_for_many_arcs_open_mismatched_and_large_coords
         let total = arcs * steps;
         let pt = |k: usize| {
             let a = std::f64::consts::TAU * (k % total) as f64 / total as f64;
-            center + Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+            center + Vec3::new(radius * a.det_cos(), radius * a.det_sin(), 0.0)
         };
         let cap_face = arcs as u32;
         let mut m = Mesh { positions: vec![center - Vec3::new(radius, radius, 0.0), center + Vec3::new(radius, radius, 0.0)], ..Default::default() };
@@ -934,7 +936,7 @@ fn bench_surface_patch_and_circular_rim_ab() {
     let total_pts = RIM_ARCS * RIM_STEPS;
     let pt = |k: usize| {
         let a = std::f64::consts::TAU * (k % total_pts) as f64 / total_pts as f64;
-        Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+        Vec3::new(radius * a.det_cos(), radius * a.det_sin(), 0.0)
     };
     let cap_face = RIM_ARCS as u32;
     let mut rim_mesh = Mesh { positions: vec![Vec3::new(-radius, -radius, 0.0), Vec3::new(radius, radius, 50.0)], ..Default::default() };
@@ -1014,7 +1016,7 @@ fn cubic_and_conic_segments_measure_exactly() {
     assert!((e.signed_area() - std::f64::consts::PI * a * b).abs() < 1e-9, "{}", e.signed_area());
     for s in &e.segs {
         let m = s.point_at(0.37);
-        assert!(((m.x / a).powi(2) + (m.y / b).powi(2) - 1.0).abs() < 1e-12);
+        assert!(((m.x / a).det_powi(2) + (m.y / b).det_powi(2) - 1.0).abs() < 1e-12);
     }
     // A cubic on a straight line has the line's length; reversing flips the area sign.
     let c = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0, 0.0), p2: Vec2::new(2.0, 0.0), p3: Vec2::new(3.0, 0.0) };
@@ -1042,7 +1044,7 @@ fn cubic_and_conic_segments_measure_exactly() {
     let (l2, r2) = e.segs[0].split_half();
     for t in [0.1, 0.5, 0.9] {
         for q in [l2.point_at(t), r2.point_at(t)] {
-            assert!(((q.x / a).powi(2) + (q.y / b).powi(2) - 1.0).abs() < 1e-12, "{q:?}");
+            assert!(((q.x / a).det_powi(2) + (q.y / b).det_powi(2) - 1.0).abs() < 1e-12, "{q:?}");
         }
     }
     for (seg, (l, r)) in [(bulge, (l, r)), (e.segs[0], (l2, r2))] {
@@ -1183,8 +1185,8 @@ fn mass_properties_of_a_cylinder_are_close() {
     let mut positions = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, h)];
     for k in 0..n {
         let t = std::f64::consts::TAU * k as f64 / n as f64;
-        positions.push(Vec3::new(r * t.cos(), r * t.sin(), 0.0));
-        positions.push(Vec3::new(r * t.cos(), r * t.sin(), h));
+        positions.push(Vec3::new(r * t.det_cos(), r * t.det_sin(), 0.0));
+        positions.push(Vec3::new(r * t.det_cos(), r * t.det_sin(), h));
     }
     let mut triangles = Vec::new();
     for k in 0..n as u32 {
@@ -1282,8 +1284,8 @@ fn gyration_follows_a_rotation_a_scale_and_a_mirror_of_the_body() {
     let props = base.mass_properties().unwrap();
     let g = props.gyration().unwrap();
     assert!(tensors_close(&inertia::from_gyration(&g, props.volume), &props.inertia, 1e-6 * props.inertia[0][0]));
-    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
-    let (cx, sx) = (20f64.to_radians().cos(), 20f64.to_radians().sin());
+    let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+    let (cx, sx) = (20f64.to_radians().det_cos(), 20f64.to_radians().det_sin());
     let turn_z = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
     let turn_x = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
     let turn = [0, 1, 2].map(|i| [0, 1, 2].map(|j| (0..3).map(|k| turn_z[i][k] * turn_x[k][j]).sum::<f64>()));
@@ -1299,7 +1301,7 @@ fn gyration_follows_a_rotation_a_scale_and_a_mirror_of_the_body() {
 fn principal_axes_of_a_turned_box_are_its_edges() {
     let (a, b, c) = (20.0, 30.0, 40.0);
     let v = a * b * c;
-    let (cs, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (cs, sn) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     let turn = [[cs, -sn, 0.0], [sn, cs, 0.0], [0.0, 0.0, 1.0]];
     let m = mapped(&offset_box(Vec3::ZERO, a, b, c), &turn).mass_properties().unwrap();
     assert!(m.inertia[0][1].abs() > 1.0, "turned about z, the box has a product of inertia: {:?}", m.inertia);
@@ -1503,6 +1505,7 @@ mod close_pairs {
 
 mod blend {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// `j!` for the small orders the Hermite and quotient identities use.
     fn fact(j: usize) -> f64 {
@@ -1589,7 +1592,7 @@ mod blend {
             assert!(cubic.derivatives(t, 1).unwrap()[0].dist(cubic.derivative(t)) < 1e-9, "t={t}");
         }
         // A degree-9 piece (the G4 blend's own shape) at both ends.
-        let pts: Vec<Vec2> = (0..10).map(|i| Vec2::new(i as f64 * 0.7, (i as f64 * 1.3).sin())).collect();
+        let pts: Vec<Vec2> = (0..10).map(|i| Vec2::new(i as f64 * 0.7, (i as f64 * 1.3).det_sin())).collect();
         let seg = bezier(&pts).unwrap();
         assert!(matches!(seg, Seg2::Bezier { n: 9, .. }));
         for (t, at_end) in [(0.0, false), (1.0, true)] {
@@ -1696,7 +1699,7 @@ fn every_kind_of_segment() -> [Seg2; 5] {
 #[test]
 fn a_mirrored_map_moves_each_kind_of_segment_exactly() {
     let (angle, scale, shift) = (0.7, 2.5, Vec2::new(-3.0, 11.0));
-    let (sin, cos) = f64::sin_cos(angle);
+    let (sin, cos) = det::sin_cos(angle);
     let f = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, sin * p.x - cos * p.y) * scale + shift;
     for seg in every_kind_of_segment() {
         let moved = seg.mapped(f, ArcMap { angle, mirrored: true, scale });
@@ -1729,7 +1732,7 @@ fn a_mirrored_map_moves_each_kind_of_segment_exactly() {
 /// whether the axes come out reversed, and a scale of exactly 1, whatever the shift.
 #[test]
 fn a_rigid_maps_arc_map_is_its_turn_and_its_mirror() {
-    let (sin, cos) = f64::sin_cos(0.7);
+    let (sin, cos) = det::sin_cos(0.7);
     let shift = Vec2::new(-3.0, 11.0);
     let mirrored = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, sin * p.x - cos * p.y) + shift;
     let turned = |p: Vec2| Vec2::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y) + shift;

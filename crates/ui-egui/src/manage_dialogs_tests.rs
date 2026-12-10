@@ -621,6 +621,36 @@ fn configuration_add_column_menu_filters_as_typed_and_resets_on_close() {
 }
 
 #[test]
+fn configuration_add_column_menu_offers_each_of_two_features_with_one_name() {
+    // Two features named Peg: each is offered with its id, and each picked gets a column of its own.
+    let mut h = fixture();
+    let mut pegs = Vec::new();
+    for x in [20, 40] {
+        let made = h.app.run("solid.box", json!({"corner":[x,0,0],"length":5,"width":5,"height":5,"name":"Peg"})).unwrap();
+        pegs.push(made["feature"].as_u64().unwrap());
+    }
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for id in &pegs {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget(&format!("Suppress Peg (#{id})")).is_some(), "each peg is offered with its id");
+        // The filter narrows the long list to this one peg, and Enter picks it.
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column:filter"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"text": format!("(#{id})")})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+    }
+    let suppressed: Vec<_> = pegs.iter().map(|id| solidcraft_engine::doc::config::Column::Suppress(*id)).collect();
+    assert_eq!(h.app.session.doc.configs.columns[1..], suppressed[..]);
+    for id in &pegs {
+        assert!(h.widget(&format!("Suppress: Peg (#{id})")).is_some(), "each column's heading names its peg");
+    }
+}
+
+#[test]
 fn a_rule_says_why_then_lists_only_the_tables_columns() {
     // A rule drives or restricts a column of the table only, so Then leaves out a parameter or a
     // feature without one, where When lists them all: a note says so and how to add one (#10532).

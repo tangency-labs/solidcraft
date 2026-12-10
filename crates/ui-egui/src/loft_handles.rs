@@ -22,6 +22,7 @@ use crate::tool_form::{Accessory, Field};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
+use cad_geom::det::DetMath;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -900,8 +901,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let (angle, strength) = leave_of(&d.extra, e);
         let angle = if angle_ok { angle } else { 0.0 };
         let turn = angle.to_radians();
-        let dir = l * turn.cos() + o * turn.sin();
-        let across = o * turn.cos() - l * turn.sin();
+        let dir = l * turn.det_cos() + o * turn.det_sin();
+        let across = o * turn.det_cos() - l * turn.det_sin();
         let base = px * ARROW_PX;
         let shown_len = (base * strength).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
@@ -1003,8 +1004,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         }
         // Drawn as they are after this frame's drag.
         let turn = angle_now.to_radians();
-        let dir = l * turn.cos() + o * turn.sin();
-        let across = o * turn.cos() - l * turn.sin();
+        let dir = l * turn.det_cos() + o * turn.det_sin();
+        let across = o * turn.det_cos() - l * turn.det_sin();
         let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };

@@ -9,6 +9,7 @@ use crate::{
     linalg::{Mat, rref},
     union_find::{find, union},
 };
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -200,7 +201,7 @@ fn move_cursor_towards(
                 if spent >= TOTAL_CORRECTION_ITERS {
                     break 'search;
                 }
-                let alpha = 0.5_f64.powi(backtrack);
+                let alpha = 0.5_f64.det_powi(backtrack);
                 let mut trial = x.clone();
                 for (&v, d) in vars.iter().zip(&direction) {
                     if let Some(t) = trial.get_mut(v) {
@@ -362,7 +363,7 @@ fn target_step(z: &[Vec<f64>], axes: &[(usize, Vec2)], error: Vec2) -> Vec<f64> 
         b += x * y;
         c += y * y;
     }
-    let high = 0.5 * (a + c + (a - c).hypot(2.0 * b));
+    let high = 0.5 * (a + c + (a - c).det_hypot(2.0 * b));
     let low = if high > 0.0 { (a * c - b * b).max(0.0) / high } else { 0.0 };
     let axis = if a >= c { Vec2::new(high - c, b) } else { Vec2::new(b, high - a) }.normalized().unwrap_or(if a >= c { Vec2::X } else { Vec2::Y });
     let other = Vec2::new(-axis.y, axis.x);

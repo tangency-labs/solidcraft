@@ -221,6 +221,15 @@ pub fn curve_on_surfaces(
 /// [`curve_on_surfaces`] with its feet found by `solve`; `seeded` is set when a foot came
 /// from a local solve.
 ///
+/// The two surfaces are checked one after the other, the second with the segments the
+/// first left of one budget ([`MAX_SEGMENTS`]), the second only where the first proved the
+/// curve. Where both are B-spline nets (or offsets of one), whose checks take milliseconds,
+/// both are checked side by side ([`solidcore_kernel::work_out_beside`]), each with
+/// the whole budget, and taken in that order: a check that used no more segments than the
+/// serial one would have had left is the serial check (the budget changes nothing but where
+/// a segment cannot be charged), so its answer is taken; one that used more is checked
+/// again here with the segments left. The answer is the serial check's in every case.
+///
 /// # Errors
 ///
 /// Those of [`curve_on_surfaces`].
@@ -236,91 +245,178 @@ fn check(
     if !(tol > 0.0 && interval.min().is_finite() && interval.max().is_finite()) {
         return Ok(false);
     }
-    // the curve as the kernel evaluates it: a B-spline, an ellipse through its rational
-    // NURB, a line by its analytic segment
-    let nurbs = match curve.kind() {
-        CurveKind::BSpline(bs) => NurbsCurve::of(bs).ok(),
-        CurveKind::Ellipse(e) => NurbsCurve::of(&e.base).ok(),
-        _ => None,
+    let Some(path) = CheckedPath::of(curve, interval) else {
+        return Ok(false);
     };
-    // the interval must lie in the curve's own domain `[u_p, u_n]`: past it a polynomial
-    // piece's continuation is not the curve
-    if let Some(cn) = &nurbs {
-        let (Some(&u0), Some(&u1)) = (cn.u.get(cn.p), cn.u.get(cn.n)) else {
-            return Ok(false);
-        };
-        if interval.min() < u0 || interval.max() > u1 {
+    let mut budget = MAX_SEGMENTS;
+    if let Some(beside) = surfaces_beside(k, &path, surfaces, tol, solve) {
+        for (s, made) in surfaces.into_iter().zip(beside) {
+            // (an error is taken only from a check that had the whole budget: with less, the
+            // serial check may have stopped short of it)
+            let serial = match made.answer() {
+                Ok((_, _, used)) => *used <= budget,
+                Err(_) => budget == MAX_SEGMENTS,
+            };
+            let (proved, s_seeded) = if serial {
+                let (proved, s_seeded, used) = made.take(k)?;
+                budget = budget.saturating_sub(used);
+                (proved, s_seeded)
+            } else {
+                path.on(k, s, tol, solve, &mut budget)?
+            };
+            *seeded |= s_seeded;
+            if !proved {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for s in surfaces {
+        let (proved, s_seeded) = path.on(k, s, tol, solve, &mut budget)?;
+        *seeded |= s_seeded;
+        if !proved {
             return Ok(false);
         }
     }
-    // every segment either check examines, for both surfaces, counts against one budget
-    let mut budget = MAX_SEGMENTS;
-    let segment = match curve.kind() {
-        CurveKind::Line(l) => l.segment_over(&interval).map(|[(p, e), (q, f)]| {
-            let boxed = |p: Point3, e: f64| V3 {
-                x: Ivl::checked(p.x - e, p.x + e),
-                y: Ivl::checked(p.y - e, p.y + e),
-                z: Ivl::checked(p.z - e, p.z + e),
-            };
-            [boxed(p, e), boxed(q, f)]
-        }),
-        _ => None,
-    };
-    // a line on a net: its rounded segment as a degree 1 B-spline over [0, 1], and the
-    // slack its ends' rounding takes (each coordinate within e, so a point within 2 e)
-    let segment_curve = match curve.kind() {
-        CurveKind::Line(l) => l.segment_over(&interval).and_then(|[(p, e), (q, f)]| {
-            let pw = [
-                CPoint::new(p.x, p.y, p.z, 1.0),
-                CPoint::new(q.x, q.y, q.z, 1.0),
-            ];
-            let bs = BSplineCurve::from_data(3, 1, 3, 1, &pw, &[0.0, 0.0, 1.0, 1.0]).ok()?;
-            let sn = NurbsCurve::of(&bs).ok()?;
-            let slack = round_up(2.0 * e.max(f));
-            Some((Curve::from(bs), sn, slack))
-        }),
-        _ => None,
-    };
-    for s in surfaces {
-        let proved = if let Some(a) = Analytic::of(s) {
-            match (&nurbs, segment) {
-                (Some(cn), _) => on_analytic(k, &Path::Nurbs(cn), &a, interval, tol, &mut budget)?,
+    Ok(true)
+}
+
+/// Both surfaces' checks of `path` worked out side by side, each with the whole budget:
+/// whether it proved the curve, whether a foot came from a local solve, and the segments it
+/// used. `None` where they are worked out one after the other: either surface is not a net
+/// (an analytic surface's check is closed form and quick, a bound a share of a
+/// millisecond), or the kernel works alone.
+#[allow(clippy::type_complexity)] // each check's answer as `check` takes it
+fn surfaces_beside(
+    k: &Kernel,
+    path: &CheckedPath,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    solve: Solve,
+) -> Option<Vec<solidcore_kernel::Beside<Result<(bool, bool, usize)>>>> {
+    if solidcore_kernel::works_alone(k)
+        || surfaces
+            .iter()
+            .any(|s| Analytic::of(s).is_some() || Checked::of(k, s).is_none())
+    {
+        return None;
+    }
+    solidcore_kernel::work_out_beside(k, surfaces.len(), |wk, i| {
+        let s = surfaces.get(i).ok_or_else(|| {
+            crate::error::SolidError::port_invariant(OP, "a surface past the two checked")
+        })?;
+        let mut budget = MAX_SEGMENTS;
+        let (proved, seeded) = path.on(wk, s, tol, solve, &mut budget)?;
+        Ok((proved, seeded, MAX_SEGMENTS.saturating_sub(budget)))
+    })
+}
+
+/// The curve as the check evaluates it over its interval: a B-spline (an ellipse through its
+/// rational NURB) inside its own domain, or a line's rounded segment.
+struct CheckedPath<'a> {
+    curve: &'a Curve,
+    interval: Extent1d,
+    nurbs: Option<NurbsCurve>,
+    segment: Option<[V3<Ivl>; 2]>,
+    /// A line on a net: its rounded segment as a degree 1 B-spline over `[0, 1]`, and the
+    /// slack its ends' rounding takes (each coordinate within `e`, so a point within `2 e`).
+    segment_curve: Option<(Curve, NurbsCurve, f64)>,
+}
+
+impl<'a> CheckedPath<'a> {
+    /// `None` where no check can prove the curve over the (finite) interval: one past a
+    /// B-spline's own domain `[u_p, u_n]` (past it a polynomial piece's continuation is not
+    /// the curve).
+    fn of(curve: &'a Curve, interval: Extent1d) -> Option<Self> {
+        // the curve as the kernel evaluates it: a B-spline, an ellipse through its rational
+        // NURB, a line by its analytic segment
+        let nurbs = match curve.kind() {
+            CurveKind::BSpline(bs) => NurbsCurve::of(bs).ok(),
+            CurveKind::Ellipse(e) => NurbsCurve::of(&e.base).ok(),
+            _ => None,
+        };
+        if let Some(cn) = &nurbs {
+            let (&u0, &u1) = (cn.u.get(cn.p)?, cn.u.get(cn.n)?);
+            if interval.min() < u0 || interval.max() > u1 {
+                return None;
+            }
+        }
+        let segment = match curve.kind() {
+            CurveKind::Line(l) => l.segment_over(&interval).map(|[(p, e), (q, f)]| {
+                let boxed = |p: Point3, e: f64| V3 {
+                    x: Ivl::checked(p.x - e, p.x + e),
+                    y: Ivl::checked(p.y - e, p.y + e),
+                    z: Ivl::checked(p.z - e, p.z + e),
+                };
+                [boxed(p, e), boxed(q, f)]
+            }),
+            _ => None,
+        };
+        let segment_curve = match curve.kind() {
+            CurveKind::Line(l) => l.segment_over(&interval).and_then(|[(p, e), (q, f)]| {
+                let pw = [
+                    CPoint::new(p.x, p.y, p.z, 1.0),
+                    CPoint::new(q.x, q.y, q.z, 1.0),
+                ];
+                let bs = BSplineCurve::from_data(3, 1, 3, 1, &pw, &[0.0, 0.0, 1.0, 1.0]).ok()?;
+                let sn = NurbsCurve::of(&bs).ok()?;
+                let slack = round_up(2.0 * e.max(f));
+                Some((Curve::from(bs), sn, slack))
+            }),
+            _ => None,
+        };
+        Some(Self {
+            curve,
+            interval,
+            nurbs,
+            segment,
+            segment_curve,
+        })
+    }
+
+    /// Whether the curve is proved within `tol` of `s`, the segments it examines charged to
+    /// `budget`, and whether a foot came from a local solve.
+    fn on(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        tol: f64,
+        solve: Solve,
+        budget: &mut usize,
+    ) -> Result<(bool, bool)> {
+        let interval = self.interval;
+        if let Some(a) = Analytic::of(s) {
+            let proved = match (&self.nurbs, self.segment) {
+                (Some(cn), _) => on_analytic(k, &Path::Nurbs(cn), &a, interval, tol, budget)?,
                 (None, Some(seg)) => on_analytic(
                     k,
                     &Path::Segment(seg),
                     &a,
                     Extent1d::from_min_max(0.0, 1.0),
                     tol,
-                    &mut budget,
+                    budget,
                 )?,
                 (None, None) => false,
+            };
+            return Ok((proved, false));
+        }
+        match (&self.nurbs, &self.segment_curve, Checked::of(k, s)) {
+            (Some(cn), _, Some(c)) => {
+                let mut feet = Feet::new(solve, tol);
+                let proved = on_surface(k, cn, self.curve, s, &c, interval, &mut feet, budget)?;
+                Ok((proved, feet.seeded))
             }
-        } else {
-            match (&nurbs, &segment_curve, Checked::of(k, s)) {
-                (Some(cn), _, Some(c)) => {
-                    let mut feet = Feet::new(solve, tol);
-                    let proved = on_surface(k, cn, curve, s, &c, interval, &mut feet, &mut budget)?;
-                    *seeded |= feet.seeded;
-                    proved
-                }
-                // a line: its rounded segment, within the line's rounding less
-                (None, Some((seg, sn, slack)), Some(c)) => {
-                    let unit = Extent1d::from_min_max(0.0, 1.0);
-                    let inner = round_down(tol - slack);
-                    let mut feet = Feet::new(solve, inner);
-                    let proved =
-                        inner > 0.0 && on_surface(k, sn, seg, s, &c, unit, &mut feet, &mut budget)?;
-                    *seeded |= feet.seeded;
-                    proved
-                }
-                _ => false,
+            // a line: its rounded segment, within the line's rounding less
+            (None, Some((seg, sn, slack)), Some(c)) => {
+                let unit = Extent1d::from_min_max(0.0, 1.0);
+                let inner = round_down(tol - slack);
+                let mut feet = Feet::new(solve, inner);
+                let proved = inner > 0.0 && on_surface(k, sn, seg, s, &c, unit, &mut feet, budget)?;
+                Ok((proved, feet.seeded))
             }
-        };
-        if !proved {
-            return Ok(false);
+            _ => Ok((false, false)),
         }
     }
-    Ok(true)
 }
 
 /// The net's crease lines: its distinct interior knots of multiplicity at least its degree
@@ -1096,6 +1192,28 @@ mod tests {
         assert!(!curve_on_surfaces(&k, &arc(0.0), ivl, [&a, &c], 1e-6).expect("check"));
         // within a looser distance it is proved again
         assert!(curve_on_surfaces(&k, &arc(0.0), ivl, [&a, &c], 2e-3).expect("check"));
+    }
+
+    /// The two nets' checks worked out side by side give what the checks one after the
+    /// other give (a kernel whose cancel token counts its polls works alone), proved or not.
+    #[test]
+    fn nets_checked_side_by_side_answer_as_one_after_the_other() {
+        let beside = Kernel::default();
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(solidcore_kernel::works_alone(&alone));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let (a, c) = (plane(0.0), plane(1e-3));
+        for (s, tol) in [(&a, 1e-6), (&c, 1e-6), (&c, 2e-3), (&c, 9e-4)] {
+            for curve in [arc(0.0), arc(5e-4)] {
+                let one = curve_on_surfaces(&alone, &curve, ivl, [&a, s], tol).expect("alone");
+                let two = curve_on_surfaces(&beside, &curve, ivl, [&a, s], tol).expect("beside");
+                assert_eq!(one, two, "tol {tol}");
+                let one = curve_on_surfaces(&alone, &curve, ivl, [s, &a], tol).expect("alone");
+                let two = curve_on_surfaces(&beside, &curve, ivl, [s, &a], tol).expect("beside");
+                assert_eq!(one, two, "tol {tol}, swapped");
+            }
+        }
     }
 
     /// A line on a net is checked by its rounded segment.

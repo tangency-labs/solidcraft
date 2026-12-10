@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -154,7 +155,7 @@ fn a_hole_moved_2_mm_leaves_two_crescents() {
     // Each is a disk of 2.5 mm radius less its overlap with the other, centres 2 mm apart, through
     // the 2.5 mm sheet: (π r² − 2 r² acos(d / 2r) + (d / 2) √(4 r² − d²)) · t.
     let (rr, d, t) = (2.5f64, 2.0f64, 2.5);
-    let crescent = (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t;
+    let crescent = (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).det_acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t;
     assert!((crescent - 24.316_34).abs() < 1e-4);
     for g in &rs {
         assert_eq!(g["measured_by"], "boolean", "{g}");
@@ -177,7 +178,7 @@ fn a_hole_moved_2_mm_leaves_two_crescents() {
     let looks = &s.doc.appearances.faces;
     assert_eq!(looks.len(), n);
     for l in looks {
-        assert!(((l.point.x - 51.0).powi(2) + (l.point.y - 40.0).powi(2)).sqrt() < 4.0, "{:?}", l.point);
+        assert!(((l.point.x - 51.0).det_powi(2) + (l.point.y - 40.0).det_powi(2)).sqrt() < 4.0, "{:?}", l.point);
     }
 }
 
@@ -266,7 +267,7 @@ fn bad_parameters_are_refused() {
 /// `a_hole_moved_2_mm_leaves_two_crescents` works it out).
 fn crescent() -> f64 {
     let (rr, d, t) = (2.5f64, 2.0f64, 2.5);
-    (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t
+    (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).det_acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t
 }
 
 /// Two brackets whose holes are 2 mm apart: one region only in each.

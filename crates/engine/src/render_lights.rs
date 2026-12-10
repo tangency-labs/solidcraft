@@ -1,5 +1,6 @@
 //! Shared light inspection and numerical adapters; no document or view-state mutation.
 use crate::schema::render_lights::{Geometry, Light};
+use cad_geom::det::DetMath;
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -38,7 +39,7 @@ fn array(v: Vec3) -> [f64; 3] {
 pub fn temperature_colour(kelvin: f64) -> [f64; 3] {
     let temperature = if kelvin.is_finite() { kelvin.clamp(1000.0, 40000.0) } else { 6500.0 };
     let rgb = [615e-9_f64, 535e-9, 445e-9]
-        .map(|wavelength| ((0.01438776877 / (wavelength * 6500.0)).exp() - 1.0) / ((0.01438776877 / (wavelength * temperature)).exp() - 1.0));
+        .map(|wavelength| ((0.01438776877 / (wavelength * 6500.0)).det_exp() - 1.0) / ((0.01438776877 / (wavelength * temperature)).det_exp() - 1.0));
     let maximum = rgb.into_iter().fold(0.0_f64, f64::max);
     rgb.map(|v| v / maximum)
 }
@@ -69,7 +70,7 @@ pub fn position(light: &Light, target: [f64; 3], default_distance: f64) -> (f64,
         }
     };
     let distance = delta.len().max(0.001);
-    (delta.y.atan2(delta.x).to_degrees(), (delta.z / distance).clamp(-1.0, 1.0).asin().to_degrees(), distance)
+    (delta.y.det_atan2(delta.x).to_degrees(), (delta.z / distance).clamp(-1.0, 1.0).det_asin().to_degrees(), distance)
 }
 
 pub fn patch(light: &mut Light, edit: &crate::schema::render_lights::LightPatch, target: [f64; 3], default_distance: f64) -> Result<(), String> {
@@ -116,7 +117,7 @@ pub fn patch(light: &mut Light, edit: &crate::schema::render_lights::LightPatch,
     let azimuth = edit.azimuth_deg.unwrap_or(azimuth).to_radians();
     let elevation = edit.elevation_deg.unwrap_or(elevation).to_radians();
     let distance = edit.distance_mm.unwrap_or(distance);
-    let direction = Vec3::new(elevation.cos() * azimuth.cos(), elevation.cos() * azimuth.sin(), elevation.sin());
+    let direction = Vec3::new(elevation.det_cos() * azimuth.det_cos(), elevation.det_cos() * azimuth.det_sin(), elevation.det_sin());
     let point = vector(aim) + direction * distance;
     let old_size = match light.geometry {
         Geometry::Area { edge_u_mm, .. } => vector(edge_u_mm).len(),
@@ -150,7 +151,7 @@ pub fn patch(light: &mut Light, edit: &crate::schema::render_lights::LightPatch,
         };
     }
     if let Some(ev) = edit.intensity_ev {
-        light.intensity = ev.exp2();
+        light.intensity = ev.det_exp2();
     }
     if let Some(k) = edit.temperature_k {
         light.colour = temperature_colour(k);

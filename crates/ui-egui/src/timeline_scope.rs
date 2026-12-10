@@ -78,11 +78,23 @@ pub(crate) struct TouchCache {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TouchKey {
+    /// The tab's session: a closed tab's addresses may be taken by the next one.
+    session: u64,
     doc: usize,
     state: usize,
-    revision: u64,
+    /// Counts the changes to the document, also those made in place.
+    doc_revision: u64,
+    /// Counts the changes to the document and the model, not a selection or a visibility change
+    /// (`session.revision` counts those too).
+    model_revision: u64,
     features: usize,
     marker: Option<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the body-feature walk ran.
+    pub(crate) static TOUCH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Features owned outside `within` that changed a body one of those components owns (#25288).
@@ -96,13 +108,17 @@ pub(crate) fn shared_feature_ids(app: &SolveApp, within: &HashSet<u64>) -> HashS
     let mut cache = app.tree.touch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let state = app.session.model.state();
     let key = TouchKey {
+        session: app.session.uid,
         doc: Arc::as_ptr(doc) as usize,
         state: Arc::as_ptr(&state) as usize,
-        revision: app.session.revision,
+        doc_revision: app.session.doc_revision(),
+        model_revision: app.session.model_revision(),
         features: doc.features.len(),
         marker: doc.marker,
     };
     if cache.key != Some(key) {
+        #[cfg(test)]
+        TOUCH_WALKS.with(|walks| walks.set(walks.get() + 1));
         cache.by_body = app.session.body_features();
         cache.owners = doc.model_body_components(&state);
         cache.names = state.bodies.iter().map(|body| body.name.clone()).collect();

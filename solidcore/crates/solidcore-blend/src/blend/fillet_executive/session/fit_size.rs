@@ -551,12 +551,30 @@ fn root_between(
     (a, fa): (f64, f64),
     (b, fb): (f64, f64),
 ) -> Result<Option<f64>> {
-    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb))? else {
+    root_of_halvings(h, (a, fa), (b, fb), 60)
+}
+
+/// [`root_between`] for a bisection of `halvings` halvings of `[a, b]` (the fork's 60 there):
+/// the bracket is narrowed only as far as those halvings resolve, `2 eps` with `eps` the larger
+/// of `2 EPSILON b` and the last halving's half width, then the halvings are replayed, so the
+/// answer is that bisection's own, bit for bit, wherever `h` changes sign once in `[a, b]`.
+///
+/// # Errors
+/// Those of `h`.
+fn root_of_halvings(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+    halvings: u32,
+) -> Result<Option<f64>> {
+    let last = (b - a) * det::powi(0.5_f64, i32::try_from(halvings).unwrap_or(i32::MAX)) * 0.5;
+    let eps = smos_max(2.0 * f64::EPSILON * b.abs(), last);
+    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb), eps)? else {
         return Ok(None);
     };
-    // the fork's 60 halvings of [a, b], evaluating only inside (ra, rb)
+    // the halvings of [a, b], evaluating only inside (ra, rb)
     let (mut lo, mut hi) = (a, b);
-    for _ in 0..60 {
+    for _ in 0..halvings {
         let mid = 0.5 * (lo + hi);
         let above = if mid <= ra {
             true
@@ -584,9 +602,9 @@ fn root_between(
 }
 
 /// [`root_between`]'s first stage: a bracket `[a, b]` of the root of `h` (`h(a) > 0 >= h(b)`)
-/// no wider than `2 eps`, `eps = 2 EPSILON b`, by Illinois regula falsi with the ITP
-/// projection, in at most as many evaluations as halving to that width takes, plus one.
-/// `None` where `h` has no value at a point it is asked at.
+/// no wider than `2 eps` (`eps = 2 EPSILON b` for [`root_between`]), by Illinois regula falsi
+/// with the ITP projection, in at most as many evaluations as halving to that width takes,
+/// plus one. `None` where `h` has no value at a point it is asked at.
 ///
 /// # Errors
 /// Those of `h`.
@@ -594,8 +612,8 @@ fn narrowed(
     h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
     (mut a, mut fa): (f64, f64),
     (mut b, mut fb): (f64, f64),
+    eps: f64,
 ) -> Result<Option<(f64, f64)>> {
-    let eps = 2.0 * f64::EPSILON * b.abs();
     let w0 = b - a;
     // halving's count to a bracket of 2 eps, plus one; `scale` is eps 2^(that count): the
     // projection's radius about the middle is `scale - width / 2`, `scale` halved each step
@@ -1131,7 +1149,9 @@ pub fn bands_meet_at(
         }
         Ok(through.map_or(BIG_DOUBLE, |(through, _)| through - rho))
     };
-    // the least of g over the rail at rho
+    // the least of g over the rail at rho; T-5606: the callers ask only whether it is above
+    // zero, so a station at or below zero answers (the least is at most its value) without the
+    // stations after it or the refinement, which only lower it further
     let least_at = |target: &mut Brep,
                     this: &mut SolverObject,
                     other: &mut SolverObject,
@@ -1143,6 +1163,9 @@ pub fn bands_meet_at(
         for j in 0..STEPS {
             let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
             let value = g(target, this, other, t, rho, &mut near)?;
+            if value <= 0.0 {
+                return Ok(value);
+            }
             if value < least {
                 least = value;
                 at = t;
@@ -1184,27 +1207,29 @@ pub fn bands_meet_at(
         if !(least <= 0.0) {
             break 'stations None; // the bands do not overlap at the blends' radius
         }
+        let (mut f_hi, mut f_lo) = (least, 0.0);
         let mut tr = 0.5 * own;
         while tr > 1.0e-6 * own {
-            if least_at(target, this, other, tr)? > 0.0 {
-                lo = tr;
+            let f = least_at(target, this, other, tr)?;
+            if f > 0.0 {
+                (lo, f_lo) = (tr, f);
                 break;
             }
-            hi = tr;
+            (hi, f_hi) = (tr, f);
             tr *= 0.5;
         }
         if !(lo > 0.0) {
             break 'stations None;
         }
-        for _ in 0..40 {
-            let mid = 0.5 * (lo + hi);
-            if least_at(target, this, other, mid)? > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(0.5 * (lo + hi))
+        // the 40 halvings of [lo, hi], their answer bit for bit (T-5606: a few evaluations
+        // where the least changes smoothly with the radius, each of the 32 stations and the
+        // refinement where the bands are apart, instead of 40 of them)
+        root_of_halvings(
+            &mut |rho| least_at(target, this, other, rho).map(Some),
+            (lo, f_lo),
+            (hi, f_hi),
+            40,
+        )?
     };
     // the stations lie along the edge: rails that run on past its ends meet beyond them
     let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
@@ -2528,7 +2553,7 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::{knife_chamfer_distance_through, root_between};
+    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
 
     /// The most points the replay of the halvings evaluates in these cases, inside a bracket
     /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
@@ -2545,6 +2570,66 @@ mod tests {
             }
         }
         0.5 * (a + b)
+    }
+
+    /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,
+    /// bit for bit, and takes fewer evaluations than its 40 where `h` is smooth: the bands of
+    /// two rims of a 1 mm wall meet at 0.5, the least gap between them `1 - 2 rho`.
+    #[test]
+    fn forty_halvings_are_replayed_bit_for_bit_in_fewer_evaluations() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64));
+        let cases: [Case; 5] = [
+            ("thin wall", |x| 1.0 - 2.0 * x, (0.25, 0.5)),
+            ("thin wall, asked 0.501", |x| 1.0 - 2.0 * x, (0.25, 0.501)),
+            ("curved", |x| crate::math::det::cos(x) - x, (0.0, 1.0)),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+            ),
+        ];
+        for (what, h, (a, b)) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_of_halvings(&mut counted, (a, h(a)), (b, h(b)), 40)
+                .unwrap()
+                .unwrap();
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if h(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let halved = 0.5 * (lo + hi);
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            assert!(
+                calls.get() <= 40 + 1 + REPLAY_MOST,
+                "{what}: {} evaluations",
+                calls.get()
+            );
+            if what.starts_with("thin wall") {
+                assert!(
+                    calls.get() <= 1 + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
     }
 
     /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations

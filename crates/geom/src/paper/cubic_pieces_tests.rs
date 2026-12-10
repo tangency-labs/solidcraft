@@ -1,6 +1,7 @@
 //! Conics and Béziers as cubics: each piece is checked against the curve itself, by the distance
 //! from points along it to their closest points on the curve, so the proof's bound is tested too.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use super::*;
@@ -185,7 +186,7 @@ fn fuzz_random_curves_keep_within_the_error() {
         let mut point = || p(next() * 400.0, next() * 300.0);
         let seg = if case % 2 == 0 {
             let (a, apex, b) = (point(), point(), point());
-            Seg2::Conic { a, apex, b, w: 10f64.powf(next() * 6.0 - 3.0) }
+            Seg2::Conic { a, apex, b, w: 10f64.det_powf(next() * 6.0 - 3.0) }
         } else {
             let degree = 4 + (case / 2) % 6;
             bezier(&(0..=degree).map(|_| point()).collect::<Vec<_>>())

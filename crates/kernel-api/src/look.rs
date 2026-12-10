@@ -52,6 +52,12 @@ pub struct FacePaint {
     pub name: Option<String>,
 }
 
+/// A display colour a body keeps: each channel clamped to 0..1; none when a channel is not finite.
+#[must_use]
+pub fn clean_color(c: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)))
+}
+
 /// The most characters a colour name read from a file keeps (as a design look's name).
 pub const COLOUR_NAME_MAX: usize = 128;
 
