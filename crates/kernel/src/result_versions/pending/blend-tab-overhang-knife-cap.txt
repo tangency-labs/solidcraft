@@ -1,1 +1,0 @@
-blend: a round or chamfer on an edge overhanging a tangent knife edge (such as a tab overhanging a rounded edge) ends with a planar cap at the vertex where it was refused with Corner Edge Computation Failure
