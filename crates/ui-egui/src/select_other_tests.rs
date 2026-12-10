@@ -1421,7 +1421,7 @@ fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_compon
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
     // Aim just inside a shared edge so edges, faces and bodies are all under the pointer.
-    let edge_pt = h.at(&json!({"world":[10,0.2,25]})).unwrap();
+    let edge_pt = h.at(&json!({"world":[10,0.05,25]})).unwrap();
     h.step(&json!({"hold": edge_pt})).unwrap();
     h.frames(2);
     let desc = super::describe(&h.app);
@@ -1601,9 +1601,12 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     }
     let popup = h.app.viewport.select_other.popup.as_mut().unwrap();
     let mut row = popup.rows[0].clone();
+    // A second row outside every component, so the list spans components and shows its tree.
+    let mut root = row.clone();
     row.hierarchy = hierarchy;
-    popup.rows = vec![row];
-    popup.total = 1;
+    root.hierarchy = vec![super::GroupSeg { key: "body:Root".into(), name: "Root".into(), icon: "body", kind: super::GroupKind::Body, path: None }];
+    popup.rows = vec![row, root];
+    popup.total = 2;
     h.frames(4);
     let rect = crate::scenario::rect_of("select_other").unwrap();
     let deep_group = crate::scenario::handle_at("select_other:group:occ:20").unwrap();
