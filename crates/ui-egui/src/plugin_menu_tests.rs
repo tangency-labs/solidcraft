@@ -5124,7 +5124,7 @@ fn a_file_given_at_launch_goes_to_the_importer_that_claims_it() {
     // The plugin turns up afterwards: the next launch file finds it, read-only or not.
     std::fs::create_dir_all(&folder).unwrap();
     let mut entry = file_first_entry();
-    entry["extensions"] = json!(["sldprt", "ipt"]);
+    entry.extensions = vec!["sldprt".into(), "ipt".into()];
     let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.2"],"runtime":{
         "module":"sample.wasm","commands":[],"entries":[entry]}});
     std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
