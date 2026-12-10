@@ -3268,8 +3268,8 @@ fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
     let mut points = vec![json!("l3.end")];
     points.extend((0..400).map(|i| {
         let t = f64::from(i) * 0.015 + 0.003;
-        let r = 50.0 + 9.0 * (7.0 * t).sin();
-        json!([r * t.cos(), r * t.sin()])
+        let r = 50.0 + 9.0 * (7.0 * t).det_sin();
+        json!([r * t.det_cos(), r * t.det_sin()])
     }));
     let draw = |infer: bool, ids: &[&str]| {
         let mut s = new_sketch();
