@@ -4787,8 +4787,8 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
     // The slot wrapped onto the cylinder, DEPTH deep with radial walls: area / R * (R² - (R-DEPTH)²) / 2.
     // A chamfer on its floor edges fills in less than DEPTH² / 2 times the outline's length at the rim.
     let (length, width) = (2.0 * HALF, ZHI - ZLO);
-    let area = length * width + std::f64::consts::PI * (width / 2.0).powi(2);
-    let pocket = area / R * (R * R - (R - DEPTH).powi(2)) / 2.0;
+    let area = length * width + std::f64::consts::PI * (width / 2.0).det_powi(2);
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
     let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * length + std::f64::consts::PI * width);
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
 }
