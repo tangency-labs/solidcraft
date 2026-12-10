@@ -3139,6 +3139,43 @@ fn cache_entries(root: &Path) -> Vec<PathBuf> {
 fn compile_cached(bytes: &[u8], cache: &wasmtime::Cache) -> Result<(Engine, Component)> {
     compile_on(bytes, 512 * 1024, Tier::Optimized, true, Some(cache.clone()))
 }
+/// #29796: compiled plugin code gives the system unwinder no tables (`.eh_frame`) outside Windows,
+/// so dropping it never removes them from libgcc's list. The background compile drops the
+/// baseline code it replaces; at process exit, while that list is being torn down, removing
+/// them aborted `solidcraft-cli plugin test` after a passing report (3 runs in 10,000).
+#[test]
+fn compiled_plugin_code_registers_no_unwind_tables_outside_windows() {
+    let bytes = importer_component();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let (_, component) = compile_on(&bytes, 512 * 1024, tier, false, None).unwrap();
+        let image = component.serialize().unwrap();
+        let has_tables = image.windows(b".eh_frame".len()).any(|w| w == b".eh_frame");
+        assert_eq!(has_tables, cfg!(windows), "{tier:?}");
+    }
+}
+/// Without those tables, a host function's panic under a Wasm call still reaches the caller as a
+/// panic, with either compiler: Wasmtime catches it at the host boundary and resumes it outside Wasm.
+#[test]
+fn a_host_panic_under_wasm_reaches_the_caller_without_unwind_tables() {
+    let module = wat::parse_str(r#"(module (import "host" "boom" (func $boom)) (func (export "run") call $boom))"#).unwrap();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let engine = engine_for(512 * 1024, tier, false, None).unwrap();
+        let module = wasmtime::Module::new(&engine, &module).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(1_000_000).unwrap();
+        store.set_epoch_deadline(1);
+        let mut linker = wasmtime::Linker::new(&engine);
+        fn boom() {
+            panic!("host boom")
+        }
+        linker.func_wrap("host", "boom", boom).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run").unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.call(&mut store, ())));
+        let message = caught.err().and_then(|p| p.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some("host boom"), "{tier:?}");
+    }
+}
 #[test]
 fn a_compiled_component_is_read_back_from_the_disk_cache_by_a_new_engine() {
     let root = cache_folder();
