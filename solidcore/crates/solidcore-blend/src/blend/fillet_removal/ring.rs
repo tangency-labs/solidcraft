@@ -2250,6 +2250,69 @@ mod tests {
         assert_eq!(trimmed_uses(&b), trims);
     }
 
+    #[test]
+    fn a_direct_ring_chamfer_removal_only_publishes_committed_edits() {
+        use crate::kernel::CancelToken;
+        use crate::topology::brep::p3::{notify_serial, topology_ref};
+        use crate::topology::topology::TrackTopologyChanges;
+        use crate::topology::BrepId;
+
+        // Cancel at the last poll of the same removal, after it has started editing.
+        // Count on a successful run so the test needs no fixed number of solver steps.
+        let mut budget = u64::MAX;
+        for commit in [true, false] {
+            let (mut k, mut b, chamfer) = boss_with_a_chamfer_past_its_top();
+            let tol = crate::topology::face::p2::tolerance(&b, chamfer).unwrap();
+            let faces = b.face_list().to_vec();
+            let edges = b.edge_list().to_vec();
+            let vertices = b.vertex_list().to_vec();
+            let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+            let trims = trimmed_uses(&b);
+            let serial = notify_serial(&mut k.context, &mut b).unwrap();
+            let tracker =
+                TrackTopologyChanges::new(Some(BrepId::from_index(0)), 1, true, Some(&mut k.context));
+            let token = CancelToken::after_polls(budget);
+            k.set_cancel_token(token.clone());
+
+            let mut removal = RingFilletRemoval::new(chamfer, tol).for_rails(RingRails::Chamfer);
+            let result = removal.remove_face(&mut k, &mut b);
+            if commit {
+                result.unwrap();
+                assert!(removal.opened_chamfer_supports);
+                assert_eq!(
+                    (
+                        b.face_list().len(),
+                        b.edge_list().len(),
+                        b.vertex_list().len(),
+                    ),
+                    (3, 3, 2)
+                );
+                assert_eq!(
+                    crate::topology::brep::p1::shells(&mut k, &b, None).unwrap().len(),
+                    2
+                );
+                assert!(tracker
+                    .rm_list()
+                    .contains(&topology_ref(serial, EntityRef::Face(chamfer)).key));
+                budget = token.polls().unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(SolidError::Cancelled { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(b.face_list(), faces);
+                assert_eq!(b.edge_list(), edges);
+                assert_eq!(b.vertex_list(), vertices);
+                assert_eq!(
+                    crate::topology::brep::p1::shells(&mut k, &b, None).unwrap(),
+                    shells
+                );
+                assert_eq!(trimmed_uses(&b), trims);
+                assert!(tracker.lists().notify_events.is_empty());
+            }
+        }
+    }
+
     /// A plate (r 20, z 0 to 10) with a drafted hole (r 3 at z -1 to r 3.2 at z 11) countersunk
     /// along `r = z - 1`: the wall (4.1 long) is shorter than the countersink and the bottom.
     fn countersunk_hole() -> (Kernel, Brep) {
