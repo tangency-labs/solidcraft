@@ -484,6 +484,43 @@ fn move_copy_shows_the_triad_for_a_picked_3d_line() {
     }
 }
 
+/// A 3D line's end selected before Move/Copy opens is its Entities, with the triad on it
+/// (#29821): clicked with no tool, and selected as a sketch point with Select 3D Curve Points.
+#[test]
+fn move_copy_takes_a_3d_point_selected_before_it_opens() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Top"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap();
+    let wire = h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].id.clone();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    let end = h.at(&json!({"world":[20,10,15]})).unwrap();
+    h.step(&json!({"click":{"world":[20,10,15]}})).unwrap();
+    assert_eq!(crate::sketch3d::selected(&h.app).map(|(w, i, _)| (w, i)), Some((wire.clone(), 1)), "the click selects the line's end");
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::SketchPoint { id: format!("{wire}@1") }]);
+    h.frames(3);
+    for handle in ["x", "y", "z", "ball"] {
+        assert!(has(&mut h, handle), "the triad shows {handle} for the selected end");
+    }
+    let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
+    assert!((ball[0] - end[0]).det_hypot(ball[1] - end[1]) < 1.0, "the triad sits on the end: {ball:?} {end:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    // The same end as the app's selection, as Select 3D Curve Points picks it.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(!crate::sketch3d::click(&mut h.app, &proj, proj.rect.left_top()), "a click on nothing clears the drawn point");
+    h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sketch}:{wire}:0") }];
+    h.step(&json!({"start":"sketch.move"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::SketchPoint { id: format!("{wire}@0") }]);
+    h.frames(3);
+    assert!(has(&mut h, "ball"), "the triad shows for the selected start");
+}
+
 /// Shared setup: a box whose top-face vertices sit off the active 3D sketch's XY plane.
 fn box_and_3d_sketch(name: &str) -> (crate::scenario::Harness, u64) {
     let mut h = crate::scenario::Harness::new();
