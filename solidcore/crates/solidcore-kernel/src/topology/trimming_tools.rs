@@ -4146,6 +4146,76 @@ mod tests {
         assert_eq!(counts, vec![4, 5], "counts={:?}", r.loop_counts);
     }
 
+    /// solidcore#3659: a sketch region with an outline and sliver holes, each sliver a
+    /// triangle 20 long and 3e-6 wide, extruded from a sketch 10 mm above the origin. A
+    /// loop whose last curve ends 5e-6 (under the 1e-5 tolerance) from where its first
+    /// starts closes; that gap must not tip the plane wherever the plane lies, and a
+    /// sliver whose apex sits 5e-6 off the plane must not tip it either.
+    #[test]
+    fn issue_3659_sliver_holes_do_not_tip_the_plane() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let outline = |z: f64| {
+            vec![
+                line3([-100.0, -100.0, z], [100.0, -100.0, z]),
+                line3([100.0, -100.0, z], [100.0, 100.0, z]),
+                line3([100.0, 100.0, z], [-100.0, 100.0, z]),
+                line3([-100.0, 100.0, z], [-100.0, -100.0, z]),
+            ]
+        };
+
+        // The sliver's last curve ends 5e-6 beside the start of its first. Every point lies
+        // on the plane `z`, so every difference of two of them has a z of exactly 0 and
+        // the normal's x and y are exactly 0, whatever the height of the plane.
+        for z in [0.0, 10.0, 1.0e4] {
+            let mut cs = outline(z);
+            cs.extend([
+                line3([60.0, 20.0, z], [80.0, 20.0, z]),
+                line3([80.0, 20.0, z], [70.0, 20.0 + 3e-6, z]),
+                line3([70.0, 20.0 + 3e-6, z], [60.0, 20.0 + 5e-6, z]),
+            ]);
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "z={z}: {:?}", r.status());
+            assert_eq!(r.loop_counts, vec![4, 3], "z={z}");
+            let n = r.plane_normal;
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
+        }
+
+        // The sliver's apex is 5e-6 above the plane. Its area vector (twice its area) is
+        // (b - a) x (c - a) = (20, 0, 0) x (10, 3e-6, 5e-6) = (0, -1e-4, 6e-5), against the
+        // outline's (0, 0, 2 * 200 * 200): the plane tips by at most |(0, -1e-4)| over
+        // 8e4 - |(0, -1e-4, 6e-5)|, plus rounding of terms below 4e4 (24 of them, each
+        // within 4e4 * 4 * EPSILON), far under 2e-9.
+        let mut cs = outline(10.0);
+        cs.extend([
+            line3([60.0, 20.0, 10.0], [80.0, 20.0, 10.0]),
+            line3([80.0, 20.0, 10.0], [70.0, 20.0 + 3e-6, 10.0 + 5e-6]),
+            line3([70.0, 20.0 + 3e-6, 10.0 + 5e-6], [60.0, 20.0, 10.0]),
+        ]);
+        let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+        assert!(r.status().is_ok(), "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4, 3]);
+        let n = r.plane_normal;
+        let sliver = Vec3::new(0.0, -1e-4, 6e-5);
+        let rounding = 24.0 * 4.0e4 * 4.0 * f64::EPSILON;
+        let bound = (1e-4 + rounding) / (8.0e4 - sliver.length() - rounding);
+        assert!(n.x.hypot(n.y) <= bound, "{n:?} tips more than {bound}");
+
+        // A line and its reversed twin close a loop of no area: it gives the plane no
+        // direction and adds nothing, so the outline alone sets it, square to `z` (every
+        // point lies on `z = 10`, as above).
+        let mut cs = outline(10.0);
+        cs.extend([
+            line3([60.0, 20.0, 10.0], [80.0, 20.0, 10.0]),
+            line3([80.0, 20.0, 10.0], [60.0, 20.0, 10.0]),
+        ]);
+        let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+        assert!(r.status().is_ok(), "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4, 2]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
     #[test]
     fn square_orders_into_one_loop() {
         let k = Kernel::default();
