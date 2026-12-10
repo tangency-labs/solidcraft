@@ -1654,7 +1654,21 @@ impl Body {
         edges: &[usize],
         p: [f64; 3],
     ) -> Result<Option<MembersClosest>> {
-        let probe = q::Probe::Point(point(p)?);
+        let p = point(p)?;
+        if let ([], [edge]) = (faces, edges) {
+            let edge = order::edge(order, *edge)?;
+            return read_body("closest_to_point", self, |k, b| {
+                answer(q::point_to_edge_members(k, b, edge, p))
+            })
+            .map(|c| {
+                c.map(|c| MembersClosest {
+                    distance: c.distance,
+                    from: array(c.on_probe),
+                    to: array(c.on_members),
+                })
+            });
+        }
+        let probe = q::Probe::Point(p);
         self.closest_to(order, faces, edges, probe, "closest_to_point")
     }
 

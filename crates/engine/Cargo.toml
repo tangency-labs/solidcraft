@@ -130,7 +130,7 @@ web-time = { workspace = true }
 # `test-support`), so no test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Convert Mesh's tests run its Standard method (the `mesh-convert` feature above).
-solidcraft-doc = { workspace = true, features = ["mesh-convert"] }
+solidcraft-doc = { workspace = true, features = ["mesh-convert", "pattern-test-timing"] }
 # The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
 # hold over 60,000 of them; crates/derive/src/json.rs).
 solidcraft-derive = { workspace = true }

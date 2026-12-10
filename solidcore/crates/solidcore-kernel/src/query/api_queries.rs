@@ -1035,6 +1035,75 @@ pub struct MembersClosest {
     pub on_members: Point3,
 }
 
+/// The single-edge point member query without whole-body topology objects or edits.
+/// Uses the same trimmed curve, owner tolerance, solve tolerance and minimum search as
+/// the topology solver's PointEdge local solve.
+pub fn point_to_edge_members(
+    k: &Kernel,
+    brep: &Brep,
+    id: EdgeId,
+    point: Point3,
+) -> Result<MembersClosest> {
+    let edge = brep.edge(id)?;
+    let curve = edge
+        .curve
+        .as_ref()
+        .ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
+    let mut curve = curve.clone_for_evaluation()?;
+    curve.set_owner_zone_tol_3d(Some(edge.tolerance));
+    let zone_tol = |_: CurveHandle| Ok(edge.tolerance);
+    let solutions = curve.global_point_solve(
+        k,
+        &edge.interval,
+        SolverOperation::Minimize,
+        point,
+        crate::geom::tol::ZONE_TOL_3D,
+        SolutionRequested::All,
+        &GlobalPointSolveOptions {
+            handle: Some(CurveHandle(0, Some(curve.natural_interval()))),
+            analytic_handle: Some(CurveHandle(1, None)),
+            zone_tol_3d: Some(crate::geom::global_solver::ObjectZoneTol(&zone_tol)),
+            ..GlobalPointSolveOptions::default()
+        },
+    )?;
+    // Shape::new includes an edge's vertices. They need not lie exactly on its
+    // curve (the B-rep permits a vertex/curve gap), so retain their witnesses too.
+    let mut best = None;
+    for vertex in crate::topology::edge::vertices(brep, id, None)?
+        .into_iter()
+        .flatten()
+    {
+        let witness = crate::topology::vertex::point(brep, vertex)?;
+        let distance = crate::math::det::sqrt((point - witness).length_squared());
+        if best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, witness));
+        }
+    }
+    if let Some(solution) = solutions.as_slice().first() {
+        let distance = solution.start.solution_value;
+        if best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, curve.evaluate_point(k, solution.start.param(0)?)?));
+        }
+    }
+    let (distance, on_members) =
+        best.ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
+    if on_members.is_undef()
+        || ![on_members.x, on_members.y, on_members.z]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return Err(SolidError::query(
+            OP,
+            QueryFailure::ClosestPointNotEvaluated,
+        ));
+    }
+    Ok(MembersClosest {
+        distance,
+        on_probe: point,
+        on_members,
+    })
+}
+
 /// The closest points of `probe` and the faces `faces` (as they are trimmed, their edges and
 /// vertices included) and edges `edges` (over their own intervals, their vertices included) of
 /// B-rep `brep`, known as `id` (not upstream): the kernel's own minimum-distance solve on the

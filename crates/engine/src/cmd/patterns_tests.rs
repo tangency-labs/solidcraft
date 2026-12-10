@@ -8973,3 +8973,13 @@ mod combine_placement_reads {
         }
     }
 }
+
+#[test]
+fn chamfer_pattern_200_copy_preflight_is_small() {
+    let start = solidcraft_doc::pattern_edge_check_time();
+    let solves = chamfer_pattern_edge_solves(200);
+    let elapsed = solidcraft_doc::pattern_edge_check_time() - start;
+    eprintln!("200 copies, 4 picks: preflight={elapsed:?}, solves={solves}");
+    assert!(solves <= 40 * 4 * 200, "{solves} solves");
+    assert!(elapsed < std::time::Duration::from_secs(5), "preflight={elapsed:?}");
+}
