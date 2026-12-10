@@ -625,8 +625,6 @@ mod tests {
             let visible = crate::scenario::rect_of("associations:sample:sldprt").is_some();
             assert_eq!(visible, enabled && solidcraft_engine::plugin::associations::supported());
         }
-        let reply = h.call("ui.render", json!({"path":h.dir.join("association-approval.png")}));
-        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     #[test]

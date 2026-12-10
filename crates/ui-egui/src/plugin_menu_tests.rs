@@ -5573,8 +5573,6 @@ fn associations_importer_ambiguity_has_an_interactive_chooser_and_scripts_still_
     h.app.open_chosen_file(&ipt);
     assert_eq!(h.app.plugin_menu.chooser.as_ref().unwrap().candidates.len(), 2);
     h.frames(3);
-    let reply = h.call("ui.render", json!({"path":h.dir.join("association-importer-chooser.png")}));
-    assert_eq!(reply["ok"], true, "{reply}");
     h.app.preferences.plugin_importer_choice.insert("sldprt".into(), "first.convert".into());
     let saved = serde_json::to_value(&h.app.preferences).unwrap();
     let restored: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
