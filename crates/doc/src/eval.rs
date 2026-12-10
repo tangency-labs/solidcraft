@@ -23262,6 +23262,20 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut leftover = std::collections::BTreeSet::new();
         let mut full = Vec::new();
         let mut seen_full = std::collections::HashSet::new();
+        // Where each occurrence is in the design, by id (a design's ids are unique). Until the
+        // leftovers are removed below, placements are only added, at the end, so a placement kept
+        // from before is looked up here: searching the design for each one cost seconds on every
+        // refresh of a design with patterns of many placements. A pattern with nothing to look up
+        // (no placements from before, nothing patterned again) does not gather them.
+        let looks_up = !previous.is_empty()
+            || matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| pattern_all_occurrences.get(&f.0).is_some_and(|o| !o.is_empty())));
+        let mut at = std::collections::HashMap::new();
+        if looks_up {
+            at.reserve(doc.occurrences.len());
+            for (i, o) in doc.occurrences.iter().enumerate() {
+                at.entry(o.id).or_insert(i);
+            }
+        }
         match kind {
             ComponentPatternPlan::Direct { components } => {
                 // Each placement past the ones kept from before is a new occurrence, added while the
@@ -23296,8 +23310,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = match old.next() {
-                            Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {
-                                if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                            Some(id) if at.get(&id).and_then(|i| doc.occurrences.get(*i)).is_some_and(|o| o.component == component) => {
+                                if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                     o.parent = src.parent;
                                     o.transform = transform;
                                 }
@@ -23323,7 +23337,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 for src_id in features {
                     if let Some(occs) = pattern_all_occurrences.get(&src_id.0) {
                         for &occ_id in occs {
-                            if seen_sources.insert(occ_id) && doc.occurrences.iter().any(|o| o.id == occ_id) {
+                            if seen_sources.insert(occ_id) && at.contains_key(&occ_id) {
                                 source_occs.push(occ_id);
                             }
                         }
@@ -23334,10 +23348,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 }
                 made.reserve(source_occs.len().saturating_mul(mats.len()));
                 let src_snapshots: Vec<crate::Occurrence> =
-                    source_occs.iter().filter_map(|&id| doc.occurrences.iter().find(|o| o.id == id).cloned()).collect();
+                    source_occs.iter().filter_map(|id| at.get(id).and_then(|i| doc.occurrences.get(*i)).cloned()).collect();
                 let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
                 for id in previous {
-                    if let Some(o) = doc.occurrences.iter().find(|o| o.id == id) {
+                    if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get(*i)) {
                         per_comp_old.entry(o.component).or_default().push_back(id);
                     } else {
                         leftover.insert(id);
@@ -23351,7 +23365,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = if let Some(id) = per_comp_old.get_mut(&src.component).and_then(|q| q.pop_front()) {
-                            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                            if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                 o.parent = src.parent;
                                 o.transform = transform;
                             }

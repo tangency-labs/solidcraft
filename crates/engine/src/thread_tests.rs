@@ -5927,3 +5927,75 @@ fn a_clearance_that_is_no_length_is_refused_not_read_as_none() {
     let mut s = part();
     run(&mut s, "solid.thread", json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": null}));
 }
+
+#[test]
+fn camera_filter_series_auto_sizes_and_models_thread() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+
+    // Auto-size 52 mm shaft under camera_filter picks M52x0.75 and keeps series through save/reload.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 52, "height": 12}));
+    let reply = run(&mut s, "solid.thread", json!({"face": [26, 0, 6], "series": "camera_filter"}));
+    assert_eq!(reply["thread"]["designation"], "M52x0.75");
+    assert_eq!(reply["thread"]["series"], "camera_filter");
+    let st = s.model.state();
+    assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
+    assert!((st.threads[0].major_diameter - 52.0).abs() < 1e-12);
+    assert!((st.threads[0].pitch - 0.75).abs() < 1e-12);
+    let saved = s.doc.to_json();
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_eq!(reopened.model.state().threads[0].series, ThreadItem::CameraFilter);
+    assert_eq!(reopened.model.state().threads[0].designation, "M52x0.75");
+
+    // Explicit JIS B 7111 Annex JA / ISO 1948 filter thread with class (M40.5x0.5-6g) and modelled M52x0.75.
+    let mut m = Session::default();
+    run(&mut m, "solid.cylinder", json!({"diameter": 40.5, "height": 10}));
+    let r_40 = run(&mut m, "solid.thread", json!({"face": [20.25, 0, 5], "designation": "M40.5x0.5-6g"}));
+    assert_eq!(r_40["thread"]["series"], "camera_filter");
+    assert_eq!(r_40["thread"]["class"], "6g");
+
+    let mut cut = Session::default();
+    run(&mut cut, "solid.cylinder", json!({"diameter": 52, "height": 8, "body_name": "Ring"}));
+    run(&mut cut, "solid.thread", json!({"face": [26, 0, 4], "series": "camera_filter", "designation": "M52x0.75", "modeled": true}));
+    let cut_state = cut.model.state();
+    let body = &cut_state.body("Ring").unwrap().body;
+    assert!(body.validity().is_empty(), "modelled M52x0.75 invalid: {:?}", body.validity());
+
+    // Tapped hole drills ISO 2306 drill (51.2 mm) and saves ThreadItem::CameraFilter.
+    let mut hole = Session::default();
+    run(&mut hole, "solid.box", json!({"length": 120, "width": 120, "height": 15}));
+    run(&mut hole, "solid.hole", json!({"position": [60, 60, 15], "direction": [0, 0, -1], "series": "camera_filter", "thread": "M52x0.75"}));
+    let hole_thread = &hole.model.state().threads[0];
+    assert_eq!(hole_thread.series, ThreadItem::CameraFilter);
+    assert_eq!(hole_thread.designation, "M52x0.75");
+
+    // Auto-sizing ISO metric coarse past M68 still avoids camera filter pitches (e.g. 77 mm).
+    let mut coarse = Session::default();
+    run(&mut coarse, "solid.cylinder", json!({"diameter": 77, "height": 20}));
+    let r_coarse = run(&mut coarse, "solid.thread", json!({"face": [38.5, 0, 10], "series": "iso_metric_coarse"}));
+    assert_ne!(r_coarse["thread"]["series"], "camera_filter");
+    assert_ne!(r_coarse["thread"]["designation"], "M77x0.75");
+}
+
+#[test]
+fn saved_iso_metric_design_with_filter_designation_rebuilds() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+    let mut base = Session::default();
+    run(&mut base, "solid.cylinder", json!({"diameter": 52, "height": 10}));
+    let mismatch = base.execute("solid.thread", &json!({"face": [26, 0, 5], "series": "iso_metric_coarse", "designation": "M52x0.75"}));
+    assert!(mismatch.is_err(), "new command enforces exact series match");
+
+    run(&mut base, "solid.thread", json!({"face": [26, 0, 5], "designation": "M52x0.75"}));
+    let saved: Value = serde_json::from_str(&base.doc.to_json()).unwrap();
+    for legacy_series in ["iso_metric_coarse", "iso_metric_fine"] {
+        let mut legacy = saved.clone();
+        let feature = legacy["features"].as_array_mut().unwrap().last_mut().unwrap();
+        feature["series"] = json!(legacy_series);
+        let doc = solidcraft_doc::Document::from_json(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        let reopened = Session::new(doc);
+        let st = reopened.model.state();
+        assert_eq!(st.threads.len(), 1, "legacy {legacy_series} should rebuild cleanly");
+        assert_eq!(st.threads[0].designation, "M52x0.75");
+        assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
+    }
+}
