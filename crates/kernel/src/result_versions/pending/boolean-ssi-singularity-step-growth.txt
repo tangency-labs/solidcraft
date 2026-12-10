@@ -1,0 +1,1 @@
+boolean: keep singular points on surface-surface traces without growing past them or inheriting a stale singularity tag (#30084)
