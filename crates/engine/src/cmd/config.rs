@@ -2735,4 +2735,23 @@ mod tests {
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!([]));
     }
+    /// A text with spaces at its ends, or quotes of its own, is put in a row so that applying the
+    /// row gives back that text: the table matches the design it was taken from, and switching
+    /// away and back returns the same text.
+    #[test]
+    fn a_text_taken_into_a_row_comes_back_unchanged() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        for (name, typed) in [("padded", "'  padded  '"), ("quoted", "'''quoted'''"), ("looks_built", "'''A'' + k'")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": typed, "unit": "text"}));
+        }
+        let before = s.doc.text_params.clone();
+        let table = run(&mut s, "config.configure", json!({"params": ["padded", "quoted", "looks_built"]}));
+        assert_eq!(table["matches"], true, "{table}");
+        run(&mut s, "config.row", json!({"name": "Other", "values": {"padded": "x", "quoted": "y", "looks_built": "z"}}));
+        run(&mut s, "config.activate", json!({"row": "Other"}));
+        let back = run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(s.doc.text_params, before);
+        assert_eq!(back["matches"], true, "{back}");
+    }
 }
