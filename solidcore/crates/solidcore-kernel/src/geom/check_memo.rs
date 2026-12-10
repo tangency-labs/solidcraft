@@ -18,6 +18,8 @@
 //! The tolerance pass also reads the vertex-to-face gap slots, so a separate key
 //! for that pass includes them. Measuring a gap can move it to a sibling use of
 //! the same vertex and face without changing the geometry.
+//! A face lacking trims uses the full key for both checks: giving it a trim can
+//! clear a gap before the tolerance pass reads it.
 //!
 //! A digest is taken under everything else the tests read: the check scope and the kernel's
 //! inputs. The check level is not in the digest but in the key kept for it ([`at_level`]): a
@@ -146,7 +148,7 @@ impl Stars {
     /// The digests of `b`'s entities under `salt` (what else the tests read), for a check at
     /// `level`. An entity whose neighbourhood has no digest, or that a broken link leaves
     /// unreadable, has none.
-    pub(crate) fn of(b: &Brep, salt: ContentId, level: u8) -> Self {
+    pub(crate) fn of(b: &Brep, salt: ContentId, level: u8, may_lack_trims: bool) -> Self {
         let mut out = Self {
             level,
             ..Self::default()
@@ -154,7 +156,15 @@ impl Stars {
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
         for f in b.face_list().iter().copied() {
-            if let Some(d) = face_digest(b, f, salt, &parts) {
+            if let Some(mut d) = face_digest(b, f, salt, &parts) {
+                if may_lack_trims
+                    && !matches!(
+                        crate::topology::trimming_tools::face_uv_curves_present(b, f),
+                        Ok(true)
+                    )
+                {
+                    d.geometry = d.tolerances;
+                }
                 out.faces.insert(f, d);
             }
             if let Ok(face) = b.face(f) {
@@ -179,18 +189,14 @@ impl Stars {
     /// Marks which entities `clean` names at this check's level.
     fn mark(&mut self, clean: &HashSet<ContentId>) {
         let level = self.level;
-        self.clean_faces = self
-            .faces
-            .iter()
-            .filter(|(_, d)| clean.contains(&at_level(d.geometry, level)))
-            .map(|(&f, _)| f)
-            .collect();
-        self.clean_face_tolerances = self
-            .faces
-            .iter()
-            .filter(|(_, d)| clean.contains(&at_level(d.tolerances, level)))
-            .map(|(&f, _)| f)
-            .collect();
+        for (&f, d) in &self.faces {
+            if clean.contains(&at_level(d.tolerances, level)) {
+                self.clean_face_tolerances.insert(f);
+            }
+            if clean.contains(&at_level(d.geometry, level)) {
+                self.clean_faces.insert(f);
+            }
+        }
         self.clean_edges = self
             .edges
             .iter()

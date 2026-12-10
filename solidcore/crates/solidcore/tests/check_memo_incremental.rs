@@ -235,13 +235,66 @@ fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
         }
         b
     };
-    let want = full(&with_gaps);
-    assert!(want.is_empty(), "the joined spheres are valid: {want:?}");
-    assert_eq!(on(&mut k, &with_gaps), want);
-    assert_eq!(
-        k.check_memo.borrow().last_clean()[0],
-        joined.face_list().len()
+    let full_check = check_brep_full(
+        &mut Kernel::default(),
+        &mut with_gaps(),
+        CheckLevel::Level2,
+        ValidityScope::Body,
+    )
+    .unwrap();
+    let checked = check_brep(&mut k, &mut with_gaps(), CheckLevel::Level2).unwrap();
+    assert!(full_check.is_valid(), "{:?}", full_check.lines());
+    assert!(checked.is_valid(), "{:?}", checked.lines());
+    assert_eq!(checked.lines(), full_check.lines());
+    assert_eq!(checked.warnings().count(), full_check.warnings().count());
+    // Each sphere contributes one connected part of its surface to the union.
+    assert_eq!(joined.face_list().len(), 2);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+
+    let with_excessive_gap = || {
+        let mut b = make();
+        for vu in b.vertex(b.vertex_list()[0]).unwrap().vertexuses.clone() {
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    let want = full(&with_excessive_gap);
+    assert!(!want.is_empty(), "the excessive gap passed");
+    assert_eq!(on(&mut k, &with_excessive_gap), want);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+}
+
+#[test]
+fn a_missing_trim_still_clears_its_stale_vertex_face_gap() {
+    use solidcore::topology::edgeuse::p1::{mate, set_uv_trim_curve, UvTrimCurveArg};
+
+    let mut b = plate(1);
+    let eu = b.edge(b.edge_list()[0]).unwrap().edgeuses[0];
+    let mate = mate(&b, eu).unwrap().unwrap();
+    set_uv_trim_curve(&mut b, eu, UvTrimCurveArg::Null, 0.0, true, None).unwrap();
+    let make = || b.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let stale = || {
+        let mut b = make();
+        for eu in [eu, mate] {
+            let vu = b.edgeuse(eu).unwrap().vertexuse.unwrap();
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    // Building the missing trim replaces these gaps before the tolerance pass.
+    let want = full(&stale);
+    assert!(
+        want.is_empty(),
+        "the trim must clear the stale gaps: {want:?}"
     );
+    assert_eq!(on(&mut k, &stale), want);
 }
 
 /// Moves vertex `v` of `b` by `dx` along x as a modelling step does (`SetPoint`), which

@@ -667,10 +667,16 @@ fn check_with_keys_counted(
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
+    let may_lack_trims = standing.is_some();
     if let Some(salt) = salt {
         check_memo::begin(
             k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
+            check_memo::Stars::of(
+                standing.as_ref().unwrap_or(b),
+                salt,
+                level.code(),
+                may_lack_trims,
+            ),
         );
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
@@ -697,7 +703,7 @@ fn check_with_keys_counted(
             let written = stamps.as_ref() != Some(&b.write_stamps());
             (
                 true,
-                written.then(|| check_memo::Stars::of(b, salt, level.code())),
+                written.then(|| check_memo::Stars::of(b, salt, level.code(), may_lack_trims)),
             )
         }
         _ => (false, None),
