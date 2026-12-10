@@ -10,6 +10,7 @@
 mod checks;
 pub mod p21;
 mod parallel;
+mod pmi;
 pub mod records;
 mod store;
 mod tessellated;
@@ -28,6 +29,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use pmi::{ReadPmi, step_read_pmi};
 pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for

@@ -14,6 +14,10 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// A file opened for reading at any position: what [`with_reader`] lends.
+pub trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -54,6 +58,17 @@ mod imp {
         check(path)?;
         touched();
         std::fs::metadata(path).map(|m| m.len())
+    }
+    /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
+    /// of a file too large to [`read`], such as a `.zip`'s list of entries.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        check(path)?;
+        touched();
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(f(&mut file))
     }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
@@ -181,6 +196,11 @@ mod imp {
     pub fn len(path: &str) -> Result<u64> {
         FILES.with(|f| f.borrow().get(path).map(|b| b.len() as u64)).ok_or_else(|| missing(path))
     }
+    /// `f` with the file's bytes open for reading, to match the native signature.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
+        Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
+    }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {
         None
@@ -271,9 +291,10 @@ pub use imp::*;
 /// refuses paths outside it; without one (the user's own file dialogs, the CLI) nothing changes.
 ///
 /// Two kinds of folder: those named on purpose (`--allow-path`, the app's own recovery folder),
-/// where everything is reachable, and design folders (the open design's, and those an agent
-/// opened or saved a design in, #7181), which count only when [`design_folder_refusal`] has
-/// nothing against them and never reach hidden files or folders (`.env`, `.git`) inside them.
+/// where everything is reachable, and folders whose descendants must have visible names.
+/// Design folders (the open design's, and those an agent opened or saved a design in, #7181)
+/// count only when [`design_folder_refusal`] has nothing against them. Explicitly approved
+/// folders can also exclude hidden descendants through [`PathScope::without_hidden`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathScope {
     roots: Vec<std::path::PathBuf>,
@@ -554,6 +575,26 @@ impl PathScope {
         &self.rejected
     }
 
+    /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
+    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
+    pub fn intersect(&self, other: &PathScope) -> PathScope {
+        let mut out = PathScope::default();
+        // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
+        let reaches_all = |s: &PathScope, root: &std::path::Path| !s.roots_skip_hidden && s.roots.iter().any(|r| root.starts_with(r));
+        for root in self.roots.iter().chain(&self.design_roots).chain(&other.roots).chain(&other.design_roots) {
+            if !self.contains(root) || !other.contains(root) {
+                continue;
+            }
+            // All descendants count only when both scopes reach all of them.
+            let explicit = reaches_all(self, root) && reaches_all(other, root);
+            let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        out
+    }
+
     /// Also the folder of the design at `path` (the open design), when
     /// [`design_folder_refusal`] allows it; hidden entries inside it stay out of reach. It is the
     /// folder of the file as [`PathScope::check`] resolves it: a link to a design elsewhere puts
@@ -603,7 +644,7 @@ impl PathScope {
         &self.roots
     }
 
-    /// The design folders that count.
+    /// The folders whose descendants must have visible names.
     pub fn design_roots(&self) -> &[std::path::PathBuf] {
         &self.design_roots
     }
@@ -1063,6 +1104,32 @@ pub fn same_path_text(a: &str, b: &str) -> bool {
     false
 }
 
+/// Whether two paths name the same file, asking the disk where that is safe: the one answer for
+/// "is this the open design / the file being moved / the linked file" (#27594). Equal text is the
+/// same file. Natively both paths are then canonicalized, which resolves symlinks and, on a
+/// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
+/// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
+/// not allowed, other than the host the other path is on, or a device) is never resolved: on
+/// Windows that connects to the host before any "network location" question. When either path
+/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
+/// file still matches its open editing session. In the browser it is [`same_path_text`].
+pub fn same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        if reachable(a, b)
+            && reachable(b, a)
+            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+        {
+            return a == b;
+        }
+    }
+    same_path_text(a, b)
+}
+
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
 /// wasm32-unknown-unknown), so it is a folder of the in-memory files: what is written in it stays
 /// in memory, neither stored nor downloaded (#7192).
@@ -1235,6 +1302,51 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A design's link to a network location not allowed is never resolved to see whether it is
+    /// an open design (Edit in Place asks that before the "network location" question), nor the
+    /// file a file command moves or trashes (#27594).
+    #[test]
+    fn same_file_never_resolves_a_refused_network_path() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
+        let calls = super::file_calls();
+        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
+            assert!(!super::same_file(&open, link), "{link}");
+            assert!(!super::same_file(link, &open), "{link}");
+        }
+        assert_eq!(super::file_calls(), calls, "a refused path was resolved");
+        // Two paths on the same server (a design opened from it) are still compared.
+        assert!(super::same_file(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_file_uses_the_filesystem_without_folding_case() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let path = dir.join("design.solidcraft");
+        std::fs::write(&path, b"identity test").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(super::same_file(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
+        assert!(!super::same_file(&text(&path), &text(&dir.join("other/design.solidcraft"))));
+        #[cfg(windows)]
+        assert!(super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+        #[cfg(unix)]
+        {
+            let link = dir.join("alias.solidcraft");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(super::same_file(&text(&path), &text(&link)));
+            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
+            if std::fs::read(&path).unwrap() != b"distinct" {
+                assert!(!super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::same_file(&text(&path), &text(&dir.join("./design.solidcraft"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn files_round_trip() {
         let dir = std::env::temp_dir().join(format!("solidcraft-vfs-{}", std::process::id()));
@@ -1738,6 +1850,134 @@ mod tests {
         assert!(scope.check(&file(&dirs[0])).is_err(), "the oldest gave way");
         assert!(scope.check(&file(&base.join(".hidden"))).is_err(), "a hidden folder never counts");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_scope_intersections_preserve_explicit_and_visible_descendant_permissions() {
+        use super::PathScope;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = (0_u64..)
+            .find_map(|n| {
+                let path = super::temp_dir().join(format!("solidcraft-vfs-intersection-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create fixture {}: {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        let nested = root.join("nested");
+        let hidden = root.join(".hidden");
+        let other = base.join("other");
+        let approved = base.join(".settings/AppData/granted");
+        for dir in [&nested.join(".private"), &hidden.join(".private"), &root.join(".other"), &other, &approved.join(".private")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let check = |scope: &PathScope, path: std::path::PathBuf, allowed: bool| {
+            assert_eq!(scope.check(&path.to_string_lossy()).is_ok(), allowed, "{} in {scope:?}", path.display());
+        };
+        let explicit = PathScope::new([root.clone()]);
+        let automatic = PathScope::default().with_design_folder(&root);
+        assert!(!automatic.design_roots().is_empty(), "fixture is an eligible automatic design folder");
+
+        let disjoint = explicit.intersect(&PathScope::new([other.clone()]));
+        check(&disjoint, root.join("new.sc"), false);
+        check(&disjoint, other.join("new.sc"), false);
+
+        let overlap = explicit.intersect(&PathScope::new([nested.clone()]));
+        check(&overlap, nested.join("new.sc"), true);
+        check(&overlap, nested.join(".private/new.sc"), true);
+        check(&overlap, root.join("new.sc"), false);
+
+        let restricted = explicit.intersect(&automatic);
+        check(&restricted, root.join("new.sc"), true);
+        check(&restricted, hidden.join("new.sc"), false);
+        check(&restricted, root.join(".env"), false);
+        let reverse = automatic.intersect(&explicit);
+        check(&reverse, root.join("new.sc"), true);
+        check(&reverse, hidden.join("new.sc"), false);
+
+        let narrow_visible = PathScope::new([nested.clone()]).intersect(&automatic);
+        check(&narrow_visible, nested.join("new.sc"), true);
+        check(&narrow_visible, nested.join(".private/new.sc"), false);
+        check(&narrow_visible, root.join("new.sc"), false);
+
+        // A grant cannot override an automatic caller's hidden-folder refusal.
+        let hidden_grant = PathScope::new([hidden.clone()]).intersect(&automatic);
+        check(&hidden_grant, hidden.join("new.sc"), false);
+
+        // An explicit caller exception survives intersection with a broader approved grant.
+        let exception = PathScope::new([hidden.clone()]).with_design_folder(&root).intersect(&explicit);
+        check(&exception, root.join("new.sc"), true);
+        check(&exception, hidden.join("new.sc"), true);
+        check(&exception, hidden.join(".private/new.sc"), true);
+        check(&exception, root.join(".other/new.sc"), false);
+
+        // Inferred design-folder eligibility must not reject an explicitly approved hidden root.
+        let visible = PathScope::new([approved.clone()]).without_hidden();
+        check(&visible, approved.join("new.sc"), true);
+        check(&visible, approved.join(".private/new.sc"), false);
+        check(&visible, base.join("other/new.sc"), false);
+        let explicit_approved = PathScope::new([approved.clone()]);
+        let approved_intersection = explicit_approved.intersect(&visible);
+        check(&approved_intersection, approved.join("new.sc"), true);
+        check(&approved_intersection, approved.join(".private/new.sc"), false);
+    }
+
+    #[test]
+    fn path_scope_intersection_keeps_hidden_names_out_when_either_scope_does() {
+        use super::PathScope;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = (0_u64..)
+            .find_map(|n| {
+                let path = super::temp_dir().join(format!("solidcraft-vfs-intersection-hidden-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create fixture {}: {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        let sub = root.join("sub");
+        for dir in [root.join(".hidden"), sub.join(".private")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let scopes = [
+            ("named", PathScope::new([root.clone()])),
+            ("named, hidden names out", PathScope::new([root.clone()]).without_hidden()),
+            ("design folder", PathScope::default().with_design_folder(&root)),
+            ("named sub, hidden names out", PathScope::new([sub.clone()]).without_hidden()),
+            ("named sub", PathScope::new([sub.clone()])),
+        ];
+        assert!(!scopes[2].1.design_roots().is_empty(), "fixture is an eligible automatic design folder");
+        let paths = [root.join("new.sc"), root.join(".hidden/new.sc"), sub.join("new.sc"), sub.join(".private/new.sc")];
+        let allowed = |scope: &PathScope, path: &std::path::Path| scope.check(&path.to_string_lossy()).is_ok();
+        // A path is in the intersection exactly when both scopes accept it, in either order.
+        for (a_name, a) in &scopes {
+            for (b_name, b) in &scopes {
+                let both = a.intersect(b);
+                for path in &paths {
+                    assert_eq!(allowed(&both, path), allowed(a, path) && allowed(b, path), "{} in {a_name} and {b_name}", path.display());
+                }
+            }
+        }
+        let same_folder = PathScope::new([root.clone()]).intersect(&PathScope::new([root.clone()]).without_hidden());
+        assert!(allowed(&same_folder, &root.join("new.sc")));
+        assert!(!allowed(&same_folder, &root.join(".hidden/new.sc")));
     }
 
     /// A save follows a symbolic link to the file it points to (#845), so the link's target is

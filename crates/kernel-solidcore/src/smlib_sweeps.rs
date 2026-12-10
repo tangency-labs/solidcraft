@@ -127,6 +127,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 }
 
 mod imp {
+    use cad_geom::det::DetMath;
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -805,7 +806,7 @@ mod imp {
                 return Err(KernelError::Invalid(format!("taper foot = {foot}")));
             }
             let knee = plane.offset(from + sign.signum() * foot);
-            let lean = -(distance * d.taper.tan() / (distance - foot)).atan();
+            let lean = -(distance * d.taper.det_tan() / (distance - foot)).det_atan();
             let prism = Brep::extrude(&c, p(dir), foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
             let slope =
                 Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
@@ -938,7 +939,7 @@ mod imp {
                 return Err(KernelError::Invalid(format!("taper foot = {}", d.foot)));
             }
             let knee = plane.offset(from + sign.signum() * d.foot);
-            let lean = -(distance * d.taper.tan() / (distance - d.foot)).atan();
+            let lean = -(distance * d.taper.det_tan() / (distance - d.foot)).det_atan();
             let prism =
                 Brep::extrude(&curves(&base, pieces)?, p(dir), d.foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
             let slope =
@@ -1057,7 +1058,7 @@ mod imp {
 
     /// `v` turned by `a` right-handed about the unit `k` (Rodrigues).
     fn turned(v: Vec3, k: Vec3, a: f64) -> Vec3 {
-        v * a.cos() + k.cross(v) * a.sin() + k * (k.dot(v) * (1.0 - a.cos()))
+        v * a.det_cos() + k.cross(v) * a.det_sin() + k * (k.dot(v) * (1.0 - a.det_cos()))
     }
 
     /// The profile `pieces` on `plane` turned `angle` radians (signed, right-handed about `axis`)
@@ -1154,6 +1155,7 @@ mod imp {
             crate::sweep_path::crossing_check(plane, &tangents, false)?;
         } else {
             turning_check(plane, pieces, path)?;
+            in_path_plane_check(plane, path)?;
         }
         let runs = smooth_runs(path)?;
         if runs.len() > 1 {
@@ -1187,6 +1189,21 @@ mod imp {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(()) };
         if path_starts_in(plane, pieces, start) {
             crate::sweep_path::crossing_check(plane, &[t0], true)?;
+        }
+        Ok(())
+    }
+
+    /// A profile turning with a path that runs in the profile's own plane all the way (every
+    /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
+    /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
+    /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
+    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume.
+    fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
+        if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
+            return Err(KernelError::Invalid(
+                "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
+            ));
         }
         Ok(())
     }
@@ -1273,7 +1290,7 @@ mod imp {
         let mut runs = Vec::new();
         let mut from = 0;
         for (i, w) in ends.windows(2).enumerate() {
-            if w[0].1.dot(w[1].0) < (1e-3f64).cos() {
+            if w[0].1.dot(w[1].0) < (1e-3f64).det_cos() {
                 runs.push(from..i + 1);
                 from = i + 1;
             }
@@ -1384,8 +1401,8 @@ mod imp {
                 match arc_axis.normalized() {
                     Some(k) if radius > 0.0 => {
                         let theta = ((back / radius) * 1.1).min(arc_angle.abs());
-                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.cos() };
-                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.sin() };
+                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.det_cos() };
+                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.det_sin() };
                         let arc_disp = |w: Vec3| -> f64 {
                             let w_perp = w - k * w.dot(k);
                             let w_cross = w.cross(k);
@@ -1456,7 +1473,7 @@ mod imp {
                 Seg2::Line { a, b } => along(a).max(along(b)),
                 Seg2::Arc { center, radius, start, sweep } => {
                     let ends = along(p.seg.start()).max(along(p.seg.end()));
-                    let at = d2.y.atan2(d2.x);
+                    let at = d2.y.det_atan2(d2.x);
                     let delta =
                         if sweep >= 0.0 { (at - start).rem_euclid(std::f64::consts::TAU) } else { (start - at).rem_euclid(std::f64::consts::TAU) };
                     match d2.normalized() {
@@ -1741,7 +1758,7 @@ mod imp {
         // A closed path ends where it starts, with no caps; at a corner there the last run and the
         // first meet in a mitre too.
         let closed = end.dist(start) <= 1e-6;
-        let closing = (closed && last_t.dot(first_t) < (1e-3f64).cos()).then_some(first_t);
+        let closing = (closed && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
         let mut pose = *plane;
         let mut parts: Vec<Brep> = Vec::with_capacity(runs.len());
         let mut inside = Vec::new();
@@ -2031,7 +2048,7 @@ mod imp {
     fn turn_between(at: Vec3, from: Vec3, to: Vec3) -> Affine {
         let k = from.cross(to);
         match k.normalized() {
-            Some(axis) if k.len() > 1e-12 => affine_turned(at, axis, k.len().atan2(from.dot(to))),
+            Some(axis) if k.len() > 1e-12 => affine_turned(at, axis, k.len().det_atan2(from.dot(to))),
             _ => IDENTITY,
         }
     }
@@ -2118,14 +2135,14 @@ mod imp {
                 let pts = seg.polyline(1e-3);
                 pts.windows(3)
                     .filter_map(|w| Some(((w[1] - w[0]).normalized()?, (w[2] - w[1]).normalized()?)))
-                    .map(|(u, v)| u.cross(v).atan2(u.dot(v)).abs())
+                    .map(|(u, v)| u.cross(v).det_atan2(u.dot(v)).abs())
                     .sum()
             }
             crate::PathSeg::Bezier(b) => {
                 let pts: Vec<Vec3> = std::iter::once(b.start()).chain(b.polyline(1e-3)).collect();
                 pts.windows(3)
                     .filter_map(|w| Some(((w[1] - w[0]).normalized()?, (w[2] - w[1]).normalized()?)))
-                    .map(|(u, v)| u.cross(v).len().atan2(u.dot(v)))
+                    .map(|(u, v)| u.cross(v).len().det_atan2(u.dot(v)))
                     .sum()
             }
         }
@@ -2398,7 +2415,7 @@ mod imp {
                 "a sweep with an end scale can't go round a closed path: its last section would have to land on its first".into(),
             ));
         }
-        let closing = (closed && last_t.dot(first_t) < (1e-3f64).cos()).then_some(first_t);
+        let closing = (closed && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
         let reach = pieces
             .iter()
             .flat_map(|x| (0..=8).map(move |i| x.seg.point_at(f64::from(i) / 8.0)))
@@ -2556,7 +2573,7 @@ mod imp {
         let (Some(w), Some(h)) = (flat(want), flat(have)) else {
             return Err(KernelError::Invalid("the profile lies along the sweep path at a corner".into()));
         };
-        Ok(w.cross(h).dot(axis).atan2(w.dot(h)))
+        Ok(w.cross(h).dot(axis).det_atan2(w.dot(h)))
     }
 
     /// The guide rails cut at the path's corners, one set per run: each rail must turn with the
@@ -2595,7 +2612,7 @@ mod imp {
                     let (Some(p), Some(q), Some(r)) = (rail.get(j - 1), rail.get(j), rail.get(j + 1)) else { return false };
                     let (Some(d1), Some(d2)) = ((*q - *p).normalized(), (*r - *q).normalized()) else { return false };
                     (*q - at).dot(m).abs() <= tol
-                        && (d1.dot(d2).clamp(-1.0, 1.0).acos() - turn).abs() <= 1e-3
+                        && (d1.dot(d2).clamp(-1.0, 1.0).det_acos() - turn).abs() <= 1e-3
                         && d1.cross(d2).normalized().is_some_and(|kr| kr.dot(k) > 1.0 - 1e-6)
                 });
                 let j = corner.ok_or_else(|| refused(ci))?;
@@ -2638,7 +2655,7 @@ mod imp {
     /// reaches across the mitre by its slant as well. A little further than the farthest point,
     /// so the cut back runs through the walls, never along the run's own end.
     fn mitre_lead(offsets: &[(f64, f64)], reach: f64, turn: f64, ahead: bool) -> f64 {
-        let k = (turn * 0.5).tan();
+        let k = (turn * 0.5).det_tan();
         let need = offsets.iter().map(|(s, w)| w * k + if ahead { -s } else { *s }).fold(0.0f64, f64::max);
         need * 1.1 + reach * 1e-3 + 1e-6
     }
@@ -2646,7 +2663,7 @@ mod imp {
     /// The plane halving the corner at `at` from direction `t1` to `t2` (its unit normal, corner
     /// axis, binormal, half-turn cosine, and turn); a path that turns back on itself has none.
     fn mitre_of(at: Vec3, t1: Vec3, t2: Vec3) -> Result<CornerMitre> {
-        let turn = t1.dot(t2).clamp(-1.0, 1.0).acos();
+        let turn = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
         if turn > std::f64::consts::PI - 1e-3 {
             return Err(KernelError::Invalid("the path turns back on itself at a corner".into()));
         }
@@ -3088,13 +3105,12 @@ mod imp {
         curves(plane, pieces)
     }
 
-    /// [`loft_to_point`] following one or two guide `rails` (polylines from the section to the
-    /// apex), `fit` saying how they reshape the section on the way: the base is the start cap, each
-    /// wall comes from the segment it stands on.
+    /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the
+    /// section to the apex), `fit` saying how one or two reshape the section on the way (three or
+    /// more warp it onto them): the base is the start cap, each wall comes from the segment it
+    /// stands on.
     pub(crate) fn loft_to_point_with_rails(plane: &Plane, pieces: &[Piece], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        if rails.is_empty() || rails.len() > 2 {
-            return Err(KernelError::Invalid("a loft to a point takes one or two guide rails".into()));
-        }
+        check_rail_count(rails.len())?;
         let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let base = crate::loft_rails::Section::of(plane, &segs, pieces.iter().map(|x| x.numbers.clone()).collect())?;
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
