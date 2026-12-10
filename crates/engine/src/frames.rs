@@ -85,6 +85,17 @@ const PICKED_AXES: [&str; 5] = [
     "construct.axis.edge",
 ];
 
+/// The construction points made of picks alone (`cmd::picked_point`): an Edit Feature of such a
+/// point maps its references as a whole, as the picked planes and axes do.
+const PICKED_POINTS: [&str; 6] = [
+    "construct.point.vertex",
+    "construct.point.two_edges",
+    "construct.point.three_planes",
+    "construct.point.center",
+    "construct.point.edge_plane",
+    "construct.point.average",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -1604,6 +1615,23 @@ fn map_local_with_input(
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
             out[key] = serde_json::to_value(reference).ok()?;
+        }
+        return Some(out);
+    }
+    if PICKED_POINTS.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis.
+        let def = crate::cmd::picked_point(s, id, params).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
+        let mut out = params.clone();
+        if let solidcraft_doc::construct::PointDef::Average { points } = def {
+            // The one parameter that is a list.
+            out["points"] = serde_json::to_value(points).ok()?;
+        } else {
+            for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
+                out[key] = serde_json::to_value(reference).ok()?;
+            }
         }
         return Some(out);
     }
