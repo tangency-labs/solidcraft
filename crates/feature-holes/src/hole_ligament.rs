@@ -75,14 +75,14 @@ pub fn parallel(direction: [f64; 3], axis: [f64; 3], tol: f64) -> bool {
 /// `axis`, which is the distance for a unit `axis`; negative behind `origin`.
 #[must_use]
 pub fn distance_along(origin: [f64; 3], axis: [f64; 3], point: [f64; 3]) -> f64 {
-    (v3(point) - v3(origin)).dot(v3(axis))
+    cad_geom::affine::distance_along(origin, axis, point)
 }
 
 /// Whether `point` lies within `tol` mm of the line through `origin` along the unit `axis`.
 #[must_use]
 pub fn on_line(origin: [f64; 3], axis: [f64; 3], point: [f64; 3], tol: f64) -> bool {
+    let along = cad_geom::affine::distance_along(origin, axis, point);
     let (origin, axis, point) = (v3(origin), v3(axis), v3(point));
-    let along = (point - origin).dot(axis);
     (point - origin - axis * along).len() < tol
 }
 
@@ -237,8 +237,9 @@ pub fn hole_ligament<B: HoleBody>(
     max_radius: f64,
 ) -> Result<Option<HoleLigament>, B::Error> {
     let scale = size.max(1.0);
+    let (origin_arr, axis_arr) = (origin, axis);
     let (origin, axis) = (v3(origin), v3(axis));
-    let along = |p: Vec3| (p - origin).dot(axis);
+    let along = |p: Vec3| cad_geom::affine::distance_along(origin_arr, axis_arr, [p.x, p.y, p.z]);
     let off_axis = |p: Vec3| (p - origin - axis * along(p)).len();
     // +1 when `v` runs along the axis, -1 against it, none when it is not about the axis.
     let sense = |v: Vec3| -> Option<f64> {
@@ -334,7 +335,7 @@ pub fn hole_ligament<B: HoleBody>(
         // hole, or the concave foot of one) the pair crosses open air and the face is dropped. A
         // touch (distance 0), and a face or point that cannot tell, stand.
         let (from, to) = (v3(near.from), v3(near.to));
-        let across = face.and_then(|f| body.outward(f, near.to)).map(|normal| (to - from).dot(v3(normal)));
+        let across = face.and_then(|f| body.outward(f, near.to)).map(|normal| cad_geom::affine::distance_along(near.from, normal, near.to));
         let faces_away = across.is_none_or(|d| d > 0.0);
         let past_is_outside = || {
             let step = (to - from) * (1.0 / near.distance);
