@@ -115,6 +115,7 @@ pub mod order;
 pub mod ordered_solve;
 pub mod outline;
 pub mod parameter_line;
+pub mod parting_draft;
 pub mod path_plane;
 pub mod pcurve;
 pub mod pick;

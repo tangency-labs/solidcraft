@@ -437,9 +437,55 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     }
 }
 
+/// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
+/// runs; `None` where they coincide.
+pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
+    crate::vec_geom::Vec2Geom::normalized(b - a)
+}
+
+/// How far `v` reaches along the unit direction `d` (`v · d`): what moving a point along `d`
+/// changes a value whose gradient on the point is `v` by, per unit moved.
+pub fn along(v: Vec2, d: Vec2) -> f64 {
+    crate::vec_geom::Vec2Geom::dot(v, d)
+}
+
+/// `p` slid along the line from `a` to `b` by half the gap between them: a step on the scale of
+/// the line's own points, so that what reads a point's slide only to second order changes by a
+/// measurable amount. `None` where `a` and `b` coincide.
+pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
+    let d = line_direction(a, b)?;
+    Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
+    /// gradient across it (-0.8, 0.6) none. Two coinciding points give no direction.
+    #[test]
+    fn a_lines_direction_and_how_far_a_gradient_reaches_along_it() {
+        let d = line_direction(Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0)).unwrap();
+        assert!(
+            (d.x - 0.6).abs() < 1e-15 && (d.y - 0.8).abs() < 1e-15,
+            "{d:?}"
+        );
+        assert!((along(Vec2::new(5.0, 5.0), d) - 7.0).abs() < 1e-12);
+        assert!(along(Vec2::new(-0.8, 0.6), d).abs() < 1e-15);
+        assert!(line_direction(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0)).is_none());
+        // Half of the gap of 5 between (1, 2) and (4, 6), along (0.6, 0.8).
+        let to = slid_along(
+            Vec2::new(1.0, 2.0),
+            Vec2::new(4.0, 6.0),
+            Vec2::new(10.0, 0.0),
+        )
+        .unwrap();
+        assert!(
+            (to.x - 11.5).abs() < 1e-12 && (to.y - 2.0).abs() < 1e-12,
+            "{to:?}"
+        );
+        assert!(slid_along(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0), Vec2::ZERO).is_none());
+    }
 
     /// Every point `seg_point_at` computes, at 0…1 in 1/1000 steps, lies in `segs_reach` grown by
     /// 0, for each kind of segment, a partial arc of a huge start angle and coordinates near 1e12;

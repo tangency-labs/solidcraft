@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use serde_json::json;
@@ -458,7 +459,7 @@ fn text_past_the_grids_pieces_is_refused() {
     let ring: Vec<Vec2> = (0..text::MAX_GLYPH_PIECES)
         .map(|i| {
             let a = i as f64 * TAU / text::MAX_GLYPH_PIECES as f64;
-            p(250.0 + 250.0 * a.cos(), 350.0 + 250.0 * a.sin())
+            p(250.0 + 250.0 * a.det_cos(), 350.0 + 250.0 * a.det_sin())
         })
         .collect();
     font.glyphs.insert(1, text::FontGlyph { advance: 600, outline: vec![Loop2::polygon(&ring)] });
@@ -661,7 +662,7 @@ fn a_dash_pattern_is_an_even_2_to_12_lengths_with_its_phase_inside_it() {
 #[test]
 fn a_dashed_line_needs_at_most_a_million_dashes() {
     const TOO_MANY: Invalid = Invalid("a dashed line needs at most 1,000,000 dashes");
-    let half = 2f64.powi(-14);
+    let half = 2f64.det_powi(-14);
     let along = |x: f64, lengths: &[f64]| dashed(vec![line(p(0.0, 0.0), p(x, 0.0))], false, lengths, 0.0).validate();
     along(122.0703125, &[half, half]).unwrap();
     assert_eq!(along(122.0703125f64.next_up(), &[half, half]), Err(TOO_MANY));

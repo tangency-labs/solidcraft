@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
@@ -352,6 +353,10 @@ pub struct Body {
     /// again with it. Anything else that makes a body leaves it out, and so does every new
     /// history: the rounds are over the body its history is over.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
+    /// heals tried on it that kept nothing, made once and shared by clones, which share the
+    /// record. A body made of another record starts with nothing known.
+    pub(crate) known: std::sync::Arc<std::sync::Mutex<crate::validation::Known>>,
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
@@ -1104,6 +1109,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         }
     }
 
@@ -1918,6 +1924,15 @@ impl Body {
             }
     }
 
+    /// Whether this body is `source` where the rigid motion `m` puts it, read from the two records
+    /// alone: so it holds for a body moved in several steps or read from a file, and for none whose
+    /// shape was changed. `false` for a mesh body, and a matrix that is not a rigid motion.
+    pub fn is_moved_from(&self, source: &Body, m: &[[f64; 4]; 4]) -> bool {
+        !self.is_mesh()
+            && !source.is_mesh()
+            && crate::placement::Rigid::of_matrix(m).is_some_and(|motion| crate::placement::is_moved(&self.record, &source.record, &motion))
+    }
+
     /// Whether face `index`'s normal in its body is its surface's natural normal (its first
     /// oriented face's `forward`, the side the record walks it by).
     pub(crate) fn face_forward(&self, index: usize) -> bool {
@@ -2150,6 +2165,16 @@ impl Body {
         self.ops_body().is_some()
     }
 
+    /// Whether [`Body::ops_body`] has its answer for good: the form made, or refused for the
+    /// record (a mesh, or a record solidcore-ops refuses), not a conversion stopped part way or
+    /// asked from inside a kernel call, which a later query tries again.
+    pub(crate) fn ops_settled(&self) -> bool {
+        if let Some(own) = self.own() {
+            return own.ops_settled();
+        }
+        self.is_mesh() || self.ops.refusal().is_some() || self.ops.get().is_some()
+    }
+
     /// The record as solidcore-ops' body and the order of its entities, made on first use and
     /// kept for every later face ([`Body::release_kernel_form`] lets it go, and the next use
     /// makes it again). A refusal of the record is kept too, as `smlib`'s is: the same
@@ -2318,6 +2343,16 @@ impl Body {
                 (d <= tol).then_some((d, f))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Each face's box, in face order ([`solidcore_ops::Body::face_boxes`]): a point further
+    /// than `r` from a face's box is further than `r` from the face by [`crate::point_closest`].
+    /// `None` for a mesh body, or one the kernel can't take or box.
+    pub fn face_boxes(&self) -> Option<Vec<Aabb3>> {
+        let form = self.ops_body()?;
+        let (ops, order) = &*form;
+        let boxes = ops.face_boxes(order).ok()?;
+        Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -2648,7 +2683,7 @@ impl Body {
 
     /// The same body with a display colour.
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
-        self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
+        self.color = solidcraft_kernel_api::look::clean_color(c);
         self
     }
 
@@ -2761,6 +2796,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         })
     }
 
@@ -2807,6 +2843,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            known: std::sync::Arc::default(),
         })
     }
 
@@ -5346,7 +5383,7 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
-    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
+    let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
     // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
     // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
     // last of `done` to the last of `ahead`. A split pushes its midpoint onto `ahead` rather than

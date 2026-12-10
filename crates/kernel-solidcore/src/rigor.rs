@@ -20,127 +20,22 @@
 //! kernel rig and any other caller that never asked keep the proofs, whatever the designs they
 //! open say.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
+pub use solidcraft_kernel_api::rigor::{
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, worded_by_rigor,
+};
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
 
-static FOLLOW_DESIGNS: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// This thread follows designs inside [`following_designs`].
-    static FOLLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// This thread's rigor ([`with_rigor`]).
-    static RIGOR: std::cell::Cell<Rigor> = const { std::cell::Cell::new(Rigor::Certified) };
-}
-
-/// From now on, each design's work runs with the rigor of the design's own "Certify geometry"
-/// setting ([`for_design`]). The application calls it once as it starts (the app, the CLI's
-/// commands that evaluate designs, the MCP server); without it every design certifies.
-pub fn follow_designs() {
-    FOLLOW_DESIGNS.store(true, Ordering::Relaxed);
-}
-
-/// [`follow_designs`] for the work `f` runs on this thread alone, for tests of the setting: the
-/// tests beside them, on other threads, keep certifying.
-#[doc(hidden)]
-pub fn following_designs<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FOLLOW_HERE.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(FOLLOW_HERE.with(|c| c.replace(true)));
-    f()
-}
-
-/// The rigor of the work of a design whose "Certify geometry" setting is `certify`: its setting
-/// once the application follows designs ([`follow_designs`], [`following_designs`]), otherwise
-/// always [`Rigor::Certified`].
-#[must_use]
-pub fn for_design(certify: bool) -> Rigor {
-    let follow = FOLLOW_DESIGNS.load(Ordering::Relaxed) || FOLLOW_HERE.with(std::cell::Cell::get);
-    if certify || !follow { Rigor::Certified } else { Rigor::Fast }
-}
-
 /// Runs `f` with this thread's kernel work at `rigor`, restoring the thread's own afterwards, also
-/// when `f` panics.
+/// when `f` panics; solidcore is told each ([`Runtime::set_thread_rigor`]).
 pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
-    struct Restore(Rigor);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set(self.0);
-        }
-    }
-    let _restore = Restore(set(rigor));
-    f()
-}
-
-/// This thread's rigor ([`with_rigor`]; [`Rigor::Certified`] outside it).
-#[must_use]
-pub fn rigor() -> Rigor {
-    RIGOR.with(std::cell::Cell::get)
-}
-
-thread_local! {
-    /// A failure of this thread's work is run again certified ([`CertifiedRetry`]).
-    static RETRY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Work inside the [`CertifiedRetry`] scope worded its refusal by its rigor
-    /// ([`worded_by_rigor`]).
-    static WORDING_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
-/// feature that fails with "Certify geometry" off once more with the proofs, and reports that
-/// run's result. A refusal of the fast run is never shown, so the work that only words a refusal
-/// (a shell's search for a thinner wall that builds) is left to the certified run, whose refusal
-/// is the one reported. Dropped, the thread's own setting is back, also on a panic.
-#[must_use = "the scope ends when the value is dropped"]
-pub struct CertifiedRetry(bool);
-
-impl CertifiedRetry {
-    /// A failure of this thread's work from now on is run again certified when `retried`.
-    pub fn follows(retried: bool) -> Self {
-        WORDING_LEFT.with(|c| c.set(false));
-        Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
-    }
-
-    /// Whether work inside this scope worded its refusal by its rigor (a shell's search for a
-    /// thinner wall that builds: left to the certified run, or tried fast where none follows):
-    /// the fast run's refusal is then not what the certified run would say, whatever its kind,
-    /// so it is neither final nor kept, and the certified run must follow.
-    #[must_use]
-    pub fn worded_by_rigor(&self) -> bool {
-        WORDING_LEFT.with(std::cell::Cell::get)
-    }
-}
-
-impl Drop for CertifiedRetry {
-    fn drop(&mut self) {
-        RETRY_FOLLOWS.with(|c| c.set(self.0));
-    }
-}
-
-/// Whether a refusal of this thread's work now is dropped for a certified run of the same work
-/// ([`CertifiedRetry`]): fast work inside it. Certified work is never run again, so its
-/// refusals are always worded in full.
-#[must_use]
-pub(crate) fn certified_retry_follows() -> bool {
-    rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
-}
-
-/// Notes that this thread's fast work worded a refusal by its rigor: it left the wording to the
-/// certified run that follows it ([`certified_retry_follows`]), or worded it from fast work
-/// where none follows ([`CertifiedRetry::worded_by_rigor`]).
-pub(crate) fn worded_by_rigor() {
-    WORDING_LEFT.with(|c| c.set(true));
-}
-
-/// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
-fn set(rigor: Rigor) -> Rigor {
-    crate::backend::Solidcore.set_thread_rigor(rigor);
-    RIGOR.with(|c| c.replace(rigor))
+    solidcraft_kernel_api::rigor::with_rigor_told(
+        rigor,
+        |r| {
+            crate::backend::Solidcore.set_thread_rigor(r);
+        },
+        f,
+    )
 }
 
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): how many faces each

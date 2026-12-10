@@ -232,6 +232,65 @@ fn an_import_of_nested_repeated_and_empty_components_places_alike() {
     assert_eq!(names, ["Bolt:1", "Bolt:3", "Import:1", "left", "Bolt:2", "front", "Bolt:4", "Washer:1", "Bolt:1", "right", "Empty:1", "Washer:3"]);
 }
 
+/// A design of `comps` components in the root and a Pattern placing each `count` times along X.
+fn component_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern: PatternKind::Rectangular {
+            dir1: Dir(cad_values::Vec3::X),
+            count1: count.to_string().as_str().into(),
+            spacing1: "10".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: Vec::new(),
+        join: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// A pattern of eleven components, each placed 10,000 times, asks for more placements than a
+/// design holds (110,000 against [`MAX_OCCURRENCES`]): it is refused before any is placed, not
+/// after placing a hundred thousand, each a look through the whole design.
+#[test]
+fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() {
+    let (mut doc, st) = (component_pattern(11, 10_000), ModelState::default());
+    VISITED.with(|v| v.set(0));
+    let r = crate::reconcile_component_patterns(&mut doc, &st);
+    assert!(matches!(&r, Err(DocError::Invalid(why)) if why == "too many occurrences"), "{r:?}");
+    assert_eq!(VISITED.with(std::cell::Cell::get), 0, "no placement was made");
+    assert_eq!(doc.occurrences.len(), 11);
+    // A pattern within the most is placed.
+    let mut doc = component_pattern(2, 3);
+    assert!(crate::reconcile_component_patterns(&mut doc, &st).is_ok());
+    assert_eq!(doc.occurrences.len(), 2 * 3);
+}
+
 /// An occurrence of a suppressed pattern of components places nothing: A placed in B by one keeps
 /// B out of A only while the pattern is active.
 #[test]

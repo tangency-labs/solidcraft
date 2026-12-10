@@ -956,7 +956,7 @@ impl FootBlend {
                 miss = miss.or(Some(MissKind::Stage));
                 continue;
             };
-            match newton(k, surface, root, tangent, b, z, uv, tol)? {
+            match newton(k, surface, &domain, root, tangent, b, z, uv, tol)? {
                 Newton::Found(p, w) => return Ok(Ok((p, w, root_uv))),
                 Newton::WrongSide | Newton::Singular => miss = Some(MissKind::NoToe),
                 // stopped on the edge of the support's domain: the support ends within the leg,
@@ -1096,7 +1096,7 @@ impl FootBlend {
         let Some(start) = dropped(k, surface, &domain, middle, near_foot.or(Some(root_uv)))? else {
             return Ok(Err(MissKind::Stage));
         };
-        match newton(k, surface, root, tangent, b, z, start, tol)? {
+        match newton(k, surface, &domain, root, tangent, b, z, start, tol)? {
             Newton::Found(p, w) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
             Newton::Found(..) | Newton::WrongSide | Newton::Singular => Ok(Err(off)),
             // stopped on the edge of the support's domain, the foot past it by no more than
@@ -3581,15 +3581,19 @@ fn check_legs(legs: [f64; 2]) -> Result<()> {
 /// The foot on `surface` in the plane through `root` square to the unit `tangent`, at
 /// distance `z` from `root`, on the branch along the unit direction `b` (square to `tangent`,
 /// into the face): Newton on `F1 = (P - root) . tangent`, `F2 = |P - root|^2 - z^2` in the
-/// surface's parameters, from `uv`.
+/// surface's parameters, from `uv`. A step out of `domain` across a periodic direction's seam
+/// is moved back into it by whole periods ([`wrapped`]; the periods are read only then): the
+/// surface holds its parameters to its domain, so a foot just past the seam would otherwise
+/// be evaluated at the seam at every step and never met (#24180 W80).
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
+/// Those of the evaluations and of the periodicity test.
 #[allow(clippy::too_many_arguments)]
 fn newton(
     k: &Kernel,
     surface: &Surface,
+    domain: &Extent2d,
     root: Point3,
     tangent: Vec3,
     b: Vec3,
@@ -3600,6 +3604,7 @@ fn newton(
     let mut uv = uv;
     let mut residual = f64::INFINITY;
     let mut step = f64::INFINITY;
+    let mut periods: Option<[Option<f64>; 2]> = None;
     for _ in 0..NEWTON_STEPS {
         let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
         let (Some(&p), Some(&du), Some(&dv)) = (
@@ -3629,6 +3634,14 @@ fn newton(
         let sv = (a11 * f2 - a21 * f1) / det;
         step = det::hypot(su, sv);
         uv = Point2::new(uv.x - su, uv.y - sv);
+        let (lo, hi) = (domain.min(), domain.max());
+        if uv.x < lo.x || uv.x > hi.x || uv.y < lo.y || uv.y > hi.y {
+            let periods = match periods {
+                Some(p) => p,
+                None => *periods.insert(periods_of(k, surface, domain)?),
+            };
+            uv = wrapped(domain, periods, uv);
+        }
     }
     Ok(Newton::NotConverged { residual, step, uv })
 }

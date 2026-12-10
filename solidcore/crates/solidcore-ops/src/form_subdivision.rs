@@ -77,6 +77,13 @@ pub fn smooth_limit(
     ))
 }
 
+/// The kernel's `star_tangents`.
+pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
+    let derivatives = derivatives.iter().copied().map(vec3).collect::<Vec<_>>();
+    let tangents = kernel::star_tangents(&derivatives).into_iter();
+    tangents.map(record_vec3).collect()
+}
+
 /// Whether a semi-sharp corner's successive values have converged.
 pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
     kernel::converged_limit(vec3(current), vec3(previous))

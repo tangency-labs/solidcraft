@@ -3,6 +3,7 @@
 //! against the analytic surface the loop was cut from, or against a quadrature of the fitted
 //! surface itself, never against the mesher alone.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::brep::{self as b};
@@ -141,7 +142,7 @@ fn along_the_loop(fill: &Body, normal: &dyn Fn(Vec3) -> Vec3, curvature: &dyn Fn
         gap = gap.max(q.dist(*p));
         let n = patch_normal(k, uv);
         let want = normal(*p) * sign;
-        angle = angle.max(n.dot(want).clamp(-1.0, 1.0).acos().to_degrees());
+        angle = angle.max(n.dot(want).clamp(-1.0, 1.0).det_acos().to_degrees());
         // Across the loop: the tangent-plane direction square to the rim.
         let next = pts.get(i + 1).or(pts.get(i.wrapping_sub(1))).copied().unwrap();
         let t = (next - *p).normalized().unwrap();
@@ -411,7 +412,7 @@ fn seam_jumps(open: &Body, fill: &Body) -> Vec<[f64; 4]> {
                 surface_jet(&crate::record_geometry::SurfaceRef(&on_fill), ua, na, w, 4).unwrap(),
                 surface_jet(&crate::record_geometry::SurfaceRef(&on_open), ub, nb, w, 4).unwrap(),
             );
-            worst[0] = worst[0].max(na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees());
+            worst[0] = worst[0].max(na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees());
             for k in 2..=4 {
                 worst[k - 1] = worst[k - 1].max((ja.form(k, [0.0, 1.0]).unwrap() - jb.form(k, [0.0, 1.0]).unwrap()).abs());
             }
@@ -507,6 +508,7 @@ fn a_corner_of_three_rounds_patched_g3_holds_the_curvature_change_a_g2_patch_doe
 /// The height jets the fill's linkage reads ([`solidcraft_geom::linkage::surface_jet`]), on the
 /// kernel's surface evaluator.
 mod linkage {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Vec3;
     use solidcore_record::brep::{Frame, Surface};
@@ -532,7 +534,7 @@ mod linkage {
             for (a, len2) in [([1.0, 0.0], 1.0), ([0.0, 1.0], 1.0), ([1.0, 1.0], 2.0), ([0.6, -0.8], 1.0)] {
                 assert!((jet.form(2, a).unwrap() + len2 / r).abs() < 1e-12, "H2 at {uv:?} along {a:?}");
                 assert!(jet.form(3, a).unwrap().abs() < 1e-11, "H3 at {uv:?} along {a:?}");
-                assert!((jet.form(4, a).unwrap() + 3.0 * len2 * len2 / r.powi(3)).abs() < 1e-11, "H4 at {uv:?} along {a:?}");
+                assert!((jet.form(4, a).unwrap() + 3.0 * len2 * len2 / r.det_powi(3)).abs() < 1e-11, "H4 at {uv:?} along {a:?}");
             }
         }
     }
@@ -550,7 +552,7 @@ mod linkage {
         let jet = surface_jet(&crate::record_geometry::SurfaceRef(&s), uv, n, sv.normalized().unwrap(), 4).unwrap();
         let around = [1.0, 0.0];
         assert!((jet.form(2, around).unwrap().abs() - 1.0 / r).abs() < 1e-12);
-        assert!((jet.form(4, around).unwrap().abs() - 3.0 / r.powi(3)).abs() < 1e-11);
+        assert!((jet.form(4, around).unwrap().abs() - 3.0 / r.det_powi(3)).abs() < 1e-11);
         for m in 2..=4 {
             assert!(jet.form(m, [0.0, 1.0]).unwrap().abs() < 1e-12, "straight along the axis: H{m}");
         }
