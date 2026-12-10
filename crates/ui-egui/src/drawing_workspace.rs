@@ -38,6 +38,10 @@ pub struct State {
     note: Option<note::Draft>,
     gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
+    /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
+    /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again
+    /// when the session or any of those changes.
+    browser_bodies: std::collections::HashMap<u64, (u64, view_bodies::ReadFrom, Option<std::sync::Arc<[view_bodies::Listed]>>)>,
     detail: Option<detail::Draft>,
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
