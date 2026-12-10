@@ -1011,7 +1011,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "document.metadata" => FileAction::Command("document.metadata").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
-        "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
+        "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),
@@ -3735,6 +3735,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
+                // New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma: a Shift chord on
+                // those keys that the user bound runs its command, as a bound Ctrl+Shift+W does.
+                Key::N | Key::O | Key::Comma
+                    if shown && mods.shift && !crate::keymap::commands_for(app, &crate::keymap::key_name(k, mods)).is_empty() =>
+                {
+                    ran.push(index);
+                    crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat);
+                }
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),

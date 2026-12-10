@@ -166,6 +166,7 @@ use crate::topology::proto_topology::{
 };
 use crate::EntityRef;
 
+use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
@@ -1958,6 +1959,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the same pair is from end to end is a second copy of that edge, no event
         // (module docs of `duplicate_edge_run`).
         drop_duplicate_edge_runs(k, &*brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcore#3655): a curve's run along an edge whose
+        // other face is the same analytic surface as the pair's other face, and copied onto
+        // it by their coincident pair, is a second copy of that edge (module docs of
+        // `coincident_copy_run`).
+        drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
 
         // Not upstream: a curve that touches a face only along another face's edge and ends
         // loose inside both is a touch, not a crossing, no event (module docs of

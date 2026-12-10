@@ -869,6 +869,31 @@ impl Tools for Agent {
     }
 }
 
+/// Tests: set while every thread `serve` asks for is to be refused.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type Refuse = Arc<AtomicBool>;
+/// Outside tests the operating system alone refuses threads.
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+struct Refuse;
+
+/// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
+/// thread limit is reached), where `Scope::spawn` would panic and end the session (#26214).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_thread<'scope, T: Send + 'scope>(
+    refuse: &Refuse,
+    name: &str,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if refuse.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    #[cfg(not(test))]
+    let _ = refuse;
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
+}
+
 /// SolidCraft's MCP server over a [`Backend`].
 pub struct Server {
     inner: solidcraft_mcp_server::Server<Agent>,
@@ -876,6 +901,10 @@ pub struct Server {
     poll_interval: Duration,
     #[cfg(not(target_arch = "wasm32"))]
     last_failed_poll: Option<Instant>,
+    /// Tests: while set, every thread `serve` asks for is refused, as at the operating system's
+    /// thread limit.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) refuse_threads: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -905,6 +934,8 @@ impl Server {
             poll_interval: DEFAULT_POLL_INTERVAL,
             #[cfg(not(target_arch = "wasm32"))]
             last_failed_poll: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            refuse_threads: Arc::new(AtomicBool::new(false)),
         }
     }
     /// Install a thread-safe sink for server-to-client notifications (`notifications/progress`).
@@ -992,8 +1023,13 @@ impl Server {
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
+        #[cfg(test)]
+        let refuse: Refuse = Arc::clone(&self.refuse_threads);
+        #[cfg(not(test))]
+        let refuse = Refuse;
         let result = std::thread::scope(|outer| {
-            let writer = outer.spawn(move || -> std::io::Result<()> {
+            // With no thread to write or read on there is no session: an error, not a panic (#26214).
+            let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let mut output = output;
                 for line in out_rx {
                     output.write_all(line.as_bytes())?;
@@ -1002,12 +1038,20 @@ impl Server {
                 }
                 Ok(())
             });
+            let writer = match writer {
+                Ok(writer) => writer,
+                Err(e) => {
+                    self.inner.set_notifier(None);
+                    return Err(e);
+                }
+            };
             let read = std::thread::scope(|scope| {
                 let (in_flight, flight, side) = (&in_flight, &flight, &side);
                 let (tx, rx) = mpsc::channel::<ServeEvent>();
                 let reader_out = out_tx.clone();
                 let reader_tx = tx.clone();
-                let reader = scope.spawn(move || -> std::io::Result<()> {
+                let refuse = &refuse;
+                let reader = start_thread(refuse, "mcp stdin reader", scope, move || -> std::io::Result<()> {
                     let _done = ReaderDoneGuard(&reader_tx);
                     let mut input = input;
                     while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
@@ -1015,9 +1059,16 @@ impl Server {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
                                 if cancel_remote && let Some((mut remote, _, _, _)) = side_probe(side) {
-                                    scope.spawn(move || {
+                                    let sent = start_thread(refuse, "mcp cancel", scope, move || {
                                         let _ = remote.cancel_side_channel();
                                     });
+                                    // A cancel with no thread of its own is sent from here: it must
+                                    // reach the app (#26214).
+                                    if sent.is_err()
+                                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                                    {
+                                        let _ = remote.cancel_side_channel();
+                                    }
                                 }
                                 continue;
                             }
@@ -1031,7 +1082,9 @@ impl Server {
                             {
                                 let side_out = reader_out.clone();
                                 let own_args = with_own_document(&tool_name, &args, own.as_deref());
-                                scope.spawn(move || {
+                                // A side call with no thread of its own takes its turn below, as when
+                                // nothing is in flight (#26214).
+                                let answered = start_thread(refuse, "mcp side call", scope, move || {
                                     let args = own_args.as_ref().unwrap_or(&args);
                                     let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
                                     say_own_tab_gone(&mut result, own_args.as_ref());
@@ -1041,7 +1094,9 @@ impl Server {
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
-                                continue;
+                                if answered.is_ok() {
+                                    continue;
+                                }
                             }
                         }
                         let ids = match &incoming {
@@ -1057,7 +1112,7 @@ impl Server {
                         }
                     }
                     Ok(())
-                });
+                })?;
                 let mut watch = WatchMode::Idle;
                 let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {
