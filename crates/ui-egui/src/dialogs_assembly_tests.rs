@@ -1,3 +1,6 @@
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
 #[test]
 fn secondary_alignment_panel_is_available_for_joint_creation() {
     let mut app = two_boxes();
@@ -2376,8 +2379,10 @@ fn body_of_a_further_instance_is_its_own_occurrence() {
 /// Round edges snap to their centre; straight ones are not circles.
 #[test]
 fn circles_from_edge_polylines() {
-    let pts: Vec<Vec3> =
-        (0..=24).map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU).map(|t| Vec3::new(5.0 + 3.0 * t.cos(), 2.0 + 3.0 * t.sin(), 7.0)).collect();
+    let pts: Vec<Vec3> = (0..=24)
+        .map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU)
+        .map(|t| Vec3::new(5.0 + 3.0 * t.det_cos(), 2.0 + 3.0 * t.det_sin(), 7.0))
+        .collect();
     let (c, n) = circle_of(&pts).unwrap();
     assert!(c.dist(Vec3::new(5.0, 2.0, 7.0)) < 1e-9 && n.cross(Vec3::Z).len() < 1e-9);
     let line: Vec<Vec3> = (0..10).map(|i| Vec3::new(f64::from(i), 0.0, 0.0)).collect();
@@ -3477,7 +3482,7 @@ fn four_bar() -> SolveApp {
     let (p0, o4) = ([0.0, 20.0], [45.0, 0.0]);
     // The rocker pin: where the coupler (50 from the crank pin) meets the rocker (40 from O4).
     let (dx, dy) = (o4[0] - p0[0], o4[1] - p0[1]);
-    let l = f64::hypot(dx, dy);
+    let l = det::hypot(dx, dy);
     let a = (2500.0 - 1600.0 + l * l) / (2.0 * l);
     let h = (2500.0 - a * a).sqrt();
     let q0 = [p0[0] + dx * a / l - dy * h / l, p0[1] + dy * a / l + dx * h / l];
@@ -4082,8 +4087,8 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the dialog stays open") };
     // The door's face 4 mm off its hinge line meets the block's corner (80, 30) opening, and the
     // face through its hinge line the corner (60, 50) a turn back the other way.
-    let max = (30f64.atan2(80.0) - (4.0 / 80f64.hypot(30.0)).asin()).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let max = (30f64.det_atan2(80.0) - (4.0 / 80f64.det_hypot(30.0)).det_asin()).to_degrees();
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let (lo, hi) = (((min * 10.0) - 1e-6).ceil() / 10.0, ((max * 10.0) + 1e-6).floor() / 10.0);
     assert_eq!(f.limits[0], (true, num(lo, "deg"), num(hi, "deg")), "{:?}", f.found);
     assert!(f.found[0].contains("Door:1") && f.found[0].contains("Block:1") && f.found[0].lines().count() == 2, "{:?}", f.found);

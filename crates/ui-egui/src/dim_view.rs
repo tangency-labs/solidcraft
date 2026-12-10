@@ -15,6 +15,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -627,8 +628,12 @@ fn dimension_draft(
 }
 
 /// Default radial representation when `entities` is a single circle (`Some(true)` = diameter)
-/// or arc (`Some(false)` = radius); `None` for any other selection.
+/// or arc (`Some(false)` = radius), or a point or parallel line dimensioned to a reference line
+/// ([`about_axis_default`]); `None` for any other selection.
 fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
+    if let [a, b] = entities {
+        return about_axis_default(app, a, b);
+    }
     let [id] = entities else { return None };
     let sid = app.session.active_sketch?;
     let state = crate::open_meshing::session_world(&app.session);
@@ -639,6 +644,38 @@ fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
         solidcraft_engine::sketch::CurveKind::Arc { .. } => Some(false),
         _ => None,
     }
+}
+
+/// A point, or a line parallel to it, dimensioned to a centerline, a construction line or an
+/// origin or sketch axis: the distance a revolve turns into a diameter (#29334). `Some(true)` when
+/// it is placed as a diameter by default (to a centerline, as `sketch.dimension` does), else
+/// `Some(false)`; `None` for any other pair. The references are those Toggle Radius / Diameter
+/// takes (#20660).
+fn about_axis_default(app: &SolveApp, a: &str, b: &str) -> Option<bool> {
+    use solidcraft_engine::sketch::{CurveKind, LinkSource};
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sid)?.sketch;
+    let line = |id: &str| sk.curve_index(id).and_then(|i| sk.curves.get(i)).filter(|c| matches!(c.kind, CurveKind::Line { .. }));
+    let reference = |id: &str| {
+        line(id).filter(|c| {
+            c.construction
+                || c.centerline
+                || c.link
+                    .as_deref()
+                    .and_then(|k| sk.link(k))
+                    .is_some_and(|k| matches!(k.source, LinkSource::Axis { .. } | LinkSource::SketchAxis { .. }))
+        })
+    };
+    let parallel = |r: &str, o: &str| {
+        let mut input = crate::selection::SelInput::new("", crate::selection::CURVES, true);
+        input.items = [r, o].iter().map(|id| solidcraft_engine::Sel::SketchCurve { id: (*id).to_owned(), sketch: None }).collect();
+        crate::sketch_modify_ui::picks_two_parallel_lines(app, &[input])
+    };
+    [(a, b), (b, a)].into_iter().find_map(|(r, o)| {
+        let c = reference(r)?;
+        (sk.resolve_point(o).is_some() || line(o).is_some() && parallel(r, o)).then_some(c.centerline)
+    })
 }
 
 /// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
@@ -1932,7 +1969,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).sin()))
+                .map(|i| {
+                    c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).det_cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).det_sin())
+                })
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }

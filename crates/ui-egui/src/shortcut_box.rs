@@ -1,5 +1,7 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
+use cad_geom::det::DetMath;
+
 #[cfg(test)]
 use crate::modules::command_search::command_score;
 use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
@@ -76,7 +78,7 @@ impl Reveal {
         if !animate || !(0.0..REVEAL_PULSE).contains(&t) {
             return if self.preview { 1.0 } else { 0.0 };
         }
-        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).cos()) as f32
+        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).det_cos()) as f32
     }
 }
 

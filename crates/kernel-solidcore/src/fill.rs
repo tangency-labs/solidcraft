@@ -14,6 +14,7 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -395,7 +396,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let prev = (k + n - 1) % n;
         let (Some(a), Some(b)) = (sides.get(prev), sides.get(k)) else { continue };
         let (Some(arrive), Some(leave)) = (a.direction(1.0), b.direction(0.0)) else { continue };
-        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().cos();
+        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().det_cos();
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let (Some(side), Some(face)) = (sides.get_mut(k), beside.get(k)) else { return Err("no such edge".into()) };
@@ -1213,6 +1214,7 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep::{self as b};
@@ -1378,7 +1380,7 @@ mod tests {
         }
         let q = s.point([u, v])?;
         *start = Some((u, v));
-        ((q.x - x).hypot(q.y - y) < 1e-9).then_some(q.z)
+        ((q.x - x).det_hypot(q.y - y) < 1e-9).then_some(q.z)
     }
 
     /// The volume the cut prism gains with the fill for its top: the fill's height above the
@@ -1577,7 +1579,7 @@ mod tests {
         let ax = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
         let turn = |p: Vec3| {
             // Rodrigues' rotation by 0.7 about `ax`, then the shift.
-            let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+            let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
             p * c + ax.cross(p) * s + ax * (ax.dot(p) * (1.0 - c)) + Vec3::new(130.0, -70.0, 40.0)
         };
         let moved_rim: Vec<Vec3> = rim.iter().map(|p| turn(*p)).collect();
@@ -1598,7 +1600,7 @@ mod tests {
         let open = copy_faces(&solid, &[&[Vec3::ZERO][..], &sides].concat()).unwrap();
         let rim: Vec<Vec3> = [-0.98, 2.18]
             .map(|a: f64| {
-                let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                 Vec3::new(x, y, cut_height(x))
             })
             .to_vec();
@@ -1755,7 +1757,7 @@ mod tests {
             let rim: Vec<Vec3> = (0..12)
                 .map(|k| {
                     let a = k as f64 * std::f64::consts::TAU / 12.0 + 0.2;
-                    let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                    let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                     Vec3::new(x, y, height(x, y))
                 })
                 .collect();
@@ -1828,7 +1830,7 @@ mod tests {
             let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
             let ([bu0, bu1], [bv0, bv1]) = (ends(u_knots), ends(v_knots));
             let (uc, vc) = ((bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0);
-            let size = (bu1 - bu0).hypot(bv1 - bv0);
+            let size = (bu1 - bu0).det_hypot(bv1 - bv0);
             let bump = a.point([uc, vc]).unwrap().dist(b.point([uc, vc]).unwrap());
             let want = (crown * size).abs();
             eprintln!("crown {crown}: the middle moved {bump:.6}, wanted {want:.6}");
@@ -1903,16 +1905,16 @@ mod tests {
         let r = 10.0;
         let step = 2.0 * PI / n as f64;
         let sweep = PI - step;
-        let handle = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
+        let handle = 4.0 / 3.0 * (sweep / 4.0).det_tan() * r;
         let lifted = |p: Vec2| [p.x, p.y, lift * (p.x * p.x - p.y * p.y)];
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
         // Circle j touches the next at the cusps on the angles j·step and (j + 1)·step; its arc
         // runs from the second to the first, so the loop takes the circles from the last down.
         let arcs: Vec<(Vec3, b::Curve)> = (0..n)
             .rev()
             .map(|j| {
                 let middle = (j as f64 + 0.5) * step;
-                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).sin());
+                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).det_sin());
                 let (from, to) = (middle + PI - sweep / 2.0, middle + PI + sweep / 2.0);
                 let (p0, p3) = (centre + Vec2::from_angle(from) * r, centre + Vec2::from_angle(to) * r);
                 let points = [p0, p0 + tangent(from) * handle, p3 - tangent(to) * handle, p3].map(lifted).to_vec();
