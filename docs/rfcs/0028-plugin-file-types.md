@@ -44,9 +44,9 @@ When a plugin whose importers claim extensions is installed or turned on in a wi
 > Open .ext1, .ext2 … files with SolidCraft? SolidCraft is added to the Open with list for these file types. It does not become their default program.
 > **Add to Open with** · **Not now**
 
-**Not now** changes nothing. Either answer is remembered for that plugin; the offer is not repeated, also after updates. An update that claims a new extension offers only the new one. A headless install (CLI, MCP, scripts) never offers and never changes the operating system.
+The offer lists each extension with a check box. An extension that many unrelated programs use for their own files (`.asm` is an assembler source file as well as a CAD assembly; `.prt` is used by several CAD programs) starts unticked, so SolidCraft does not appear in **Open with** for files it can't read; the host keeps that short list, not the plugin. **Not now** changes nothing. Either answer is remembered for that plugin; the offer is not repeated, also after updates. An update that claims a new extension offers only the new one. A headless install (CLI, MCP, scripts) never offers and never changes the operating system.
 
-**Preferences › Plugins** shows, on each plugin with importers, **Open with SolidCraft: .ext1, .ext2 …** and a switch. Turning it on or off adds or removes the associations at once.
+**Preferences › Plugins** shows, on each plugin with importers, **Open with SolidCraft** with the same per-extension check boxes. Changing one adds or removes that association at once.
 
 A plugin never registers an association itself, and nothing in a manifest can ask for it to happen without the person's click. This keeps the line RFC 0018 draws: a file association is the person's choice, made in the host.
 
@@ -72,7 +72,7 @@ Turning the switch off, turning the plugin off, or removing it deletes exactly t
 Nothing new in the manifest: importers already declare `extensions`. What is new is a capability a host advertises, `associations@0.1`, so a plugin can tell whether the host may offer associations (a plugin needs no change to benefit). Two commands, for scripts and tests, that never show the offer:
 
 - `plugin.associations` `{plugin}`: the extensions the plugin's importers claim, whether each is added, and whether this platform supports adding them.
-- `plugin.set_associations` `{plugin, on: bool}`: what the switch does. Like every command, it runs without a dialog. It is refused in a headless session that has no user settings to record into.
+- `plugin.set_associations` `{plugin, extensions: [..]}`: the extensions to have added (an empty list removes all), what the check boxes do. Like every command, it runs without a dialog. It is refused in a headless session that has no user settings to record into.
 
 ## 6. macOS and the build-time list
 
@@ -84,7 +84,7 @@ macOS can't add types at run time, so the macOS bundle lists, at build time, the
 2. The single-instance hand-off and a macOS open event take the same path (one function, called from all three).
 3. A request that arrives while plugins load is handled after they load.
 4. `.sc` and every natively read format open byte-identically to before.
-5. The offer appears once on enabling a plugin with importers in a window, never headless; **Not now** changes nothing and is not asked again; an update with one new extension offers only that one.
+5. The offer appears once on enabling a plugin with importers in a window, never headless; a shared extension such as `.asm` starts unticked; **Not now** changes nothing and is not asked again; an update with one new extension offers only that one.
 6. Windows: adding writes only the recorded `HKCU` values, under a test registry root; removing deletes exactly them; `.<ext>`'s default value is never written.
 7. Linux and FreeBSD: adding writes only the recorded files under a test home; removing deletes exactly them; `mimeapps.list` is never written.
 8. Two plugins claiming one extension: removing one keeps the association while the other is enabled.
@@ -97,4 +97,5 @@ Manual checks before release: a Windows machine of ours (double-click after **Op
 
 1. **macOS list.** Is a build-time list of the official index's extensions acceptable in the shipped `Info.plist`, or should macOS stay File › Open only until there is a better way?
 2. **Flatpak and Snap.** List the official index's extensions at build time there too, as on macOS, or leave them File › Open only?
-3. **One ProgId or one per plugin on Windows.** One `SolidCraft.PluginFile` keeps the registry small; one per plugin would let Explorer show the plugin's name for the type. This RFC takes one.
+3. **Extensions with a hyphen.** Importer `extensions` allow no hyphen today, but some programs' files end in one (an Onshape export ends in `.onshape-bundle`). Allow `-` inside an extension, for importers and for associations?
+4. **One ProgId or one per plugin on Windows.** One `SolidCraft.PluginFile` keeps the registry small; one per plugin would let Explorer show the plugin's name for the type. This RFC takes one.
