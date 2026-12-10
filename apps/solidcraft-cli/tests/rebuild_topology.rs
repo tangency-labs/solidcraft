@@ -50,7 +50,7 @@ fn topology(s: &Session) -> BTreeMap<String, Topology> {
 }
 
 fn open(path: &Path) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     s
 }
@@ -87,7 +87,7 @@ fn designs() -> Vec<(String, Session)> {
             let s = if solidcraft_engine::io::is_design_container_path(&p) {
                 open(&p)
             } else {
-                let mut s = Session::default();
+                let mut s = solidcraft_engine_app::session();
                 let script: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
                 s.run_script(&script).unwrap_or_else(|e| panic!("{name}: {e}"));
                 if s.active_sketch.is_some() {
@@ -250,7 +250,7 @@ fn exact_relief_between_adjacent_leaning_folds() {
             json!({"points": [[bend_line, -32.0, 0], [bend_line, 32.0, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
         ];
         for order in [[0, 1], [1, 0]] {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             run(&mut s, "sheet.manage_rules", json!({"name": "Steel 2", "thickness": 2.0, "bend_radius": 2.0, "k_factor": 0.4, "active": true}));
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
             run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
@@ -261,7 +261,7 @@ fn exact_relief_between_adjacent_leaning_folds() {
             }
 
             let doc = solidcraft_engine::doc::Document::from_json(&s.doc.to_json()).unwrap();
-            let mut reopened = Session::new(doc);
+            let mut reopened = solidcraft_engine_app::session_new(doc);
             let state = reopened.world_state().unwrap();
             assert_eq!(state.bodies.len(), 1);
             let body = &state.bodies[0].body;

@@ -927,6 +927,42 @@ fn a_flat_side_of_a_three_section_loft_takes_a_sketch_and_an_extrude() {
     assert!((added - area).abs() < 1e-6 * area, "{added} vs {area}");
 }
 
+/// #15084: a 100 × 50 rectangle patched as a surface and thickened 5 mm has flat side faces, 5
+/// mm wide, that the thicken made. Pulling one with Extrude (join, 20 mm) was refused, "the
+/// selected planar face no longer exists". Each side face now pulls, on XY and on a plane tilted
+/// and far from the origin as in the report, and adds 20 × its area to the 100 · 50 · 5 slab:
+/// 50 · 5 · 20 = 5000 for an end, 100 · 5 · 20 = 10000 for a long side.
+#[test]
+fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
+    let tilted = json!({"origin": [600, -10, 500], "x_dir": [0, 1, 0], "y_dir": [0.6, 0, 0.8]});
+    // Points on side faces: the end x = 100 on XY; on the tilted plane, the long side v = 0 and
+    // the ends u = 0 and u = 100 (the slab lies 0..5 along the plane's normal (0.8, 0, -0.6)).
+    let cases = [
+        (json!("XY"), json!([100, 25, 2.5]), 5000.0),
+        (tilted.clone(), json!([601.95, -7.562, 498.537]), 10000.0),
+        (tilted.clone(), json!([603.325, -10, 500.475]), 5000.0),
+        (tilted, json!([630.475, 90, 536.675]), 5000.0),
+    ];
+    for (plane, face, added) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": plane}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 50], [0, 50]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": 1, "body_name": "Surf"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Surf"], "thickness": "5 mm"}));
+        let slab = exact_volume(&s, "Body1");
+        assert!((slab - 25000.0).abs() < 1e-6 * 25000.0, "{face}: slab {slab}");
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": face, "face_body": "Body1", "distance": "20 mm", "direction": "positive", "operation": "join", "targets": ["Body1"]}),
+        );
+        let pulled = exact_volume(&s, "Body1");
+        assert!((pulled - 25000.0 - added).abs() < 1e-6 * 25000.0, "{face}: {pulled}");
+        assert!(timeline_errors(&s).is_empty(), "{face}: {:?}", timeline_errors(&s));
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
@@ -1391,4 +1427,35 @@ fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
     let after = exact_volume(&s, "Plate");
     assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
     assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
+}
+
+/// #17638: a disc of radius 20 extruded 30, with a Hole at the centre of its top carrying a
+/// modeled M8 thread (20 deep, or through all). Create Sketch on the top was refused, "this face
+/// can't keep an attachment". It attaches now, and a 1 mm square on it, clear of the hole,
+/// extrudes 1 mm out of it: the body grows by exactly 1 mm³.
+#[test]
+fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
+    for extent in [json!({"depth": 20}), json!({"through_all": true})] {
+        let mut s = Session::default();
+        let disc = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": disc, "distance": 30, "body_name": "Disc"}));
+        let mut hole = json!({"position": [0, 0, 30], "thread": "M8", "modeled": true});
+        hole.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+        let before = exact_volume(&s, "Disc");
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [12, 0, 30]}, "project_edges": false}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{extent}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        let at = [(Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.x), (Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.y)];
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 0.5, at[1] - 0.5], "p1": [at[0] + 0.5, at[1] + 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 1, "operation": "join", "targets": ["Disc"]}));
+        let after = exact_volume(&s, "Disc");
+        assert!((after - before - 1.0).abs() < 1e-6, "{extent}: {before} -> {after}");
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+    }
 }

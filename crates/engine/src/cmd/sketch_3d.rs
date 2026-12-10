@@ -241,11 +241,11 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
             WireTrimOutcome::Deleted(deleted) => TrimOutcome::Deleted { deleted, offset_released: Vec::new() },
             WireTrimOutcome::Shortened { id: trimmed } => {
                 join_in(sk, doc, id, std::slice::from_ref(&trimmed))?;
-                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed, offset_released: Vec::new(), follows: None }
             }
             WireTrimOutcome::Split { kept, created } => {
                 join_in(sk, doc, id, &[kept.clone(), created])?;
-                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new() }
+                TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
         doc.prune_model_params();
@@ -777,11 +777,16 @@ fn plane_target(s: &Session, id: u64, v: &Value, cmd: &str) -> Result<Option<sol
     if let Some(origin) = v.as_str().and_then(OriginPlane::from_name) {
         return Ok(Some(PlaneOf::Origin(origin)));
     }
-    let source = match v {
-        Value::String(name) if s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. })) => {
-            (LinkSource::Plane { name: name.clone() }, None)
-        }
-        Value::Object(o) if o.contains_key("face") => {
+    // A construction plane, by its id or name, kept by its id (#28953).
+    let construction = match v {
+        Value::String(name) => super::construct::construction_feature(s, name, "construction plane", cmd)?
+            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }))
+            .map(|f| f.id),
+        _ => None,
+    };
+    let source = match (v, construction) {
+        (_, Some(feature)) => (LinkSource::ConstructionPlane { feature }, None),
+        (Value::Object(o), None) if o.contains_key("face") => {
             let at = o.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be [x,y,z], a point on a planar face"))?;
             let body = o.get("body").and_then(Value::as_str);
             let (_, st, _, _) = super::sketch_project::wire_context(s, id, &body.into_iter().collect::<Vec<_>>())

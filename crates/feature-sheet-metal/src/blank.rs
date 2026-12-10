@@ -9,6 +9,7 @@
 //! minimum-area orientation across `[0, π/2]` is enclosed by certified interval branch-and-bound
 //! using exact trigonometric convexity of width functions and Higham rounding bounds (`gamma`).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use crate::route::region_extent_along;
@@ -265,7 +266,7 @@ fn regions_span_with_scale(regions: &[Region2], u: Vec2) -> Option<(f64, f64)> {
 /// Counter-clockwise turn in degrees `[0, 360)` (kept to 0.01°) that brings unoriented axis `d`
 /// horizontal, taking the smaller turn (at most 90°).
 fn turn_to_horizontal_deg(d: Vec2) -> f64 {
-    let raw = d.y.atan2(d.x).to_degrees().rem_euclid(180.0);
+    let raw = d.y.det_atan2(d.x).to_degrees().rem_euclid(180.0);
     let turn = if raw < 90.0 { (-raw).rem_euclid(360.0) } else { 180.0 - raw };
     kept_turn_deg(turn)
 }
@@ -391,8 +392,8 @@ fn best_frame(regions: &[Region2], frames: &[(Vec2, f64)], axes: BlankAxes) -> O
 fn endpoint_area_lb(e: &Evaluated, h: f64) -> f64 {
     let g8 = gamma(8);
     let g4 = gamma(4);
-    let cos_lo = (h.cos() - g8).max(0.0);
-    let sin_hi = h.sin() + g8;
+    let cos_lo = (h.det_cos() - g8).max(0.0);
+    let sin_hi = h.det_sin() + g8;
     let lu = (cos_lo * e.wu_lo * (1.0 - g4) - sin_hi * e.wv_hi * (1.0 + g4)).max(0.0);
     let lv = (cos_lo * e.wv_lo * (1.0 - g4) - sin_hi * e.wu_hi * (1.0 + g4)).max(0.0);
     (lu * lv) * (1.0 - g4)
@@ -417,14 +418,14 @@ fn secant_area_lb(em: &Evaluated, e_other: &Evaluated, h_self: f64, h_other: f64
     let g8 = gamma(8);
     let (u1, v1) = if h_self == h_other {
         // Exact simplification sin(2h) / sin(h) = 2 cos(h) avoids dividing by small sin(h).
-        let cos_lo = (h_self.cos() - g8).max(0.0);
+        let cos_lo = (h_self.det_cos() - g8).max(0.0);
         let u1 = (2.0 * cos_lo * em.wu_lo) * (1.0 - g4) - e_other.wu_hi * (1.0 + g4);
         let v1 = (2.0 * cos_lo * em.wv_lo) * (1.0 - g4) - e_other.wv_hi * (1.0 + g4);
         (u1, v1)
     } else {
-        let sin_sum_lo = ((h_self + h_other).sin() - g8).max(0.0);
-        let sin_self_hi = h_self.sin() + g8;
-        let sin_other_hi = h_other.sin() + g8;
+        let sin_sum_lo = ((h_self + h_other).det_sin() - g8).max(0.0);
+        let sin_self_hi = h_self.det_sin() + g8;
+        let sin_other_hi = h_other.det_sin() + g8;
         let num_u = (em.wu_lo * sin_sum_lo) * (1.0 - g4) - (e_other.wu_hi * sin_self_hi) * (1.0 + g4);
         let num_v = (em.wv_lo * sin_sum_lo) * (1.0 - g4) - (e_other.wv_hi * sin_self_hi) * (1.0 + g4);
         if num_u < 0.0 || num_v < 0.0 {

@@ -593,8 +593,9 @@ fn plane_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[
 /// What OK runs for Annotation Plane: `annotation.plane.add` on what was picked or the view's plane
 /// chosen, for the component; nothing for a plane the component has, which OK makes active.
 fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let source = match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => json!({"plane": name}),
+    let picked = selection::items(inputs, 0).first();
+    let source = match picked {
+        Some(Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
         Some(Sel::Face { point, .. }) => json!({"face": [point.x, point.y, point.z]}),
         Some(_) => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         None => match on(app, k, inputs).map(|(on, _)| on) {
@@ -603,7 +604,12 @@ fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(
             None => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         },
     };
-    Ok(vec![(PLANE.to_string(), json!({"component": component(app, k, inputs), "on": source}))])
+    let mut params = json!({"component": component(app, k, inputs), "on": source});
+    // A construction plane picked by its id names the annotation plane as before: by its name.
+    if let Some(Sel::Plane { name, feature: Some(_) }) = picked {
+        params["name"] = json!(name);
+    }
+    Ok(vec![(PLANE.to_string(), params)])
 }
 
 /// The commands OK runs: the new view plane's `annotation.plane.add` when it goes on one (its
@@ -817,9 +823,10 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     };
     let Some(layout) = layout else { return };
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
-    let rect = model_annotations::box_rect(kind, at, layout.size_mm);
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0);
+    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 
@@ -827,7 +834,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
 /// construction plane's, else the one chosen. A picked face shows itself picked.
 fn shown_plane(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Plane> {
     match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name }) => crate::dialogs::plane_by_name(&app.session, name),
+        Some(Sel::Plane { name, feature }) => crate::dialogs::plane_of_pick(&app.session, name, *feature),
         Some(_) => None,
         None => on(app, k, inputs).map(|(_, plane)| plane),
     }
@@ -904,6 +911,20 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.annotations.planes.is_empty(), "undo takes the plane and the datum");
+    }
+
+    /// An annotation plane on a picked construction plane is named after it, as before the pick
+    /// carried the plane's feature id (#28984); the id finds the plane.
+    #[test]
+    fn an_annotation_plane_on_a_picked_construction_plane_takes_its_name() {
+        let mut h = Harness::new();
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        let (k, mut inputs) = tool(&h, PLANE);
+        inputs[0].items = vec![Sel::Plane { name: "Shelf".into(), feature: Some(shelf) }];
+        let cmds = commands(&h.app, &k, &inputs).unwrap();
+        assert_eq!(cmds[0].1, json!({"component": 0, "on": {"plane": shelf.to_string()}, "name": "Shelf"}));
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!(h.app.session.doc.annotations.planes[0].name, "Shelf");
     }
 
     /// A placed frame goes with Delete while it is open in its tool, or from its right-click menu,
@@ -984,6 +1005,30 @@ mod tests {
         h.app.start(DIMENSION);
         assert!(!matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::ModelGdt(_))), "outside the mode, Dimension is the sketch's");
         assert!(!h.app.session.annotating());
+    }
+
+    /// The Annotate tab shows Finish and Cancel only while Annotate mode is open (#28812).
+    #[test]
+    fn the_annotate_tab_shows_finish_and_cancel_only_in_annotate_mode() {
+        let finish_shown = |h: &Harness| crate::toolbar::ribbon_panels(&h.app, "ANNOTATE").iter().any(|(panel, _, _)| *panel == "FINISH ANNOTATE");
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.ui.tab = "ANNOTATE".into();
+        h.frames(3);
+        assert!(!h.app.session.annotating());
+        assert!(!finish_shown(&h), "no command runs: nothing to finish");
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none());
+        assert!(crate::toolbar::ribbon_panels(&h.app, "ANNOTATE").iter().any(|(panel, _, _)| *panel == "NOTES"), "the tab's tools stay");
+        h.app.run("annotation.begin", json!({"plane": null})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.annotating());
+        assert!(finish_shown(&h), "in the mode, Finish and Cancel show");
+        // The ribbon as drawn, not only its list: the cached tab follows the mode.
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_some(), "the drawn ribbon shows them");
+        h.app.run("annotation.cancel", json!({})).unwrap();
+        h.frames(3);
+        assert!(!finish_shown(&h));
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none(), "and drops them again");
     }
 
     /// A refused add takes the plane it made away again and leaves no undo step.
