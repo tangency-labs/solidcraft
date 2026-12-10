@@ -2985,6 +2985,35 @@ fn joint_edit_type_change_across_units_drops_study_exprs() {
     assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
 }
+
+/// A study key on a value the joint's new type no longer has goes with the change, as a deleted
+/// joint's keys go. A cylindrical joint's turn (value 0) and slide (value 1) keyed, then the joint
+/// made a slider, which has one value: the slide's key stayed, played into a second value the
+/// slider has not got, and `motion.study` refused the keys listed back ("joint 7 has no moving
+/// value 1").
+#[test]
+fn a_key_on_a_value_a_joint_loses_with_its_type_goes() {
+    let mut s = rail();
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "cylindrical"}));
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 20]]}, {"joint": "Rail", "index": 1, "points": [[0, 0], [10, 90]]}]);
+    run(&mut s, "motion.study", json!({"name": "Spin", "steps": 10, "keys": keys}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "slider"}));
+    let listed = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["index"], 0, "{listed}");
+    run(&mut s, "motion.study", json!({"study": "Spin", "keys": listed}));
+    run(&mut s, "motion.play", json!({"study": "Spin", "step": 5}));
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.values.len());
+    assert_eq!(rail, Some(1), "the slider keeps its one value");
+    // The type change undone, the joint is cylindrical again with both keys.
+    for _ in 0..3 {
+        if s.doc.assembly.joints.iter().any(|j| j.name == "Rail" && j.kind == solidcraft_doc::joints::JointKind::Cylindrical) {
+            break;
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.assembly.studies[0].keys.len(), 2);
+}
 #[test]
 fn motion_list_round_trips_expressions_through_motion_study() {
     let mut s = slider_and_hinge_with_params();
