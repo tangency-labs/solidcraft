@@ -3486,6 +3486,10 @@ impl Dialog {
             }
             gone.extend(seeds);
         }
+        // As a pick does, a removed row replaces the saved references of an edit.
+        if let Some(key) = stored_input_reference_key(self, i) {
+            self.extra.remove(key);
+        }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, i);
         clear_hole_saved_targets(self, i);
         let Some(inp) = self.inputs.get_mut(i) else { return };
@@ -5091,7 +5095,13 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
+            | "construct.point.vertex"
+            | "construct.point.two_edges"
+            | "construct.point.three_planes"
+            | "construct.point.center"
+            | "construct.point.edge_plane"
             | "construct.point.along_path"
+            | "construct.point.average"
             | "construct.axis.through_cylinder"
             | "construct.axis.normal_to_face"
             | "construct.axis.two_planes"
@@ -7769,10 +7779,7 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     if !input.items.is_empty() {
         return false;
     }
-    // A list parameter takes everything picked: `feature_commands` never falls back for it.
-    if input.multi {
-        return true;
-    }
+    // Otherwise a list parameter takes everything picked.
     let Kind::Construct { keys, .. } = &d.kind else { return true };
     !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
 }
@@ -10181,6 +10188,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
+                    // An edited list keeps its saved references until its picks change.
+                    if let Some(saved) = d.extra.get(*key) {
+                        p.insert((*key).to_string(), saved.clone());
+                        continue;
+                    }
                     // A list parameter takes everything picked: two points or twenty, in any order.
                     let picked = sels(d, i);
                     if picked.len() < 2 {
@@ -13851,6 +13863,44 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     let _world = WorldRefill::start();
                     saved_pick(s, reference)
                 };
+                if let Some(pick) = pick {
+                    input.items = vec![pick];
+                }
+                d.extra.insert(key.into(), saved);
+            }
+            d
+        }
+        // The other points are made of picks too, and come back as the axes do. A point at the
+        // average of points keeps its whole saved list until its picks change.
+        FeatureKind::ConstructionPoint { .. } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def } = &world else { return None };
+            let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
+            let mut d = start(command)?;
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            let keys = match &d.kind {
+                Kind::Construct { keys, .. } => keys.clone(),
+                _ => return None,
+            };
+            for (key, reference) in refs {
+                let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
+                let Ok(saved) = serde_json::to_value(reference) else { continue };
+                let pick = {
+                    let _world = WorldRefill::start();
+                    saved_pick(s, reference)
+                };
+                if input.multi {
+                    input.items.extend(pick);
+                    if let Some(Value::Array(list)) = d.extra.get_mut(key) {
+                        list.push(saved);
+                    } else {
+                        d.extra.insert(key.into(), Value::Array(vec![saved]));
+                    }
+                    continue;
+                }
                 if let Some(pick) = pick {
                     input.items = vec![pick];
                 }
