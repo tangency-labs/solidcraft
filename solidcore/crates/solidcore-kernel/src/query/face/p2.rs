@@ -2818,16 +2818,95 @@ fn intersect_ts_bound<O: ClassObject>(
             };
             match cc.ts_bound_cached_visits(k, &geometry, &boundary)? {
                 // no up-to-date trimmed cache: every vertex use and edge use of the face
-                None => return cc.intersect_ts_bound(k, &geometry, &boundary, do_check_3d),
+                None => None,
                 // no work - curve is outside of the domain of the surface
                 Some(visits) if visits.no_nodes => return Ok(()),
-                Some(visits) => visits,
+                Some(visits) => Some(visits),
             }
         };
-        cached_ts_bound(k, objects, made_trims, cc, face, visits, do_check_3d)
+        if let Some(visits) = visits {
+            return cached_ts_bound(k, objects, made_trims, cc, face, visits, do_check_3d);
+        }
+        // no up-to-date trimmed cache: every vertex use and edge use of the face
+        for lp in loops {
+            for vertex in lp.vertices {
+                ts_bound_vertex(k, &*objects, made_trims, cc, face, vertex, do_check_3d)?;
+            }
+            for edgeuse in lp.edges {
+                ts_bound_edgeuse(k, objects, made_trims, cc, face, edgeuse, false)?;
+            }
+        }
+        Ok(())
     });
     lease.release();
     result
+}
+
+/// One vertex use of `IntersectTSBound` ([`CurveClassification::ts_bound_vertex`]), read
+/// on the face's B-rep.
+fn ts_bound_vertex<O: ClassObject>(
+    k: &Kernel,
+    objects: &impl CurveOnClassifyBrep<O>,
+    made_trims: &[(O, Curve)],
+    cc: &mut CurveClassification<O>,
+    face: FaceId,
+    vertex: BoundaryVertex<O>,
+    do_check_3d: bool,
+) -> Result<()> {
+    let surface = objects
+        .classify_surface(face)?
+        .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
+    cc.ts_bound_vertex(
+        k,
+        &WithMadeTrimCurves {
+            inner: objects,
+            trims: made_trims,
+        },
+        surface,
+        vertex,
+        do_check_3d,
+    )
+}
+
+/// One edge use of `IntersectTSBound`: its hits with the classification curve are found
+/// reading the face's B-rep ([`CurveClassification::ts_bound_edgeuse_hits`]; `cached`:
+/// the up-to-date trimmed cache branch) and inserted through it
+/// ([`CurveClassification::insert_edgeuse_hits_mut`]), so the insertion's edits are made
+/// there as upstream makes them on the face's B-rep: an edge-end vertex whose tolerance
+/// is below its edge's is raised to it (`SmVertex::SetTolerance`), and a hit with large
+/// gaps is refined onto the surfaces (`sm_RefineCCIToSurfaces`).
+fn ts_bound_edgeuse<O: ClassObject>(
+    k: &Kernel,
+    objects: &mut impl CurveOnClassifyBrep<O>,
+    made_trims: &[(O, Curve)],
+    cc: &mut CurveClassification<O>,
+    face: FaceId,
+    edgeuse: BoundaryEdgeuse<O>,
+    cached: bool,
+) -> Result<()> {
+    let hits = {
+        let surface = objects
+            .classify_surface(face)?
+            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
+        cc.ts_bound_edgeuse_hits(
+            k,
+            &WithMadeTrimCurves {
+                inner: &*objects,
+                trims: made_trims,
+            },
+            surface,
+            edgeuse,
+            cached,
+        )?
+    };
+    cc.insert_edgeuse_hits_mut(
+        k,
+        &mut WithMadeTrimCurves {
+            inner: &mut *objects,
+            trims: made_trims,
+        },
+        hits,
+    )
 }
 
 /// The traversals of `IntersectTSBound`'s up-to-date trimmed cache branch, under its
@@ -2862,19 +2941,7 @@ fn cached_ts_bound<O: ClassObject>(
     // increment the mark on the context by 1
     let _mark_lock = k.context.claim_mark(crate::geom::context::ALL_MARKS);
     for vertex in visits.vertices {
-        let surface = objects
-            .classify_surface(face)?
-            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
-        cc.ts_bound_vertex(
-            k,
-            &WithMadeTrimCurves {
-                inner: &*objects,
-                trims: made_trims.as_slice(),
-            },
-            surface,
-            vertex,
-            do_check_3d,
-        )?;
+        ts_bound_vertex(k, &*objects, made_trims, cc, face, vertex, do_check_3d)?;
     }
     for mut edgeuse in visits.edgeuses {
         let &(_, eu, edge) = ids
@@ -2909,18 +2976,7 @@ fn cached_ts_bound<O: ClassObject>(
         }
         // SmTol::GetZoneTol3d(pE) as it is now
         edgeuse.edge = boundary_edge(k, objects, face, edge, false, false)?;
-        let surface = objects
-            .classify_surface(face)?
-            .ok_or_else(|| SolidError::query(OP_CURVE, QueryFailure::FaceWithoutSurface))?;
-        cc.ts_bound_edgeuse(
-            k,
-            &WithMadeTrimCurves {
-                inner: &*objects,
-                trims: made_trims.as_slice(),
-            },
-            surface,
-            edgeuse,
-        )?;
+        ts_bound_edgeuse(k, objects, made_trims, cc, face, edgeuse, true)?;
     }
     Ok(())
 }

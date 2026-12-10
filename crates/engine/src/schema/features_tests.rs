@@ -325,6 +325,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "cone_tip",
             "continuous_flanks",
             "designation",
             "ease_in",

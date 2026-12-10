@@ -2859,7 +2859,7 @@ mod tests {
         let mut h = escape_dialog();
         h.app.run("parameters.change", json!({"name":"width","expression":"12 mm"})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.step(&json!({"click":{"handle":"params:title"}})).unwrap();
         assert!(!h.app.session.undo.is_empty() && !h.app.session.redo.is_empty());
         let before = escape_state(&h);

@@ -1882,7 +1882,7 @@ fn renaming_a_plane_keeps_its_projections_canvases_and_hidden_state() {
     assert_eq!(plane_link(&s), "Ledge");
     assert_eq!(canvas_plane(&s), solidcraft_doc::PlaneRef::Construction { feature: shelf.into(), placement: None });
     assert_eq!(s.visibility.hidden_origin, ["Rail"]);
-    assert_eq!(s.selection, [Sel::Plane { name: "Ledge".into() }]);
+    assert_eq!(s.selection, [Sel::Plane { name: "Ledge".into(), feature: None }]);
     assert!(warnings(&s).is_empty(), "{:?}", warnings(&s));
     // The projection follows the renamed plane.
     run(&mut s, "timeline.edit", json!({"feature": "Ledge", "set": {"plane.distance": "35"}}));
@@ -3172,7 +3172,10 @@ fn adding_to_a_whole_body_selection_keeps_it_and_a_refused_pick_changes_nothing(
     // Adding something else adds it to the bodies the scope covers.
     run(&mut s, "select.set", json!({"items": [{"type": "plane", "name": "XY"}], "add": true}));
     assert!(!s.selection_all_bodies);
-    assert_eq!(s.selection, [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into() }]);
+    assert_eq!(
+        s.selection,
+        [Sel::Body { name: "Block".into() }, Sel::Body { name: "Spare".into() }, Sel::Plane { name: "XY".into(), feature: None }]
+    );
     // A select that is refused leaves the selection as it was.
     select_every_shown_body(&mut s);
     assert!(s.execute("select.set", &json!({"items": [{"type": "body", "name": "Missing"}]})).is_err());

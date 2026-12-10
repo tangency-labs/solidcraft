@@ -651,12 +651,12 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// Crates kept in the solidcore subtree that any crate may depend on (docs/design/kernel-layer.md;
 /// solidcore/docs/layers.md): plain values and the display mesh a kernel and the app both name, and
 /// solidcore's open maths crates, the maths on plain numbers that app crates use instead of keeping
-/// their own (`solidcore-numerics`, `solidcore-geom` and `solidcore-nurbs` once they are cut out of
-/// the kernel; `cad-geom` and `cad-nurbs` until they fold into them). They hold no body, topology,
+/// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
+/// the kernel; `cad-geom` until it folds into it). They hold no body, topology,
 /// record or kernel error, so they are not solidcore dependencies for the seam, adapter or coupling
 /// rules.
 pub const NEUTRAL_CRATES: &[&str] =
-    &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
+    &["cad-values", "cad-mesh", "cad-geom", "cad-refusals", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1489,7 +1489,7 @@ mod tests {
 
     #[test]
     fn any_crate_may_use_the_open_maths_crates() {
-        for dep in ["cad-geom", "cad-nurbs", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"] {
+        for dep in ["cad-geom", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"] {
             assert!(!is_solidcore_name(dep), "{dep}");
             for path in ["crates/doc", "crates/sketch", "crates/feature-holes"] {
                 let c = [Crate {

@@ -130,6 +130,42 @@ fn renamed_construction_references_survive_edits_and_reopening() {
     }
 }
 
+/// A construction pick given by its id, or by its name in another letter case, is kept by the
+/// feature's own name: a rename follows it and the rebuild finds it, also after reopening (#28984).
+#[test]
+fn construction_picks_by_id_or_letter_case_keep_the_features_own_name() {
+    let mut s = part();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}));
+    let wall = run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": spine.to_string()}, "name": "Fence"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "pin"}, "b": {"point": [30, 30, 30]}, "name": "Brace"}));
+    let ring = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cyl"], "axis": "spine", "count": 3}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"plane": wall.to_string()}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let kept = |s: &Session, feature: &str| serde_json::to_string(s.doc.find_feature(feature).unwrap()).unwrap();
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["name"], "Spine");
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["name"], "Pin");
+    let pattern = kept(&s, &ring.to_string());
+    assert!(pattern.contains("\"Spine\"") && !pattern.contains("\"spine\""), "{pattern}");
+    let trace = kept(&s, "Trace");
+    assert!(trace.contains("\"Wall\"") && !trace.contains(&format!("\"{wall}\"")), "{trace}");
+    run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Wall", "name": "Side"}));
+    assert!(kept(&s, &ring.to_string()).contains("\"Mast\""));
+    assert!(kept(&s, "Trace").contains("\"Side\""));
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = Session::new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        assert!(parallel(axis(session, "Brace").1, Vec3::new(1.0, 1.0, 1.0)));
+        assert_eq!(session.model.state().bodies.iter().filter(|b| b.name.starts_with("Cyl")).count(), 3);
+    }
+}
+
 #[test]
 fn renamed_hidden_axes_and_points_stay_hidden_through_undo_redo() {
     let mut s = crate::session();

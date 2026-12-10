@@ -713,18 +713,22 @@ pub enum Hit {
         index: usize,
         point: Vec3,
     },
-    /// An origin plane (XY, XZ, YZ) or a construction plane (by name).
+    /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
         name: String,
         point: Vec3,
+        feature: Option<u64>,
     },
-    /// A construction point (by feature name).
+    /// A construction point (by feature name, and its `feature` id), or a component origin's
+    /// point (no id).
     ConstructionPoint {
         name: String,
+        feature: Option<u64>,
     },
-    /// An origin or construction axis.
+    /// An origin or construction axis (a construction axis carries its `feature` id).
     Axis {
         name: String,
+        feature: Option<u64>,
     },
     /// A visible sampled point of a point cloud (#8933).
     PointCloudPoint {
@@ -5615,7 +5619,7 @@ pub fn previewed_sketch_plane(app: &SolveApp) -> Option<Plane> {
 /// The plane selected in the view, when there is one: Create Sketch takes it, so the grid shows it.
 fn selected_plane(app: &SolveApp) -> Option<Plane> {
     let name = app.session.selection.iter().find_map(|sel| match sel {
-        Sel::Plane { name } => Some(name.as_str()),
+        Sel::Plane { name, .. } => Some(name.as_str()),
         _ => None,
     })?;
     named_plane(app, name)
@@ -5695,6 +5699,16 @@ pub(crate) fn axis_point_nearest_ray(a: Vec3, o: Vec3, d: Vec3) -> Vec3 {
     a * s
 }
 
+/// Whether a drawn plane, axis or point (`name`, `feature`) is the one a selection or hover
+/// (`n`, `f`) names: by feature id when both carry one, since two features can share a name
+/// (#28984), else by name.
+fn same_pick(name: &str, feature: Option<u64>, n: &str, f: Option<u64>) -> bool {
+    match (feature, f) {
+        (Some(a), Some(b)) => a == b,
+        _ => n == name,
+    }
+}
+
 /// A placement's origin axis as the view draws it: from its origin, the origin axes' length.
 fn component_axis_segment(name: String, origin: Vec3, dir: Vec3, size: f64) -> (String, Vec3, Vec3) {
     (name, origin, origin + dir * (size * AXIS_LEN))
@@ -5705,11 +5719,12 @@ fn component_axis_segment(name: String, origin: Vec3, dir: Vec3, size: f64) -> (
 /// component's origin axis one arm long from its origin instead, like the design Origin's
 /// axes: (name, from, to).
 pub fn construction_axis_segments(app: &SolveApp) -> Vec<(String, Vec3, Vec3)> {
-    construction_axis_segments_in(&ShownSession::new(app))
+    construction_axis_segments_in(&ShownSession::new(app)).into_iter().map(|(name, _, a, b)| (name, a, b)).collect()
 }
 
-/// [`construction_axis_segments`], reading the preview's session from `shown`.
-fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3, Vec3)> {
+/// [`construction_axis_segments`], reading the preview's session from `shown`, each with the
+/// construction axis's feature id (none for a component's origin axis), which a pick carries.
+fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, Vec3)> {
     let app = shown.app;
     let mut out: Vec<_> = app
         .session
@@ -5717,7 +5732,8 @@ fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3,
         .into_iter()
         .filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => {
-                Some(component_axis_segment(name, origin, dir, origin_axis_size_at(app, origin)))
+                let (name, a, b) = component_axis_segment(name, origin, dir, origin_axis_size_at(app, origin));
+                Some((name, None, a, b))
             }
             _ => None,
         })
@@ -5728,9 +5744,9 @@ fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3,
         return out;
     }
     let bb = view_bounds(app);
-    out.extend(axes.into_iter().map(|(_, name, o, d)| {
+    out.extend(axes.into_iter().map(|(id, name, o, d)| {
         let (a, b) = axis_span(app, &bb, o, d);
-        (name, a, b)
+        (name, Some(id), a, b)
     }));
     out
 }
@@ -5802,18 +5818,19 @@ fn preview_points(app: &SolveApp) -> &[Vec3] {
 
 /// Construction points shown: (name, position).
 pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
-    construction_points_in(&ShownSession::new(app))
+    construction_points_in(&ShownSession::new(app)).into_iter().map(|(name, _, p)| (name, p)).collect()
 }
 
-/// [`construction_points`], reading the preview's session from `shown`.
-fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3)> {
+/// [`construction_points`], reading the preview's session from `shown`, each with the
+/// construction point's feature id (none for a component's origin point), which a pick carries.
+fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3)> {
     let app = shown.app;
     solidcraft_engine::view::construction_points(shown.get())
         .into_iter()
         .filter(|(_, n, _)| app.session.construction_visible(n))
-        .map(|(_, n, p)| (n, p))
+        .map(|(id, n, p)| (n, Some(id), p))
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
-            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, p)),
+            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, None, p)),
             _ => None,
         }))
         .collect()
@@ -5829,11 +5846,12 @@ fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3)> {
 /// along its own axes ([`origin_quads`]), so a placement's origin reads like the design's.
 /// A plane given a size of its own (`view.plane_size`) is drawn at that size instead.
 pub fn construction_quads(app: &SolveApp) -> Vec<(String, Vec3, [Vec3; 4])> {
-    construction_quads_in(&ShownSession::new(app))
+    construction_quads_in(&ShownSession::new(app)).into_iter().map(|(name, _, n, q)| (name, n, q)).collect()
 }
 
-/// [`construction_quads`], reading the preview's session from `shown`.
-fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3, [Vec3; 4])> {
+/// [`construction_quads`], reading the preview's session from `shown`, each with the
+/// construction plane's feature id (none for a component's origin plane), which a pick carries.
+fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, [Vec3; 4])> {
     let app = shown.app;
     let size = origin_size(app.cam.half_height());
     let h = size * 1.2;
@@ -5847,12 +5865,12 @@ fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Vec3, [Vec3; 
             let auto = auto_plane_extent(&pl, h, &bodies, faces.get(&name));
             let [x0, y0, x1, y1] = crate::plane_resize::extent(app, id, auto);
             let q = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
-            (name, pl.normal(), q.map(|p| pl.to_world(p)))
+            (name, Some(id), pl.normal(), q.map(|p| pl.to_world(p)))
         })
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Plane(p) => {
                 let (n, q) = component_origin_quad(&name, &p, origin_plane_size_at(app, p.origin));
-                Some((name, n, q))
+                Some((name, None, n, q))
             }
             _ => None,
         }))
@@ -6401,9 +6419,9 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         (Hit::Edge { body: a, index: i, .. }, Hit::Edge { body: b, index: j, .. })
         | (Hit::Face { body: a, index: i, .. }, Hit::Face { body: b, index: j, .. }) => a == b && i == j,
         (Hit::Profile { sketch: s, index: i }, Hit::Profile { sketch: t, index: j }) => s == t && i == j,
-        (Hit::Plane { name: a, .. }, Hit::Plane { name: b, .. })
-        | (Hit::Axis { name: a }, Hit::Axis { name: b })
-        | (Hit::ConstructionPoint { name: a }, Hit::ConstructionPoint { name: b }) => a == b,
+        (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
+        | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
+        | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
         (Hit::PointCloudPoint { cloud: a, index: i, .. }, Hit::PointCloudPoint { cloud: b, index: j, .. }) => a == b && i == j,
         (Hit::MemberEnd { feature: f, line: l, end: e, .. }, Hit::MemberEnd { feature: g, line: m, end: k, .. }) => f == g && l == m && e == k,
         _ => false,
@@ -6759,12 +6777,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
-    for (name, point) in construction_points_in(&shown_session) {
+    for (name, feature, point) in construction_points_in(&shown_session) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
             if dd < 8.0 && best.wants(rank) {
-                best.offer(rank, Hit::ConstructionPoint { name });
+                best.offer(rank, Hit::ConstructionPoint { name, feature });
             }
         }
     }
@@ -7223,7 +7241,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
             let dd = seg_dist(pos, a, b);
             if dd < 5.0 && besta.wants(dd) {
-                besta.offer(dd, Hit::Axis { name: name.into() });
+                besta.offer(dd, Hit::Axis { name: name.into(), feature: None });
             }
         }
     }
@@ -7245,17 +7263,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if let (Some(a), Some(b)) = (proj.to_screen(dir * t0), proj.to_screen(dir * t1)) {
                 let dd = seg_dist(pos, a, b);
                 if dd < 5.0 && far_axes.wants(dd) {
-                    far_axes.offer(dd, Hit::Axis { name: name.into() });
+                    far_axes.offer(dd, Hit::Axis { name: name.into(), feature: None });
                 }
             }
         }
     }
     // Construction axes, picked like the origin axes.
-    for (name, a, b) in construction_axis_segments_in(&shown_session) {
+    for (name, feature, a, b) in construction_axis_segments_in(&shown_session) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             let dd = seg_dist(pos, a, b);
             if dd < 5.0 && besta.wants(dd) {
-                besta.offer(dd, Hit::Axis { name });
+                besta.offer(dd, Hit::Axis { name, feature });
             }
         }
     }
@@ -7334,12 +7352,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {
         if let Some(t) = ray_quad(o, d, &q) {
-            planes.push((t, Hit::Plane { name: name.into(), point: o + d * t }));
+            planes.push((t, Hit::Plane { name: name.into(), point: o + d * t, feature: None }));
         }
     }
-    for (name, _, q) in construction_quads_in(&shown_session) {
+    for (name, feature, _, q) in construction_quads_in(&shown_session) {
         if let Some(t) = ray_quad(o, d, &q) {
-            planes.push((t, Hit::Plane { name, point: o + d * t }));
+            planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
         }
     }
     planes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -7867,7 +7885,7 @@ pub fn selection_bounds(app: &SolveApp) -> Option<solidcraft_engine::geom::Aabb3
         }
         // A plane, or the Browser row of a construction plane: the square it is drawn as.
         for piece in displayed_selection(app, item) {
-            if let Sel::Plane { name } = piece {
+            if let Sel::Plane { name, .. } = piece {
                 let quad = origin
                     .iter()
                     .find(|(n, ..)| *n == name)
@@ -8080,9 +8098,9 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Edge { body, index, mid, .. } => Sel::Edge { body: body.clone(), index: *index, point: *mid },
         Hit::Profile { sketch, index } => Sel::Profile { sketch: *sketch, index: *index },
         Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
-        Hit::Plane { name, .. } => Sel::Plane { name: name.clone() },
-        Hit::Axis { name } => Sel::Axis { name: name.clone() },
-        Hit::ConstructionPoint { name } => Sel::ConstructionPoint { name: name.clone() },
+        Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
+        Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
+        Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
         Hit::PointCloudPoint { cloud, index, point, .. } => Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point },
         // Only the Frame Member dialog's path takes one (`dialogs_frame::end_pick`).
         Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => return None,
@@ -8111,9 +8129,9 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         Sel::Face { body, index, point } => Hit::Face { body: body.clone(), index: *index, point: *point },
         Sel::Vertex { body, point } => Hit::Vertex { body: body.clone(), point: *point },
         Sel::Profile { sketch, index } => Hit::Profile { sketch: *sketch, index: *index },
-        Sel::Plane { name } => Hit::Plane { name: name.clone(), point: Vec3::ZERO },
-        Sel::Axis { name } => Hit::Axis { name: name.clone() },
-        Sel::ConstructionPoint { name } => Hit::ConstructionPoint { name: name.clone() },
+        Sel::Plane { name, feature } => Hit::Plane { name: name.clone(), point: Vec3::ZERO, feature: *feature },
+        Sel::Axis { name, feature } => Hit::Axis { name: name.clone(), feature: *feature },
+        Sel::ConstructionPoint { name, feature } => Hit::ConstructionPoint { name: name.clone(), feature: *feature },
         Sel::PointCloudPoint { cloud, index, point } => {
             let cloud_name = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.clone()).unwrap_or_default();
             Hit::PointCloudPoint { cloud: *cloud, cloud_name, index: *index, point: *point }
@@ -8969,15 +8987,15 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             sketch.hash(h);
             index.hash(h);
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             14u8.hash(h);
             name.hash(h);
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             15u8.hash(h);
             name.hash(h);
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             16u8.hash(h);
             name.hash(h);
         }
@@ -9732,23 +9750,23 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // The design Origin's axes are the size at the origin's own depth (#24137), as `pick` sizes them.
         let size = origin_axis_size_at(app, Vec3::ZERO);
         // Origin planes and construction planes.
-        let plane_state = |name: &str| {
-            let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
-            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name)
+        let plane_state = |name: &str, feature: Option<u64>| {
+            let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
+            let hovered = matches!(hover, Some(Hit::Plane { name: n, feature: f, .. }) if same_pick(name, feature, n, *f))
                 || app.viewport.hover_plane.as_deref() == Some(name)
-                || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
+                || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
             (selected, hovered)
         };
-        let mut planes: Vec<(String, [Vec3; 4], Color32)> =
-            origin_planes(app).into_iter().map(|(n, _, q)| (n.to_string(), q, t.origin_plane)).collect();
+        let mut planes: Vec<(String, Option<u64>, [Vec3; 4], Color32)> =
+            origin_planes(app).into_iter().map(|(n, _, q)| (n.to_string(), None, q, t.origin_plane)).collect();
         // A component's origin plane takes the design Origin's fill, not construction planes'.
-        planes.extend(construction_quads_in(&shown_session).into_iter().map(|(n, _, q)| {
+        planes.extend(construction_quads_in(&shown_session).into_iter().map(|(n, feature, _, q)| {
             let origin = component_origin_item_with(&feature_names, &n).is_some();
-            (n, q, if origin { t.origin_plane } else { t.construction_plane })
+            (n, feature, q, if origin { t.origin_plane } else { t.construction_plane })
         }));
         let through = app.picking_plane() || app.preferences.reference_geometry_through_bodies;
-        for (name, q, base) in &planes {
-            let (selected, hovered) = plane_state(name);
+        for (name, feature, q, base) in &planes {
+            let (selected, hovered) = plane_state(name, *feature);
             let fill = if hovered {
                 t.origin_plane_hover
             } else if selected {
@@ -9786,8 +9804,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 "Y" => t.axis_y,
                 _ => t.axis_z,
             };
-            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n } if n == name))
-                || matches!(hover, Some(Hit::Axis { name: n }) if n == name)
+            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, .. } if n == name))
+                || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
             reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, through);
@@ -9811,9 +9829,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // Construction axes (dashed, the length of the origin axes either side) and points (a
         // small star), in the construction colour. A component's origin axis instead reads like
         // the design Origin's: solid beside its origin, dashed beyond, in the axis's own colour.
-        for (name, a, b) in construction_axis_segments_in(&shown_session).into_iter().chain(hidden_part_axis) {
-            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n } if *n == name))
-                || matches!(hover, Some(Hit::Axis { name: n }) if *n == name)
+        let hidden_part_axis = hidden_part_axis.map(|(name, a, b)| (name, None, a, b));
+        for (name, feature, a, b) in construction_axis_segments_in(&shown_session).into_iter().chain(hidden_part_axis) {
+            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, feature: f } if same_pick(&name, feature, n, *f)))
+                || matches!(hover, Some(Hit::Axis { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || browser_lit == Some(name.as_str())
                 || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
             let len = a.dist(b);
@@ -9850,14 +9869,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 s += dash * 1.6;
             }
         }
-        for (name, p) in construction_points_in(&shown_session) {
+        for (name, feature, p) in construction_points_in(&shown_session) {
             // A component's origin point is drawn as the design Origin's dot (`points_2d`) not
             // a construction star; it stays pickable as a construction point.
             if component_origin_item_with(&feature_names, &name).is_some() {
                 continue;
             }
-            let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n } if *n == name))
-                || matches!(hover, Some(Hit::ConstructionPoint { name: n }) if *n == name)
+            let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, feature: f } if same_pick(&name, feature, n, *f)))
+                || matches!(hover, Some(Hit::ConstructionPoint { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
             let col = sc.color(c4(if on { t.sel_edge } else { t.construction_geom }));
             let r = view_size * 0.04;
@@ -14046,9 +14065,10 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
                 && let Some(sp) = proj.to_screen(*p)
             {
                 let hovered =
-                    matches!(&app.viewport.hover, Some(Hit::ConstructionPoint { name: n }) if n == name) || browser_lit == Some(name.as_str());
-                let selected =
-                    highlighted.as_deref().is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n } if n == name)));
+                    matches!(&app.viewport.hover, Some(Hit::ConstructionPoint { name: n, .. }) if n == name) || browser_lit == Some(name.as_str());
+                let selected = highlighted
+                    .as_deref()
+                    .is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, .. } if n == name)));
                 let (fill, stroke) = if hovered {
                     lit_dot
                 } else if selected {
@@ -17279,7 +17299,7 @@ mod tests {
         assert!(origin.dist(Vec3::new(10., 20., 30.)) < 1e-9);
         assert!(dir.dist(Vec3::X) < 1e-9);
         let mut dialog = crate::dialogs::Dialog::for_command(&app, "construct.plane.at_angle").unwrap();
-        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into() }];
+        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
         dialog.inputs[1].items = vec![selected];
         if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut dialog.kind {
             *angle = "90 deg".into();
@@ -18681,7 +18701,7 @@ mod tests {
         let whole = pixels(&mut h, cam);
         let before = h.app.session.doc.clone();
         let undo = h.app.session.undo.len();
-        h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         h.app.start("inspect.section");
         let Some(crate::dialogs::Kind::Section { offset, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("section dialog") };
         *offset = "15 mm".into();
@@ -22212,9 +22232,9 @@ mod tests {
         let on_curve = highlight_key(&app);
         app.viewport.hover = Some(curve(3.0));
         assert_eq!(highlight_key(&app), on_curve, "the same sketch curve, the pointer elsewhere on it");
-        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None });
         let plane = highlight_key(&app);
-        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::X });
+        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::X, feature: None });
         assert_eq!(highlight_key(&app), plane, "the same plane, another point");
     }
 
@@ -25971,24 +25991,27 @@ mod tests {
     #[test]
     fn construction_point_is_pickable_only_while_visible() {
         let mut s = solidcraft_engine_app::session();
-        s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
-        s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap();
+        let point = s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap()["feature"].clone();
+        let axis_id =
+            s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap()["feature"]
+                .as_u64();
         let mut app = SolveApp::new(s, crate::Services::default());
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
         let pos = proj.to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap();
-        let is_point =
-            |hit: &Hit| hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1"}));
+        let is_point = |hit: &Hit| {
+            hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1","feature":point}))
+        };
         for prefer_free in [false, true] {
             app.preferences.prefer_free_sketch_points = prefer_free;
             assert!(pick(&app, &proj, pos).iter().any(is_point));
             assert!(pick_all(&app, &proj, pos).iter().any(is_point));
         }
         let axis_pos = proj.to_screen(Vec3::new(-20.0, 0.0, 20.0)).unwrap();
-        let axis = Hit::Axis { name: "Axis1".into() };
+        let axis = Hit::Axis { name: "Axis1".into(), feature: axis_id };
         assert!(pick(&app, &proj, axis_pos).contains(&axis));
         assert_eq!(
             crate::selection::SelInput::new("Axis", crate::selection::AXES, false).accepts(&axis, None, |_, _| false),
-            Some(Sel::Axis { name: "Axis1".into() })
+            Some(Sel::Axis { name: "Axis1".into(), feature: axis_id })
         );
         app.session.visibility.hidden_origin.extend(["Point1".into(), "Axis1".into()]);
         assert!(!pick(&app, &proj, axis_pos).contains(&axis));
@@ -26014,7 +26037,7 @@ mod tests {
         }
         assert_eq!(construction_points(&app).len(), 1);
         // It is an axis for dialogs (pattern directions, revolve axes), and hiding it hides it.
-        let (o, dir) = crate::dialogs::axis_of(&app, &Sel::Axis { name: name.clone() }).unwrap();
+        let (o, dir) = crate::dialogs::axis_of(&app, &Sel::Axis { name: name.clone(), feature: None }).unwrap();
         assert!(o.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6 && dir.dist(d) < 1e-6);
         app.session.visibility.hidden_origin.push(name);
         assert!(construction_axis_segments(&app).is_empty());
@@ -26676,7 +26699,7 @@ mod grid_plane_tests {
             !points.is_empty() && points.iter().all(|p| p[axis].abs() < 1e-3)
         };
         assert!(on(&app, 2), "the ground grid");
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 2), "a plane under the pointer outside Create Sketch moves nothing");
         app.start("sketch.create");
         assert!(on(&app, 1), "on XZ, under the pointer");
@@ -26690,7 +26713,7 @@ mod grid_plane_tests {
         // With the grid turned off, the preview still shows the plane, as an open sketch's grid does.
         app.ui.show_grid = false;
         assert!(grid(&app).is_empty());
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 1), "the preview grid is drawn even with the grid off");
     }
 
@@ -26715,10 +26738,10 @@ mod grid_plane_tests {
         };
         assert!(on(&app, 2), "the ground grid");
         // A plane under the pointer, with nothing selected, moves nothing.
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 2), "a hover alone moves nothing");
         // Select XZ: the grid lies on it before Create Sketch is clicked.
-        app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         assert!(on(&app, 1), "the selected plane shows on the grid");
         // Deselecting it returns the grid to the ground.
         app.session.selection.clear();
@@ -27342,7 +27365,7 @@ mod grid_plane_tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.start("sketch.create");
         let plain = build_highlight(&app).xray;
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         let lit = build_highlight(&app).xray;
         assert_ne!(lit, plain, "the plane under the pointer is lit");
         app.viewport.hover = None;
@@ -27705,7 +27728,7 @@ mod grid_plane_tests {
         let mut app = SolveApp::new(s, crate::Services::default());
         app.ui.perspective = false;
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
-        let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name } if name == "X"));
+        let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));
         assert!(!app.preferences.origin_axes_across_view, "short axes remain the default");
         app.preferences.origin_axes_across_view = true;
         // Far from the origin and the box, on the X axis.

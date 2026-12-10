@@ -91,7 +91,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -104,6 +104,7 @@ mod room;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
 };
+pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
     fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
@@ -374,6 +375,11 @@ pub struct BlendOptions {
     /// What is tested of the body and required of the result ([`Contract::Closed`] unless
     /// asked).
     pub contract: Contract,
+    /// Who judges that the result of a blend of a solid that passes the validity check at
+    /// level 2 passes it too: the caller's [`FinishJudge`], on the body it keeps of the result,
+    /// in place of the level-2 check of the result (which still decides where the judge does
+    /// not pass it). `None` (the default): the level-2 check alone.
+    pub judge: Option<FinishJudge>,
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -3305,7 +3311,15 @@ fn blend_impl_in(
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            match blend_running_out(body, order, kind, edges, &each, options.contract) {
+            match blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -4545,7 +4559,8 @@ fn blend_on_body_inner(
     let expect = match expect_override {
         Some(e) => e,
         None => blend_expect(k, b, contract)?,
-    };
+    }
+    .judged_by(options.judge);
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -6104,6 +6119,7 @@ fn blend_running_out(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{plan, RunOutKind};
     let kind = match kind {
@@ -6135,7 +6151,7 @@ fn blend_running_out(
         let Some(plans) = plan(k, b, &picked, kind, each)? else {
             return Ok(Ok(None));
         };
-        let expect = blend_expect(k, b, contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((plans, expect))))
     })??;
     let Some((plans, expect)) = planned else {

@@ -106,7 +106,7 @@ fn section_card_keeps_its_distance_and_flip() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
-    h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+    h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
     h.step(&json!({"start": "inspect.section"})).unwrap();
     card_is_drawn(&mut h);
     assert!(scenario::handle_at("dialog:Distance").is_some());

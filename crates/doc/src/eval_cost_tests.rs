@@ -84,6 +84,12 @@ pub(crate) struct Counts {
     pub join_unions: usize,
     /// Per-step placement joint solves made while stepping a `CapturePosition` timeline.
     pub step_joint_solves: usize,
+    /// Steps of an evaluation with driven dimensions that evaluated the parameters again
+    /// ([`super::DrivenStep`]).
+    pub driven_step_evals: usize,
+    /// Features whose change worked out ahead of the timeline ([`super::parallel::prefetch_components`])
+    /// the timeline took.
+    pub prefetched_taken: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
     /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
@@ -141,6 +147,8 @@ thread_local! {
             contact_tests: 0,
             join_unions: 0,
             step_joint_solves: 0,
+            driven_step_evals: 0,
+            prefetched_taken: 0,
             release_states_scanned: 0,
             feature_maps: 0,
             held_states_read: 0,
@@ -305,6 +313,8 @@ pub(crate) fn add(delta: Counts) {
         contact_tests,
         join_unions,
         step_joint_solves,
+        driven_step_evals,
+        prefetched_taken,
         release_states_scanned,
         feature_maps,
         held_states_read,
@@ -352,6 +362,8 @@ pub(crate) fn add(delta: Counts) {
         c.contact_tests += contact_tests;
         c.join_unions += join_unions;
         c.step_joint_solves += step_joint_solves;
+        c.driven_step_evals += driven_step_evals;
+        c.prefetched_taken += prefetched_taken;
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
@@ -3628,6 +3640,7 @@ fn marking(p: Vec3) -> FeatureKind {
         chamfer_depth: None,
         steep_flank: Default::default(),
         continuous_flanks: false,
+        cone_tip: false,
         old_auto_size: false,
         face_as_drawn: false,
         series_from_designation: false,
@@ -15733,5 +15746,286 @@ pub(in crate::eval) mod construction_state {
             let speedup = before as f64 / after.max(1) as f64;
             println!("| {parts} parts, {datums} root datums: bodies placed | {before} | {after} | {speedup:.1}x |");
         }
+    }
+}
+
+/// #28617: a step of an evaluation with driven dimensions takes the last step's values when its
+/// driven tables are the same, and the features before the first sketch that owns one are worked
+/// out ahead of the timeline.
+mod driven_steps {
+    use super::*;
+    use solidcraft_sketch::ConstraintKind;
+
+    type Step = (Vec<(String, u64, i8, i8, i8)>, BTreeMap<String, String>, u64, u64);
+
+    fn bits(vals: &BTreeMap<String, Value>) -> Vec<(String, u64, i8, i8, i8)> {
+        vals.iter().map(|(n, v)| (n.clone(), v.v.to_bits(), v.len, v.ang, v.mass)).collect()
+    }
+
+    /// What a step read before #28617, worked out afresh at every step: the reference.
+    fn old_step(doc: &Document, i: usize, st: &ModelState, defs: &[crate::expr::ParamDef], meta: &[DrivenParam], pass: u64) -> Step {
+        let solved = st.driven_params();
+        let (mut available, mut unavailable) = (BTreeMap::new(), BTreeMap::new());
+        for d in meta {
+            let own = d.feature_index == i && doc.features.get(i).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+            let (n, f) = (&d.name, &d.feature_name);
+            if own && let Some(v) = d.value {
+                available.insert(n.clone(), v);
+            } else if d.feature_index == i {
+                unavailable
+                    .insert(n.clone(), format!("circular reference: driven dimension `{n}` cannot be used in the sketch `{f}` that defines it"));
+            } else if d.feature_index > i {
+                unavailable
+                    .insert(n.clone(), format!("forward reference: driven dimension `{n}` (from `{f}`) cannot be used before `{f}` in the timeline"));
+            } else if let Some(&v) = solved.get(n) {
+                available.insert(n.clone(), v);
+            } else {
+                unavailable.insert(n.clone(), format!("driven dimension `{n}` (from `{f}`) is unavailable because `{f}` was not evaluated"));
+            }
+        }
+        let unit = crate::expr::unit_info(doc.units.trim());
+        let doc_len = unit.filter(|(k, _)| *k == crate::expr::Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
+        let (mut vals, perr) = crate::expr::eval_params_with_driven(defs, &available, &unavailable, doc_len);
+        if let Some((crate::expr::Kind::Length, scale)) = unit
+            && scale != 1.0
+        {
+            vals.insert(DESIGN_LEN.into(), Value::num(scale));
+        }
+        let (ctx, shared) = (super::super::context_digest(doc, &vals) ^ pass, super::super::shared_context_digest(doc, &vals) ^ pass);
+        (bits(&vals), perr, ctx, shared)
+    }
+
+    fn new_step(memo: &mut Option<super::super::DrivenStep>, doc: &Document, i: usize, st: &ModelState, meta: &[DrivenParam], pass: u64) -> Step {
+        let s = super::super::DrivenStep::at(memo, doc, i, st, &doc.param_defs(), meta, pass);
+        (bits(&s.vals), s.perr.clone(), s.ctx, s.shared_ctx)
+    }
+
+    /// A sketch of one line whose driven length is the parameter `name`.
+    fn driven_sketch(doc: &mut Document, name: &str, len: f64) -> u64 {
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, 0.0), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_constraint(ConstraintKind::Length { l, value: len }, None).unwrap();
+        sk.constraints.iter_mut().find(|k| k.id == c).unwrap().driven = true;
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.set_driven_dimension_param(id, &c, Some(name)).unwrap();
+        id
+    }
+
+    fn reading_box(doc: &mut Document, comp: u64, x: f64, length: &str, height: &str) {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, -40.0, 0.0)),
+            length: length.into(),
+            width: "10".into(),
+            height: height.into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    }
+
+    /// Two driven sketches, boxes before, between and after them reading their dimensions, and
+    /// parameters reading those.
+    fn two_driven(units: &str) -> Document {
+        let mut doc = Document::new("driven steps");
+        doc.units = units.into();
+        reading_box(&mut doc, 0, 0.0, "10", "4");
+        driven_sketch(&mut doc, "a", 25.0);
+        for k in 0..3 {
+            reading_box(&mut doc, 0, 30.0 * k as f64, "a", "4");
+        }
+        driven_sketch(&mut doc, "b", 15.0);
+        for k in 0..3 {
+            reading_box(&mut doc, 0, 30.0 * k as f64, "p", "b / 5");
+        }
+        for (name, expr) in [("p", "a / 2 + 1 mm"), ("q", "b * 2"), ("r", "p + q"), ("s", "12 mm")] {
+            doc.params.push(Param { name: name.into(), expr: expr.into(), unit: "mm".into(), comment: String::new(), model: false });
+        }
+        doc
+    }
+
+    /// Steps in a random order, on random states, with the stored values a driven dimension's
+    /// own sketch reads made -0.0, 0.0, NaN, infinite, 1e300 or duplicated: every step reads
+    /// what the old code worked out afresh, to the bit, and the last step's values are taken
+    /// again only when they are the same.
+    #[test]
+    fn a_step_reads_what_it_read_before_in_any_order() {
+        for units in ["mm", "in"] {
+            let doc = two_driven(units);
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+            let mut states: Vec<Arc<ModelState>> = vec![Arc::new(ModelState::default())];
+            states.extend(model.results.iter().map(|r| r.state.clone()));
+            let meta = doc.driven_params();
+            assert_eq!(meta.len(), 2);
+            let variants: Vec<Vec<DrivenParam>> = [None, Some(0.0), Some(-0.0), Some(f64::NAN), Some(f64::INFINITY), Some(1e300), Some(25.0)]
+                .into_iter()
+                .map(|v| {
+                    let mut m = meta.clone();
+                    if let Some(v) = v {
+                        m[0].value = Some(Value::length(v));
+                    }
+                    m
+                })
+                .chain(std::iter::once({
+                    let mut m = meta.clone();
+                    m.push(DrivenParam { feature_index: 0, ..meta[1].clone() });
+                    m
+                }))
+                .collect();
+            let defs = doc.param_defs();
+            let mut memo = None;
+            let mut seed = 28_617u64;
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) as usize % n
+            };
+            let steps = 600;
+            let work = counted(|| {
+                let mut last = None;
+                for _ in 0..steps {
+                    // Runs of the same step, so that the memo is taken as often as it is missed.
+                    let (i, st, m, pass) = match last {
+                        Some(l) if next(3) > 0 => l,
+                        _ => (next(doc.features.len() + 1), next(states.len()), next(variants.len()), [0, 1, u64::MAX][next(3)]),
+                    };
+                    last = Some((i, st, m, pass));
+                    let want = old_step(&doc, i, &states[st], &defs, &variants[m], pass);
+                    let got = new_step(&mut memo, &doc, i, &states[st], &variants[m], pass);
+                    assert_eq!(got, want, "{units} step {i} on state {st}, meta {m}");
+                }
+            });
+            assert!(work.driven_step_evals > 0 && work.driven_step_evals < steps, "{work:?}");
+        }
+    }
+
+    /// A stored value of -0.0 is not taken for 0.0: its bits differ, so the parameters reading it
+    /// are evaluated again.
+    #[test]
+    fn negative_zero_is_not_taken_for_zero() {
+        let doc = two_driven("mm");
+        let st = ModelState::default();
+        let mut meta = doc.driven_params();
+        let sketch = meta[0].feature_index;
+        let mut memo = None;
+        for v in [0.0, -0.0, -0.0, 0.0] {
+            meta[0].value = Some(Value::length(v));
+            let want = old_step(&doc, sketch, &st, &doc.param_defs(), &meta, 7);
+            assert_eq!(new_step(&mut memo, &doc, sketch, &st, &meta, 7), want, "{v}");
+            assert_eq!(memo.as_ref().unwrap().vals["a"].v.to_bits(), v.to_bits());
+        }
+    }
+
+    /// The parameters are evaluated once for each change of the driven tables, not once for
+    /// each feature: a design of 61 features with two driven sketches evaluates them at most
+    /// four times, where it evaluated them 61 times.
+    #[test]
+    fn the_parameters_are_evaluated_once_per_change_of_the_driven_tables() {
+        let mut doc = Document::new("driven tables");
+        driven_sketch(&mut doc, "a", 25.0);
+        for k in 0..30 {
+            reading_box(&mut doc, 0, 15.0 * k as f64, "a / 5", "4");
+        }
+        driven_sketch(&mut doc, "b", 15.0);
+        for k in 0..29 {
+            reading_box(&mut doc, 0, 15.0 * k as f64, "b / 5", "a / 5");
+        }
+        let features = doc.features.len();
+        assert_eq!(features, 61);
+        let mut model = Model::new();
+        let cold = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        assert!(cold.driven_step_evals <= 4, "{cold:?}");
+        assert!(features >= 15 * cold.driven_step_evals);
+        let st = model.state();
+        let first = &st.bodies[0].body;
+        assert!((kernel::measure(first).unwrap().volume - 5.0 * 10.0 * 4.0).abs() < 1e-6);
+        let last = &st.bodies[58].body;
+        assert!((kernel::measure(last).unwrap().volume - 3.0 * 10.0 * 5.0).abs() < 1e-6);
+        let warm = counted(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0);
+        assert!(warm.driven_step_evals <= 4, "{warm:?}");
+    }
+
+    /// Parts of a box (its body name pinned) with two holes cut in it, each in its own component.
+    fn holed_parts(doc: &mut Document) {
+        for k in 0..3 {
+            let comp = doc.add_component(Some(&format!("Part{k}")), 0).unwrap();
+            let x0 = 40.0 * k as f64;
+            let body = format!("Plate{k}");
+            let kind = FeatureKind::Box {
+                corner: point_expr(Vec3::new(x0, 0.0, 0.0)),
+                length: "20".into(),
+                width: "20".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            let id = doc.add_feature(kind, None).unwrap();
+            let f = doc.feature_mut(id).unwrap();
+            f.component = comp;
+            f.body_names = vec![body.clone()];
+            for y in [6.0, 14.0] {
+                let kind = FeatureKind::Cylinder {
+                    base: point_expr(Vec3::new(x0 + 10.0, y, -1.0)),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "2".into(),
+                    height: "12".into(),
+                    operation: Operation::Cut,
+                    references: Vec::new(),
+                };
+                let id = doc.add_feature(kind, None).unwrap();
+                let f = doc.feature_mut(id).unwrap();
+                f.component = comp;
+                f.participants = vec![body.clone()];
+            }
+        }
+    }
+
+    /// The features before the first sketch that owns a driven dimension are worked out ahead
+    /// of the timeline, as many as in the same design without it, and the model is the one
+    /// worked out on one thread, to the bit. A driven sketch first leaves nothing to work out
+    /// ahead, as before.
+    #[test]
+    fn features_before_the_first_driven_sketch_are_worked_out_ahead() {
+        type Snap = (Vec<(u64, u64, Option<String>, Option<String>, bool)>, Vec<(String, u64, u64, Vec<String>)>);
+        let snap = |m: &Model| -> Snap {
+            let results = m.results.iter().map(|r| (r.id, r.fingerprint, r.error.clone(), r.warning.clone(), r.skipped)).collect();
+            let st = m.state();
+            let bodies = st
+                .bodies
+                .iter()
+                .map(|b| (b.name.clone(), b.component, kernel::measure(&b.body).unwrap().volume.to_bits(), (*crate::naming::face_names(b)).clone()))
+                .collect();
+            (results, bodies)
+        };
+        // No driven sketch, one after the parts, one before them.
+        let taken = [None, Some(false), Some(true)].map(|driven_first| {
+            let mut doc = Document::new("ahead");
+            if driven_first == Some(true) {
+                driven_sketch(&mut doc, "a", 25.0);
+            }
+            holed_parts(&mut doc);
+            if driven_first == Some(false) {
+                driven_sketch(&mut doc, "a", 25.0);
+            }
+            reading_box(&mut doc, 0, 0.0, if driven_first.is_some() { "a" } else { "25" }, "4");
+            let mut ahead = Model::new();
+            let work = counted(|| super::super::parallel::with_cores(4, || ahead.evaluate(&doc)));
+            let mut one = Model::new();
+            super::super::parallel::with_cores(1, || one.evaluate(&doc));
+            assert!(ahead.results.iter().all(|r| r.error.is_none()), "{:?}", ahead.results.iter().find(|r| r.error.is_some()));
+            assert_eq!(snap(&ahead), snap(&one), "driven first: {driven_first:?}");
+            assert_eq!(ahead.context, one.context);
+            work.prefetched_taken
+        });
+        assert!(taken[0] > 0, "the parts are worked out ahead without driven dimensions: {taken:?}");
+        assert_eq!(taken[1], taken[0], "and as many before a driven sketch: {taken:?}");
+        assert_eq!(taken[2], 0, "and none after one: {taken:?}");
     }
 }

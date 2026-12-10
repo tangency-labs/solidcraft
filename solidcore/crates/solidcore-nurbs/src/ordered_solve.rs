@@ -5,7 +5,7 @@
 //! Deviations: malformed public dimensions are refused before allocation or
 //! reduction; allocation failure uses the standard kernel failure path.
 //!
-//! Moved from solidcore's `geom::ordered_solve` into the neutral `cad-nurbs` with its refusal
+//! Moved from solidcore's `geom::ordered_solve` into the neutral `solidcore-nurbs` with its refusal
 //! ([`LinearSolveFailure`]); the kernel re-exports both and turns the refusal into its
 //! `SolidError` (`NurbsFailure::LinearSolve`) where it propagates one.
 

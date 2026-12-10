@@ -4964,7 +4964,19 @@ pub(crate) fn evaluate_binormal_in(
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
         // that method calls this one only with bUse3DOnly set to TRUE, so this will
         // never happen. (status ignored upstream, passed on by the fork)
-        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true)?;
+        //
+        // Not upstream (tangency-labs/solidcore#3399): a trim built here that would raise its
+        // edge is fitted again tightly (`Caches::refit_raising_trims`, [`refit_raising_trim`]),
+        // as a boolean's cover test fits its trims. Fitted at the edge's own tolerance, the
+        // trim lies anywhere within that tolerance of the edge, and `SetUVTrimCurve` raises the
+        // edge to twice its distance: an r1 fillet's stitch over a box union's corner
+        // (`issue_17896_plane_line_trims_are_not_copied`) raised a 4e-5 edge to 6.54e-5 for a
+        // trim fitted 3.27e-5 from it, and kept 4e-5 where the same fit came out 1.97e-5 away;
+        // which of the two the fit gives turns on the last bits of the edge's geometry.
+        let refit = k.caches.refit_raising_trims.replace(true);
+        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true);
+        k.caches.refit_raising_trims.set(refit);
+        let fetch = fetch?;
         fetch.status?;
     }
     let b = brep.get();

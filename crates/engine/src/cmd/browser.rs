@@ -938,7 +938,7 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "unisolate requires visible:true"));
     }
-    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate"].iter().any(|k| p.get(*k).is_some()) {
+    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
@@ -1004,9 +1004,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
     }
+    if p.get("path").is_some_and(|v| !v.is_null()) && p.get("features").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
+    }
     if let Some(value) = p.get("tree_folders") {
-        if ["items", "folder", "joints", "paths"].iter().any(|k| p.get(*k).is_some()) {
-            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `joints` or `paths`, not several"));
+        if ["items", "folder", "features", "joints", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints` or `paths`, not several"));
         }
         let keys = value
             .as_array()
@@ -1057,8 +1060,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if p.get("items").is_some() || p.get("folder").is_some() {
-            return Err(bad(cmd, "give paths, items or folder, not several"));
+        if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if bool_(p, "isolate").unwrap_or(false) {
@@ -5851,6 +5854,45 @@ mod tests {
         assert!(all.as_array().unwrap().contains(&one[0]) && one[0] != all[0], "the copy's body: {one} of {all}");
         let e = s.execute("browser.visibility", &json!({"visible": false, "features": ["Sphere1"], "path": [first]})).expect_err("other component");
         assert!(e.to_string().contains("component"), "{e}");
+    }
+
+    #[test]
+    fn visibility_rejects_path_without_features_and_conflicting_selectors() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root"}));
+        let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        let box_id = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0]}))["feature"].as_u64().unwrap();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+
+        for (params, expected_terms) in [
+            (json!({"visible": false, "path": [first]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "folder": "all"}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "items": ["Root"]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "paths": [[first]]}), vec!["path", "features", "paths"]),
+            (json!({"visible": false, "path": [first], "tree_folders": ["c0/bodies"]}), vec!["path", "features", "paths"]),
+            (json!({"visible": true, "path": [first], "unisolate": true}), vec!["unisolate takes no targets"]),
+            (json!({"visible": false, "paths": [[first]], "features": [box_id]}), vec!["not several"]),
+            (json!({"visible": false, "tree_folders": ["c0/bodies"], "features": [box_id]}), vec!["not several"]),
+        ] {
+            let before = s.visibility.clone();
+            let err = s.execute("browser.visibility", &params).expect_err("must reject").to_string();
+            for term in expected_terms {
+                assert!(err.contains(term), "{params}: expected `{term}` in `{err}`");
+            }
+            assert_eq!(s.visibility, before, "{params}: rejected call must not mutate visibility");
+        }
+
+        run(&mut s, "browser.visibility", json!({"visible": false, "features": [box_id], "path": [second]}));
+        assert_eq!(s.visibility.hidden_bodies.len(), 1);
+        run(&mut s, "browser.visibility", json!({"visible": true, "features": [box_id], "path": [second]}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+
+        run(&mut s, "browser.visibility", json!({"visible": false, "paths": [[first]]}));
+        assert_eq!(s.visibility.hidden_occurrences, vec![vec![first]]);
+
+        run(&mut s, "browser.visibility", json!({"visible": true, "path": null, "folder": "bodies"}));
+        assert!(s.visibility.hidden_occurrences.is_empty());
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     use solidcraft_doc::{BrowserEntry, MAX_GROUP_NESTING};

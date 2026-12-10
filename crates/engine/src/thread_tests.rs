@@ -1280,6 +1280,132 @@ fn a_chamfer_on_a_threaded_holes_rim_off_the_origin_is_its_own_countersink() {
     assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "the chamfered block fails the check");
 }
 
+/// An M10 bolt 30 long threaded over its whole length, `extra` its Thread's own options: the
+/// thread starts from its top (z = 30).
+fn m10_bolt(extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Bolt"}));
+    let mut ask = json!({"face": [5, 0, 15], "from": [5, 0, 30], "designation": "M10", "modeled": true});
+    ask.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    run(&mut s, "solid.thread", ask);
+    s
+}
+
+/// A 30 mm block with an 8.5 mm hole through it from its top (z = 30), tapped M10 over its whole
+/// length from the top (the wall set to M10's minor diameter D1 = 10 - 1.082532 x 1.5 first),
+/// `extra` its Thread's own options.
+fn m10_tapped_block(extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 30], "diameter": 8.5, "depth": 40}));
+    let mut ask = json!({"face": [4.25, 0, 15], "from": [4.25, 0, 30], "designation": "M10", "modeled": true});
+    ask.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    run(&mut s, "solid.thread", ask);
+    s
+}
+
+/// The standard lead-in chamfer of an M10 bolt, 1 x 45° on its top end, two ways: the Thread's
+/// own chamfered start (`tip: start`, 1 mm deep at 45°), and a Chamfer of the top rim, 1 mm,
+/// after the Thread. Both are one construction, the cut by the chamfer's cone that trims the
+/// thread's last teeth (#12993's), so both leave the same valid solid as the threaded bolt kept
+/// within the cone at 45° through the circle 1 mm in from the crest on the top face
+/// (solid.cone, intersect: radius 4 at the top, 5 at z = 29), with the same faces.
+#[test]
+fn an_m10_bolts_end_chamfer_trims_its_thread_by_one_construction() {
+    let plain = exact_volume(&m10_bolt(json!({})), "Bolt");
+    let r = cylinder_radii(&m10_bolt(json!({})), "Bolt").into_iter().fold(0.0, f64::max);
+    assert!((r - 5.0).abs() < 1e-6, "the crest's radius {r}");
+    let d = 1.0;
+    let own = m10_bolt(json!({"tip": "start", "chamfer_depth": d, "chamfer_angle": "45 deg"}));
+    let mut after = m10_bolt(json!({}));
+    // picked on the crest's arc of the top rim (at y = 0, where the groove does not reach the top)
+    run(&mut after, "solid.chamfer", json!({"edges": [[5, 0, 30]], "distance": d}));
+    let mut oracle = m10_bolt(json!({}));
+    let reach = r + 31.0 - d;
+    run(&mut oracle, "solid.cone", json!({"base": [0, 0, -1], "radius": reach, "height": reach, "operation": "intersect", "targets": ["Bolt"]}));
+    let want = exact_volume(&oracle, "Bolt");
+    let ring = PI * d * d * (r - d / 3.0);
+    for (what, s) in [("the Thread's chamfered start", &own), ("a Chamfer after the Thread", &after)] {
+        let got = exact_volume(s, "Bolt");
+        assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "{what}: leaves {got}, the cone {want}");
+        assert!(plain - got > 0.0 && plain - got <= ring * (1.0 + 1e-6), "{what}: took off {}, the ring {ring}", plain - got);
+        let (st, ost) = (s.model.state(), oracle.model.state());
+        let (body, cut) = (&st.body("Bolt").unwrap().body, &ost.body("Bolt").unwrap().body);
+        same_faces(body, cut, what);
+        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the bolt fails the check");
+    }
+}
+
+/// The same for an M10 tapped through hole: the Thread's own chamfered start (`tip: start`,
+/// 1 mm deep at 45°, measured from the minor diameter) and a Chamfer of the top rim, 1 mm, after
+/// the Thread, are the one cut by the countersink's cone (#12993's): the block cut by the cone at
+/// 45° whose foot on the top face is the circle 1 mm out from the crest (D1 / 2 = 4.188), with
+/// the same faces.
+#[test]
+fn an_m10_tapped_holes_entry_chamfer_trims_its_thread_by_one_construction() {
+    let r = (10.0 - 1.082532 * 1.5) / 2.0;
+    let plain = exact_volume(&m10_tapped_block(json!({})), "Block");
+    let crest = cylinder_radii(&m10_tapped_block(json!({})), "Block").into_iter().fold(f64::INFINITY, f64::min);
+    assert!((crest - r).abs() < 1e-6, "the crest's radius {crest}, not D1 / 2 = {r}");
+    let d = 1.0;
+    let own = m10_tapped_block(json!({"tip": "start", "chamfer_depth": d, "chamfer_angle": "45 deg"}));
+    let mut after = m10_tapped_block(json!({}));
+    // picked on the crest's arc of the top rim (at y = 0, where the groove does not reach the top)
+    run(&mut after, "solid.chamfer", json!({"edges": [[r, 0, 30]], "distance": d}));
+    let oracle = countersunk(m10_tapped_block(json!({})), r + d);
+    let want = exact_volume(&oracle, "Block");
+    let ring = PI * d * d * (r + d / 3.0);
+    for (what, s) in [("the Thread's chamfered start", &own), ("a Chamfer after the Thread", &after)] {
+        let got = exact_volume(s, "Block");
+        assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "{what}: leaves {got}, the countersink {want}");
+        assert!(plain - got > 0.0 && plain - got <= ring * (1.0 + 1e-6), "{what}: took off {}, the ring {ring}", plain - got);
+        let (st, ost) = (s.model.state(), oracle.model.state());
+        let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
+        same_faces(body, cut, what);
+        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the block fails the check");
+        assert_eq!(faces_inside_the_countersink(s, "Block", r + d, 1e-3), Vec::<u32>::new(), "{what}");
+    }
+}
+
+/// An M30 tapped pocket 5 mm deep in a 40 mm lid (#25509's), chamfered 3 mm on its rim after
+/// the Thread: the countersink reaches 3.375 mm down (its margin, d / 8, past the chamfer's foot
+/// on the wall), past where the thread's groove stops square short of the pocket's floor, so the
+/// part's material within it is bounded by the groove's square end (a plane through the axis)
+/// as well as by the rim's faces. That end is the thread's own, so the chamfer is the cut by its
+/// cone, as a frustum at 45° through the circle 3 mm out from the crest on the top face (D1 / 2
+/// = 13.106) cuts it, its small end 0.5 inside the crest at 3.5 deep, clear of the floor at 5.
+/// Before, the groove's end was taken for material the chamfer runs into, and it was refused
+/// (the largest that fits 2.172 mm).
+#[test]
+fn a_chamfer_after_a_thread_past_its_grooves_square_end_is_the_countersink() {
+    let lid = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Lid"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 30, "depth": 5}));
+        run(&mut s, "solid.thread", json!({"face": [15, 0, 17.5], "from": [15, 0, 20], "designation": "M30", "modeled": true}));
+        s
+    };
+    let r = (30.0 - 1.082532 * 3.5) / 2.0;
+    let crest = cylinder_radii(&lid(), "Lid").into_iter().fold(f64::INFINITY, f64::min);
+    assert!((crest - r).abs() < 1e-6, "the crest's radius {crest}, not D1 / 2 = {r}");
+    let plain = exact_volume(&lid(), "Lid");
+    let d = 3.0;
+    let mut s = lid();
+    run(&mut s, "solid.chamfer", json!({"edges": [[r, 0, 20]], "distance": d}));
+    let mut oracle = lid();
+    let base = r + d + 1.0;
+    run(
+        &mut oracle,
+        "solid.cone",
+        json!({"base": [0, 0, 21], "radius": base, "top_radius": r - 0.5, "height": -(d + 1.5), "operation": "cut", "targets": ["Lid"]}),
+    );
+    let (got, want) = (exact_volume(&s, "Lid"), exact_volume(&oracle, "Lid"));
+    assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
+    let ring = PI * d * d * (r + d / 3.0);
+    assert!(plain - got > 0.0 && plain - got <= ring * (1.0 + 1e-6), "took off {}, the ring {ring}", plain - got);
+    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Lid").unwrap().body).unwrap().is_none());
+}
+
 /// A chamfer on #12993's tapped hole too large for the top face, 10 mm (its foot r + 10 = 15.05
 /// is past the block's sides at 15), is refused, and the block left as it was: the cone would
 /// cut through the sides, so the material within it is not bounded by the rim's faces alone,

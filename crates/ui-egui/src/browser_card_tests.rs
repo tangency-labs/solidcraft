@@ -1427,7 +1427,7 @@ fn history_bodies_and_origin_work_with_browser_hidden() {
     h.step(&json!({"move":[plane.x, plane.y]})).unwrap();
     assert_eq!(h.app.viewport.hover_plane.as_deref(), Some("XY"));
     h.step(&json!({"click":[plane.x, plane.y]})).unwrap();
-    assert_eq!(h.app.session.selection, [Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, [Sel::Plane { name: "XY".into(), feature: None }]);
     h.step(&json!({"click":[plane.x, plane.y],"button":"right"})).unwrap();
     assert_eq!(h.app.menu.target, Target::OriginPlane { name: "XY".into() });
     crate::context_menu::close(&mut h.app);
