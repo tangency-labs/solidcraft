@@ -4379,12 +4379,17 @@ fn build<'a>(
         if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
             continue;
         }
-        // Every joint end before `from` is in a group walked before this one, so the search starts
-        // at `from`: starting at the first joint made the groups of a large design quadratic.
-        let hold =
-            group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
-                joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).skip(nth).find(|occ| group.contains(occ) && worlds.has(*occ))
-            });
+        // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
+        // this one, so the search starts at `from`: starting at the first joint made the groups of
+        // a large design quadratic.
+        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+            joints
+                .iter()
+                .skip(nth / 2)
+                .flat_map(|j| [j.a.occurrence, j.b.occurrence])
+                .skip(nth % 2)
+                .find(|occ| group.contains(occ) && worlds.has(*occ))
+        });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
