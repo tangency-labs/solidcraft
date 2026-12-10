@@ -9129,3 +9129,28 @@ mod combine_placement_reads {
         }
     }
 }
+
+/// Refs #2046: picking Chamfer1 before its joined boss must still chamfer every copy.
+#[test]
+fn rectangular_pattern_of_a_joined_boss_chamfers_every_copy_in_either_pick_order() {
+    for features in [["Chamfer1", "Extrude2"], ["Extrude2", "Chamfer1"]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch1"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 120], [0, 120]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [10, 30, 5]}, "name": "Sketch2"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 50], [15, 50], [15, 62.6], [5, 62.6]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 5, "operation": "join"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[10, 62.6, 10]], "distance": 1}));
+        run(&mut s, "solid.pattern.rectangular", json!({"count1": "3", "dir1": [0, 1, 0], "features": features, "spacing1": "20 mm"}));
+        // Plate plus three bosses, each losing a triangular prism to its chamfer:
+        // 20*120*5 + 3*(10*12.6*5 - 1*1*10/2) = 13875 mm³.
+        let expected = 20.0 * 120.0 * 5.0 + 3.0 * (10.0 * 12.6 * 5.0 - 1.0 * 1.0 * 10.0 / 2.0);
+        assert!(rel(volume(&mut s), expected) < 1e-9, "{features:?}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measured["body_count"], 1);
+        assert_eq!(measured["bodies"][0]["closed"], true);
+    }
+}
