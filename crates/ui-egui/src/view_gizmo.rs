@@ -11,10 +11,15 @@
 //! The snapshot is scaled so its longest side is 2 and packed as 16-bit whole numbers of
 //! 1/10000 ([`snapshot`]): every body is the same size in the gizmo, and the stored form stays
 //! small. Faces and edges keep their identities, so the gizmo can light one face and outline it.
+//! A body with more triangles than the snapshot may hold is thinned first, when it can be
+//! (`thinned`): outlines lose their collinear points and flat faces are triangulated again, to
+//! within a thousandth of the body's longest side at most, with each face kept (and so its colour).
 use solidcraft_engine::geom::MeshGeom;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use cad_geom::feature_simplify::{FaceChains, FaceMesh, simplify_polyline};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::{Mesh, Vec3Geom};
@@ -27,10 +32,16 @@ use crate::selection::{BODIES, SelInput};
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
 
-/// Bodies with more triangles cannot be the gizmo: the snapshot of one at the limit stays well
-/// inside a settings profile (about 300 KiB of its 1 MiB), and the gizmo redraws every triangle
-/// while the view turns.
+/// Bodies with more triangles cannot be the gizmo as they are: the snapshot of one at the limit
+/// stays well inside a settings profile (about 300 KiB of its 1 MiB), and the gizmo redraws every
+/// triangle while the view turns. A body over it is thinned to fit when it can be
+/// ([`THINNING`]); only one that cannot be is refused.
 pub const MAX_TRIANGLES: usize = 10_000;
+/// How far a body over [`MAX_TRIANGLES`] may be thinned, tried in this order until it fits, as
+/// parts of its longest side: first only what changes nothing (collinear points, flat faces
+/// triangulated again), then outlines moved by up to a quarter, a half and one thousandth of the
+/// side. The navigator is a few hundred pixels across, so the last is far under a pixel.
+const THINNING: [f64; 4] = [0.0, 2.5e-4, 5e-4, 1e-3];
 /// Caps on what a stored snapshot may hold (the preferences file is input like any other).
 const MAX_EDGES: usize = 10_000;
 const MAX_EDGE_POINTS: usize = 50_000;
@@ -90,23 +101,42 @@ pub struct Shape {
 
 impl Shape {
     /// The snapshot of `mesh` with its colours (`None` when it is empty, flat to a point, or
-    /// too large).
+    /// too large and not to be thinned to fit).
     pub fn of(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, face_colours: &BTreeMap<u32, [u8; 3]>) -> Option<Shape> {
-        if !fits(mesh) {
-            return None;
-        }
-        Shape::from_json(&snapshot(name, mesh, colour, face_colours)?)
+        Shape::of_with(name, mesh, colour, face_colours, &|_| None).ok()
+    }
+
+    /// [`Shape::of`] with what is known of each face's exact surface (`Some(true)`: a plane), and
+    /// the message id of why a body can't be the gizmo.
+    fn of_with(
+        name: &str,
+        mesh: &Mesh,
+        colour: Option<[u8; 3]>,
+        face_colours: &BTreeMap<u32, [u8; 3]>,
+        planar: &dyn Fn(u32) -> Option<bool>,
+    ) -> Result<Shape, &'static str> {
+        const TOO_DETAILED: &str = "view_gizmo.too_detailed";
+        let mesh = fitted(mesh, planar)?;
+        let stored = snapshot(name, &mesh, colour, face_colours).ok_or(TOO_DETAILED)?;
+        Shape::from_json(&stored).ok_or(TOO_DETAILED)
     }
 
     /// The snapshot of a body of the session's design, in the colours the viewport draws it.
     pub fn of_body(session: &solidcraft_engine::Session, name: &str) -> Option<Shape> {
-        let st = session.world_state().ok()?;
-        let b = st.body(name)?;
+        Shape::of_named_body(session, name).ok()
+    }
+
+    /// [`Shape::of_body`], or why the body can't be the gizmo (a message id).
+    fn of_named_body(session: &solidcraft_engine::Session, name: &str) -> Result<Shape, &'static str> {
+        let st = session.world_state().map_err(|_| "view_gizmo.no_such_body")?;
+        let b = st.body(name).ok_or("view_gizmo.no_such_body")?;
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let colour = session.doc.body_color(b).map(|c| c.map(to8));
         let faces =
             session.doc.face_colors(b).into_iter().filter_map(|(f, look)| Some((u32::try_from(f).ok()?, look.color))).take(MAX_TRIANGLES).collect();
-        Shape::of(name, &b.mesh(), colour, &faces)
+        // The kernel knows which faces are planes; a mesh body's faces are judged by their mesh.
+        let planar = |face: u32| (!b.body.is_mesh()).then(|| b.body.planar_face(face as usize).is_some());
+        Shape::of_with(name, &b.mesh(), colour, &faces, &planar)
     }
 
     /// The stored form, as [`Shape::from_json`] reads it.
@@ -221,7 +251,8 @@ impl Shape {
     }
 }
 
-/// A mesh the gizmo can draw: some triangles, not too many, and not too long and thin.
+/// A mesh the gizmo can draw as it is: some triangles, not too many, and not too long and thin.
+#[cfg(test)]
 fn fits(mesh: &Mesh) -> bool {
     refusal(mesh).is_none()
 }
@@ -231,8 +262,58 @@ fn refusal(mesh: &Mesh) -> Option<&'static str> {
     if !(1..=MAX_TRIANGLES).contains(&mesh.triangles.len()) {
         return Some("view_gizmo.too_detailed");
     }
-    let (thinnest, widest) = widths(&mesh.positions);
-    (!(widest > 0.0 && thinnest * MAX_ASPECT * (1.0 + ASPECT_SLACK) >= widest)).then_some("view_gizmo.too_thin")
+    is_thin(&mesh.positions).then_some("view_gizmo.too_thin")
+}
+
+/// Whether the points are too long and thin, or flat, to be the gizmo.
+fn is_thin(points: &[Vec3]) -> bool {
+    let (thinnest, widest) = widths(points);
+    !(widest > 0.0 && thinnest * MAX_ASPECT * (1.0 + ASPECT_SLACK) >= widest)
+}
+
+/// The mesh the gizmo is made from: `mesh` itself when it is within the limits, else (when it is
+/// only too detailed) the same body thinned to fit, else why it can't be (a message id). The
+/// thinning is for drawing the navigator only: no model decision reads it.
+fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Cow<'a, Mesh>, &'static str> {
+    let Some(reason) = refusal(mesh) else { return Ok(Cow::Borrowed(mesh)) };
+    // Only a body with too many triangles is thinned; a thin one stays refused, as it was.
+    if mesh.triangles.len() <= MAX_TRIANGLES || is_thin(&mesh.positions) {
+        return Err(reason);
+    }
+    thinned(mesh, planar).map(Cow::Owned).ok_or(reason)
+}
+
+/// `mesh` with its faces' outlines and flat faces thinned until it has no more than
+/// [`MAX_TRIANGLES`] triangles, by the least of [`THINNING`] that gets there (`None`: none does).
+/// The faces, their colours' keys and the edges' faces are the ones the body has.
+fn thinned(mesh: &Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Option<Mesh> {
+    let chains = FaceChains::new(&FaceMesh { positions: &mesh.positions, triangles: &mesh.triangles, tri_face: &mesh.tri_face })?;
+    let size = chains.size();
+    let fill = |loops: &[Vec<[f64; 2]>]| solidcraft_kernel::tessellate::triangulate_planar(loops).ok();
+    for part in THINNING {
+        let tolerance = (part * size).max(size * 1e-9);
+        let Some(thin) = chains.simplify(tolerance, planar, &fill) else { continue };
+        if thin.triangles.len() > MAX_TRIANGLES {
+            continue;
+        }
+        let candidate = Mesh {
+            normals: vec![Vec3::Z; thin.positions.len()],
+            positions: thin.positions,
+            triangles: thin.triangles,
+            tri_face: thin.tri_face,
+            // The outlines follow the thinned faces to the same tolerance.
+            edges: mesh.edges.iter().map(|line| simplify_polyline(line, tolerance)).collect(),
+            display_only_edges: mesh.display_only_edges,
+            seams: mesh.seams.clone(),
+            smooth_edges: mesh.smooth_edges.clone(),
+            sharp_edges: mesh.sharp_edges.clone(),
+            edge_faces: mesh.edge_faces.clone(),
+        };
+        if refusal(&candidate).is_none() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The thinnest and the widest the points are across, measured along the three axes, the six
@@ -406,12 +487,7 @@ fn set_body(app: &mut SolveApp, name: Option<&str>) -> Result<(), String> {
 
 /// The snapshot of body `name`, or why it can't be the navigator (a message id).
 fn snapshot_of(session: &solidcraft_engine::Session, name: &str) -> Result<Shape, &'static str> {
-    let st = session.world_state().map_err(|_| "view_gizmo.no_such_body")?;
-    let body = st.body(name).ok_or("view_gizmo.no_such_body")?;
-    if let Some(reason) = refusal(&body.mesh()) {
-        return Err(reason);
-    }
-    Shape::of_body(session, name).ok_or("view_gizmo.too_detailed")
+    Shape::of_named_body(session, name)
 }
 
 /// `view.navigator`, after the engine checked its parameters: set what it names, then reply with

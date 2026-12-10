@@ -1717,9 +1717,15 @@ view's edge colour) and whether the rotation arrows and Home button go around it
 previews the panel's choices while it is open. OK runs `view.navigator`, which scripts and
 `engine.execute` run too without opening anything:
 `{"style": "custom", "body": "Body1", "texture": "modeled", "arrows": true, "home": false}` (any
-subset; `"body": null` goes back to the signed axes) returns the whole navigator. A body over
-10,000 triangles is refused, and so is a long or flat one: measured across the axes and the
-diagonals, its thinnest width must be at least a fifth of its widest. The body is kept as a
+subset; `"body": null` goes back to the signed axes) returns the whole navigator. A body of up to
+10,000 triangles is kept exactly. A body with more is thinned to fit when it can be: its outlines
+lose their collinear points and its flat faces are triangulated again, which often is enough;
+if not, the outlines are moved by at most 0.025%, then 0.05%, then 0.1% of the body's longest
+side (far under a pixel at the navigator's size), whichever is the least that fits. Every face
+stays, so its colour does, and the surface stays closed. A body that cannot be brought to
+10,000 triangles that way (a mostly curved one, say) is refused. So is a long or flat one:
+measured across the axes and the diagonals, its thinnest width must be at least a fifth of its
+widest. The body is kept as a
 snapshot with the preferences and in settings profiles (`settings.profile.*`, as `view_gizmo`), so
 it stays across runs and designs and travels with an exported profile.
 
