@@ -2653,6 +2653,31 @@ fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
 }
 
 #[test]
+fn an_entry_with_host_ui_false_stays_out_of_the_plugins_group_and_menu() {
+    let declared = |name: &str, extra: Value| -> solidcraft_engine::plugin::Entry {
+        let mut value = json!({"name":name,"effect":"edit","input_schema":{"type":"object"}});
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    };
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = listed("agent", vec![declared("design", json!({"host_ui": false})), declared("form", json!({})), declared("run", json!({"host_ui": false}))]);
+    plugin.panel_entries = ["design".to_owned()].into();
+    app.plugin_menu.listed = vec![plugin];
+    assert_eq!(
+        ribbon_buttons(&app).iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+        ["plugin_entry:agent:form"],
+        "entries that opt out of the host UI have no Plugins group button"
+    );
+    let Some(menu) = rows(&app).pop().map(|row| row.children).filter(|children| !children.is_empty()).or_else(|| rows(&app).pop().map(|row| vec![row])) else {
+        panic!("the plugin keeps its menu row")
+    };
+    assert_eq!(menu.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["entry:0:1"], "and no Plugins menu row; the other entry keeps its index");
+    assert_eq!(app.plugin_menu.listed[0].entries.len(), 3, "the entries stay in the plugin's command list");
+    app.toolbar_custom.load(&json!({"version":4,"panels":{"DESIGN/MODEL/CREATE":["agent.run"]}}));
+    assert!(!ribbon_buttons(&app).iter().any(|b| b.id == "plugin_entry:agent:run"), "even a saved pin brings no button for an entry with no host UI");
+}
+
+#[test]
 fn ribbon_group_button_and_arrow_open_the_dropdown_and_selection_opens_the_entry_dialog() {
     let mut h = crate::scenario::Harness::new();
     h.call("ui.resize", json!({"width":2400.0,"height":900.0}));

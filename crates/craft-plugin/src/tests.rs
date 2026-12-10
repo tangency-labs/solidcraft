@@ -2286,6 +2286,30 @@ fn slot_declarations_support_custom_labels_and_model_group_flags() {
 }
 
 #[test]
+fn host_ui_false_declares_an_entry_with_no_menu_or_ribbon_item() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([
+        {"name": "run", "effect": "edit", "host_ui": false},
+        {"name": "form", "effect": "edit"},
+        {"name": "shown", "effect": "edit", "host_ui": true}
+    ]);
+    let parsed = parse(&value).expect("valid manifest");
+    let entries = &parsed.runtime.unwrap().entries;
+    assert_eq!(entries.iter().map(|e| e.host_ui).collect::<Vec<_>>(), [Some(false), None, Some(true)]);
+    assert_eq!(serde_json::to_value(&entries[0]).unwrap()["host_ui"], json!(false));
+    assert!(serde_json::to_value(&entries[1]).unwrap().get("host_ui").is_none(), "an unset field is not written back");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false, "slots": [{"kind": "menu", "name": "File"}]}]);
+    assert!(parse(&value).is_err(), "an entry with no host UI cannot also name a slot");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false}]);
+    value["runtime"]["ribbon_groups"] = json!([{"label": "Tools", "entries": ["run"]}]);
+    assert!(parse(&value).is_err(), "nor sit in a ribbon group");
+}
+
+#[test]
 fn file_conditions_are_typed_host_facts_and_cannot_be_spoofed_by_options() {
     let schema = json!({"type":"object","required":["parts"],"properties":{
         "extension":{"type":"string"},
