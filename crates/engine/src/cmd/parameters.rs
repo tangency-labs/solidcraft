@@ -972,7 +972,8 @@ fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions 
         // The completion shows the parameter's own unit, so it reads `display_value`; a text
         // parameter shows its words, quoted (#29737), not a number it has none of.
         let v = match &r.text {
-            Some(t) => format!("'{t}'"),
+            Some(t) if r.error.is_none() => format!("'{t}'"),
+            Some(_) => "error".into(),
             None => r.display_value.or(r.value).map(|v| format!("{v:.4} {}", r.unit).trim().to_string()).unwrap_or_else(|| "error".into()),
         };
         let mut detail = format!("{} = {v}", r.expression);

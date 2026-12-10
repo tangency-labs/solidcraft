@@ -159,6 +159,29 @@ pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
         .is_some_and(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
 }
 
+/// Whether the char at `at` is inside a text in quotes (`'…'` or `"…"`, a doubled quote within
+/// it standing for one), as the text parameters' expressions read them.
+fn in_quotes(text: &str, at: usize) -> bool {
+    let chars: Vec<char> = text.chars().take(at).collect();
+    let mut open: Option<char> = None;
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        match open {
+            None if c == '\'' || c == '"' => open = Some(c),
+            Some(q) if c == q => {
+                if chars.get(i + 1) == Some(&q) {
+                    i += 1;
+                } else {
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    open.is_some()
+}
+
 pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let ctx = ui.ctx().clone();
     // The field's right-click menu is open (#8875): the suggestions wait rather than cover it.
@@ -185,6 +208,13 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     let state = egui::TextEdit::load_state(&ctx, resp.id);
     let cursor = state.as_ref().and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0).unwrap_or_else(|| text.chars().count());
     let (start, word) = word_before(text, cursor);
+    // Words in quotes are text as typed, not names (`='p_S'`, #29737 review): nothing to list.
+    if in_quotes(text, start) {
+        if ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| p.editor == resp.id) {
+            ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
+        }
+        return false;
+    }
     let previous = ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.editor == resp.id);
     // Dismissed suggestions stay closed until this box is typed in: another control rewriting
     // its text (a slider dragged while the box keeps the focus) or a moved caret is no reason.
@@ -323,6 +353,20 @@ pub(crate) fn popup_state(ctx: &egui::Context) -> Option<(usize, bool)> {
 
 #[cfg(test)]
 mod tests {
+    /// #29737 review: a name in quotes is text, so it is not completed; a doubled quote stays
+    /// within the text, and a name after the closing quote is completed again.
+    #[test]
+    fn a_word_in_quotes_is_text_not_a_name() {
+        let at = |t: &str| super::in_quotes(t, t.chars().count());
+        assert!(!at("=p_S"));
+        assert!(at("='p_S"));
+        assert!(at("=\"p_S"));
+        assert!(at("='it''s p_S"));
+        assert!(!at("='SN-' + p_S"));
+        assert!(!at("='a''' + p_S"));
+        assert!(at("=\"'\" + 'p_S"));
+    }
+
     use super::*;
     use crate::params_dialog::suggestions;
     use crate::{SolveApp, params_dialog};

@@ -1463,9 +1463,16 @@ mod tests {
         h.step(&json!({"text": "p_S"})).unwrap();
         h.frames(2);
         assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "plain words list no names");
-        h.step(&json!({"key": "Backspace"})).unwrap();
-        h.step(&json!({"key": "Backspace"})).unwrap();
-        h.step(&json!({"key": "Backspace"})).unwrap();
+        for _ in 0..3 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        // Words in quotes are text, not a name (#29737 review).
+        h.step(&json!({"text": "='p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "`='p_S` lists no names");
+        for _ in 0..5 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
         h.step(&json!({"text": "=p_S"})).unwrap();
         h.frames(2);
         assert_eq!(tx(&h.app).text, "=p_S");
