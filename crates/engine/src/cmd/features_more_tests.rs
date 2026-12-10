@@ -1390,7 +1390,7 @@ fn emboss_stopped_at_the_edge_of_a_picked_round_raises_only_the_part_of_a_profil
     assert_eq!(measure(&mut s)["body_count"], 1);
     // The saved face is the round picked, not the top beside it.
     let at = saved_emboss_face(&s, "E");
-    assert!((((at.y - 18.0).powi(2) + (at.z - 8.0).powi(2)).sqrt() - 2.0).abs() < 1e-9 && at.y > 18.0 + 1e-6, "saved {at:?}");
+    assert!(((cad_geom::det::powi(at.y - 18.0, 2) + cad_geom::det::powi(at.z - 8.0, 2)).sqrt() - 2.0).abs() < 1e-9 && at.y > 18.0 + 1e-6, "saved {at:?}");
     let state = s.model.state();
     let body = &state.body("Plate").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
