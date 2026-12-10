@@ -2545,6 +2545,12 @@ pub(crate) fn per_tab_cycle_refusal(id: &str) -> String {
 /// Select an already-open saved design without reloading or framing it. Identity is derived
 /// from the current session path so Save As immediately changes which file the tab owns.
 pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String> {
+    reuse_path_read_only(app, path, false)
+}
+
+/// [`reuse_path`], setting `read_only` on the reused session before switching to it when
+/// `read_only` is true so `switch` does not trigger unasked background link updates (#30071).
+pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bool) -> Result<bool, String> {
     solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
     // Imports create unsaved designs, rather than owning their source file.
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
@@ -2576,6 +2582,9 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         let Some(tab_id) = target_tab else {
             return Ok(false);
         };
+        if read_only {
+            set_tab_read_only(app, index);
+        }
         if let Some(turn) = tool_turn.as_ref() {
             crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
         } else {
@@ -2586,8 +2595,19 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
     }
+    if read_only {
+        set_tab_read_only(app, index);
+    }
     switch(app, index);
     Ok(true)
+}
+
+fn set_tab_read_only(app: &mut SolveApp, index: usize) {
+    if index == app.docs.active || app.docs.slots.is_empty() {
+        app.session.read_only = true;
+    } else if let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) {
+        slot.session.read_only = true;
+    }
 }
 
 /// Stable tab id holding the session with `uid` (whether foreground or parked in background).
@@ -2833,11 +2853,8 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
             .as_object()
             .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
         && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
-        && reuse_path(app, path)?
+        && reuse_path_read_only(app, path, request_read_only)?
     {
-        if request_read_only && let Some(s) = session_at_mut(app, path) {
-            s.read_only = true;
-        }
         let s = session_at(app, path).unwrap_or(&app.session);
         let mut reply = json!({"path": path, "features": s.doc.features.len(),
             "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
@@ -3185,7 +3202,7 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     if dirty(app, at) {
-        return Err("the design has unsaved changes; save it before document.close".into());
+        return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
     close(app, at, false);
@@ -3251,7 +3268,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         return Err("no open design to close".into());
     }
     if dirty(app, app.docs.active) {
-        return Err("the design has unsaved changes; save it before document.close".into());
+        return Err(dirty_close_error(app.session.read_only));
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
     // busy-tab question is for people clicking the tab's ×, so `document.close` answers it here.
@@ -3272,6 +3289,14 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         param_warnings: Vec::new(),
     })
     .map_err(|e| format!("document.close: {e}"))
+}
+
+fn dirty_close_error(read_only: bool) -> String {
+    if read_only {
+        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close".into()
+    } else {
+        "the design has unsaved changes; save it before document.close".into()
+    }
 }
 
 fn tab_id_mut(app: &mut SolveApp, i: usize) -> u64 {
