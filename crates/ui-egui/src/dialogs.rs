@@ -94,6 +94,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.sphere", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.combine", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -1803,6 +1804,24 @@ impl Dialog {
                 },
                 crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
+            "solid.wedge" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.wedge",
+                    fields: vec![
+                        ("length", length_default(s, "20")),
+                        ("width", length_default(s, "20")),
+                        ("height", length_default(s, "20")),
+                        ("top_x_min", length_default(s, "0")),
+                        ("top_x_max", length_default(s, "20")),
+                        ("top_z_min", length_default(s, "0")),
+                        ("top_z_max", length_default(s, "0")),
+                    ],
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.wedge"),
+            ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
                     cmd: "solid.coil",
@@ -2063,7 +2082,7 @@ impl Dialog {
             *at = s.selection.iter().find_map(|sel| match sel {
                 Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
                 Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } if sketch_points => {
+                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
                     crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
                 }
                 _ => None,
@@ -4454,6 +4473,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.sphere" => "SPHERE",
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
+            "solid.wedge" => "ui.wedge_title",
             _ => "TORUS",
         },
         Kind::Combine { .. } => "COMBINE",
@@ -10868,7 +10888,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if let Some((point, normal)) = *at {
                 match *cmd {
-                    "solid.box" => {
+                    "solid.box" | "solid.wedge" => {
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
                     }
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
@@ -13126,6 +13146,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             };
             // A box placed by its centre is edited by that centre, so it stays centred (#14487).
             d.extra.insert(if *centred { "center" } else { "corner" }.into(), pt_expr(corner));
+            d
+        }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
+            let mut d = start("solid.wedge")?;
+            d.kind = Kind::Primitive {
+                cmd: "solid.wedge",
+                fields: vec![
+                    ("length", stored_length(s, length)),
+                    ("width", stored_length(s, width)),
+                    ("height", stored_length(s, height)),
+                    ("top_x_min", stored_length(s, top_x_min)),
+                    ("top_x_max", stored_length(s, top_x_max)),
+                    ("top_z_min", stored_length(s, top_z_min)),
+                    ("top_z_max", stored_length(s, top_z_max)),
+                ],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("corner".into(), pt_expr(corner));
             d
         }
         FeatureKind::Cylinder { base, axis, radius, height, operation, references } => {

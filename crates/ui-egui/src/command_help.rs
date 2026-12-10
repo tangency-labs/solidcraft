@@ -371,6 +371,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.transform_face",
     "solid.vertex_chamfer",
     "solid.web",
+    "solid.wedge",
     "surface.blend",
     "surface.boundary",
     "surface.chamfer",
