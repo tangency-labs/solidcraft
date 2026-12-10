@@ -2,6 +2,7 @@
 //! view and the navigation bar.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
@@ -629,6 +630,9 @@ pub struct ViewportState {
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
     pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// In Assemble mode the left button was pressed on a part that can't move: the status line
+    /// says why, and the press draws no selection box until the button goes up.
+    pub(crate) refused_press: bool,
     /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
@@ -899,7 +903,7 @@ pub(crate) fn orbit_directions() -> impl Iterator<Item = Vec3> {
     (0..90).flat_map(|i| {
         (0..45).map(move |j| {
             let (yaw, pitch) = (f64::from(i) * 4.0f64.to_radians() + 0.003, f64::from(j) * 4.0f64.to_radians() - 1.5);
-            Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin())
+            Vec3::new(pitch.det_cos() * yaw.det_cos(), pitch.det_cos() * yaw.det_sin(), pitch.det_sin())
         })
     })
 }
@@ -1609,7 +1613,7 @@ fn coarse_view_key(proj: &Proj, ppp: f32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     [proj.rect.width(), proj.rect.height(), ppp].map(f32::to_bits).hash(&mut h);
     proj.cam.fov.to_bits().hash(&mut h);
-    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).log2()).round();
+    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).det_log2()).round();
     (zoom as i64).hash(&mut h);
     h.finish()
 }
@@ -5262,7 +5266,7 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
         if !(rx > 0.0 && ry > 0.0) {
             continue;
         }
-        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.cos(), c.y + ry * r * a.sin(), z)).to_f32();
+        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)).to_f32();
         shadow_ellipse(sc, dark, at);
     }
     if app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected
@@ -6228,6 +6232,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
+    app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -6319,7 +6324,7 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
@@ -6330,7 +6335,7 @@ pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick`], but also returns points of every visible sketch: only for the 3D drawing snap,
@@ -6343,7 +6348,7 @@ pub fn pick_3d(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
 /// vertex, edge, axis and profile near the cursor, and the nearest face of every body along the
 /// ray, instead of the nearest of each kind. Each kind is nearest first.
 pub fn pick_all(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// See-through candidates in a small screen-space disk. The nine rays are fixed and bounded;
@@ -6365,7 +6370,7 @@ pub(crate) fn pick_through(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
             inner_faces: probe_inner_faces && x == 0.0 && y == 0.0,
             ..PickOptions::default()
         };
-        for hit in pick_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
+        for hit in scoped_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
             if !out.iter().any(|previous| same_target(previous, &hit)) {
                 out.push(hit);
             }
@@ -6384,7 +6389,7 @@ fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_poin
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
     }
-    let mut hits = pick_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
+    let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
     // A Single hole's face place snaps to the face's centre and its round edges' centres.
     crate::hole_place::snap_hits(app, proj, pos, &mut hits);
     Some(hits)
@@ -6414,20 +6419,30 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
 }
 
 /// The candidates of one kind: the nearest only, or with `all` every target (nearest first).
-struct Near<T> {
+struct Near<'a, T> {
     all: bool,
     v: Vec<(T, Hit)>,
+    /// Pick only in this sketch (#29459): what lies outside the edited sketch isn't offered, so
+    /// it can't take the place of a farther hit inside it.
+    keep: Option<&'a dyn Fn(&Hit) -> bool>,
 }
 
-impl<T: PartialOrd + Copy> Near<T> {
+impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     fn new(all: bool) -> Self {
-        Near { all, v: Vec::new() }
+        Near { all, v: Vec::new(), keep: None }
+    }
+    /// Offered only hits that `keep` takes, when there is one.
+    fn keeping(self, keep: Option<&'a dyn Fn(&Hit) -> bool>) -> Self {
+        Near { keep, ..self }
     }
     /// Whether a candidate at `d` would be kept.
     fn wants(&self, d: T) -> bool {
         self.all || self.v.first().is_none_or(|(b, _)| d < *b)
     }
     fn offer(&mut self, d: T, h: Hit) {
+        if self.keep.is_some_and(|keep| !keep(&h)) {
+            return;
+        }
         if !self.all {
             if self.wants(d) {
                 self.v = vec![(d, h)];
@@ -6548,6 +6563,13 @@ impl Iterator for BodyIndices {
     }
 }
 
+/// [`pick_hits`], kept to the edited sketch when Pick only in this sketch is on (#29459): every
+/// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
+fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
+    let tool = options.tool.or(app.tool.as_ref());
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
+}
+
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
     let other_sketch_points = options.other_sketch_points;
@@ -6556,6 +6578,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let through = options.through;
     let feedback = options.feedback;
     let active_tool = options.tool.or(app.tool.as_ref());
+    // With Pick only in this sketch (#29459) the sketch's points, curves and axes compete only with
+    // each other; `scoped_hits` drops the rest.
+    let in_sketch = |hit: &Hit| crate::sketch_pick_scope::inside(app, hit);
+    let scope: Option<&dyn Fn(&Hit) -> bool> = crate::sketch_pick_scope::applies(app, active_tool).then_some(&in_sketch);
     // Select Other and tool picks share the same visible-image boundary as ordinary picks.
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
@@ -6604,7 +6630,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && app.dialog.is_none()
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
-        let mut mids = Near::new(all);
+        let mut mids = Near::new(all).keeping(scope);
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, curve) in ss.sketch.curves.iter().enumerate() {
             if !shown.get(i).copied().unwrap_or(false) {
@@ -6646,7 +6672,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // point that isn't shown (a letter's outline) neither takes the pick nor hides a shown one.
     let snapping = app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| crate::dialogs::snaps_to_points(i.accept));
     let prefer_free = app.preferences.prefer_free_sketch_points && include_midpoints && active_tool.is_none() && app.dialog.is_none();
-    let mut best = Near::new(all);
+    let mut best = Near::new(all).keeping(scope);
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
     let mut woken_far: Option<(f32, Hit)> = None;
@@ -6780,12 +6806,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let after_points = hits.len();
     // Sketch curves: the active sketch's own before projected and other sketches' ones, then
     // nearest (the active sketch wins ties).
-    let mut bestc = Near::new(all);
+    let mut bestc = Near::new(all).keeping(scope);
     // When the active dialog input wants straight sketch lines rather than arbitrary curves
     // (Direction, Direction 2, Mirror line, Bend Line, ...), keep the nearest straight curve too
     // so an adjacent arc or spline cannot hide a straight line under the pointer (#25647).
     let wants_straight_line = !all && accept & crate::selection::AXES != 0 && accept & crate::selection::CURVES == 0;
-    let mut best_straight = Near::new(false);
+    let mut best_straight = Near::new(false).keeping(scope);
     // The nearest curve whatever its tier: a woken point wins only over a curve further off.
     let mut curve_near = f32::INFINITY;
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
@@ -7222,7 +7248,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     hits.extend(beste.hits());
     // Origin axes, at the size they are drawn (`origin_axis_size_at`).
     let size = origin_axis_size_at(app, Vec3::ZERO);
-    let mut besta = Near::new(all);
+    let mut besta = Near::new(all).keeping(scope);
     // The short axis from the origin is picked as it always was, ahead of the surfaces.
     for (name, dir) in origin_axes(app) {
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
@@ -7237,7 +7263,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // axes) or by a dialog input that takes axes. Elsewhere a click in empty space stays empty,
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
-    let mut far_axes = Near::new(all);
+    let mut far_axes = Near::new(all).keeping(scope);
     let axis_wanted = crate::sketch_view::active_sketch(app).is_some()
         || app.dialog.as_ref().and_then(|dl| dl.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
     if app.preferences.origin_axes_across_view && axis_wanted {
@@ -7270,6 +7296,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut bestp: Option<(f64, f64, Hit)> = None;
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
+        // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
+        if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
+            continue;
+        }
         let Some(ss) = st.sketch(sid) else { continue };
         let n = ss.plane.normal();
         let den = n.dot(d);
@@ -7578,7 +7608,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     if bounds.is_empty() {
         return None;
     }
-    let half_sin = (ang.abs() * 0.5).sin();
+    let half_sin = (ang.abs() * 0.5).det_sin();
     if half_sin <= 1e-12 {
         return Some(t_len > tol);
     }
@@ -7587,7 +7617,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     // `p_axis = origin + 0.5 * t_perp + 0.5 * cot(ang / 2) * (u x t_perp)`.
     let t_perp = Vec3::new(t.x - u.x * t_along, t.y - u.y * t_along, t.z - u.z * t_along);
     let u_cross_t = Vec3::new(u.y * t_perp.z - u.z * t_perp.y, u.z * t_perp.x - u.x * t_perp.z, u.x * t_perp.y - u.y * t_perp.x);
-    let half_cot = (ang * 0.5).cos() / (ang * 0.5).sin();
+    let half_cot = (ang * 0.5).det_cos() / (ang * 0.5).det_sin();
     let p_axis = Vec3::new(
         origin.x + 0.5 * t_perp.x + 0.5 * half_cot * u_cross_t.x,
         origin.y + 0.5 * t_perp.y + 0.5 * half_cot * u_cross_t.y,
@@ -12447,6 +12477,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
         {
@@ -12491,6 +12522,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
+    let refused_press = app.viewport.refused_press;
+    if refused_press && (resp.drag_stopped() || !primary_down) {
+        app.viewport.refused_press = false;
+    }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
     // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
     // is already running: the release never starts one.
@@ -12530,6 +12565,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
@@ -15186,6 +15222,7 @@ pub fn look_at_selection(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn native_picture_slots_keep_ground_and_hidden_views_but_forget_foreign_ownership() {
         let mut viewport = super::ViewportState::default();
@@ -16992,7 +17029,7 @@ mod tests {
         let gap = Vec3::new(0.0, 0.0, 0.0);
         for g in &groups {
             let ((rx, ry), c) = (shadow_radii(g), g.center());
-            let r = (((gap.x - c.x) / rx).powi(2) + ((gap.y - c.y) / ry).powi(2)).sqrt();
+            let r = (((gap.x - c.x) / rx).det_powi(2) + ((gap.y - c.y) / ry).det_powi(2)).sqrt();
             assert!(r > 0.85, "the gap's middle is in a shadow's faint rim at most, not its dark middle: {r}");
         }
         // Touching, and a third body reaching both through a merged box: one shadow.
@@ -20276,7 +20313,7 @@ mod tests {
         mesh.edges[edges[0]] = (0..=16)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k % 16) / 16.0;
-                centre + Vec3::new(a.cos(), a.sin(), 0.0) * (tiny / 2.0)
+                centre + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * (tiny / 2.0)
             })
             .collect();
         let shown = |i: usize| mesh.edge_visible(i) && mesh.shaded_edge_visible(i);
@@ -20296,9 +20333,12 @@ mod tests {
         let n = 160u32;
         let at = |i: u32, j: u32| {
             let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
-            let (st, sp, cp) =
-                (if i == 0 || i == n { 0.0 } else { t.sin() }, if j == 2 * n { 0.0 } else { p.sin() }, if j == 2 * n { 1.0 } else { p.cos() });
-            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.cos()]
+            let (st, sp, cp) = (
+                if i == 0 || i == n { 0.0 } else { t.det_sin() },
+                if j == 2 * n { 0.0 } else { p.det_sin() },
+                if j == 2 * n { 1.0 } else { p.det_cos() },
+            );
+            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.det_cos()]
         };
         let corners: Vec<[f64; 3]> = (0..n)
             .flat_map(|i| (0..2 * n).flat_map(move |j| [at(i, j), at(i + 1, j + 1), at(i, j + 1), at(i, j), at(i + 1, j), at(i + 1, j + 1)]))
@@ -21409,7 +21449,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.distance - before.distance * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.distance - before.distance * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, before.target);
         assert!(h.app.preferences.trackpad_pan);
         let after = h.app.cam;
@@ -22843,13 +22883,13 @@ mod tests {
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         // A circle r10 as eight G2 cubic splines: the wall's eight seams are smooth edges.
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -23024,13 +23064,13 @@ mod tests {
         // A circle r10 drawn as eight cubic sketch splines, each the same eighth-arc turned by 45
         // degrees, so every two neighbours meet with one tangent and one curvature (G2).
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -23105,18 +23145,18 @@ mod tests {
         let mut s = solidcraft_engine_app::session();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let a = i as f64 * step;
             let b = (i + 1) as f64 * step;
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let mut p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let mut p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let mut p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let mut p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             if i == 0 {
                 p1[0] += k * 1e-6;
-                p2[0] += k * 1e-6 * b.cos();
-                p2[1] += k * 1e-6 * b.sin();
+                p2[0] += k * 1e-6 * b.det_cos();
+                p2[1] += k * 1e-6 * b.det_sin();
             }
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
@@ -23169,7 +23209,7 @@ mod tests {
         let st = app.session.world_state().unwrap();
         let body = st.bodies.first().unwrap();
         let mesh = body.mesh();
-        let r = |p: &Vec3| p.x.hypot(p.y);
+        let r = |p: &Vec3| p.x.det_hypot(p.y);
         // Whole circles (or arcs of one) at one height and one radius, above the thread, outside
         // the bore: the round's boundary on the top face and on the outer wall.
         let boundaries: Vec<usize> = (0..mesh.edges.len())
@@ -23523,7 +23563,7 @@ mod tests {
         assert_eq!(m.circular_rim(top), vec![top]);
         let rim = &m.edges[top];
         assert!(rim.first().zip(rim.last()).is_some_and(|(a, b)| a.dist(*b) < 1e-9));
-        assert!(rim.iter().all(|p| (p.x.hypot(p.y) - 10.0).abs() < 1e-6));
+        assert!(rim.iter().all(|p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6));
         let line_count = rim.len() - 1;
         let mid = polyline_mid(rim);
         app.viewport.hover = Some(Hit::Edge { body: b.name.clone(), index: top, mid, point: mid });
@@ -23803,7 +23843,7 @@ mod tests {
         let st = app.session.world_state().unwrap();
         let b = st.body("Ball").unwrap();
         let m = b.mesh();
-        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
+        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).det_hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
         let edge = |index: usize| Sel::Edge { body: b.name.clone(), index, point: polyline_mid(&m.edges[index]) };
         let length = |i: usize| m.edges[i].windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
         let whole = edge_indices(&grouped_selection(&app.session, &edge(top_rim[0])));
@@ -23923,7 +23963,7 @@ mod tests {
         // The wall's triangles nearest the seam on either side of it, by their centres' turn
         // from the seam round the axis.
         let at = m.edges[seam][0];
-        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).atan2(at.x * p.x + at.y * p.y);
+        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).det_atan2(at.x * p.x + at.y * p.y);
         let centres: Vec<Vec3> = m
             .triangles
             .iter()
@@ -23985,7 +24025,7 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             });
             h.frame();
-            let expected = height * (-f64::from(points) * 0.0015).exp();
+            let expected = height * (-f64::from(points) * 0.0015).det_exp();
             assert!((h.app.cam.half_height() - expected).abs() < 1e-6);
             let after = h.app.cam;
             h.frames(30);
@@ -23995,7 +24035,7 @@ mod tests {
         h.app.preferences.zoom_reverse = true;
         let height = h.app.cam.half_height();
         h.call("ui.scroll", json!({"x":800,"y":500,"delta":120}));
-        assert!((h.app.cam.half_height() - height * 0.18_f64.exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - height * 0.18_f64.det_exp()).abs() < 1e-6);
     }
 
     #[test]
@@ -24032,7 +24072,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).det_exp()).abs() < 1e-6);
         let after = h.app.cam;
         h.frames(90);
         assert_eq!(h.app.cam, after);
@@ -24083,7 +24123,7 @@ mod tests {
                         };
                         let (mut h, before) = run(chosen);
                         if zooms {
-                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).exp();
+                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).det_exp();
                             assert!((h.app.cam.half_height() - expected).abs() < 1e-6, "{preset}, {chosen:?}, {held:?}");
                             assert_eq!(h.app.cam.target, before.target);
                             assert_eq!(h.app.cam.back(), before.back());
@@ -24216,7 +24256,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // …and horizontal pans without zooming (thumb wheel).
         let zoomed = h.app.cam;
         h.app.synthetic.push(egui::Event::MouseWheel {
@@ -24239,7 +24279,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // Legacy mode also zooms bracketed input instead of panning it.
         let legacy = h.app.cam.half_height();
         let legacy_target = h.app.cam.target;
@@ -24253,7 +24293,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, legacy_target);
         // The thumb wheel pans sideways even with panning off: it is a mouse.
         let h0 = h.app.cam.half_height();
@@ -24600,7 +24640,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - height * (-0.18_f64).exp()).abs() < 1e-6, "the legacy scroll must zoom");
+        assert!((h.app.cam.half_height() - height * (-0.18_f64).det_exp()).abs() < 1e-6, "the legacy scroll must zoom");
     }
 
     #[test]
@@ -25568,7 +25608,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         for k in 1..4 {
             let a = (10.0 * k as f64).to_radians();
-            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.cos(), a.sin()) }];
+            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.det_cos(), a.det_sin()) }];
             build_scene(&app);
             assert_eq!(indexes(&app), first, "tilted {k}");
         }
@@ -26577,6 +26617,7 @@ mod nav_mode_tests;
 #[cfg(test)]
 mod grid_plane_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::{StandardView, UpAxis};
 
     fn plane(view: StandardView, up: UpAxis) -> (Vec3, Vec3) {
@@ -26776,7 +26817,7 @@ mod grid_plane_tests {
                 for extent in [120.0, 600.0] {
                     let centre = |step: i32| {
                         let pitch = f64::from(step) * 0.0001;
-                        grid_centre(target, Vec3::X * pitch.cos() + normal * pitch.sin(), normal, extent)
+                        grid_centre(target, Vec3::X * pitch.det_cos() + normal * pitch.det_sin(), normal, extent)
                     };
                     for step in -20..20 {
                         let (a, b) = (centre(step), centre(step + 1));
@@ -26800,7 +26841,7 @@ mod grid_plane_tests {
                 let target = Vec3::X * 2.1333385556362745 + normal * height;
                 let under = target - normal * height;
                 for pitch in [-0.125_f64, -0.08, -0.02, 0.0, 0.02, 0.08, 0.125] {
-                    let back = Vec3::X * pitch.cos() + normal * pitch.sin();
+                    let back = Vec3::X * pitch.det_cos() + normal * pitch.det_sin();
                     let slant = back.dot(normal);
                     let ext = grid_ext(half_height, major, slant);
                     let centre = grid_centre(target, back, normal, ext);

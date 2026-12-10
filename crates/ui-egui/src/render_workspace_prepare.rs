@@ -644,9 +644,14 @@ mod native {
         }
         impl Source {
             fn context(s: &solidcraft_engine::Session) -> Value {
+                let cam = |c: solidcraft_viewport::Camera| {
+                    let solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame } = c;
+                    (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
+                };
                 json!({"visibility":s.visibility,"sketch":s.active_sketch,"feature_sketch":s.feature_edit_sketch,
                     "component":s.active_component,"occurrence":s.active_occurrence_path,
-                    "camera":s.camera.map(|c|(c.up,[c.target.x,c.target.y,c.target.z,c.yaw,c.pitch,c.roll,c.distance,c.fov].map(f64::to_bits)))})
+                    "camera":s.camera.map(cam),
+                    "render_camera":s.render_camera.map(cam)})
             }
             fn new(s: &solidcraft_engine::Session) -> Self {
                 Self {

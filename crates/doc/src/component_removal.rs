@@ -24,14 +24,38 @@ pub struct RemovedTree {
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
+    /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
+    /// left out, so the parts stand where they did before it (#26617).
     pub fn active_assembly(&self) -> Cow<'_, Document> {
         let inactive = self.inactive_pattern_occurrences();
-        if inactive.is_empty() {
+        let waiting = self.joints_waiting_for_marker();
+        if inactive.is_empty() && waiting.is_empty() {
             return Cow::Borrowed(self);
         }
         let mut active = self.clone();
-        active.remove_occurrences(&inactive);
+        if !inactive.is_empty() {
+            active.remove_occurrences(&inactive);
+        }
+        for j in active.assembly.joints.iter_mut().filter(|j| waiting.contains(&j.id)) {
+            j.suppressed = true;
+        }
         Cow::Owned(active)
+    }
+
+    /// The joints held from a Capture Position marker at or after the history marker.
+    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+        let Some(marker) = self.marker else { return Vec::new() };
+        self.assembly
+            .joints
+            .iter()
+            .filter(|j| !j.suppressed)
+            .filter(|j| {
+                j.starts_at.and_then(|m| self.feature_index(m)).is_some_and(|at| {
+                    at >= marker && self.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
+                })
+            })
+            .map(|j| j.id)
+            .collect()
     }
 
     /// Did feature `f` make the component tree it sits at the top of: an inserted file

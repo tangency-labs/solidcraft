@@ -607,6 +607,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
+    // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
+    let picks_inside = app.preferences.sketch_picks_inside_only;
+    let mut picks_inside_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -827,6 +830,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Keep the normal palette height and canvas click area unchanged.
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
+            picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "picks_inside_sketch",
+                tr!("ui.palette_picks_inside_sketch"),
+                picks_inside,
+                tr!("ui.palette_picks_inside_sketch_tip"),
+            );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -965,6 +975,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
+    if picks_inside_clicked {
+        app.preferences.sketch_picks_inside_only = !picks_inside;
+    }
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
@@ -1021,6 +1034,7 @@ pub(crate) fn body_inset() -> egui::Margin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {
@@ -1503,7 +1517,7 @@ mod tests {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         // A half disc of radius 10: the arc over the top, a U of lines under it. The arc's left end
         // is 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
-        let left = -(100.0_f64 - 0.002_f64.powi(2)).sqrt();
+        let left = -(100.0_f64 - 0.002_f64.det_powi(2)).sqrt();
         h.app.run("sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[left,0.002]})).unwrap();
         h.app.run("sketch.line", json!({"points":[[left,-0.002],[left,-10],[10,-10],[10,0]],"infer":false,"connect":false})).unwrap();
         h.app.run("sketch.constraint.coincident", json!({"a":"l3.end","b":"a1.start"})).unwrap();
@@ -1800,7 +1814,7 @@ mod tests {
         let ring: Vec<[f64; 2]> = (0..7)
             .map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / 7.0;
-                [(15.0 * a.cos()).round(), (15.0 * a.sin()).round()]
+                [(15.0 * a.det_cos()).round(), (15.0 * a.det_sin()).round()]
             })
             .collect();
         for p in &ring {

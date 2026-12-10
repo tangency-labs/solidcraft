@@ -14,6 +14,8 @@
 //! | [`RailSection`]      | (none; SolidCraft's `Section`) |
 //! | [`RailLoftOptions`]  | (none) |
 //! | `station_map` (private) | (none; SolidCraft's `station_map`) |
+//! | [`side_planes()`]    | (none) |
+//! | [`move_rail_station`] | (none; SolidCraft's `station_map` applied) |
 //! | `warp` (private)     | (none; SolidCraft's `warp_station`/`refine`, PR #12188) |
 //! | [`certificate`]      | (none) |
 //!
@@ -34,7 +36,14 @@
 //! shifted along the loft as far as the rail leads or lags; with two it moves with the first,
 //! turns and sizes with the line between them, and leans to follow the second. The loft's
 //! direction at a station is the central difference of the plain loft's middles over `1e-4`
-//! of the loft parameter, SolidCraft's convention. With three or more rails ([`MAX_RAILS`] at
+//! of the loft parameter, SolidCraft's convention. A side of the loft whose edge lies in one
+//! plane in every section, a plane one of its one or two rails lies in, keeps it: the station is
+//! sized along and across the plane instead of turned ([`mod@side_planes`]), so a half
+//! body's face on its symmetry plane stays flat there. Which move a station gets is decided
+//! from the geometry before either is built: it is turned as before where the sizes the rails
+//! ask cannot keep every kept plane (a rail crossing a plane, a way the chord does not run, two
+//! almost parallel kept planes the rails size apart; [`mod@side_planes`], "When the station
+//! turns instead"). With three or more rails ([`MAX_RAILS`] at
 //! most) each station is warped instead ([`warp`]): the curves are refined to
 //! [`warp::WARP_SPANS`] spans or one per rail, whichever is more, one affine move fits the guided points, and an
 //! inverse-multiquadric field takes up the rest, solved through the curves.
@@ -86,8 +95,10 @@
 //! are placed where the certificate asks. No recursion: the refinement is a loop.
 
 pub mod centerline;
+pub mod side_planes;
 mod warp;
 
+use side_planes::{directions, kept_map, side_planes, SidePlane};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
 use crate::curve::curve::Curve;
@@ -686,6 +697,96 @@ pub fn warp_rail_station(
         .collect())
 }
 
+/// The planes a loft's stations keep ([`side_planes()`]; module docs), as [`loft_rails`] finds
+/// them: `columns[k][s]` is curve `k` of section `s` (each column's curves paired), `rails` each
+/// guide rail's control points (a polyline rail's points), `size` the loft's size (the diagonal
+/// of its sections' control points). Empty for three or more rails, whose stations are warped.
+/// For a caller that makes a loft's stations itself and moves them with [`move_rail_station`].
+/// It never refuses a loft: a column with a curve that is not a valid clamped NURBS curve, or a
+/// value not finite, keeps no plane.
+#[must_use]
+pub fn loft_side_planes(
+    columns: &[Vec<SectionCurve>],
+    rails: &[Vec<Point3>],
+    size: f64,
+) -> Vec<SidePlane> {
+    let points: Vec<Vec<Vec<Point3>>> = columns
+        .iter()
+        .filter_map(|column| {
+            column
+                .iter()
+                .map(|c| Some(plain_of(c).ok()?.points))
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect();
+    side_planes(&points, rails, size)
+}
+
+/// A station's curves moved so that its points guided by one or two rails land on them, as
+/// [`loft_rails`] moves its stations (module docs): `pairs` holds each guided point with its
+/// rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
+/// loft's unit direction there, `size` the loft's size and `planes` the planes the loft keeps
+/// ([`loft_side_planes`]): turned about `dir` and sized, or with them sized along and across them
+/// where the sizes the rails ask keep every plane, decided from the geometry before the move is
+/// built (else turned; [`mod@side_planes`], "When the station turns instead"). The curves keep
+/// their degree, knots and weights.
+///
+/// # Errors
+///
+/// `InvalidInput` for a value not finite, `dir` not of unit length, a plane's normal not of
+/// unit length, planes in more than two directions, not one or two rails, rails through the
+/// station's middle or meeting (the station would shrink to nothing); those of the curves'
+/// checks.
+pub fn move_rail_station(
+    station: &[SectionCurve],
+    pairs: &[(Point3, Point3)],
+    middle: Point3,
+    dir: Vec3,
+    fit: RailFit,
+    size: f64,
+    planes: &[SidePlane],
+) -> Result<Vec<SectionCurve>> {
+    let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let all_finite = pairs.iter().all(|(p, q)| finite(p) && finite(q))
+        && finite(&middle)
+        && finite(&dir)
+        && size.is_finite()
+        && size > 0.0
+        && planes
+            .iter()
+            .all(|p| finite(&p.origin) && finite(&p.normal));
+    if !all_finite {
+        return Err(invalid(
+            "a loft station moved by its rails: a value not finite",
+        ));
+    }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !((dir.length() - 1.0).abs() <= 1e-9) {
+        return Err(invalid("a loft's direction at a station is a unit vector"));
+    }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !planes
+        .iter()
+        .all(|p| (p.normal.length() - 1.0).abs() <= 1e-9)
+    {
+        return Err(invalid("a plane a loft keeps has a unit normal"));
+    }
+    if !planes.is_empty() && directions(planes).is_none() {
+        return Err(invalid(
+            "the planes a loft keeps run in one or two directions",
+        ));
+    }
+    let map = station_map(pairs, planes, middle, dir, fit, size)?;
+    station
+        .iter()
+        .map(|c| {
+            let plain = plain_of(c)?;
+            let moved = plain.with(plain.points.iter().map(|p| map.apply(*p)).collect());
+            Ok(section_curve(&moved))
+        })
+        .collect()
+}
+
 /// A 3D circular arc from `start` about `center` and `axis` turning by `sweep` radians as a
 /// clamped rational quadratic NURBS curve on `[0, 1]`: `(knots, ctrl)` where each control point
 /// is homogeneous `[x * w, y * w, z * w, w]`.
@@ -864,9 +965,27 @@ impl Affine {
 }
 
 /// The move putting a station's guided points on the rails (`pairs`: each guided point with
-/// its rail's point), about the station's middle `middle`, the loft's unit direction there
-/// `dir`, `size` the loft's size (SolidCraft's `station_map`; module docs).
+/// its rail's point), the station's middle `middle`, the loft's unit direction there `dir`,
+/// `size` the loft's size (module docs). With `planes` (the planes the loft keeps,
+/// [`side_planes()`]) the station is sized along and across them instead of turned where the
+/// geometry lets the sizes keep them ([`kept_map`], decided before it builds a move); else, and
+/// always first for its refusals, it is turned ([`turn_map`]).
 fn station_map(
+    pairs: &[(Point3, Point3)],
+    planes: &[SidePlane],
+    middle: Point3,
+    dir: Vec3,
+    fit: RailFit,
+    size: f64,
+) -> Result<Affine> {
+    let turn = turn_map(pairs, middle, dir, fit, size)?;
+    Ok(kept_map(pairs, planes, middle, dir, fit, size).unwrap_or(turn))
+}
+
+/// The station turned about the loft's direction `dir` and sized about its middle (one rail) or
+/// with the line between the rails (two), leaning along `dir` (SolidCraft's `station_map`;
+/// module docs).
+fn turn_map(
     pairs: &[(Point3, Point3)],
     middle: Point3,
     dir: Vec3,
@@ -933,6 +1052,8 @@ struct Loft<'a> {
     across: Vec<Vec<NurbCurve>>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
+    /// The planes its stations keep ([`side_planes()`]).
+    planes: Vec<SidePlane>,
     size: f64,
     /// The certificate's tolerance in mm, from `opts.tolerance` at this loft's size.
     tolerance: f64,
@@ -1021,6 +1142,27 @@ impl<'a> Loft<'a> {
             *u /= total;
         }
         let across = across_curves(&sections, &along)?;
+        let planes = if rails.len() <= 2 {
+            let columns: Vec<Vec<Vec<Point3>>> = (0..n)
+                .map(|k| {
+                    sections
+                        .iter()
+                        .filter_map(|s| s.get(k))
+                        .map(|(p, _)| p.points.clone())
+                        .collect()
+                })
+                .collect();
+            // a rail with no plain form (no NURBS form) keeps no plane, and the loft none
+            rails
+                .iter()
+                .map(|r| Plain::of(r).ok().map(|p| p.points))
+                .collect::<Option<Vec<_>>>()
+                .map_or_else(Vec::new, |rail_points| {
+                    side_planes(&columns, &rail_points, size)
+                })
+        } else {
+            Vec::new()
+        };
         let mut loft = Self {
             sections,
             sources,
@@ -1030,6 +1172,7 @@ impl<'a> Loft<'a> {
             across,
             normals: Vec::new(),
             anchors: Vec::new(),
+            planes,
             size,
             tolerance,
         };
@@ -1188,7 +1331,7 @@ impl<'a> Loft<'a> {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
             warp_station(&plains, &gs, &pairs, normal, self.size)?
         } else {
-            let map = station_map(&pairs, mid, dir, self.opts.fit, self.size)?;
+            let map = station_map(&pairs, &self.planes, mid, dir, self.opts.fit, self.size)?;
             station
                 .iter()
                 .map(|(c, _)| c.with(c.points.iter().map(|p| map.apply(*p)).collect()))
