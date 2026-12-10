@@ -338,3 +338,82 @@ fn bench_occurrences_visited() {
         println!("| {p} placements, 100 components | {before} | {after} | x{} |", before / after.max(1));
     }
 }
+
+/// A design of `comps` components in the root, each with a Pattern placing it `count` times along
+/// X whose copies are already placed (at the origin, to be moved), as a design saved with them is.
+fn placed_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let mut made = Vec::new();
+    let mut next = doc.next_id.max(1);
+    for (k, c) in ids.iter().enumerate() {
+        for n in 2..=count {
+            doc.occurrences.push(occurrence(next, *c, 0, &format!("C{k}:{n}")));
+            made.push(next);
+            next += 1;
+        }
+    }
+    doc.next_id = next;
+    let pattern = PatternKind::Rectangular {
+        dir1: Dir(cad_values::Vec3::X),
+        count1: count.to_string().as_str().into(),
+        spacing1: "10".into(),
+        dir2: None,
+        count2: None,
+        spacing2: None,
+        reference1: None,
+        reference2: None,
+        skip: Vec::new(),
+        skip_members: Vec::new(),
+        alignment: solidcraft_sketch::PatternAlignment::Right,
+        alignment2: Default::default(),
+        reversed: false,
+        reversed2: false,
+        distance1: Default::default(),
+        distance2: Default::default(),
+        extent1: None,
+        extent2: None,
+        copy_at_end1: false,
+        copy_at_end2: false,
+        spacing_list1: Vec::new(),
+        spacing_list2: Vec::new(),
+    };
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern,
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: made,
+        join: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// Ten patterns of components, 10,000 placements each, already placed: every refresh places them
+/// again, and finds each placement kept from before by its id instead of searching the 100,000
+/// placements for it (13.8 s a refresh on the code before, on an M-series Mac). The placements
+/// keep their ids and names and go where the pattern puts them.
+#[test]
+fn placements_a_component_pattern_keeps_are_found_by_id_on_every_refresh() {
+    let mut doc = placed_pattern(10, 10_000);
+    let before: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    let started = std::time::Instant::now();
+    for _ in 0..2 {
+        crate::reconcile_component_patterns(&mut doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    let after: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    assert_eq!(after, before, "the same placements");
+    for (k, o) in doc.occurrences.iter().filter(|o| o.component == doc.occurrences[0].component).enumerate() {
+        assert!((o.transform[3][0] - 10.0 * k as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    let made = match doc.features.iter().map(|f| &f.kind).find(|k| matches!(k, FeatureKind::Pattern { .. })) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.len(),
+        _ => 0,
+    };
+    assert_eq!(made, 10 * 9_999);
+}
