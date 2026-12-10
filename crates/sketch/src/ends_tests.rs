@@ -1,5 +1,6 @@
 //! Open and untied ends of profile curves.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -115,7 +116,7 @@ fn half_disc_held_past(sk: &mut Sketch, r: f64, h: f64) -> (usize, usize) {
 fn ends_held_only_past_each_others_ends_are_open() {
     let mut sk = Sketch::new();
     let r = 10.0;
-    let left = -(r * r - 0.002_f64.powi(2)).sqrt();
+    let left = -(r * r - 0.002_f64.det_powi(2)).sqrt();
     let (arc_end, line_end) = half_disc_held_past(&mut sk, r, 0.002);
     // Each constraint holds: on the arc's circle, on the line's line.
     let at = |p: usize| sk.point(p).unwrap();

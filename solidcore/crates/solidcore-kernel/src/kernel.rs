@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 71;
+const COUNTERS: usize = 73;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -310,6 +310,7 @@ pub struct WorkCounters {
     line_solves: Cell<u64>,
     line_solves_at_limit: Cell<u64>,
     line_searches_reused: Cell<u64>,
+    edge_source_caches_built: Cell<u64>,
     line_components: Cell<u64>,
     line_strips: Cell<u64>,
     line_strip_boxes: Cell<u64>,
@@ -333,6 +334,7 @@ pub struct WorkCounters {
     band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    cylinder_rings: Cell<u64>,
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
@@ -630,6 +632,15 @@ impl WorkCounters {
         self.line_searches_reused.get()
     }
 
+    /// Caches of the source curve that the edge loops of a curve classification built
+    /// (`CurveClassification::intersect_edges` and `intersect_edges_mut`): one for a loop
+    /// whose insertions left the curve as it was, one more after each insertion that
+    /// could have edited it. Not the fork's.
+    #[must_use]
+    pub fn edge_source_caches_built(&self) -> u64 {
+        self.edge_source_caches_built.get()
+    }
+
     /// Components of what the certified passes of a solve kept (`certified_line`,
     /// "Components"), over all solves. Not the fork's.
     #[must_use]
@@ -861,6 +872,16 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Whole cylinder walls moved by a ring and committed
+    /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
+    /// Boolean ran and its result passed the local operation's final gate; a call that is then
+    /// not kept (cancelled, out of fuel, refused) puts the count back
+    /// ([`WorkCounters::set_cylinder_rings`]). Not the fork's.
+    #[must_use]
+    pub fn cylinder_rings(&self) -> u64 {
+        self.cylinder_rings.get()
+    }
+
     /// Unions of two solids proved apart made side by side, without a boolean
     /// (`boolean::apart::union_apart`). Not the fork's.
     #[must_use]
@@ -967,6 +988,7 @@ impl WorkCounters {
         self.line_solves.set(0);
         self.line_solves_at_limit.set(0);
         self.line_searches_reused.set(0);
+        self.edge_source_caches_built.set(0);
         self.line_components.set(0);
         self.line_strips.set(0);
         self.line_strip_boxes.set(0);
@@ -994,6 +1016,7 @@ impl WorkCounters {
         self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.cylinder_rings.set(0);
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
@@ -1067,6 +1090,18 @@ impl WorkCounters {
     /// Counts one boolean of two B-reps.
     pub(crate) fn add_boolean(&self) {
         self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one cylinder wall moved by a ring and committed.
+    pub fn add_cylinder_ring(&self) {
+        self.cylinder_rings
+            .set(self.cylinder_rings.get().saturating_add(1));
+    }
+
+    /// Puts the count of [`WorkCounters::cylinder_rings`] back to `n`, taken before a call
+    /// whose edit was then not kept: its ring was rolled back with the body.
+    pub fn set_cylinder_rings(&self, n: u64) {
+        self.cylinder_rings.set(n);
     }
 
     /// Counts one union of two solids made side by side.
@@ -1301,6 +1336,7 @@ impl WorkCounters {
             line_solves,
             line_solves_at_limit,
             line_searches_reused,
+            edge_source_caches_built,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -1324,6 +1360,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1374,6 +1411,7 @@ impl WorkCounters {
             line_solves,
             line_solves_at_limit,
             line_searches_reused,
+            edge_source_caches_built,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -1397,6 +1435,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1573,6 +1612,12 @@ impl WorkCounters {
     pub(crate) fn add_line_search_reused(&self) {
         self.line_searches_reused
             .set(self.line_searches_reused.get().saturating_add(1));
+    }
+
+    /// Counts one source curve cache an edge loop of a curve classification built.
+    pub(crate) fn add_edge_source_cache_built(&self) {
+        self.edge_source_caches_built
+            .set(self.edge_source_caches_built.get().saturating_add(1));
     }
 
     /// Counts one crossing the certified line pass added.

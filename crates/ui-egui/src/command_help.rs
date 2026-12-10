@@ -20,6 +20,7 @@ pub const DOCUMENTED: &[&str] = &[
     "annotation.plane.add",
     "appearance.assign",
     "assemble.begin",
+    "assemble.cancel",
     "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",

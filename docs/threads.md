@@ -2,8 +2,9 @@
 
 `solid.thread` puts a thread on a cylindrical face: cosmetic (an annotation, `model.threads`
 lists it) or modelled (the groove between the teeth cut into the body along a helix, SMLib's exact
-screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
-thread is, where its numbers come from, and how its extent, runout and tip are decided.
+screw sweep). A tapped `solid.hole` carries the same thread in its wall, and `model.threads` lists
+a modelled tapped hole's thread as it lists a Thread's. This page says what a thread is, where its
+numbers come from, and how its extent, runout and tip are decided.
 
 Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
 warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
@@ -199,6 +200,11 @@ was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) 
 drawn, with the basic groove (a hole as wide as the thread filled in to its minor diameter first,
 saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
 at the thread's size; a thread made now never has it.
+
+A tapped hole's modelled thread is cut with continuous flanks, as a Thread's is: each flank is one
+face along the thread, not one per half turn. A hole saved before opens with its half-turn faces
+(`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
+keeps them.
 
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight

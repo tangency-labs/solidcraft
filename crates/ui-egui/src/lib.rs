@@ -451,6 +451,7 @@ mod sketch_moving_click_tests;
 mod sketch_notice;
 pub mod sketch_palette;
 mod sketch_pattern_tree;
+mod sketch_pick_scope;
 pub mod sketch_report;
 #[cfg(test)]
 mod sketch_side_ui_tests;
@@ -780,6 +781,9 @@ pub struct Services {
     /// or the kinds of file a person picks one of (Insert PCB), and `&[]` for designs, CAD files and
     /// meshes (#1801). The host adds the kinds of file every Open offers after them.
     pub pick_open: Option<Box<dyn Fn(&[OpenFilter]) -> FilePickerFuture>>,
+    /// Ask for several files to open. Insert Mesh uses this so the dialog allows several meshes.
+    /// `None`: [`Self::pick_open`] (one file).
+    pub pick_open_many: Option<Box<dyn Fn(&[OpenFilter]) -> FilesPickerFuture>>,
     /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
     pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
@@ -1107,6 +1111,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Dimension values whose change computes off the window thread, their boxes waiting for the
+    /// outcome ([`dim_view::Waiting`], #29138).
+    pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1587,6 +1594,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            dim_waiting: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -3844,12 +3852,8 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, path| {
-                if let Some(path) = path
-                    && !mesh_units::ask_ply_as_mesh(app, &path)
-                {
-                    app.insert_path_async(&path);
-                }
+            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+                mesh_units::insert_chosen(app, paths);
             });
             return;
         }
@@ -4938,22 +4942,26 @@ impl SolveApp {
     /// that isn't installed, is turned off, or is older than the data. The data is kept and saved
     /// back unchanged either way; nothing is installed or run.
     pub(crate) fn say_plugin_data(&mut self) {
-        if self.session.doc.plugin_data.is_empty() {
-            return;
+        if !self.session.doc.plugin_data.is_empty()
+            && let Ok(listed) = self.session.execute("storage.list", &serde_json::json!({}))
+        {
+            for plugin in listed.get("plugins").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                let text = |key: &str| plugin.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+                let key = match (text("status"), text("plugin_version").is_empty()) {
+                    ("missing", false) => "plugin_data.missing",
+                    ("missing", true) => "plugin_data.missing_unversioned",
+                    ("disabled", _) => "plugin_data.disabled",
+                    ("older", _) => "plugin_data.older",
+                    _ => continue,
+                };
+                let message = solidcraft_ui_text::format(key, &[("name", text("name")), ("version", text("plugin_version"))]);
+                self.messages.push(&message, false, now_ms());
+                self.set_status(message, false);
+            }
         }
-        let Ok(listed) = self.session.execute("storage.list", &serde_json::json!({})) else { return };
-        for plugin in listed.get("plugins").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            let text = |key: &str| plugin.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
-            let key = match (text("status"), text("plugin_version").is_empty()) {
-                ("missing", false) => "plugin_data.missing",
-                ("missing", true) => "plugin_data.missing_unversioned",
-                ("disabled", _) => "plugin_data.disabled",
-                ("older", _) => "plugin_data.older",
-                _ => continue,
-            };
-            let message = solidcraft_ui_text::format(key, &[("name", text("name")), ("version", text("plugin_version"))]);
-            self.messages.push(&message, false, now_ms());
-            self.set_status(message, false);
+        if let Some((count, file, reason)) = self.session.doc.plugin_data.omission_summary() {
+            let warning = tr!("plugin_data.not_loaded", count = &count.to_string(), file = file, reason = reason);
+            self.set_localized_status(warning, false);
         }
     }
 

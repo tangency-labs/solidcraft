@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
@@ -1689,7 +1690,7 @@ fn rocker_pin(from: f64, to: f64, mut q: Vec3) -> Vec3 {
     let n = ((to - from).abs().ceil() as usize).max(1);
     for k in 1..=n {
         let th = (90.0 + from + (to - from) * k as f64 / n as f64).to_radians();
-        let [m1, m2] = meet(Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0), 50.0, Vec3::new(45.0, 0.0, 0.0), 40.0);
+        let [m1, m2] = meet(Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0), 50.0, Vec3::new(45.0, 0.0, 0.0), 40.0);
         q = if m1.dist(q) <= m2.dist(q) { m1 } else { m2 };
     }
     q
@@ -1709,7 +1710,7 @@ fn four_bar_follows_its_crank() {
         assert!((r["values"][0]["value"].as_f64().unwrap_or(f64::NAN) - v).abs() < 1e-9 && r["values"][0]["unit"] == "deg", "{r}");
         q = rocker_pin(v - 30.0, v, q);
         let th = (90.0 + v).to_radians();
-        let p = Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0);
+        let p = Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0);
         for (part, local, want) in [("Crank", p0, p), ("Coupler", p0, p), ("Coupler", q0, q), ("Rocker", q0, q)] {
             assert!(near(place(&s, part, local), want), "{v}°: {part} {:?} wants {want:?}", place(&s, part, local));
         }
@@ -1739,19 +1740,19 @@ fn four_bar_follows_its_crank() {
 #[test]
 fn four_bar_rocker_stops_where_the_loop_cannot_close() {
     let (mut s, _, q0) = four_bar();
-    let start = q0.y.atan2(q0.x - 45.0).to_degrees();
+    let start = q0.y.det_atan2(q0.x - 45.0).to_degrees();
     let r = run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": 100}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
     let reached = r["values"][0]["value"].as_f64().unwrap_or(f64::NAN);
     // |Q|² = 45² + 40² + 2·45·40·cos φ = 30².
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees() - start;
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees() - start;
     assert!(reached > limit - 5.0 && reached <= limit, "stopped at {reached}°, the limit is {limit}°");
     // Inside its swing it moves freely, and the crank follows.
     let r = run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": -10}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
     let q = place(&s, "Rocker", q0);
-    assert!((q.y.atan2(q.x - 45.0).to_degrees() - (start - 10.0)).abs() < 1e-6, "{q:?}");
+    assert!((q.y.det_atan2(q.x - 45.0).to_degrees() - (start - 10.0)).abs() < 1e-6, "{q:?}");
     assert!(place(&s, "Coupler", q0).dist(q) < 1e-6);
     // A full turn would end where it started, but the rocker can't get there.
     let (mut s, _, _) = four_bar();
@@ -1779,7 +1780,7 @@ fn four_bar_turns_the_source_of_a_linked_loop_value() {
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
     let q = rocker_pin(0.0, 60.0, q0);
     assert!(near(place(&s, "Rocker", q0), q), "{:?} wants {q:?}", place(&s, "Rocker", q0));
-    let turn = q.y.atan2(q.x - 45.0) - q0.y.atan2(q0.x - 45.0);
+    let turn = q.y.det_atan2(q.x - 45.0) - q0.y.det_atan2(q0.x - 45.0);
     let dial = s.doc.assembly.joints.iter().find(|j| j.name == "Dial").and_then(|j| j.values.first().copied()).unwrap_or(f64::NAN);
     assert!((dial - 2.0 * turn).abs() < 1e-9, "dial {dial}, rocker turned {turn}");
     // Driving the dial drives the rocker through the chain: two turns of the dial would turn
@@ -2018,7 +2019,7 @@ fn a_ring_of_links_closes_and_drives() {
     let radius = n as f64 * 30.0 / (2.0 * std::f64::consts::PI);
     let pin_point = |i: usize| {
         let th = 2.0 * std::f64::consts::PI * (i as f64 + 0.5) / n as f64;
-        Vec3::new(radius * th.cos(), radius * th.sin(), 0.0)
+        Vec3::new(radius * th.det_cos(), radius * th.det_sin(), 0.0)
     };
     for i in 0..n {
         let j = (i + 1) % n;
@@ -2180,9 +2181,9 @@ fn slider_crank_moves_the_piston() {
         let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v}));
         assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{v}°: {r}");
         let th = (90.0f64 + v).to_radians();
-        let x = 15.0 * th.cos() + (40.0f64.powi(2) - (15.0 * th.sin()).powi(2)).sqrt();
+        let x = 15.0 * th.det_cos() + (40.0f64.det_powi(2) - (15.0 * th.det_sin()).det_powi(2)).sqrt();
         assert!(near(place(&s, "Piston", s0), Vec3::new(x, 0.0, 0.0)), "{v}°: {:?} wants x = {x}", place(&s, "Piston", s0));
-        assert!(near(place(&s, "Rod", p0), Vec3::new(15.0 * th.cos(), 15.0 * th.sin(), 0.0)));
+        assert!(near(place(&s, "Rod", p0), Vec3::new(15.0 * th.det_cos(), 15.0 * th.det_sin(), 0.0)));
     }
 }
 
@@ -2321,10 +2322,10 @@ fn slotted_arm_drives(yaw_first: bool, gap: f64) {
     let (shaft, pin_at) = (Vec3::new(52.0, 0.0, 0.0), Vec3::new(26.0, 0.0, 0.0));
     let check = |s: &Session, what: &str| {
         let th = values_of(s, "Yaw").first().copied().unwrap_or(f64::NAN);
-        let p = Vec3::new(26.0 * th.cos(), 26.0 * th.sin(), 0.0);
+        let p = Vec3::new(26.0 * th.det_cos(), 26.0 * th.det_sin(), 0.0);
         assert!(near(place(s, "Clamp", pin_at), p), "{what}: pin {:?} wants {p:?}", place(s, "Clamp", pin_at));
         let arm = values_of(s, "Shaft").first().copied().unwrap_or(f64::NAN);
-        let want = (26.0 * th.sin()).atan2(52.0 - 26.0 * th.cos());
+        let want = (26.0 * th.det_sin()).det_atan2(52.0 - 26.0 * th.det_cos());
         assert!((arm.abs() - want.abs()).abs() < 1e-6, "{what}: arm {arm} wants ±{want}");
         // The arm's slot points at the pin, which sits as far out as the slot says.
         let tip = place(s, "Arm", Vec3::new(40.0, 0.0, 0.0));
@@ -2356,7 +2357,11 @@ fn slotted_arm_drives(yaw_first: bool, gap: f64) {
     }
     // The clamp's pin reaches a point on its circle, the arm following.
     let (th, at) = (20f64.to_radians(), place(&s, "Clamp", pin_at));
-    let r = run(&mut s, "joint.reach", json!({"occurrence": "Clamp", "at": [at.x, at.y, at.z], "point": [26.0 * th.cos(), 26.0 * th.sin(), 0.0]}));
+    let r = run(
+        &mut s,
+        "joint.reach",
+        json!({"occurrence": "Clamp", "at": [at.x, at.y, at.z], "point": [26.0 * th.det_cos(), 26.0 * th.det_sin(), 0.0]}),
+    );
     assert!(r["reached"] == json!(true) && r["stopped_by_loop"].is_null(), "yaw first {yaw_first}, gap {gap}, reach: {r}");
     check(&s, &format!("yaw first {yaw_first}, gap {gap}, reach"));
     // A limit on the arm stops the yaw where the arm meets it.
@@ -2383,7 +2388,7 @@ fn rod_on_an_axle(tilt: f64) -> (Session, Value, Vec3) {
     pin(&mut s, "revolute", "Crank", "Ground", "Crank", o2, Vec3::Z);
     pin(&mut s, "revolute", "Crank pin", "Crank", "Coupler", p0, Vec3::Z);
     pin(&mut s, "cylindrical", "Axle", "Ground", "Rod", o4, Vec3::Z);
-    let z = [tilt.sin(), 0.0, tilt.cos()];
+    let z = [tilt.det_sin(), 0.0, tilt.det_cos()];
     let r = run(
         &mut s,
         "joint.create",
@@ -2415,7 +2420,11 @@ fn a_loop_whose_axes_are_a_hair_out_of_parallel_still_moves() {
     }
     // Dragged by its crank pin (the viewport's drag of a part joints hold), the rod follows too.
     let (at, th) = (place(&s, "Crank", Vec3::new(0.0, 20.0, 0.0)), 110f64.to_radians());
-    let r = run(&mut s, "joint.reach", json!({"occurrence": "Crank", "at": [at.x, at.y, at.z], "point": [20.0 * th.cos(), 20.0 * th.sin(), 0.0]}));
+    let r = run(
+        &mut s,
+        "joint.reach",
+        json!({"occurrence": "Crank", "at": [at.x, at.y, at.z], "point": [20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0]}),
+    );
     assert!(r["reached"] == json!(true) && r["stopped_by_loop"].is_null(), "{r}");
     let q = rocker_pin(0.0, 20.0, q0);
     assert!(close(place(&s, "Rod", q0 + up), q), "reach: {:?} wants {q:?}", place(&s, "Rod", q0 + up));
@@ -2522,7 +2531,7 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
         // and on the foot's ankle, which turned about the heel's x.
         let at = place(&s, "Crank", tip);
         assert!(
-            (at.dist(tip) - 40.0 * (v.to_radians() / 2.0).sin().abs()).abs() < 1e-6
+            (at.dist(tip) - 40.0 * (v.to_radians() / 2.0).det_sin().abs()).abs() < 1e-6
                 && (at.dist(hip) - 20.0).abs() < 1e-6
                 && (at.y - 10.0).abs() < 1e-9,
             "{v}°: tip at {at:?}"
@@ -2530,7 +2539,7 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
         assert!(near(place(&s, "Rod", tip), at), "{v}°: {:?} vs {at:?}", place(&s, "Rod", tip));
         let foot = place(&s, "Foot", ankle);
         assert!(
-            (foot.x - 20.0).abs() < 1e-9 && (foot.y.hypot(foot.z) - ankle.y.hypot(ankle.z)).abs() < 1e-6 && foot.dist(ankle) > 1e-3,
+            (foot.x - 20.0).abs() < 1e-9 && (foot.y.det_hypot(foot.z) - ankle.y.det_hypot(ankle.z)).abs() < 1e-6 && foot.dist(ankle) > 1e-3,
             "{v}°: ankle at {foot:?}"
         );
         assert!(near(place(&s, "Rod", ankle), foot) && near(place(&s, "Cross", ankle), foot), "{v}°: {:?} vs {foot:?}", place(&s, "Rod", ankle));
@@ -2603,8 +2612,9 @@ fn loops_sharing_only_a_rigid_joint_are_solved_apart() {
     assert!(near(place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)), Vec3::new(0.0, 10.0, 0.0)), "{:?}", place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)));
 }
 
-/// Two links writing one value: whichever carries a driven dial's turn into the loop, the turn
-/// is followed (here dial A turns gear B, which turns the rocker, before dial D rewrites B).
+/// Two links writing one value (legacy or hand-edited design): whichever carries a driven dial's
+/// turn into the loop, the turn is followed (here dial A turns gear B, which turns the rocker,
+/// before dial D rewrites B).
 #[test]
 fn a_turn_carried_in_by_any_link_is_followed() {
     let (mut s, _, _) = four_bar();
@@ -2614,14 +2624,26 @@ fn a_turn_carried_in_by_any_link_is_followed() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "B", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "B", "b": "Rocker", "ratio": 0.5}));
-    run(&mut s, "joint.motion_link", json!({"a": "D", "b": "B", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto B; inject one directly to cover legacy files.
+    let (d, b) = (joint(&s, "D"), joint(&s, "B"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: d,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
 }
 
-/// Several links writing one value: every value a link chain starts from can move to close the
-/// loop, whichever of them the link order lets through (here dial A's, before dial B rewrites
-/// the gear).
+/// Several links writing one value (legacy or hand-edited design): every value a link chain starts
+/// from can move to close the loop, whichever of them the link order lets through (here dial A's,
+/// before dial B rewrites the gear).
 #[test]
 fn a_loop_value_moves_through_whichever_link_carries_it() {
     let (mut s, _, q0) = four_bar();
@@ -2631,7 +2653,19 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "G", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "G", "b": "Rocker", "ratio": 1}));
-    run(&mut s, "joint.motion_link", json!({"a": "B", "b": "G", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto G; inject one directly to cover legacy files.
+    let (b, g) = (joint(&s, "B"), joint(&s, "G"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: b,
+        ia: 0,
+        b: g,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
     assert!(near(place(&s, "Rocker", q0), rocker_pin(0.0, 60.0, q0)), "{:?}", place(&s, "Rocker", q0));
@@ -3328,6 +3362,71 @@ fn a_motion_link_can_replace_another_by_index() {
     assert_eq!(s.doc.assembly.links.len(), 2);
 }
 
+/// #29577: `joint.motion_link` enforces the same single-follower and acyclic-chain rules as
+/// `joint.rack_pinion`, `joint.gear`, `joint.screw`, and `joint.cam`. A second link onto the same
+/// driven value (whether from `joint.motion_link` or a coupling), a cycle, or a replacement that
+/// collides with another link is refused without modifying the assembly; distinct DOFs of one
+/// multi-DOF joint may still follow separate links.
+#[test]
+fn motion_link_refuses_duplicate_followers_and_cycles() {
+    let mut s = Session::default();
+    for (name, x) in [("Ground", 0.0), ("WheelA", 80.0), ("WheelB", 100.0), ("Bar", 120.0), ("Nut", 140.0)] {
+        part(&mut s, name, [x, 0.0, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "TurnA", "Ground", "WheelA", Vec3::new(80.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "TurnB", "Ground", "WheelB", Vec3::new(100.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "slider", "Slide", "Ground", "Bar", Vec3::new(120.0, 0.0, 0.0), Vec3::X);
+    pin(&mut s, "cylindrical", "Cyl", "Ground", "Nut", Vec3::new(140.0, 0.0, 0.0), Vec3::Z);
+
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+
+    // First link onto Slide succeeds; second link onto Slide is refused by both motion_link and rack_pinion.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 0.2}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.rack_pinion", json!({"a": "TurnB", "b": "Slide", "radius": 10}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 1);
+
+    // Driving TurnA still moves Slide as the sole link specifies (90 deg * 0.1 = 9 mm).
+    run(&mut s, "joint.drive", json!({"joint": "TurnA", "value": 90}));
+    let l = run(&mut s, "joint.list", json!({}));
+    let slide = l["joints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["name"] == "Slide")
+        .and_then(|j| j["values"][0]["value"].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((slide - 9.0).abs() < 1e-9, "{l}");
+
+    // Cycle refusal: TurnA -> Slide -> TurnB -> TurnA (and direct 2-cycle Slide -> TurnA).
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnA", "ratio": 10}));
+    assert!(err.contains("TurnA already drives Slide"), "{err}");
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnB", "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "TurnA", "ratio": 1}));
+    assert!(err.contains("TurnA already drives TurnB"), "{err}");
+
+    // Replacing an existing link onto the same follower is allowed, while replacing link 0 so it
+    // duplicates link 1's follower or forms a cycle with link 1 is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.2, "link": 0}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "TurnB", "ratio": 1, "link": 0}));
+    assert!(err.contains("TurnB already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 1, "link": 0}));
+    assert!(err.contains("Slide already drives TurnB"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 2);
+
+    // Distinct DOFs on a multi-DOF joint (Cyl ib=0 rotation and ib=1 slide) can each follow a link,
+    // while a second link onto the same DOF is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Cyl", "ib": 0, "ratio": 1}));
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "Cyl", "ib": 1, "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Cyl", "ib": 1, "ratio": 2}));
+    assert!(err.contains("Cyl already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 4);
+}
+
 /// A link between an angle and a distance takes its ratio in b's units per a's, like its offset:
 /// a pinion moves its rack 0.5 mm per degree, and a car turns its dial 2 degrees per mm.
 /// `joint.list` answers the ratios the same way; they are stored per radian, as before.
@@ -3392,9 +3491,9 @@ fn traced(r: &Value) -> Vec<Vec3> {
 
 /// A point rigidly carried from segment (a0, b0) to segment (a, b) in the XY plane.
 fn carried(p0: Vec3, a0: Vec3, b0: Vec3, a: Vec3, b: Vec3) -> Vec3 {
-    let turn = (b.y - a.y).atan2(b.x - a.x) - (b0.y - a0.y).atan2(b0.x - a0.x);
+    let turn = (b.y - a.y).det_atan2(b.x - a.x) - (b0.y - a0.y).det_atan2(b0.x - a0.x);
     let d = p0 - a0;
-    a + Vec3::new(d.x * turn.cos() - d.y * turn.sin(), d.x * turn.sin() + d.y * turn.cos(), d.z)
+    a + Vec3::new(d.x * turn.det_cos() - d.y * turn.det_sin(), d.x * turn.det_sin() + d.y * turn.det_cos(), d.z)
 }
 
 /// A point on the four-bar's coupler, 10 mm off the line between its pins, traces the coupler
@@ -3420,7 +3519,7 @@ fn four_bar_coupler_point_traces_its_closed_form_curve() {
             q = rocker_pin(v - 5.0, v, q);
         }
         let th = (90.0 + v).to_radians();
-        let want = carried(c0, p0, q0, Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0), q);
+        let want = carried(c0, p0, q0, Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0), q);
         assert!(near(*got, want), "{v}°: {got:?} wants {want:?}");
     }
     assert!(pts.first().zip(pts.last()).is_some_and(|(a, b)| near(*a, *b)), "a full turn closes the curve");
@@ -3449,7 +3548,7 @@ fn chebyshev_demo_regenerates_its_analytic_trajectory_without_resampling_playbac
     let mut q = Vec3::new(40.0, 50.0, 0.0);
     for (i, got) in original.iter().enumerate() {
         let theta = (90.0 + 2.5 * i as f64).to_radians();
-        let p = Vec3::new(20.0 * theta.cos(), 20.0 * theta.sin(), 0.0);
+        let p = Vec3::new(20.0 * theta.det_cos(), 20.0 * theta.det_sin(), 0.0);
         let [a, b] = meet(p, 50.0, Vec3::new(40.0, 0.0, 0.0), 50.0);
         q = if a.dist(q) < b.dist(q) { a } else { b };
         let want = q * 2.0 - p + Vec3::Z * 10.0;
@@ -3648,8 +3747,8 @@ fn slider_crank_rod_traces_its_closed_form_curve() {
     assert_eq!(pts.len(), 37, "{r}");
     for (k, got) in pts.iter().enumerate() {
         let th = (90.0 + 10.0 * k as f64).to_radians();
-        let x = 15.0 * th.cos() + (40.0f64.powi(2) - (15.0 * th.sin()).powi(2)).sqrt();
-        let want = (Vec3::new(15.0 * th.cos(), 15.0 * th.sin(), 0.0) + Vec3::new(x, 0.0, 0.0)) * 0.5;
+        let x = 15.0 * th.det_cos() + (40.0f64.det_powi(2) - (15.0 * th.det_sin()).det_powi(2)).sqrt();
+        let want = (Vec3::new(15.0 * th.det_cos(), 15.0 * th.det_sin(), 0.0) + Vec3::new(x, 0.0, 0.0)) * 0.5;
         assert!(near(*got, want), "{}°: {got:?} wants {want:?}", 10 * k);
     }
 }
@@ -3658,7 +3757,7 @@ fn slider_crank_rod_traces_its_closed_form_curve() {
 #[test]
 fn a_trace_ends_where_the_loop_stops_the_motion() {
     let (mut s, _, q0) = four_bar();
-    let start = q0.y.atan2(q0.x - 45.0).to_degrees();
+    let start = q0.y.det_atan2(q0.x - 45.0).to_degrees();
     let r = run(
         &mut s,
         "motion.trace",
@@ -3668,11 +3767,11 @@ fn a_trace_ends_where_the_loop_stops_the_motion() {
     let k = r["stopped_at"].as_u64().unwrap_or(u64::MAX) as usize;
     let pts = traced(&r);
     assert!(k > 0 && k < 20 && pts.len() == k + 1 && r["samples"] == k + 1, "{r}");
-    let angle = |p: &Vec3| p.y.atan2(p.x - 45.0).to_degrees();
+    let angle = |p: &Vec3| p.y.det_atan2(p.x - 45.0).to_degrees();
     for (i, p) in pts.iter().take(k).enumerate() {
         assert!((angle(p) - (start + 5.0 * i as f64)).abs() < 1e-6, "sample {i}: {}", angle(p));
     }
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees();
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees();
     let last = pts.last().map(angle).unwrap_or(f64::NAN);
     assert!(last > limit - 5.0 && last <= limit + 1e-9, "stopped at {last}°, the limit is {limit}°");
 }
@@ -3848,7 +3947,8 @@ mod motion_sweep;
 /// otherwise the crescent the pin shares with the plate, against the textbook lens of two circles. The pin is chamfered, so it is not a plain prism.
 #[test]
 fn interference_of_a_pin_a_hair_off_its_hole() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     for offset in [0.0, 1e-6, 5.9e-4, 1e-2] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
@@ -3872,7 +3972,8 @@ fn interference_of_a_pin_a_hair_off_its_hole() {
 /// two walls of one radius that never meet along the axis don't stop the crescent from counting.
 #[test]
 fn interference_of_a_headed_pin_a_hair_off_a_bush_of_its_heads_radius() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     let offset = 5.9e-4;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5.25, "height": 10, "base": [0, 0, 0], "operation": "new", "body_name": "Bush"}));
@@ -3891,7 +3992,8 @@ fn interference_of_a_headed_pin_a_hair_off_a_bush_of_its_heads_radius() {
 /// whichever body comes first.
 #[test]
 fn interference_of_a_headed_pin_made_before_its_plate() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     let offset = 5.6e-4;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [offset, 0, -2.35], "operation": "new", "body_name": "Pin"}));
@@ -6958,6 +7060,84 @@ fn joint_edit_keep_in_place_planar_and_constraint_preserve_poses() {
 }
 
 #[test]
+fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_real_offset() {
+    let shaft = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Shaft"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 20, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Collar"}));
+        run(&mut s, "solid.cylinder", json!({"base": [50, 10, 30], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let o = occ(&s, "Shaft");
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        s
+    };
+
+    // Sub-tolerance numerical solver residue (~2e-8 mm) is zeroed rather than blocking keep_in_place (#29399).
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 2e-8;
+            occ_c.transform[3][1] -= 1e-8;
+        }
+        let before_collar = world_of(&s, "Collar");
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let r = run(
+            &mut s,
+            "joint.edit",
+            json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+        );
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].offset_xy, [0.0, 0.0]);
+        assert!(same_world(&world_of(&s, "Collar"), &before_collar));
+    }
+
+    // Genuine lateral offset (0.5 mm) on a constrained joint is still refused and reports the measured offset.
+    {
+        let mut s = shaft();
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "concentric",
+                "name": "Conc",
+                "a": {"occurrence": "Shaft", "circle": [5, 0, 20]},
+                "b": {"occurrence": "Collar", "circle": [55, 10, 30]}
+            }),
+        );
+        let collar_id = occ(&s, "Collar");
+        {
+            let doc = s.doc_mut();
+            let occ_c = doc.occurrences.iter_mut().find(|o| o.id == collar_id).unwrap();
+            occ_c.transform[3][0] += 0.5;
+        }
+        let b_top = place(&s, "Collar", Vec3::new(55.0, 10.0, 40.0));
+        let err = s
+            .execute(
+                "joint.edit",
+                &json!({"joint": "Conc", "b": {"occurrence": "Collar", "circle": [b_top.x, b_top.y, b_top.z]}, "keep_in_place": true}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lateral offsets require a plain joint") && err.contains("0.5000 mm"), "{err}");
+    }
+}
+
+#[test]
 fn joint_edit_keep_in_place_refuses_incompatible_origins_overrides_and_expressions_atomically() {
     // 1. Perpendicular axis on Revolute refuses without mutating s.doc.
     {
@@ -7239,4 +7419,156 @@ fn a_locked_pair_follows_its_constraints_and_reports_conflicts_on_them() {
     assert!(!names.is_empty(), "{r}");
     let own: Vec<String> = s.doc.assembly.joints.iter().map(|j| j.name.clone()).collect();
     assert!(names.iter().all(|n| own.iter().any(|o| o == n)), "{names:?} are not all the design's joints");
+}
+
+/// #26617: two boxes, A's and B's, with a slot cut into both from A; then a revolute joint whose
+/// origins are 10 mm apart, so it pulls B over as it is made.
+fn slotted_pair() -> Session {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("component.create", json!({"name": "A", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "name": "BoxA", "body_name": "CubeA"})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "B", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 0, 0], "name": "BoxB", "body_name": "CubeB"})),
+        ("component.activate", json!({"component": "A"})),
+        ("sketch.create", json!({"plane": {"x_dir": [1, 0, 0], "y_dir": [0, 1, 0], "origin": [0, 0, 20]}, "name": "CutSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 15]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"sketch": "CutSketch", "distance": 5, "direction": "negative", "operation": "cut", "targets": ["CubeA", "CubeB"], "name": "CutBoth"}),
+        ),
+        ("component.activate", json!({"component": "root"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    s
+}
+
+const PULLING_HINGE: &str = r#"{"type": "revolute", "name": "Hinge", "a": {"occurrence": "A:1", "point": [25, 10, 0], "z": [0, 0, 1]},
+    "b": {"occurrence": "B:1", "point": [35, 10, 0], "z": [0, 0, 1]}, "flip": true, "capture": true}"#;
+
+/// Volume and lowest x of `body` as the world shows it.
+fn volume_and_x(s: &mut Session, body: &str) -> (f64, f64) {
+    let m = run(s, "inspect.measure", json!({"bodies": [body]}));
+    (m["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN), m["bodies"][0]["bbox"]["min"][0].as_f64().unwrap_or(f64::NAN))
+}
+
+fn capture_markers(s: &Session) -> usize {
+    s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. })).count()
+}
+
+/// A joint that pulls a part over captures the move as it is made (#26617): the slot cut before it
+/// stays in both boxes, the box shows where the joint put it, and it stays so on reopening.
+#[test]
+fn a_joint_that_moves_a_part_captures_it_and_keeps_earlier_cuts_on_it() {
+    let mut s = slotted_pair();
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 30.0).abs() < 1e-6, "each slot takes 15 x 10 x 5 mm: {volume} {x}");
+    let made = run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap());
+    let marker = made["marker"].as_u64().expect("the joint moved B, so it records a marker");
+    assert_eq!(capture_markers(&s), 1);
+    let hinge = s.doc.assembly.joints.iter().find(|j| j.name == "Hinge").unwrap();
+    assert_eq!(hinge.starts_at, Some(marker));
+    let b = s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap();
+    assert!(b.base_transform.is_some_and(|base| (base[3][0]).abs() < 1e-9), "B starts the timeline where it stood: {b:?}");
+    assert!(!s.has_uncaptured_positions(), "nothing is left to capture");
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 20.0).abs() < 1e-6, "B keeps its slot and moves 10 mm: {volume} {x}");
+    assert!((volume_and_x(&mut s, "CubeA").0 - 7250.0).abs() < 1e-6);
+
+    // Reopened, it builds the same.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let (volume, x) = volume_and_x(&mut reopened, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 20.0).abs() < 1e-6, "reopened: {volume} {x}");
+
+    // One undo takes the joint and its marker.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.assembly.joints.is_empty());
+    assert_eq!(capture_markers(&s), 0);
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 30.0).abs() < 1e-6, "after undo: {volume} {x}");
+}
+
+/// Deleting such a joint keeps the part where it is and the slot in it (#26617); without
+/// `capture` (a script's default) or with it false, the joint holds from the start, as before.
+#[test]
+fn deleting_a_capturing_joint_keeps_the_part_and_capture_false_keeps_the_old_build() {
+    let mut s = slotted_pair();
+    run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap());
+    run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 20.0).abs() < 1e-6, "after delete: {volume} {x}");
+    assert_eq!(capture_markers(&s), 1, "the marker keeps the move it recorded");
+
+    let mut s = slotted_pair();
+    let mut hinge: Value = serde_json::from_str(PULLING_HINGE).unwrap();
+    hinge["capture"] = json!(false);
+    let made = run(&mut s, "joint.create", hinge);
+    assert!(made.get("marker").is_none(), "{made}");
+    assert_eq!(capture_markers(&s), 0);
+    assert!(s.doc.assembly.joints.iter().all(|j| j.starts_at.is_none()));
+
+    let mut s = slotted_pair();
+    let mut hinge: Value = serde_json::from_str(PULLING_HINGE).unwrap();
+    hinge.as_object_mut().unwrap().remove("capture");
+    let made = run(&mut s, "joint.create", hinge);
+    assert!(made.get("marker").is_none(), "a script captures only when it asks: {made}");
+    assert_eq!(capture_markers(&s), 0);
+}
+
+/// Two joints in a row add to one marker; a joint that moves nothing records none (#26617).
+#[test]
+fn joints_in_a_row_share_one_marker_and_a_joint_that_moves_nothing_adds_none() {
+    let mut s = slotted_pair();
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let first = run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap());
+    let second = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Rail", "a": {"occurrence": "A:1", "point": [0, 30, 0], "z": [0, 1, 0]},
+            "b": {"occurrence": "C:1", "point": [0, 40, 0], "z": [0, 1, 0]}, "flip": true, "capture": true}),
+    );
+    assert_eq!(first["marker"], second["marker"], "{first} {second}");
+    assert_eq!(capture_markers(&s), 1);
+    run(&mut s, "component.create", json!({"name": "D", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, -20, 0], "body_name": "CubeD"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let still = run(&mut s, "joint.as_built", json!({"type": "rigid", "name": "Still", "a": "A:1", "b": "D:1"}));
+    assert!(still.get("marker").is_none(), "an as-built joint moves nothing: {still}");
+    assert_eq!(capture_markers(&s), 1);
+    assert!(s.doc.assembly.joints.iter().find(|j| j.name == "Still").is_some_and(|j| j.starts_at.is_none()));
+    assert!((volume_and_x(&mut s, "CubeB").0 - 7250.0).abs() < 1e-6);
+}
+
+/// The marker says where the joint holds from (#26617): moved before the cut, the joint pulls B
+/// over before the slot is cut, so the slot lands 10 mm further in and takes 1000 mm³ of B instead
+/// of 750; moved back after it, B keeps its 750 mm³ slot. Rolled back before the marker, B stands
+/// where it was before the joint.
+#[test]
+fn a_joints_marker_moved_earlier_or_later_moves_where_it_holds_from() {
+    let mut s = slotted_pair();
+    let marker = run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap())["marker"].as_u64().unwrap();
+    let cut = s.doc.features.iter().find(|f| f.name == "CutBoth").map(|f| f.id).unwrap();
+    let cut_at = s.doc.feature_index(cut).unwrap();
+    run(&mut s, "timeline.reorder", json!({"feature": marker, "position": cut_at}));
+    assert!(s.doc.feature_index(marker).unwrap() < s.doc.feature_index(cut).unwrap());
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7000.0).abs() < 1e-6 && (x - 20.0).abs() < 1e-6, "marker before the cut: {volume} {x}");
+
+    let end = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": marker, "position": end}));
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 20.0).abs() < 1e-6, "marker after the cut: {volume} {x}");
+
+    let at = s.doc.feature_index(marker).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    let (volume, x) = volume_and_x(&mut s, "CubeB");
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 30.0).abs() < 1e-6, "rolled back before the marker: {volume} {x}");
+    run(&mut s, "timeline.roll_to", json!({}));
+    let (_, x) = volume_and_x(&mut s, "CubeB");
+    assert!((x - 20.0).abs() < 1e-6, "rolled forward: {x}");
 }

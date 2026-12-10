@@ -1801,9 +1801,26 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
         "required": ["min", "max"],
         "additionalProperties": false
     });
+    // A picture's own clip, as `solidcraft_geom::paper::Clip` is written: a rectangle or a circle.
+    let circle = json!({
+        "type": "object",
+        "properties": {"center": point, "radius": {"type": "number", "exclusiveMinimum": 0}},
+        "required": ["center", "radius"],
+        "additionalProperties": false
+    });
+    let clip = json!({"anyOf": [
+        {"type": "object", "properties": {"rect": rect}, "required": ["rect"], "additionalProperties": false},
+        {"type": "object", "properties": {"circle": circle}, "required": ["circle"], "additionalProperties": false}
+    ]});
     let picture = json!({
         "type": "object",
-        "properties": {"kind": {"const": "picture"}, "source": {"type": "integer", "minimum": 0}, "rect": rect, "opacity": {"type": "number"}},
+        "properties": {
+            "kind": {"const": "picture"},
+            "source": {"type": "integer", "minimum": 0},
+            "rect": rect,
+            "opacity": {"type": "number"},
+            "clip": clip
+        },
         "required": ["kind", "source", "rect", "opacity"],
         "additionalProperties": false
     });

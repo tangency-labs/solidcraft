@@ -34,6 +34,7 @@
 //! Tolerances are relative to the loci's own size plus the rounding of the coordinates they
 //! are computed from, so a construction far from the origin behaves like the same one near it.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -277,7 +278,7 @@ pub(crate) fn meet(l1: &Locus, l2: &Locus) -> Meet {
     // squares of lengths up to `s`: touching when within the band of its size and of the
     // rounding of the positions.
     let chord = |mid: Vec2, h2: f64, n: Vec2, s: f64| {
-        let band = (TANGENT * s).powi(2) + 2.0 * s * noise;
+        let band = (TANGENT * s).det_powi(2) + 2.0 * s * noise;
         if !(h2 >= -band) {
             Meet::Empty
         } else if h2 <= band {
@@ -436,7 +437,7 @@ pub(crate) fn place(items: &[Item], p_before: Option<Vec2>) -> Option<Fix> {
 
 /// Turn `d` by `by` radians.
 fn turned(d: Vec2, by: f64) -> Vec2 {
-    let (s, c) = by.sin_cos();
+    let (s, c) = by.det_sin_cos();
     Vec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
 }
 
@@ -688,9 +689,9 @@ fn agreed(m: usize, direct: &[(usize, f64)], equal: &[(usize, usize)]) -> Vec<Op
 /// A line's level: horizontal (`Some(true)`) or vertical (`Some(false)`) when `angle` is a
 /// multiple of a quarter turn.
 fn level_at(angle: f64) -> Option<bool> {
-    if angle.sin().abs() < 1e-12 {
+    if angle.det_sin().abs() < 1e-12 {
         Some(true)
-    } else if angle.cos().abs() < 1e-12 {
+    } else if angle.det_cos().abs() < 1e-12 {
         Some(false)
     } else {
         None
