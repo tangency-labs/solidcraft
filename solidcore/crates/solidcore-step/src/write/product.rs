@@ -697,10 +697,13 @@ mod tests {
     #[test]
     fn a_faces_surface_is_written_once() {
         let bx = solidcore_ops::make_box([0.0; 3], [10.0, 20.0, 5.0]).unwrap();
-        let before = crate::write::SURFACES_WRITTEN.with(std::cell::Cell::get);
+        let (record, _) = bx.to_record().unwrap();
+        let mut w = Writer::default();
+        let mut g = GeomWriter::new(&mut w);
+        topology::brep(&mut g, &record, "Block").unwrap();
+        assert_eq!(g.surfaces_written, 6);
         let text = solidcore_bodies(&[("Block", &bx)], &Header::default()).unwrap();
         assert_eq!(text.matches("=PCURVE(").count(), 24, "{text}");
-        assert_eq!(crate::write::SURFACES_WRITTEN.with(std::cell::Cell::get) - before, 6);
     }
 
     /// An assembly placing a part (a box) once by `m` in an empty root.

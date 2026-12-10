@@ -468,11 +468,19 @@ pub struct GeomWriter<'w> {
     pub w: &'w mut Writer,
     /// The 2D parameter-space context pcurves refer to, once written.
     pcurve_context: Option<u64>,
+    /// How many surfaces [`GeomWriter::surface`] has written, found again or not.
+    #[cfg(test)]
+    pub(crate) surfaces_written: usize,
 }
 
 impl<'w> GeomWriter<'w> {
     pub fn new(w: &'w mut Writer) -> Self {
-        GeomWriter { w, pcurve_context: None }
+        GeomWriter {
+            w,
+            pcurve_context: None,
+            #[cfg(test)]
+            surfaces_written: 0,
+        }
     }
 
     pub fn point(&mut self, p: P3) -> u64 {
@@ -665,7 +673,9 @@ impl<'w> GeomWriter<'w> {
     /// A surface.
     pub fn surface(&mut self, sf: &Surface) -> u64 {
         #[cfg(test)]
-        SURFACES_WRITTEN.with(|n| n.set(n.get() + 1));
+        {
+            self.surfaces_written += 1;
+        }
         match sf {
             Surface::Plane { position } => {
                 let p = self.placement(position);
@@ -743,12 +753,6 @@ impl<'w> GeomWriter<'w> {
             ]),
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many surfaces [`GeomWriter::surface`] has written on this thread, found again or not.
-    pub(crate) static SURFACES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
