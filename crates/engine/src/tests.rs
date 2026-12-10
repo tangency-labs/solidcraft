@@ -5755,6 +5755,34 @@ fn components_export_as_step_assembly() {
     assert!(((xs[0] - xs[1]).abs() - 20.0).abs() < 1e-6, "{xs:?}");
 }
 
+/// A design file whose occurrence turns by a rotation written to five decimals (0.86603 for
+/// cos 30°) opens, as the document takes a rotation within its tolerance, and so its STEP
+/// assembly is written too, each part where the design shows it.
+#[test]
+fn components_export_as_step_assembly_with_a_rounded_rotation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}));
+    let mut doc = s.design().into_owned();
+    let (cos, sin) = (0.86603, 0.5);
+    let copy = doc.occurrences.last_mut().unwrap();
+    copy.transform = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [20.0, 0.0, 0.0, 1.0]];
+    let doc = solidcraft_io::read_design(&solidcraft_io::write_design(&doc).unwrap()).unwrap();
+    let mut s = Session::opened(doc, None);
+    let centroids = |bodies: Vec<&solidcraft_kernel::Body>| {
+        let mut c: Vec<[f64; 3]> = bodies.into_iter().map(|b| solidcraft_kernel::measure(b).unwrap().centroid).map(|c| [c.x, c.y, c.z]).collect();
+        c.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        c
+    };
+    let want = centroids(s.world_state().unwrap().bodies.iter().map(|b| &b.body).collect());
+    let imp = step_round_trip(&mut s, "asm-rounded");
+    let got = centroids(imp.bodies.iter().map(|b| &b.body).collect());
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().zip(&want).all(|(g, w)| g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-3)), "{got:?} vs {want:?}");
+}
+
 /// A face extrude follows its face when earlier features change.
 #[test]
 fn face_extrude_follows_edits() {
@@ -11741,6 +11769,35 @@ fn renaming_a_body_later_features_change_evaluates_nothing() {
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(looks(&s.model.state()), after);
     assert_eq!(s.evaluations, 0, "nor do its undo and redo");
+}
+
+/// A body given the name a failed feature asks for is not only renamed: the feature finds the
+/// body again and builds. Undoing a rename that broke a later cut puts the cut back, and so does
+/// renaming the body back by hand.
+#[test]
+fn a_rename_to_the_name_a_failed_feature_asks_for_builds_it_again() {
+    for back in ["edit.undo", "body.rename"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Base", "body_name": "Plate", "length": 10, "width": 10, "height": 10}));
+        let pocket =
+            run(&mut s, "solid.box", json!({"corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}));
+        let pocket = pocket["feature"].as_u64().unwrap();
+        let error = |s: &Session| s.model.result(pocket).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None);
+        let cut = body_volume(&s.model.state());
+        assert!(rel(cut, 973.0) < 1e-9, "{cut}");
+        run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"body_names": ["Renamed"]}}));
+        assert!(error(&s).is_some(), "the pocket no longer finds Plate");
+        match back {
+            "edit.undo" => run(&mut s, "edit.undo", json!({})),
+            _ => run(&mut s, "body.rename", json!({"body": "Renamed", "name": "Plate"})),
+        };
+        assert_eq!(error(&s), None, "{back}");
+        assert!(rel(body_volume(&s.model.state()), cut) < 1e-9, "{back}: {}", body_volume(&s.model.state()));
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert!(rel(body_volume(&fresh.model.state()), cut) < 1e-9, "{back}: the design evaluated afresh");
+    }
 }
 
 /// #12657: renaming a body that a split cut in two, after many features changed it, evaluates

@@ -858,8 +858,11 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
 fn not_captured(s: &Session) -> Vec<String> {
     // Before any row was put on the design in this session: the design as it was opened or last saved.
     // A row put on the design and undone since (another active row) falls back the same way.
+    // The row by its id, which a rename keeps.
     let baseline = match &s.config_baseline {
-        Some((id, baseline)) if *id == s.document_id && baseline.configs.active == s.doc.configs.active => baseline,
+        Some((id, baseline)) if *id == s.document_id && baseline.configs.active_row().map(|r| r.id) == s.doc.configs.active_row().map(|r| r.id) => {
+            baseline
+        }
         _ => &s.saved,
     };
     let columns = &s.doc.configs.columns;
@@ -1115,6 +1118,28 @@ mod tests {
     #[test]
     fn coexisting_body_names_stay_pinned_after_plain_suppression() {
         check_coexisting_body_names(false);
+    }
+
+    /// Renaming the active row keeps what Update from Design compares with: it still lists only
+    /// the changes made since the row was put on the design, not every change since the design
+    /// was opened.
+    #[test]
+    fn renaming_the_active_row_keeps_what_update_from_design_compares_with() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["w"]}));
+        run(&mut s, "parameters.add", json!({"name": "extra", "expression": "5 mm"}));
+        run(&mut s, "config.row", json!({"name": "Wide", "values": {"w": "20 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Wide"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        run(&mut s, "config.row", json!({"name": "Wide", "rename": "Broad"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        // A change made after the rename is still listed.
+        run(&mut s, "parameters.change", json!({"name": "extra", "expression": "6 mm"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!(["param:extra"]), "{res}");
     }
 
     #[test]
@@ -2780,5 +2805,24 @@ mod tests {
         run(&mut s, "config.column", json!({"feature": "Extra"}));
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!([]));
+    }
+    /// A text with spaces at its ends, or quotes of its own, is put in a row so that applying the
+    /// row gives back that text: the table matches the design it was taken from, and switching
+    /// away and back returns the same text.
+    #[test]
+    fn a_text_taken_into_a_row_comes_back_unchanged() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        for (name, typed) in [("padded", "'  padded  '"), ("quoted", "'''quoted'''"), ("looks_built", "'''A'' + k'")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": typed, "unit": "text"}));
+        }
+        let before = s.doc.text_params.clone();
+        let table = run(&mut s, "config.configure", json!({"params": ["padded", "quoted", "looks_built"]}));
+        assert_eq!(table["matches"], true, "{table}");
+        run(&mut s, "config.row", json!({"name": "Other", "values": {"padded": "x", "quoted": "y", "looks_built": "z"}}));
+        run(&mut s, "config.activate", json!({"row": "Other"}));
+        let back = run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(s.doc.text_params, before);
+        assert_eq!(back["matches"], true, "{back}");
     }
 }
