@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 
 use super::*;
@@ -22,7 +23,7 @@ fn right_angle_and_tilted_coplanar_lines_intersect_in_3d() {
     // 57.3 deg tilted pipe meeting a horizontal pipe in 3D at (500, 200, 300).
     let angle = 57.3_f64.to_radians();
     let meet = Vec3::new(500.0, 200.0, 300.0);
-    let tilted = Vec3::new(angle.cos(), 0.0, angle.sin());
+    let tilted = Vec3::new(angle.det_cos(), 0.0, angle.det_sin());
     let pipe_a = Line3 { origin: meet - Vec3::X * 250.0, dir: Vec3::X };
     let pipe_b = Line3 { origin: meet + tilted * 400.0, dir: tilted };
     let hit = intersect(pipe_a, pipe_b, Some(&xz_plane()), 1e-6).unwrap();

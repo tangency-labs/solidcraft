@@ -510,6 +510,7 @@ pub fn check_brep_local(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -574,6 +575,7 @@ pub(crate) fn edges_read_in_radial_order(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -936,6 +938,7 @@ fn assert_valid_with(
         given,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -1050,6 +1053,21 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Per-run upper bounds computed via certified B-spline nets during a validate-only
+/// `AssertValid` run, reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so
+/// exact procedural definitions `S` need not be solved when the net triangle inequality
+/// already bounds the check.
+///
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
+/// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
+/// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
+#[derive(Default)]
+pub(super) struct NetGapCache {
+    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -1060,6 +1078,7 @@ struct Cx<'a> {
     given: &'a BTreeSet<FaceId>,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    net_gaps: NetGapCache,
 }
 
 impl Cx<'_> {
@@ -1081,6 +1100,46 @@ struct Rep<'a> {
 /// identity space and index.
 fn geometry_key(space: u64, index: u32) -> ObjectKey {
     ObjectKey((space << 32) | u64::from(index))
+}
+
+/// Identity given to the UV spline while the validator checks an edge use.
+fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
+    geometry_key(20003, edge_use.index())
+}
+
+impl BrepCheck {
+    /// Locate a sole tight-but-nonzero UV spline radius refusal in the same B-rep
+    /// this check inspected. Return the edge of that trim, not an arena index
+    /// from the diagnostic text. Other findings are left unnamed.
+    #[must_use]
+    pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
+        if !self.pointers.is_passed() || self.assert_valid.is_none() || self.failure_count() != 1 {
+            return None;
+        }
+        let failure = self.failures().next()?;
+        if failure.test_index != 13
+            || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
+            || failure.name != "Bad CurveCusp"
+            || !failure.value.is_finite()
+            || !failure.tol3d.is_finite()
+            || failure.value <= 0.0
+            || failure.value >= failure.tol3d
+        {
+            return None;
+        }
+        let key = failure.owner?;
+        let mut edges = crate::topology::brep::p2::edgeuses(brep, None)
+            .ok()?
+            .into_iter()
+            .filter(|id| uv_trim_reporter(*id) == key)
+            .filter_map(|id| {
+                let use_ = brep.edgeuse(id).ok()?;
+                use_.uv_trim_curve.as_ref()?;
+                use_.edge
+            });
+        let edge = edges.next()?;
+        edges.next().is_none().then_some(edge)
+    }
 }
 
 /// One report of the release macros: who runs it, about which object, and its

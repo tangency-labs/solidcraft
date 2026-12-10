@@ -2,6 +2,7 @@
 //! (`v2-numbers.py`, or the `python3 -I` sums named beside them).
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_kernel::affine::region_extent_along;
 
 const LASER: f64 = 0.7; // laser_g_min(0.1, 0.5)
@@ -529,7 +530,7 @@ fn a_relieved_slot_along_a_turned_strip_turns_its_arcs() {
         let turned = relieved_slot_outline_along(0.0, 10.0, (0.0, 6.0), 0.1, 0.1, &r, d).unwrap().unwrap();
         let turn = |p: Vec2| Vec2::new(p.x * dx - p.y * dy, p.x * dy + p.y * dx);
         let near = |p: Vec2, q: Vec2| (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12;
-        let gain = dy.atan2(dx);
+        let gain = dy.det_atan2(dx);
         assert_eq!(turned.outer.segs.len(), 8);
         for (s, t) in flat.outer.segs.iter().zip(&turned.outer.segs) {
             assert!(near(turn(s.start()), t.start()), "{d:?}: {s:?} -> {t:?}");
@@ -661,7 +662,7 @@ fn a_relief_crossing_into_a_hole_is_over_hole() {
     // more than MIN_LAND), so the slot is cut; T-bone longer reaches nothing along u.
     let dogbone = slot(dogbone::Style::Normal);
     let h = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
-    let want = (11.0 + h).hypot(3.1 - h) - 11.5;
+    let want = (11.0 + h).det_hypot(3.1 - h) - 11.5;
     assert!((want - 0.73186).abs() < 5e-6, "{want}");
     let web = loop_nearest(&dogbone.outer, &face.holes[0], TOL).unwrap();
     assert!((web - want).abs() < 1e-9, "{web} vs {want}");

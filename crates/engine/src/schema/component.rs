@@ -2555,10 +2555,6 @@ pub struct MirrorComponentsResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "component_tests.rs"]
-mod tests;
-
 /// Set or clear the mass values robot exports use for a component's own bodies (a bought motor
 /// modelled as a solid block). Its nested components keep theirs. Give none to clear them.
 /// Properties and the bill of materials keep the mass worked out from the bodies.

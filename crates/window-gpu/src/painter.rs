@@ -776,7 +776,7 @@ impl Painter {
         // The crash hook knows this thread by its name: a lost device's poll that panics on it is
         // survived (`poll_lost_device`), so it is no crash to report (`engine::crash`).
         let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
-            drop(surfaces);
+            release_lost_surfaces(surfaces);
             // The swap chains go only once the device lets go of the frames it last presented,
             // which it does when it is polled; nothing polls it any more but this. Until then
             // Direct3D 12 refuses the window a new swap chain ("Access is denied"). A device the
@@ -824,6 +824,29 @@ pub(crate) fn survive_lost_poll(poll: impl FnOnce()) -> bool {
         log::warn!("graphics: polling the lost device failed; releasing what was made on it anyway");
     }
     polled
+}
+
+/// Drops the lost device's surfaces ([`Painter::reset_device`]). wgpu-hal's Vulkan swap chain
+/// panics in its destructor when a frame it handed out is still taken ("Trying to destroy a
+/// SwapchainAcquireSemaphore that is still in use by a SurfaceTexture", Windows/NVIDIA after a
+/// driver reset, #28986), and that ended the thread before it released the rest and said so: no
+/// new device was made and the app closed. The device is lost either way, so the panic is logged
+/// and the release goes on.
+/// Each surface is dropped by itself: a map that panics while dropping one entry stops there and
+/// leaks the rest, so one taken frame would keep the other windows' swap chains. Returns how many
+/// drops panicked.
+pub(crate) fn release_lost_surfaces<T: IntoIterator>(surfaces: T) -> usize {
+    surfaces.into_iter().map(|surface| survive_lost_release(move || drop(surface))).filter(|released| !released).count()
+}
+
+/// Runs `release`, dropping what was made on a lost device, and carries on whatever it meets
+/// ([`release_lost_surfaces`]): `false` when it panicked.
+pub(crate) fn survive_lost_release(release: impl FnOnce()) -> bool {
+    let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)).is_ok();
+    if !released {
+        log::warn!("graphics: releasing the lost device's surfaces failed; releasing the rest anyway");
+    }
+    released
 }
 
 /// Records the outcome of a configure in the surface's `config_failed` flag: a refused one
