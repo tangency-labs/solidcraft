@@ -9419,6 +9419,17 @@ impl Model {
         solved.len()
     }
 
+    /// [`Self::adopt_solved_sketches`] on a shared document, keeping the proof that the results
+    /// are this document's: the stored points are exactly what the model built, so nothing after
+    /// them needs evaluating again.
+    pub fn adopt_solved_sketches_shared(&mut self, doc: &mut Arc<Document>) -> usize {
+        let adopted = self.adopt_solved_sketches(Arc::make_mut(doc));
+        if adopted > 0 {
+            self.mark_fingerprinted(doc);
+        }
+        adopted
+    }
+
     /// The sketches the last evaluation solved for driving values other than the ones `doc`
     /// stores them with (a value edit since they were stored), or with their linked points
     /// elsewhere (a value edit upstream moved what they project: stored, the next evaluation

@@ -4300,9 +4300,10 @@ fn a_parameter_change_solves_the_joints_once() {
     assert!(near(place(&s, "Bracket", Vec3::new(110.0, 210.0, 0.0)), Vec3::new(180.0, 50.0, 1.0)));
 }
 
-/// #29937: a solve leaves a placement a rounding step from where the design has it (1e-18 mm).
-/// The refresh between solves reads that as no move, so it does not evaluate the model again;
-/// a step past the tolerance the writer uses is still a move.
+/// #29937: a solve leaves a placement a rounding step from where the design has it (1e-18 mm in
+/// the report, about 1e-7 mm where a loop solver accepts its residual). The refresh between
+/// solves reads that as no move, so it does not evaluate the model again; a step past the
+/// tolerance the solver leaves is still a move.
 #[test]
 fn a_placement_rounding_is_not_a_joint_solve_move() {
     let s = two_cubes();
@@ -4318,10 +4319,10 @@ fn a_placement_rounding_is_not_a_joint_solve_move() {
         o.transform[1][0] = s;
         o.transform[1][1] = c;
     };
-    step(&mut after, 1e-12, 1e-11);
-    assert!(!crate::joint_solve_moved(before, &after.occurrences), "below 1e-9 mm and 1e-10 rad");
-    step(&mut after, 1e-6, 1e-5);
-    assert!(crate::joint_solve_moved(before, &after.occurrences), "past the writer's tolerance");
+    step(&mut after, 1.2e-7, 3e-10);
+    assert!(!crate::joint_solve_moved(before, &after.occurrences), "below 2.5e-5 mm and 2.5e-7 rad");
+    step(&mut after, 1e-3, 1e-6);
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "past the solver's tolerance");
     after = (*s.doc).clone();
     after.occurrences.iter_mut().find(|o| o.name.starts_with('B')).expect("B").name.push('2');
     assert!(crate::joint_solve_moved(before, &after.occurrences), "another field stays a change");
