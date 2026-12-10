@@ -99,6 +99,31 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(solidcraft_engine_app::session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server's own design, named in `document` by its file's path, is found whichever way
+/// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
+/// letter case, as the desktop app finds an open tab by path.
+#[test]
+fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Plate.sc");
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": path}})).unwrap();
+    let text = path.to_string_lossy().into_owned();
+    let mut spellings = vec![text.clone(), dir.join(".").join("Plate.sc").to_string_lossy().into_owned()];
+    if cfg!(windows) {
+        spellings.extend([text.replace('\\', "/"), text.to_lowercase()]);
+    }
+    for spelled in spellings {
+        let got = h.call("engine.execute", json!({"command": "doc.info", "document": spelled}));
+        assert!(got.is_ok(), "{spelled}: {got:?}");
+    }
+    let other = dir.join("Other.sc").to_string_lossy().into_owned();
+    assert!(h.call("engine.execute", json!({"command": "doc.info", "document": other})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn auto_backend_keeps_headless_layout_work_even_without_document_features() {
     use crate::Backend;
@@ -660,6 +685,11 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
         ),
         (
             "solidcraft-checking",
+            "reference/check-loop.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
+        ),
+        (
+            "solidcraft-checking",
             "reference/porting.md",
             include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
         ),
@@ -745,7 +775,7 @@ fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
         assert!(text.contains("Available files: SKILL.md, reference.md"), "{text}");
     }
     for (skill, files) in [
-        ("solidcraft-checking", "SKILL.md, reference/porting.md"),
+        ("solidcraft-checking", "SKILL.md, reference/check-loop.md, reference/porting.md"),
         ("solidcraft-editing", "SKILL.md"),
         ("solidcraft-reporting", "SKILL.md, reference/report-template.md"),
     ] {
@@ -4186,6 +4216,7 @@ fn skills_name_only_real_tools_and_commands() {
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
@@ -7047,9 +7078,9 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let skills = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "skill", "solidcraft-m");
     assert_eq!(skills, ["solidcraft-mechanisms", "solidcraft-modeling"]);
     let all_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "file", "");
-    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/porting.md", "reference/report-template.md"]);
+    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]);
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
-    assert_eq!(scoped_files, ["reference/porting.md"]);
+    assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");

@@ -800,6 +800,50 @@ fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
     assert_eq!(s.doc.to_json(), before, "contour");
 }
 
+/// A bend's angle, radius, gap or setback given as no number or expression (a number past 1e9,
+/// `true`, a list) is refused naming it, never read as left out. Before, an angle of 1e10 bent a
+/// flange or a fold to the default 90° and a radius of `true` took the rule's. Each refusal leaves
+/// the design as it was; left out or blank, the default still applies.
+#[test]
+fn a_bend_value_that_is_no_number_is_refused_naming_it() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.2, "bend_radius": 1.2, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    let line = json!([[80, 0, 1.2], [80, 60, 1.2]]);
+    let cases: [(&str, Value, &[&str]); 3] = [
+        (
+            "sheet.flange",
+            json!({"edges": [[50, 0, 1.2]], "height": 20}),
+            &["angle", "radius", "corner_relief", "offset", "start_setback", "end_extension"],
+        ),
+        ("sheet.fold", json!({"points": line, "fixed": [10, 30, 1.2]}), &["angle", "radius"]),
+        ("sheet.hem", json!({"edges": [[50, 0, 1.2]], "length": 8}), &["gap"]),
+    ];
+    let before = s.doc.to_json();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number or an expression")),
+                (json!([]), format!("`{key}` must be a number or an expression")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: accepted")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+                assert_eq!(s.doc.to_json(), before, "{command} {key}={given}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Blank, as a dialog's empty field: the default 90° and the rule's radius.
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.2]], "height": 20, "angle": "", "radius": " "}));
+}
+
 /// #9623: `Thickness` in a rule's expressions is the rule's thickness, also when the design has a
 /// parameter of that name; the rule's own `thickness` may still use that parameter.
 #[test]
@@ -2442,6 +2486,27 @@ fn a_sketch_on_a_flange_face_attaches_to_its_panel() {
     // `fixed: true` still freezes the picked plane instead of attaching to the panel.
     let frozen = circle_sketch(&mut s, "Frozen", json!({"face": [50, 2.5, 12], "fixed": true}), [0.0, 0.0], 1.0);
     assert_eq!(frozen["attachment"], "fixed");
+}
+
+/// The same sketch on the flange face of the design opened again from a file that keeps its
+/// model: the face's frame is still the flat pattern's, so the hole drawn 7 mm up the face in it
+/// is cut where it is in the design never saved, at x = 30, z = 12.
+#[test]
+fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame() {
+    let ba = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    let path = std::env::temp_dir().join(format!("solidcraft-flange-frame-{}.solidcraft", std::process::id()));
+    std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+    let mut t = Session::default();
+    let opened = t.execute("doc.open", &json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+    let made = circle_sketch(&mut t, "Holes", json!({"face": [50, 2.5, 12]}), [30.0, 5.0 - ba - 7.0], 3.6);
+    assert_eq!(made["attachment"], "exact_face");
+    run(&mut t, "solid.extrude", json!({"sketch": "Holes", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+    assert!(!contains(&t, [30.0, 1.25, 12.0]) && contains(&t, [30.0, 1.25, 14.5]) && contains(&t, [33.0, 1.25, 12.0]));
 }
 
 /// The thickness of a sheet comes from a parameter: the flange's face moves with it, and a

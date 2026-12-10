@@ -79,6 +79,7 @@ pub(crate) fn placed(
     if !loose.is_empty() {
         let mut node = StepNode {
             name: product.to_string(),
+            occurrence: None,
             transform: IDENTITY,
             metadata: Default::default(),
             bodies: Vec::new(),
@@ -167,6 +168,7 @@ impl Walk<'_, '_> {
         let name = definition.map_or_else(|| o.name.as_deref().unwrap_or_default().trim().to_string(), product_name);
         let mut node = StepNode {
             name: name.clone(),
+            occurrence: None,
             transform: IDENTITY,
             metadata: Default::default(),
             bodies: Vec::new(),

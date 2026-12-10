@@ -3283,7 +3283,7 @@ pub(super) fn cut_letters(st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Re
     if cut.operation != Operation::Cut || cut.text.is_empty() || cut.text.len() > MAX_TEXT_CURVES {
         return None;
     }
-    let letters: Vec<Region2> = cut.regions.iter().filter(|r| sheet::loop_lies_on(&r.outer, &cut.text)).take(MAX_LABELS).cloned().collect();
+    let letters = sheet::letters_among(&cut.regions, &cut.text, MAX_LABELS);
     (!letters.is_empty()).then_some((cut.plane, letters))
 }
 
@@ -3765,7 +3765,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             if r_top <= 0.0 {
                 return Err(DocError::Invalid("the draft closes the boss before its top".into()));
             }
-            let (x, _, z) = local_frame(direction.0, None)?;
+            let (x, y, z) = local_frame(direction.0, None)?;
             // The post: a (tapered) cylinder standing on the face.
             let base = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("boss frame".into()))?;
             let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r0), holes: Vec::new() };
@@ -3775,6 +3775,9 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 kernel::extrude(&base, &[disc], 0.0, h)?
             };
             let mut tools: Vec<Traced> = post.into_iter().map(|b| crate::lineage::part_tool(b, "post")).collect();
+            // The root circle's pieces between the ribs, by a point half way between two: the
+            // first rib stands on the circle at angle 0.
+            let mut root = vec![position.0 + x * r0];
             if let Some(n) = ribs {
                 let n = val(vals, n, Kind::Unitless)?.round();
                 if !(0.0..=64.0).contains(&n) {
@@ -3793,10 +3796,20 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     None => 0.0,
                 };
                 let hr = h - off;
+                // Half the post's radius at the face, inside the post all the way up unless a
+                // draft narrows it past that: then half its radius at the top, where it is
+                // narrowest. (Further in, a rib wider than the post would add to its end.)
+                let inner = if r_top < 0.5 * r0 { 0.5 * r_top } else { 0.5 * r0 };
                 if n > 0.0 {
                     plastic_size("boss", "rib_thickness", t)?;
                     plastic_size("boss", "rib_length", l)?;
                     plastic_size("boss", "rib height (height less rib_offset)", hr)?;
+                    root = (0..n as usize)
+                        .map(|k| {
+                            let a = std::f64::consts::TAU * (k as f64 + 0.5) / n;
+                            position.0 + (x * a.det_cos() + y * a.det_sin()) * r0
+                        })
+                        .collect();
                 }
                 for k in 0..n as usize {
                     let a = std::f64::consts::TAU * k as f64 / n;
@@ -3804,10 +3817,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     let rp = Plane::new(position.0, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
                     let rect = Region2 {
                         outer: Loop2::polygon(&[
-                            Vec2::new(r0 * 0.5, -t / 2.0),
+                            Vec2::new(inner, -t / 2.0),
                             Vec2::new(r0 + l, -t / 2.0),
                             Vec2::new(r0 + l, t / 2.0),
-                            Vec2::new(r0 * 0.5, t / 2.0),
+                            Vec2::new(inner, t / 2.0),
                         ]),
                         holes: Vec::new(),
                     };
@@ -3820,7 +3833,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 let i = st.bodies.iter().position(|b| b.name == target).ok_or_else(|| DocError::Invalid("boss body".into()))?;
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("boss body".into())) };
                 let mut warn = None;
-                let edges: Vec<Vec3> = resolve_edges(&mb.body, &[position.0 + x * r0], &[], false, &mut warn)?.into_iter().map(|(_, p)| p).collect();
+                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn)?.into_iter().map(|(_, p)| p).collect();
                 let nb = mb.traced().then(kernel::fillet(&mb.body, &edges, rf)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
@@ -3832,7 +3845,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     Some(e) => plastic_size("boss", "hole_depth", len(e)?)?,
                     None => h,
                 };
-                if !(rh > 0.0 && rh < r_top && depth > 0.0) {
+                // The post's radius at the hole's bottom: a flared post (a negative draft) is
+                // narrowest there, not at its top.
+                let bottom = r0 + (r_top - r0) * (h - depth).max(0.0) / h;
+                if !(rh > 0.0 && rh < r_top && rh < bottom && depth > 0.0) {
                     return Err(DocError::Invalid("the boss hole must fit inside the boss".into()));
                 }
                 let hp = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("hole frame".into()))?;

@@ -16,9 +16,12 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
-    assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
-    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStlParams>(),
+        &["ascii", "bodies", "chord", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+    );
+    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
         &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
@@ -37,6 +40,7 @@ fn schemas_and_the_key_check_agree() {
             "exact_brep",
             "expand_linked",
             "export_anyway",
+            "flat_faces",
             "format",
             "gravity",
             "hierarchy",

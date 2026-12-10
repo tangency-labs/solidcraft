@@ -2885,6 +2885,20 @@ fn an_exploded_view_leaves_the_design_and_its_parts_list_rows() {
     assert!((width(&mut s, view) - 40.0).abs() < 1e-6);
 }
 
+/// Two exploded views may share a name. A view asked for that name is refused with both ids, as
+/// `explode.show` refuses it, instead of drawing whichever comes first; each id still works.
+#[test]
+fn an_exploded_view_name_two_views_share_is_refused_with_their_ids() {
+    let (mut s, view, [_, second], apart) = exploded_pair();
+    let made = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": second, "translate": [60, 0, 0]}]}));
+    let further = made["view"].as_u64().unwrap();
+    let why = edit_refused(&mut s, view, json!({"exploded": "Apart"}));
+    assert!(why.contains("ambiguous") && why.contains(&format!("{apart}, {further}")), "{why}");
+    assert!((width(&mut s, view) - 40.0).abs() < 1e-6);
+    edit_view(&mut s, view, json!({"exploded": further}));
+    assert!((width(&mut s, view) - 100.0).abs() < 1e-6);
+}
+
 /// A projected view draws its parent's exploded view, naming it, and is among the edit's followers;
 /// then it sets `assembled`, and draws assembled whatever its parent draws.
 #[test]
@@ -4926,6 +4940,7 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
             at: [40.0, 40.0],
             parts_list: None,
             along: None,
+            tip: None,
         })]);
         Ok(())
     })
@@ -6657,6 +6672,8 @@ fn a_turned_views_notes_and_balloons_turn_with_it() {
     let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
     let balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    let manual_balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": ids::encode(manual_balloon), "set": {"tip": [10, 5]}}));
     let note = json!({"anchor": {"edge": {"view": on_view, "edge": edge}}, "at": [40, 25], "content": "Deburr"});
     let note = id(run(&mut s, "drawing.note.add", note), "note");
     let on_sheet = id(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [100, 100], "content": "Sheet"})), "note");
@@ -6664,9 +6681,14 @@ fn a_turned_views_notes_and_balloons_turn_with_it() {
         let d = s.drawing("test").unwrap();
         [d.balloons.by_id(balloon).unwrap().at, d.notes.by_id(note).unwrap().at, d.notes.by_id(on_sheet).unwrap().at]
     };
-    for (rotation, want) in [(90, [-25.0, 40.0]), (450, [-25.0, 40.0]), (0, [40.0, 25.0])] {
+    let tips = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        (d.balloons.by_id(balloon).unwrap().tip, d.balloons.by_id(manual_balloon).unwrap().tip)
+    };
+    for (rotation, want, want_tip) in [(90, [-25.0, 40.0], [-5.0, 10.0]), (450, [-25.0, 40.0], [-5.0, 10.0]), (0, [40.0, 25.0], [10.0, 5.0])] {
         edit_view(&mut s, view, json!({"rotation": rotation}));
         assert_eq!(places(&s), [want, want, [100.0, 100.0]], "{rotation}");
+        assert_eq!(tips(&s), (None, Some(want_tip)), "{rotation}");
     }
 }
 
@@ -6859,6 +6881,69 @@ fn a_renamed_hidden_body_is_unmatched() {
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     assert!(inspect_view(&mut s, view).get("unmatched").is_none());
     assert!((width(&mut s, view) - 100.0).abs() < 1e-6);
+}
+
+/// A saved `hide_bodies` entry for a body renamed since is kept (#30331): an edit that keeps it is accepted,
+/// a new name that matches nothing is still refused, and a projected view takes the entry from its parent.
+#[test]
+fn an_edit_keeps_a_hidden_body_renamed_since() {
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let (_, view) = create(&mut s, BASE, json!({"sheet": sheet, "scale": "1:1", "position_mm": [200, 150], "hide_bodies": [{"body": "Door"}]}));
+    let (_, side) = create(&mut s, PROJECTED, json!({"parent": ids::encode(view), "side": "above", "place": {"at": [200, 250]}}));
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "body.rename", json!({"body": "Door", "name": "Gate"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Door"}, {"body": "Lid"}]}));
+    assert!(e.contains("hide_bodies: no body `Lid` among the design's own bodies"), "{e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    let steps = s.undo.len();
+    edit_view(&mut s, view, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let inspected = inspect_view(&mut s, view);
+    assert_eq!(inspected["unmatched"], json!([{"path": [], "body": "Door"}]), "{inspected}");
+    assert_eq!(
+        inspected["bodies"],
+        json!([{"path": [], "body": "Carcass", "drawn": false}, {"path": [], "body": "Gate", "drawn": true}]),
+        "{inspected}"
+    );
+
+    edit_view(&mut s, side, json!({"hide_bodies": [{"body": "Door"}]}));
+    assert_eq!(inspect_view(&mut s, side)["unmatched"], json!([{"path": [], "body": "Door"}]));
+}
+
+/// A saved `hide` path to a component deleted since is kept (#30331): an edit that keeps it is accepted,
+/// and a new path that names nothing is still refused and changes nothing.
+#[test]
+fn an_edit_keeps_a_hidden_component_deleted_since() {
+    let mut s = carcass_and_door();
+    let handle = run(&mut s, "component.create", json!({"name": "Handle"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [300, 0, 0], "body_name": "Knob", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let hinge = run(&mut s, "component.create", json!({"name": "Hinge"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [400, 0, 0], "body_name": "Pin", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let (_, view) = create(&mut s, BASE, json!({"sheet": sheet, "scale": "1:1", "position_mm": [200, 150], "hide": [[handle]]}));
+    run(&mut s, "component.delete", json!({"component": "Handle"}));
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let e = edit_refused(&mut s, view, json!({"hide": [[handle], [987654]]}));
+    assert!(e.contains("hide path [987654]"), "{e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    let steps = s.undo.len();
+    edit_view(&mut s, view, json!({"hide": [[handle], [hinge]]}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let saved = s.drawing("test").unwrap().resolve_view(view).unwrap().hide.value.map(|p| p.to_vec());
+    assert_eq!(saved, Some(vec![vec![handle], vec![hinge]]));
 }
 
 /// `shows: "design"` (#22107): a view draws only the bodies the browser shows. Hiding the door's eye

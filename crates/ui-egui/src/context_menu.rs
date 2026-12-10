@@ -517,14 +517,14 @@ fn selected_viewport_bodies(app: &SolveApp) -> Vec<String> {
 ///
 /// When every selected body maps to a placed component occurrence, isolate those occurrences
 /// so all bodies of each selected component stay visible. Otherwise isolate the bodies directly.
-fn viewport_isolate_item(app: &SolveApp, bodies: &[String]) -> Option<Item> {
+fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::PlacementPaths) -> Option<Item> {
     if bodies.is_empty() {
         return None;
     }
     let mut paths: Vec<Vec<u64>> = Vec::new();
     let mut all_occurrences = true;
     for body in bodies {
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body) {
+        if let Some(path) = placements.occurrence_path_of_body(body) {
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -545,17 +545,19 @@ fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     let bodies = selected_viewport_bodies(app);
     let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
-    if let Some(isolate) = viewport_isolate_item(app, &bodies) {
+    // One table of placements for both.
+    let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+    if let Some(isolate) = viewport_isolate_item(&bodies, &mut placements) {
         out.push(isolate);
     }
-    out.extend(enable_item(app, &viewport_selected_paths(app)));
+    out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
     out
 }
 
 /// The placements the viewport's selection stands for: the placements selected, and the placement
 /// a click on each selected body, face, edge or vertex picks ([`crate::dialogs::occurrence_path_of_body`]).
 /// Bodies of the design itself have none.
-fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
+fn viewport_selected_paths(app: &SolveApp, placements: &mut crate::dialogs::PlacementPaths) -> Vec<Vec<u64>> {
     let mut paths = sel_occurrence_paths(app);
     for s in &app.session.selection {
         let body = match s {
@@ -563,7 +565,7 @@ fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
             _ => continue,
         };
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body)
+        if let Some(path) = placements.occurrence_path_of_body(body)
             && !paths.contains(&path)
         {
             paths.push(path);
@@ -1233,6 +1235,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if drawing.balloons.by_id(*one).is_some_and(|b| b.tip.is_some()) {
+            let mut item = cmd(app, "drawing.balloon.edit", tr!(app, "ui.drawing_balloon.reset_arrow_tip"))
+                .with(json!({"balloon": encode(*one), "set": {"tip": null}}));
+            item.icon = "restore".into();
+            v.push(item);
         }
     }
     if !chosen.is_empty() {
@@ -1435,7 +1442,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let mut items = body_items(app, &sel_bodies(app), false);
         let all_bodies = selected_viewport_bodies(app);
         let all_hidden = !all_bodies.is_empty() && all_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-        let mut isolate = viewport_isolate_item(app, &all_bodies);
+        let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+        let mut isolate = viewport_isolate_item(&all_bodies, &mut placements);
         for item in &mut items {
             match item.id.as_str() {
                 "ui.hide" | "ui.show" => {
@@ -1451,7 +1459,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             }
         }
         // Enable/Disable beside Isolate, as on a face or an edge.
-        if let Some(enable) = enable_item(app, &viewport_selected_paths(app)) {
+        if let Some(enable) = enable_item(app, &viewport_selected_paths(app, &mut placements)) {
             let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
             items.insert(at, enable);
         }
