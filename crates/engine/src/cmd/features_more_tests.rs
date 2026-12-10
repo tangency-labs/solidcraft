@@ -499,6 +499,47 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
+/// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,
+/// both with no error. Left out or blank, each still means its default.
+#[test]
+fn a_rib_depth_or_align_angle_given_as_no_number_is_refused_naming_it() {
+    let mut wrong = Vec::new();
+    for (given, want) in [
+        (json!(1e10), "must be a number between -1e9 and 1e9"),
+        (json!(true), "must be a number or an expression"),
+        (json!([]), "must be a number or an expression"),
+    ] {
+        let mut s = bracket();
+        let before = s.doc.features.len();
+        for (command, p, key) in [
+            ("solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": given}), "depth"),
+            ("solid.web", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": given}), "depth"),
+            ("solid.align", json!({"bodies": ["L"], "from": [0, 0, 0], "to": [0, 0, 2], "angle": given}), "angle"),
+        ] {
+            let want = format!("`{key}` {want}");
+            match s.execute(command, &p) {
+                Ok(_) => wrong.push(format!("{command} {key}={given}: accepted")),
+                Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(s.doc.features.len(), before, "{given}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": ""}));
+    assert!(rel(volume(&mut s), 7500.0 + 800.0) < 1e-6, "{}", volume(&mut s));
+}
+
 /// A rib whose curve stops short of a curved wall runs its end on to the wall (#13019): a base,
 /// a wall at x = 0..5 and above them a cylinder along X (bottom at z = 29 in the sketch plane);
 /// the rib's line runs up from the base at x = 20 and stops at z = 25. Without `extend` (the

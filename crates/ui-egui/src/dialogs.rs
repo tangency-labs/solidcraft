@@ -94,6 +94,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.sphere", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.combine", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -1806,6 +1807,24 @@ impl Dialog {
                 },
                 crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
+            "solid.wedge" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.wedge",
+                    fields: vec![
+                        ("length", length_default(s, "20")),
+                        ("width", length_default(s, "20")),
+                        ("height", length_default(s, "20")),
+                        ("top_x_min", length_default(s, "0")),
+                        ("top_x_max", length_default(s, "20")),
+                        ("top_z_min", length_default(s, "0")),
+                        ("top_z_max", length_default(s, "0")),
+                    ],
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.wedge"),
+            ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
                     cmd: "solid.coil",
@@ -2067,7 +2086,7 @@ impl Dialog {
             *at = s.selection.iter().find_map(|sel| match sel {
                 Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
                 Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } if sketch_points => {
+                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
                     crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
                 }
                 _ => None,
@@ -4475,6 +4494,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.sphere" => "SPHERE",
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
+            "solid.wedge" => "ui.wedge_title",
             _ => "TORUS",
         },
         Kind::Combine { .. } => "COMBINE",
@@ -4932,6 +4952,55 @@ pub(crate) fn body_placement_path(s: &Session, body: &str) -> Option<Vec<u64>> {
     let model = s.model.state();
     let (_, _, _, path, _) = s.placed_document().body_frames_with_source(&model).into_iter().find(|(world, ..)| world == body)?;
     (!path.is_empty()).then_some(path)
+}
+
+/// [`occurrence_path_of_body`] for many bodies of one frame: the placed bodies are listed once, on
+/// the first body of a component, not once per body. Nothing outlives the value, so it never
+/// goes stale.
+pub(crate) struct PlacementPaths<'a> {
+    s: &'a Session,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    /// World body name to its first row's full placement path (as `find` takes the first row).
+    rows: Option<std::collections::HashMap<String, Vec<u64>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many tables [`PlacementPaths`] built on this thread.
+    pub(crate) static PLACEMENT_TABLES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> PlacementPaths<'a> {
+    pub(crate) fn new(s: &'a Session) -> Self {
+        Self { s, world: crate::open_meshing::session_world(s), rows: None }
+    }
+
+    /// Same answer as [`body_placement_path`].
+    pub(crate) fn full_path(&mut self, body: &str) -> Option<Vec<u64>> {
+        let b = self.world.body(body)?;
+        if self.s.doc.model_body_component(b) == 0 {
+            return None;
+        }
+        let s = self.s;
+        let rows = self.rows.get_or_insert_with(|| {
+            #[cfg(test)]
+            PLACEMENT_TABLES_BUILT.with(|n| n.set(n.get() + 1));
+            let mut rows = std::collections::HashMap::new();
+            for (world, _, _, path, _) in s.placed_document().body_frames_with_source(&s.model.state()) {
+                rows.entry(world).or_insert(path);
+            }
+            rows
+        });
+        rows.get(body).filter(|path| !path.is_empty()).cloned()
+    }
+
+    /// Same answer as [`occurrence_path_of_body`].
+    pub(crate) fn occurrence_path_of_body(&mut self, body: &str) -> Option<Vec<u64>> {
+        let path = self.full_path(body)?;
+        let depth = pick_depth(self.s, &path);
+        let path: Vec<u64> = path.into_iter().take(depth).collect();
+        (!path.is_empty()).then_some(path)
+    }
 }
 
 /// How many ids of a body's full placement `path` a component pick keeps (see
@@ -10916,7 +10985,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if let Some((point, normal)) = *at {
                 match *cmd {
-                    "solid.box" => {
+                    "solid.box" | "solid.wedge" => {
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
                     }
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
@@ -11840,6 +11909,14 @@ pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     best.map(|x| x.1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bodies [`face_sel_on`] measured triangles of, on this thread (a test counts them).
+    pub(crate) static FACE_BODIES_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Measure every body, as before the boxes (a bench times both).
+    pub(crate) static FACE_SCAN_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The body face containing a point (nearest triangle).
 pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
@@ -11855,8 +11932,23 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
     let mut best: Option<(f64, &solidcraft_engine::doc::ModelBody, usize, Vec3)> = None;
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
-        let p = stored_on(&frames, &b.name, p0);
+    let bodies: Vec<_> = st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)).map(|b| (b, stored_on(&frames, &b.name, p0))).collect();
+    // No face further than the tolerance below is taken (at most a body's chord tolerance and
+    // rounding): twice the widest one. A body whose box lies further holds no such face, so its
+    // triangles are not measured. A point that is not finite in some body's frame scans them all.
+    let reach = if bodies.iter().all(|(_, p)| p.is_finite()) {
+        2.0 * bodies.iter().map(|(b, p)| b.display_tol().max(1e-3) + 1e-6 * p.len()).fold(0.0, f64::max)
+    } else {
+        f64::INFINITY
+    };
+    #[cfg(test)]
+    let reach = if FACE_SCAN_ALL.with(std::cell::Cell::get) { f64::INFINITY } else { reach };
+    for &(b, p) in &bodies {
+        if b.mesh_bounds().distance_to(p) > reach {
+            continue;
+        }
+        #[cfg(test)]
+        FACE_BODIES_SCANNED.with(|n| n.set(n.get() + 1));
         let m = b.mesh();
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
@@ -13189,6 +13281,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.extra.insert(if *centred { "center" } else { "corner" }.into(), pt_expr(corner));
             d
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
+            let mut d = start("solid.wedge")?;
+            d.kind = Kind::Primitive {
+                cmd: "solid.wedge",
+                fields: vec![
+                    ("length", stored_length(s, length)),
+                    ("width", stored_length(s, width)),
+                    ("height", stored_length(s, height)),
+                    ("top_x_min", stored_length(s, top_x_min)),
+                    ("top_x_max", stored_length(s, top_x_max)),
+                    ("top_z_min", stored_length(s, top_z_min)),
+                    ("top_z_max", stored_length(s, top_z_max)),
+                ],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("corner".into(), pt_expr(corner));
+            d
+        }
         FeatureKind::Cylinder { base, axis, radius, height, operation, references } => {
             let mut d = start("solid.cylinder")?;
             d.kind = Kind::Primitive {
@@ -14210,9 +14322,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
         }
     }
-    // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK.
+    // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK. A cut
+    // names the material it keeps there (#29393), never a piece it split a body into.
+    let names = if solidcraft_engine::doc::keeps_removed_material(&f.kind) { &f.kept_names } else { &f.body_names };
     if body_name_slot(&d.kind).is_some()
-        && let Some(name) = f.body_names.first().filter(|name| !name.trim().is_empty())
+        && let Some(name) = names.first().filter(|name| !name.trim().is_empty())
     {
         d.extra.insert("body_name".into(), json!(name));
     }

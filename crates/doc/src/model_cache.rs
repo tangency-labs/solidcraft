@@ -389,6 +389,7 @@ struct BodyKey {
     feature: u64,
     component: u64,
     transferred: bool,
+    kept_removed: bool,
     envelope: bool,
     frame_member_line: Option<Arc<str>>,
     name: String,
@@ -413,6 +414,7 @@ impl BodyKey {
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
+            kept_removed: b.kept_removed,
             envelope: b.envelope,
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
@@ -591,6 +593,9 @@ impl Writer {
         }
         if b.transferred {
             r["transferred"] = json!(true);
+        }
+        if b.kept_removed {
+            r["kept_removed"] = json!(true);
         }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
@@ -1159,6 +1164,7 @@ impl SavedModel {
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
+            b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;

@@ -3426,22 +3426,28 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
 /// or the system refuses one) `spawn` drops the work it was given: the design is freed here, at once.
 fn free_off_window(session: Session) {
     const HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+    // The model, and where an assembly's parts are placed.
     let state = session.model.state();
-    let mut meshes: Vec<_> = state.bodies.iter().filter_map(|body| body.cached_mesh()).collect();
+    let world = session.cached_world_state().filter(|world| !std::sync::Arc::ptr_eq(world, &state));
+    let mut states: Vec<_> = std::iter::once(state).chain(world).collect();
+    let mut meshes: Vec<_> = states.iter().flat_map(|state| &state.bodies).filter_map(|body| body.cached_mesh()).collect();
     meshes.sort_by_key(|mesh| std::sync::Arc::as_ptr(mesh) as usize);
     meshes.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
     let _ = crate::worker::spawn_with_main_stack("closed design", move || {
         let began = std::time::Instant::now();
-        let wait_while = |held: &dyn Fn() -> bool| {
-            while held() && began.elapsed() < HOLD {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        };
         drop(session);
-        wait_while(&|| std::sync::Arc::strong_count(&state) > 1);
-        // The bodies go with the state; their meshes are the window's to let go of after that.
-        drop(state);
-        wait_while(&|| meshes.iter().any(|mesh| std::sync::Arc::strong_count(mesh) > 1));
+        loop {
+            // What the window has let go of is freed here. A state's bodies go with it; their
+            // meshes are the window's to let go of after that.
+            states.retain(|state| std::sync::Arc::strong_count(state) > 1);
+            if states.is_empty() {
+                meshes.retain(|mesh| std::sync::Arc::strong_count(mesh) > 1);
+            }
+            if (states.is_empty() && meshes.is_empty()) || began.elapsed() >= HOLD {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     });
 }
 
@@ -9749,6 +9755,31 @@ mod tests {
         freeing.done.recv_timeout(std::time::Duration::from_secs(10)).expect("the design is freed");
         assert_eq!(std::sync::Arc::strong_count(&window_holds), before, "the session's hold went, the thread's came");
         // The window lets go: it only decrements, and the thread frees the state.
+        drop(window_holds);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while gone.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(gone.upgrade().is_none(), "freed once the window let go");
+    }
+
+    /// The same for where an assembly's parts are placed, which is another state than its model.
+    #[test]
+    fn the_thread_holds_an_assemblys_placed_bodies_until_the_window_lets_go() {
+        let mut a = app();
+        let mut closing = solidcraft_engine_app::session();
+        closing.execute("component.create", &json!({"name": "Part"})).unwrap();
+        closing.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let window_holds = closing.world_state().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&window_holds, &closing.model.state()), "placed");
+        let gone = std::sync::Arc::downgrade(&window_holds);
+        let freeing = probe_free(&mut closing, None, false);
+        open_tab(&mut a, closing).unwrap();
+        open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
+        close(&mut a, 1, true);
+        freeing.done.recv_timeout(std::time::Duration::from_secs(10)).expect("the design is freed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(std::sync::Arc::strong_count(&window_holds) > 1, "the thread holds it too");
         drop(window_holds);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while gone.upgrade().is_some() && std::time::Instant::now() < deadline {
