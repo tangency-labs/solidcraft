@@ -4,7 +4,11 @@
 //! added or fixed without touching any code:
 //!
 //! ```json
-//! { "label": "NX", "provenance": "where the keys come from", "keys": { "view.fit": "Ctrl+F" } }
+//! {
+//!     "label": "NX",
+//!     "provenance": "where the keys come from",
+//!     "keys": { "view.fit": "Ctrl+F" }
+//! }
 //! ```
 //!
 //! A profile is a layer between a command's registered keys and the user's own keys
@@ -137,11 +141,15 @@ impl Profile {
     /// command's registered keys as they are. A profile key one of the user's own keys already
     /// holds for a command that can't share it is not applied (`left_out`).
     pub fn keys_of<'a>(&'a self, app: &crate::SolveApp, id: &str) -> Option<Vec<&'a str>> {
+        self.keys_of_keymap(&app.keymap, id)
+    }
+
+    pub(crate) fn keys_of_keymap<'a>(&'a self, keymap: &crate::keymap::Keymap, id: &str) -> Option<Vec<&'a str>> {
         let keys = self.base.get(id)?;
         let mapped = self.mapped.get(id);
         Some(
             keys.iter()
-                .filter(|key| !mapped.is_some_and(|m| m.contains(key)) || keymap::user_key_holder(app, id, key).is_none())
+                .filter(|key| !mapped.is_some_and(|m| m.contains(key)) || keymap::user_key_holder_in(keymap, id, key).is_none())
                 .map(String::as_str)
                 .collect(),
         )

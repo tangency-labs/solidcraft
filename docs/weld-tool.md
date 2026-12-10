@@ -5,8 +5,15 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Weld graphics are saved separately from timeline features and bodies. They do
-not create bead solids or change mass properties. The panel builds the symbol from the same settings for fillet and butt welds.
+Welds are saved separately from timeline features. A weld whose picks place it
+builds its bead as a body of the design, after every feature: `W1 bead` (or the
+weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
+`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
+own, and they count in mass properties and go into exports like any
+other body. No feature is built on a bead. A weld that does not build (its part or
+face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
+weld is built again only when its settings or the parts its picks name change.
+The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
 The first app integration leaves the panel's Where chips local: their strings
@@ -48,12 +55,12 @@ Values are length expressions, evaluated once and stored in millimetres.
 Tack `n` is a unitless positive integer stored as a number (maximum 100000).
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
-`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, and
-`area`. Each entry is either `{"point":[x,y,z]}`, or
+`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area` and
+`backing` (one face: the backing strip under a butt weld with a backing root). Each entry is either `{"point":[x,y,z]}`, or
 `{"edge":[x,y,z],"body":"Body1","index":0}` (use `face` for a face).
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
-groove/area groups and an edge in the other groups. References must
+groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
@@ -73,7 +80,9 @@ automation target and its tooltip; saving a bead keeps the tool open.
 Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
 or `k`. Only square and V have supported symbols; other grooves save a null
 symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
-(requires `s`). `root` is `as_welded` (default), `melt_through` or `backing_run`.
+(requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
+`backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
+`backing_removable` (taken off after welding, `MR`).
 Root treatment and cap height are shown in the sketch; the geometry symbol
 record cannot express them. `root_gap` is optional, non-negative millimetres;
 `add_fillet` defaults to false. Those settings have no bead-solid effect yet.
@@ -101,14 +110,20 @@ welds, surfacing layers, closed-path all-around detection, type-specific face
 icons, revised looks/icons and floating-weld reference planes. `penetration_shown`
 is a saved display flag; viewport penetration is a later job.
 
-`process` is optional ISO 4063 text (1–3 ASCII digits, e.g. `"135"`), always used
-as the supported symbol's tail. The panel filters processes by type and derives
+`process` is optional ISO 4063 text: 1–3 ASCII digits (`"135"`, group `"13"`),
+an optional variant (`"131-D"`), several joined by `+` for a hybrid (`"522+15"`); it is
+always used as the supported symbol's tail. The panel filters processes by type and derives
 display texture from the number; texture is not saved. Process defaults are
 135, 135, 141, 135, 21, 22, 78, 135, 135 in the type order above.
 
 Choices are saved as names: `side` is `arrow` or `other`; `ends` is `square`,
 `tapered` or `rounded`; `spot_look` is `marks`, `ball`, `marks_ball`, `marks_pin`,
-`pin` or `dent`; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
+`pin` or `dent` (a resistance seam reads `ball` as its nugget alone, `marks_ball`
+as its marks and nugget, anything else as its marks); `nugget_depth`, a seam's only,
+is the fraction of each sheet its nugget reaches into, over 0 and under 1, half when
+left out. The nugget is built only for a resistance seam through two flat sheets: on
+curved sheets `ball` and `marks_ball` are refused (pick `marks` there), and a fusion
+seam keeps `nugget_depth` but does not draw it; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` and `all_around` remain saved settings for the future symbol editor
 and closed-path detection; they have no panel controls. Tack is a type.
@@ -120,3 +135,85 @@ accepting length expressions). Pitch is centre to centre. Supported chain fillet
 write spans into the symbol; single spans, staggered spans, butt spans and spans
 outside the geometry annotation bounds remain saved without symbol intermittency.
 Use the Pattern tool to repeat spot welds.
+
+Manufacturing data, all optional and saved only when set: `position` (ISO 6947
+main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
+`ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
+(`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
+most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
+(`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
+`low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
+pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
+bytes).
+
+A design can carry an execution class to EN 1090-2 for its welds as one
+weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
+`clear: true` removes it, and without either it is read. Only the class name is
+saved; the app derives no requirements from it.
+
+Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
+(at most 16 bytes, unique, never `W<number>`) shown in place of its number;
+renumbering gives W1…Wn in creation order and keeps labels.
+
+`weld.export` writes the saved welds as a QA list, as `{"format":"json"}` (the default) or
+`{"format":"csv"}`. With a `path` it writes the file and takes the format from the ending
+(`.csv`, `.json`) when `format` is left out; without one the text comes back in the reply. It
+reads the records only: nothing is built, measured or changed, and a weld that does not build is
+listed like any other, unless the status is asked for (below). Welds come in number order. `ids`,
+`numbers`, `process`, `weld_type` and `statuses` narrow the list (a weld must pass every filter
+given). `"bom": true` puts a UTF-8 byte order
+mark before a CSV for Excel; the default is none.
+
+The JSON is `{"format":"solidcraft.weld_qa","version":1,"units":…,"welds":[…]}`, one object a
+weld with its `sides` nested. Every key is always there; a value the record does not hold is
+`null`, never `0`. The CSV has one row per side under fixed English column names (units in the
+name, `.` as the decimal mark), every field quoted, a missing value an empty field, and text a
+spreadsheet would run as a formula written with a leading `'`. Both rows of a two-sided weld
+carry the same `id`, and `side_count` says how many rows the weld has.
+
+- `joint_length_mm` is a value of the weld, repeated on each of its CSV rows: count it once per
+  `id`. No record holds it yet, so it is `null` / empty in this version.
+- `deposited_length_mm` is the specified deposited length. For an intermittent weld it comes
+  from the saved spans, count × element length, for each side; it is not the travel summed over
+  passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
+  sides when every side's length is known. It is `null` / empty where the saved settings do
+  not give the length, and for a continuous weld, which may cover only part of its joint.
+- `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
+  `pass_total`; all three are `null` / empty for a weld with no pass layout.
+- `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
+  given. Then each listed weld is found again on its parts and built on a copy of the design, as
+  `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
+  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`) and `status_reason` its `why`.
+  `statuses: ["built"]` lists only the welds that build. Nothing is saved.
+- `execution_class` is reserved and always `null` / empty: no record holds an execution class.
+- Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
+
+Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
+returns where a weld can run between them, from planar faces and straight edges:
+inside corners (an edge of one part on a face of the other: T, corner and lap joints)
+and flush joints (an edge of each side by side, the faces beside them flush: butt and
+edge joints), each with its faces, its straight run and the signed gap at the run's
+ends (negative where the parts overlap). It proposes no weld type. The default reach is
+5 mm. Curved faces and edges are not searched yet. Two plates set edge to edge give two
+joints along their common line, the inside and the outside corner, each once. With more
+than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
+the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
+goes through a third part.
+
+`weld.import_points` reads resistance spot-weld points from a CSV file (`path`) or CSV text
+(`text`) and saves one spot weld (process 21) a row. The file has a header row; columns are
+found by name, in any order: `x_mm`, `y_mm`, `z_mm`, `diameter_mm`, and optionally
+`external_id`, `top_sheet` and `sheets` (names separated by `;`). Numbers are plain
+millimetres in the design's coordinates. `coordinates` is required and is `top_face`: each
+point lies on the outer face of its top sheet, within the builder's placement tolerance.
+Nothing is assumed, moved, merged or skipped: a missing diameter, a point on no face or on
+several, a point on two bodies with no `top_sheet`, and a named sheet the spot's line does not
+meet are errors that name the row. Every sheet under the spot, named or found, is saved in
+`area`, so the builder builds that whole stack or refuses the row. A row at the place of
+another row or of a spot the design has (within `duplicate_distance`, 0.05 mm unless given, on
+the same sheets) is refused, and so is an `external_id` that is in the file twice or already on
+a point of the design. The id is saved on the spot's point as its `source`, with the `system`
+the command is given; the same id may be there once per system. Every row is built once before
+anything is saved: one failing row imports nothing and the error lists every failing row;
+with `"partial": true` the rows that fit are imported and the reply lists the others. Either
+way the import is one undo step.

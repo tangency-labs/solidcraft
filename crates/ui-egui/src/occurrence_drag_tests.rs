@@ -1,13 +1,14 @@
-//! A left-button drag on a free part repositions it (#2804).
+//! In Assemble mode (#28099) a left-button drag on a free part repositions it (#2804); outside the
+//! mode parts don't move loosely.
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
 
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-    h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
 fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -21,8 +22,8 @@ fn origin(h: &Harness, path: &[u64]) -> Vec3 {
     Vec3::new(w[3][0], w[3][1], w[3][2])
 }
 
-/// A grounded base (the design's first part) and a free 10 mm cube beside it, seen from the top:
-/// (harness, base occurrence, free occurrence).
+/// A grounded base (the design's first part) and a free 10 mm cube beside it, seen from the top, in
+/// Assemble mode: (harness, base occurrence, free occurrence).
 fn two_parts() -> (Harness, u64, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -33,6 +34,7 @@ fn two_parts() -> (Harness, u64, u64) {
         run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
     }
     run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assemble.begin", json!({}));
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 200.0;
     h.frames(3);
@@ -59,6 +61,21 @@ fn release(h: &mut Harness, b: egui::Pos2) {
     play(h);
 }
 
+/// Right after a drag, one click on the ribbon's Finish leaves Assemble mode, with the part where
+/// it was dragged.
+#[test]
+fn one_finish_click_after_a_drag_leaves_assemble_mode() {
+    let (mut h, _, free) = two_parts();
+    h.app.ui.tab = "ASSEMBLE".into();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(h.app.session.assembling());
+    crate::test_support::click(&mut h, "button:assemble.finish");
+    assert!(!h.app.session.assembling(), "one click finishes the mode");
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
 /// Dragged by its top face, a free part follows the pointer in the plane facing the view, in one
 /// undo step that undo takes back; frames are not echoed one by one.
 #[test]
@@ -81,13 +98,65 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
-/// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part
-/// draws a selection box and moves nothing.
+/// Only the primary button drags a part (owner, 12-04): outside Assemble mode (where the right
+/// button spins a free part instead) a right drag and a middle drag on the free part leave it where
+/// it was, start no part drag and add no undo step; the middle one pans the view instead. A left
+/// drag in the mode after them still moves it.
 #[test]
-fn grounded_parts_empty_space_and_modifier_drags_draw_a_selection_box() {
+fn only_the_primary_button_drags_a_part() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.finish", json!({}));
+    let undo = h.app.session.undo.len();
+    let view = h.app.cam;
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: Default::default() });
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        play(&mut h);
+        assert!(h.app.viewport.occurrence_drag.is_none(), "{button:?}: no part drag");
+        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: Default::default() });
+        play(&mut h);
+        h.app.viewport.context_menu = None;
+        assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{button:?} moved the part: {:?}", origin(&h, &[free]));
+        assert_eq!(h.app.session.undo.len(), undo, "{button:?}: no undo step");
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    // Back to the top view the right and middle drags turned and panned.
+    h.app.cam = view;
+    h.frames(2);
+    run(&mut h, "assemble.begin", json!({}));
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "a left drag still moves it: {:?}", origin(&h, &[free]));
+}
+
+/// Outside Assemble mode nothing moves loosely (owner, 12-07, #28099): a left drag on a free part
+/// leaves it where it is, draws a selection box and adds no undo step. Move, Align and Joints still
+/// place it.
+#[test]
+fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.finish", json!({}));
+    let undo = h.app.session.undo.len();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "a selection box, no part drag");
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A drag from empty space, or with Shift, Ctrl or Alt held on a free part, draws a selection box
+/// and moves nothing.
+#[test]
+fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
     let cases = [
-        (Vec3::new(0.0, 0.0, 10.0), egui::Modifiers::NONE),
         (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::NONE),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
@@ -125,10 +194,89 @@ fn escape_cancels_a_drag() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// With the design active, a drag on a part inside an assembly moves that assembly's placement;
-/// with the assembly active, the part inside it.
+/// The status line's text, empty when there is none.
+fn status(h: &Harness) -> String {
+    h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+}
+
+/// A drag on the grounded part moves nothing, draws no selection box, and the status line says the
+/// part is grounded.
 #[test]
-fn the_active_placement_decides_which_occurrence_moves() {
+fn a_drag_on_a_grounded_part_says_why_it_stays() {
+    let (mut h, base, free) = two_parts();
+    let undo = h.app.session.undo.len();
+    // Off the origin, whose axes a press on the base's centre picks first.
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
+    let b = a + egui::vec2(60.0, 40.0);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
+    assert!(status(&h).contains("grounded"), "{:?}", status(&h));
+    release(&mut h, b);
+    assert!(!h.app.viewport.refused_press, "the release ends the refused press");
+    assert!(origin(&h, &[base]).dist(Vec3::ZERO) < 1e-9 && origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo);
+    // The next drag from empty space draws a box again.
+    let a = screen(&mut h, Vec3::new(-40.0, 40.0, 0.0));
+    press_and_move(&mut h, a, a + egui::vec2(60.0, 40.0), Default::default());
+    assert!(h.app.viewport.boxsel.is_some(), "a selection box from empty space");
+    release(&mut h, a + egui::vec2(60.0, 40.0));
+}
+
+/// A body that is in no component has no placement to move: the drag says so and draws no box.
+#[test]
+fn a_drag_on_a_plain_body_says_it_needs_a_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0]}));
+    run(&mut h, "assemble.begin", json!({}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    let doc = h.app.session.doc.clone();
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
+    let b = a + egui::vec2(60.0, 40.0);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
+    assert!(status(&h).contains("component"), "{:?}", status(&h));
+    release(&mut h, b);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the design is unchanged");
+}
+
+/// New Component nests each new component under the active one, so the second part of a design
+/// made the default way sits inside the first, grounded one, and is active. In Assemble mode a
+/// drag on it moves it inside the grounded part, with it or the design active, and a drag on the
+/// grounded part moves nothing.
+#[test]
+fn in_assemble_mode_a_part_inside_a_grounded_part_moves_whatever_is_active() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let base = run(&mut h, "component.create", json!({"name": "Base"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0]}));
+    let block = run(&mut h, "component.create", json!({"name": "Block"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    assert!(h.app.session.occurrence_placement(&[base, block]).is_ok(), "Block is placed inside Base");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == base && o.grounded), "the first part is grounded");
+    run(&mut h, "assemble.begin", json!({}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[base, block]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "Block active: {:?}", origin(&h, &[base, block]));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 25.0, 10.0)), screen(&mut h, Vec3::new(35.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[base, block]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "design active: {:?}", origin(&h, &[base, block]));
+    assert!(origin(&h, &[base]).dist(Vec3::ZERO) < 1e-9, "the grounded part stays");
+}
+
+/// In Assemble mode a drag on a part inside a free assembly moves the whole assembly, whichever
+/// component is active: the outermost placement that is not grounded.
+#[test]
+fn in_assemble_mode_the_outermost_free_placement_moves() {
     let (mut h, _, free) = two_parts();
     let asm = h.app.session.doc.occurrences.iter().find(|o| o.id == free).map_or(0, |o| o.component);
     run(&mut h, "component.activate", json!({"component": asm}));
@@ -146,8 +294,8 @@ fn the_active_placement_decides_which_occurrence_moves() {
     let (a, b) = (screen(&mut h, Vec3::new(42.0, 22.0, 4.0)), screen(&mut h, Vec3::new(52.0, 22.0, 4.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
-    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "the active assembly stays: {:?}", origin(&h, &[free]));
-    assert!(origin(&h, &[free, leaf]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "its part moves: {:?}", origin(&h, &[free, leaf]));
+    assert!(origin(&h, &[free]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "the active assembly moves too: {:?}", origin(&h, &[free]));
+    assert!(origin(&h, &[free, leaf]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "with its part: {:?}", origin(&h, &[free, leaf]));
 }
 
 #[test]
@@ -235,9 +383,9 @@ fn a_drag_moves_the_selected_copy_where_a_grounded_copy_is_in_front() {
 }
 
 /// With nothing selected, or with the grounded copy in front selected, a drag over the two copies
-/// draws a selection box and moves nothing.
+/// grabs the grounded copy: it moves nothing and draws no selection box.
 #[test]
-fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_draws_a_selection_box() {
+fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_moves_nothing() {
     let (mut h, front, behind, _) = two_copies();
     for selection in [vec![], vec![Sel::Occurrence { path: vec![front] }]] {
         run(&mut h, "select.set", json!({"items": selection.clone()}));
@@ -245,7 +393,8 @@ fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_draws_a_selec
         let a = screen(&mut h, GRAB);
         let b = a + egui::vec2(60.0, 40.0);
         press_and_move(&mut h, a, b, Default::default());
-        assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "{selection:?}: a selection box");
+        assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "{selection:?}: no drag and no box");
+        assert!(status(&h).contains("grounded"), "{selection:?}: {:?}", status(&h));
         release(&mut h, b);
         assert!(origin(&h, &[front]).dist(Vec3::ZERO) < 1e-9 && origin(&h, &[behind]).dist(Vec3::ZERO) < 1e-9, "{selection:?}");
         assert_eq!(h.app.session.undo.len(), undo, "{selection:?}");
@@ -267,7 +416,7 @@ fn with_a_copy_selected_a_drag_on_another_free_part_moves_that_part() {
 
 /// With the free cube selected under a grounded lid, a drag over the lid moves the cube; with a
 /// construction plane between the lid's top and the cube, the plane stops the drag reaching the
-/// cube, as a plane in front of a part stops a drag on it.
+/// cube, as a plane in front of a part stops a drag on it, and the press takes the grounded lid.
 #[test]
 fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let (mut h, _, cube) = two_parts();
@@ -294,7 +443,9 @@ fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let face = hits.iter().position(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if cube_bodies.contains(body)));
     assert!(plane.is_some_and(|p| face.is_some_and(|f| p < f)), "the plane lies in front of the cube: {hits:?}");
     press_and_move(&mut h, a, b, Default::default());
-    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "the plane in front stops the drag");
+    // The press grabs the grounded lid in front of the plane instead: it stays, and says why.
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "the plane in front stops the drag");
+    assert!(status(&h).contains("Lid") && status(&h).contains("grounded"), "{:?}", status(&h));
     release(&mut h, b);
     assert!(origin(&h, &[cube]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[cube]));
 }
@@ -336,4 +487,115 @@ fn r_still_starts_rectangle_with_a_free_part_in_the_design() {
     key(&mut h, egui::Key::R, false);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)), "R starts Rectangle through Create Sketch");
     assert_eq!(h.app.dialog.as_ref().and_then(|d| d.then_start), Some("sketch.rectangle.two_point"));
+}
+
+/// A drag that began on the canvas keeps following the pointer over a floating panel (the Bill
+/// of Materials) and the release there puts the part under the pointer (#25872).
+#[test]
+fn a_drag_keeps_following_the_pointer_over_a_floating_panel() {
+    let (mut h, _, free) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let a = screen(&mut h, grab);
+    let px_per_mm = screen(&mut h, grab + Vec3::new(1.0, 0.0, 0.0)).x - a.x;
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.contains(egui::pos2(r.center().x, a.y)) && r.min.x > a.x)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats beside the part on its row");
+    let b = egui::pos2(panel.min.x + 40.0, a.y);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_some());
+    release(&mut h, b);
+    let want = Vec3::new((b.x - a.x) as f64 / px_per_mm as f64, 0.0, 0.0);
+    assert!(origin(&h, &[free]).dist(want) < 0.5, "moved {:?}, want {want:?}", origin(&h, &[free]));
+}
+
+/// A selection box drawn from the canvas into a floating panel (the Bill of Materials) reaches
+/// the pointer there, and the release over the panel selects what the box holds (#25872).
+#[test]
+fn a_selection_box_reaches_into_a_floating_panel_and_applies_there() {
+    let (mut h, _, _) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    run(&mut h, "select.clear", json!({}));
+    // From below left of both parts up into the panel: the box holds them both.
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.min.x > a.x && r.min.y < a.y)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats up and right of the parts");
+    let b = egui::pos2(panel.min.x + 40.0, panel.min.y + 10.0);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    let rect = h.app.viewport.boxsel.as_ref().map(|bx| bx.rect).expect("a selection box");
+    assert!(rect.right_top().distance(b) < 1.0, "the box reaches the pointer: {rect:?}, pointer {b:?}");
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(!h.app.session.selection.is_empty(), "the release over the panel applies the box");
+}
+
+/// A selection box let go over the axis view (not a panel) is dropped and selects nothing.
+#[test]
+fn a_selection_box_released_over_the_axis_view_selects_nothing() {
+    let (mut h, _, _) = two_parts();
+    run(&mut h, "select.clear", json!({}));
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let b = h.app.viewport.layout.as_ref().map(|l| l.axis_view.center()).expect("the axis view");
+    assert!(!crate::shell::over_panel(&h.app, b), "the axis view is not a panel");
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.boxsel.is_some(), "the box reached the axis view");
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// Drag the free cube of [`two_parts`] in Assemble mode by its top face's centre to a point
+/// `off` (in x and y) from the base's top face centre, and let go. Its origin after the drop.
+fn drag_near_base_centre(h: &mut Harness, free: u64, off: f64) -> Vec3 {
+    let (a, b) = (screen(h, Vec3::new(25.0, 5.0, 10.0)), screen(h, Vec3::new(off, off, 10.0)));
+    press_and_move(h, a, b, Default::default());
+    release(h, b);
+    origin(h, &[free])
+}
+
+/// In Assemble mode a dragged part snaps (#28099): dropped a fraction of a millimetre from the
+/// base's top face centre, the free cube's top face centre lands on it exactly, so its corners and
+/// edge middles meet the base's too, in the drag's one undo step. A point behind (the base's
+/// bottom face centre, on the same spot of the screen from the top) does not pull it down.
+#[test]
+fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-25.0, -5.0, 0.0)) < 1e-6, "snapped onto the base's centre: {landed:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the snapped drag");
+    assert!(h.app.viewport.occurrence_drag.is_none());
+    run(&mut h, "edit.undo", json!({}));
+    assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
+}
+
+/// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
+/// drop lands where the pointer let go. The bar leaves with the mode.
+#[test]
+fn the_snap_bar_turns_snapping_off() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(3);
+    let kinds = ["centres", "middles", "corners", "axes"];
+    for kind in kinds {
+        let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    }
+    assert!(!h.app.viewport.assemble_snap.any(), "each row turns its snap off");
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-24.7, -4.7, 0.0)) < 0.5 && landed.dist(Vec3::new(-25.0, -5.0, 0.0)) > 1e-3, "{landed:?}");
+    run(&mut h, "assemble.finish", json!({}));
+    h.frames(3);
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
 }

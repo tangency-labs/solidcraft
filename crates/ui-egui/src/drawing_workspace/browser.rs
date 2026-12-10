@@ -1,5 +1,5 @@
 //! Drawing objects presented through the shared Browser.
-use egui::{Id, Rect};
+use egui::Id;
 use solidcraft_engine::doc::drawing::{
     Drawing, Sheet, table,
     view::{View, ViewKind},
@@ -11,11 +11,11 @@ use std::collections::HashMap;
 
 use crate::SolveApp;
 use crate::ui_kit::{
-    Mark, Row, Text,
+    Mark, MenuAnchor, Row, Text,
     browser::{Event, Node, NodeMenu, RowOut, Rows},
 };
 
-use super::{active_sheet, edit_object, open_sheet_menu, select_sheet};
+use super::{MenuRow, active_sheet, edit_object, open_sheet_menu, select_sheet};
 
 pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let t = Tokens::get();
@@ -23,7 +23,12 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     picker(app, rows.ui());
     if let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() {
         let key = format!("drawing:browser:{}", encode(drawing.id));
-        if branch(app, rows, &key, Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() }, true) {
+        let item = Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() };
+        let (open, menu_at) = branch(app, rows, &key, item, true, NodeMenu::Host);
+        if let Some(at) = menu_at {
+            open_sheet_menu(app, drawing.id, MenuRow::Drawing, MenuAnchor::Point(at));
+        }
+        if open {
             let active = active_sheet(app);
             for sheet in &drawing.sheets {
                 show_sheet(app, rows, &drawing, sheet, active == Some(sheet.id));
@@ -34,7 +39,7 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     }
 
     let label = app.tr_label("Source design").to_string();
-    if branch(app, rows, "drawing:browser:source", Row { icon: "ws_design", label: &label, name: true, ..Row::default() }, false) {
+    if branch(app, rows, "drawing:browser:source", Row { icon: "ws_design", label: &label, name: true, ..Row::default() }, false, NodeMenu::None).0 {
         let name = app.session.doc.name.clone();
         let node = row(
             rows,
@@ -133,17 +138,23 @@ fn fold_id(app: &SolveApp, rows: &mut Rows<'_>, key: &str) -> Id {
     rows.ui().make_persistent_id((app.session.uid, key))
 }
 
-fn branch(app: &SolveApp, rows: &mut Rows<'_>, key: &str, mut item: Row<'_>, default_open: bool) -> bool {
+/// A folding row: whether it is open, and where its menu was asked for, if it was.
+fn branch(app: &SolveApp, rows: &mut Rows<'_>, key: &str, mut item: Row<'_>, default_open: bool, menu: NodeMenu<'_>) -> (bool, Option<egui::Pos2>) {
     let id = fold_id(app, rows, key);
-    let open = rows.ui().data(|data| data.get_temp::<bool>(id)).unwrap_or(default_open);
+    let mut open = rows.ui().data(|data| data.get_temp::<bool>(id)).unwrap_or(default_open);
     item.fold = Some(open);
-    for event in row(rows, key, item, NodeMenu::None).events {
-        if let Event::Fold { open, .. } = event {
-            rows.ui().data_mut(|data| data.insert_temp(id, open));
-            return open;
+    let mut menu_at = None;
+    for event in row(rows, key, item, menu).events {
+        match event {
+            Event::Fold { open: next, .. } => {
+                rows.ui().data_mut(|data| data.insert_temp(id, next));
+                open = next;
+            }
+            Event::Menu { at, .. } => menu_at = Some(at),
+            _ => {}
         }
     }
-    open
+    (open, menu_at)
 }
 
 fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, sheet: &Sheet, selected: bool) {
@@ -178,7 +189,7 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, sheet:
                     app.set_status(error, true);
                 }
             }
-            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, sheet.id, Rect::from_min_max(at, at)),
+            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Sheet(sheet.id), MenuAnchor::Point(at)),
             _ => {}
         }
     }
@@ -194,7 +205,7 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         ("title-block", "ui.drawing_browser_title_block", "drawing_edit_table", sheet.title_block.is_some()),
     ] {
         if present {
-            let label = app.tr(label).to_string();
+            let label = app.tr_by_id(label).to_string();
             row(rows, &format!("{key}:{kind}"), Row { depth: 2, label: &label, icon, name: true, ..Row::default() }, NodeMenu::None);
         }
     }
@@ -212,8 +223,8 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         for (index, object) in ids.into_iter().enumerate() {
             let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
             let (label, editor) = match table_kind {
-                Some(table::Kind::PartsList(_)) => (app.tr("ui.drawing_browser_parts_list").to_string(), Some("parts_list")),
-                Some(table::Kind::Revision) => (app.tr("ui.drawing_browser_revision_table").to_string(), None),
+                Some(table::Kind::PartsList(_)) => (tr!(app, "ui.drawing_browser_parts_list").to_string(), Some("parts_list")),
+                Some(table::Kind::Revision) => (tr!(app, "ui.drawing_browser_revision_table").to_string(), None),
                 None => {
                     let msg = format!("ui.drawing_browser_{kind}");
                     let label = solidcraft_ui_text::format(&msg, &[("number", &(index + 1).to_string())]);
@@ -297,15 +308,14 @@ pub(crate) fn name_of(app: &SolveApp, id: u64) -> Option<String> {
 }
 
 pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
-    // A view with a label is called what its label says: its name, else its words and letter
-    // (`DETAIL A`), never nothing.
+    // A view with a label is called what its label says: its name, else what the sheet label
+    // calls it (`DETAIL A`, a section `A-A`), never nothing.
     if let Some(label) = &view.label {
         if !label.name.is_empty() {
             return label.name.clone();
         }
-        let called = format!("{} {}", label.words, label.letter);
-        if !called.trim().is_empty() {
-            return called.trim().to_string();
+        if let Some(called) = view.called().map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
+            return called;
         }
     }
     if matches!(view.kind, ViewKind::Base { .. } | ViewKind::Projected { .. })
@@ -321,7 +331,7 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
             NamedView::Right => "cmd.view_right",
             _ => "cmd.view_isometric",
         };
-        return app.tr(key).to_string();
+        return app.tr_by_id(key).to_string();
     }
-    solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", &number.to_string())])
+    tr!("ui.drawing_browser_view", number = &number.to_string())
 }

@@ -1,6 +1,7 @@
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -409,6 +410,7 @@ fn angled_attachment_tracks_source_plane_and_reopens() {
         line: None,
         direction_only: false,
         pivot: None,
+        through_axis: false,
     };
     s.refresh();
     let height = s.doc.find_feature("BaseFeature").unwrap().param_names[2].clone();
@@ -518,7 +520,7 @@ fn rounded_enclosure_shell_side_and_floor_attach_through_width_wall_and_reopen()
         assert!(!mesh.contains(Vec3::new(49., 0., 12.)), "USB must remain open after resize/reopen");
         assert!(mesh.contains(Vec3::new(49., 15., 12.)), "adjacent right wall remains solid");
         assert!(mesh.contains(Vec3::new(-49., 0., 12.)), "opposite wall must stay solid");
-        let seed = state.sketch(floor).unwrap().plane.to_world(solidcore_record::Vec2::new(40., 20.)) + Vec3::Z * 6.;
+        let seed = state.sketch(floor).unwrap().plane.to_world(cad_values::Vec2::new(40., 20.)) + Vec3::Z * 6.;
         assert!(mesh.contains(seed), "seed boss starts on current floor");
         for shift in [Vec3::ZERO, Vec3::new(-80., 0., 0.), Vec3::new(0., -40., 0.), Vec3::new(-80., -40., 0.)] {
             assert!(mesh.contains(seed + shift), "each patterned boss must survive resize/reopen at {:?}", seed + shift);
@@ -829,7 +831,8 @@ fn a_sketch_on_the_mirrored_half_of_a_combined_body_sits_on_that_half() {
 #[test]
 fn a_sketch_on_the_ring_of_a_lid_underside_parted_by_its_lip_keeps_the_cap() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let world = s.world_state().unwrap();
     let lid = world.body("Lid").unwrap();
@@ -924,6 +927,42 @@ fn a_flat_side_of_a_three_section_loft_takes_a_sketch_and_an_extrude() {
     assert!((added - area).abs() < 1e-6 * area, "{added} vs {area}");
 }
 
+/// #15084: a 100 × 50 rectangle patched as a surface and thickened 5 mm has flat side faces, 5
+/// mm wide, that the thicken made. Pulling one with Extrude (join, 20 mm) was refused, "the
+/// selected planar face no longer exists". Each side face now pulls, on XY and on a plane tilted
+/// and far from the origin as in the report, and adds 20 × its area to the 100 · 50 · 5 slab:
+/// 50 · 5 · 20 = 5000 for an end, 100 · 5 · 20 = 10000 for a long side.
+#[test]
+fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
+    let tilted = json!({"origin": [600, -10, 500], "x_dir": [0, 1, 0], "y_dir": [0.6, 0, 0.8]});
+    // Points on side faces: the end x = 100 on XY; on the tilted plane, the long side v = 0 and
+    // the ends u = 0 and u = 100 (the slab lies 0..5 along the plane's normal (0.8, 0, -0.6)).
+    let cases = [
+        (json!("XY"), json!([100, 25, 2.5]), 5000.0),
+        (tilted.clone(), json!([601.95, -7.562, 498.537]), 10000.0),
+        (tilted.clone(), json!([603.325, -10, 500.475]), 5000.0),
+        (tilted, json!([630.475, 90, 536.675]), 5000.0),
+    ];
+    for (plane, face, added) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": plane}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 50], [0, 50]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": 1, "body_name": "Surf"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Surf"], "thickness": "5 mm"}));
+        let slab = exact_volume(&s, "Body1");
+        assert!((slab - 25000.0).abs() < 1e-6 * 25000.0, "{face}: slab {slab}");
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": face, "face_body": "Body1", "distance": "20 mm", "direction": "positive", "operation": "join", "targets": ["Body1"]}),
+        );
+        let pulled = exact_volume(&s, "Body1");
+        assert!((pulled - 25000.0 - added).abs() < 1e-6 * 25000.0, "{face}: {pulled}");
+        assert!(timeline_errors(&s).is_empty(), "{face}: {:?}", timeline_errors(&s));
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
@@ -1000,6 +1039,38 @@ fn top_of_a_block_with_a_modeled_thread_and_rounded_corners_keeps_its_attachment
     assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
     let plane = s.model.state().sketch(id).unwrap().plane;
     assert!((plane.origin.z - 20.).abs() < 1e-6 && plane.normal().z > 1. - 1e-9, "{plane:?}");
+}
+
+#[test]
+fn the_square_end_of_a_modeled_threads_groove_takes_a_sketch_that_follows_the_thread_length() {
+    // A thread shorter than its shaft stops inside the face: its groove ends in a small flat face,
+    // the groove's own end, which the groove's history names exactly (#6578).
+    let groove_end = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let body = world.body("Shaft").unwrap();
+        body.body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some() && face.centroid.z > 1. && face.centroid.z < 29.).unwrap()
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":30,"body_name":"Shaft"}));
+    run(&mut s, "solid.thread", json!({"face":[4,0,15],"designation":"M8","length":12,"from":[4,0,30],"modeled":true,"name":"Thread"}));
+    let face = groove_end(&s);
+    assert!((face.centroid.z - 18.).abs() < 0.1, "{:?}", face.centroid);
+    let pick = json!({"body":"Shaft","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]});
+    let id = run(&mut s, "sketch.create", json!({"name":"GrooveEnd","plane":pick,"project_edges":false}))["sketch"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+    let anchor = super::anchor(plane).expect("a durable attachment");
+    // One of the sweep's caps, whichever end the screw sweep starts from.
+    assert!(matches!(anchor.target.name.as_str(), "F2:start" | "F2:end"), "{}", anchor.target.name);
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    assert!((face.centroid - plane.origin).dot(plane.normal()).abs() < 1e-6, "{plane:?} {:?}", face.centroid);
+    // A shorter thread moves the groove's end up the shaft and round it: the sketch goes with it.
+    let length = s.doc.find_feature("Thread").unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":length,"expression":"10 mm"}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+    let face = groove_end(&s);
+    assert!((face.centroid.z - 20.).abs() < 0.1, "{:?}", face.centroid);
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    assert!((face.centroid - plane.origin).dot(plane.normal()).abs() < 1e-6, "{plane:?} {:?}", face.centroid);
 }
 
 #[test]
@@ -1111,4 +1182,280 @@ fn a_point_where_bodies_touch_picks_the_flat_face_of_the_other_body() {
     let id = run(&mut s, "sketch.create", json!({"plane":{"face":[10,10,10]}}))["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(id).unwrap().plane;
     assert!((plane.origin.z - 10.0).abs() < 1e-6 && plane.normal().z > 1.0 - 1e-9, "{plane:?}");
+}
+
+/// #5054: a flat face of a surface body holds a sketch as a solid's flat face does. A Patch on a
+/// sketch, a Boundary Surface through a loop of four lines, and a Patch over a loop of a box's
+/// edges each lie at height `h`; a sketch picked by a point on the face attaches to it exactly, an
+/// extrude of a circle of radius 4 from it is a cylinder of 16π × 6 mm³ standing on the face, and
+/// when `h` moves the first two the sketch and the cylinder follow the face, after a reopen too.
+#[test]
+fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
+    type Build = fn(&mut Session);
+    let on_plane = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "P"}));
+        run(s, "sketch.create", json!({"plane": "P", "name": "Loop"}));
+    };
+    let patch: Build = |s| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Loop", "body_name": "Sheet"}));
+    };
+    let boundary: Build = |s| {
+        let mut curves = Vec::new();
+        for [a, b] in [[[0, 0], [20, 0]], [[20, 0], [20, 20]], [[20, 20], [0, 20]], [[0, 20], [0, 0]]] {
+            curves.push(run(s, "sketch.line", json!({"points": [a, b]}))["created"]["curves"][0].clone());
+        }
+        run(s, "surface.boundary", json!({"curves": curves, "body_name": "Sheet"}));
+    };
+    let edges: Build = |s| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Box"}));
+        run(s, "face.delete", json!({"faces": [[10, 10, 5]], "heal": false}));
+        let rim = json!([[10, 0, 5], [20, 10, 5], [10, 20, 5], [0, 10, 5]]);
+        run(s, "surface.patch", json!({"edges": rim, "body": "Box", "body_name": "Sheet"}));
+    };
+    for (kind, build, moves) in [("patch", patch, true), ("boundary", boundary, true), ("edges", edges, false)] {
+        let mut s = Session::default();
+        if moves {
+            on_plane(&mut s);
+        }
+        build(&mut s);
+        let made =
+            s.execute("sketch.create", &json!({"plane": {"face": [10, 10, 5]}, "name": "OnSheet"})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(made["attachment"], json!("exact_face"), "{kind}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+        assert!(super::anchor(plane).is_some(), "{kind}: a durable attachment");
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 6, "operation": "new", "body_name": "Boss"}));
+        let boss = |s: &mut Session| {
+            let volume = run(s, "inspect.measure", json!({"bodies": ["Boss"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            let bounds = s.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
+            (volume, bounds.min.z, bounds.max.z)
+        };
+        let want = 16.0 * std::f64::consts::PI * 6.0;
+        // The loop of edges is picked by points at the box's first height: that patch stays where it is.
+        let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
+        let last = heights.last().map_or(5.0, |(_, at)| *at);
+        for &(h, at) in heights {
+            if let Some(h) = h {
+                run(&mut s, "parameters.change", json!({"name": "h", "expression": h}));
+            }
+            assert_eq!(s.model.result(id).unwrap().error, None, "{kind} at {at}");
+            let sketch = s.model.state().sketch(id).unwrap().plane;
+            assert!((sketch.origin.z - at).abs() < 1e-6 && sketch.normal().z.abs() > 1. - 1e-9, "{kind} at {at}: {sketch:?}");
+            let (volume, low, high) = boss(&mut s);
+            assert!((volume - want).abs() < 1e-3 * want, "{kind} at {at}: {volume} vs {want}");
+            let (below, above) = if sketch.normal().z > 0. { (at, at + 6.) } else { (at - 6., at) };
+            assert!((low - below).abs() < 1e-6 && (high - above).abs() < 1e-6, "{kind} at {at}: {low}..{high}");
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{kind}: reopened");
+        let (volume, low, high) = boss(&mut reopened);
+        assert!(
+            (volume - want).abs() < 1e-3 * want && ((low - last).abs() < 1e-6 || (high - last).abs() < 1e-6),
+            "{kind}: reopened {volume} {low}..{high}"
+        );
+    }
+}
+
+/// The volume of a body from its exact faces.
+fn exact_volume(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).body).unwrap().volume
+}
+
+/// A sketch on `pick`, a circle of radius `r` about the world point `at` (on the face) on it,
+/// extruded `distance` along the sketch's normal as `operation`. The sketch's attachment.
+fn circle_on_face(s: &mut Session, pick: Value, at: Vec3, r: f64, distance: f64, operation: &str) -> Value {
+    let made = run(s, "sketch.create", json!({"plane": pick, "project_edges": false}));
+    let id = made["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let local = [(at - plane.origin).dot(plane.x), (at - plane.origin).dot(plane.y)];
+    run(s, "sketch.circle.center", json!({"center": local, "radius": r}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": id, "distance": distance, "operation": operation}));
+    made["attachment"].clone()
+}
+
+/// A pick of the flat face of `body` with outward normal `normal` through `point` (by the point).
+fn face_at(s: &Session, body: &str, normal: Vec3, point: Vec3) -> Value {
+    assert!(
+        flat_faces(s).iter().any(|(b, _, p, n)| b == body && n.dot(normal) > 1. - 1e-9 && (*p - point).dot(normal).abs() < 1e-6),
+        "no flat face of {body} at {point:?} facing {normal:?}"
+    );
+    json!({"face": [point.x, point.y, point.z]})
+}
+
+/// A stepped profile with an edge on the axis, revolved a full turn about Z, gives one whole
+/// planar face (a disc or an annulus) for each profile edge square to the axis. Create Sketch
+/// refused the shoulder annulus, "the selected planar face no longer exists" (#4732, and #9944,
+/// which the triage grouped with it: a non-rectangular profile revolved, then a sketch on a
+/// flat face), because the revolve left it in three sectors that were not exact planes. After
+/// one sketch and extrude on a flat face of the revolved body, another flat face still takes a
+/// sketch (#10781: only the first face could be sketched on after a revolve).
+///
+/// Profiles on XZ, whose second axis points down (so the steps are at negative z):
+/// - (0,0) (30,0) (30,15) (10,15) (10,25) (0,25): discs r 30 at z = 0 and r 10 at z = -25, the
+///   annulus r 10..30 at z = -15; volume π (30² · 15 + 10² · 10) = 14500π.
+/// - (0,0) (65,0) (65,-15) (50,-15) (50,-5) (0,-5), the reporter's ring: discs r 65 at z = 0
+///   and r 50 at z = 5, the annulus r 50..65 at z = 15; volume π (65² · 5 + (65² - 50²) · 10) =
+///   38375π.
+///
+/// The second part sketches a circle of radius 2 on the outer disc at r = 20 (inside every
+/// face), joins it 5 mm out (+20π), then sketches on the annulus and cuts the same circle 5 mm in
+/// (-20π): both attach to their faces, and the body changes by those exact volumes.
+#[test]
+fn every_flat_face_of_a_profile_revolved_about_an_edge_on_its_axis_takes_a_sketch() {
+    use std::f64::consts::PI;
+    let dir = std::env::temp_dir().join(format!("solidcraft-revolved-faces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let profiles: [(&str, Value, f64, f64, f64, f64); 2] = [
+        ("shoulder", json!([[0, 0], [30, 0], [30, 15], [10, 15], [10, 25], [0, 25]]), 14500.0 * PI, 0.0, -15.0, 20.0),
+        ("ring", json!([[0, 0], [65, 0], [65, -15], [50, -15], [50, -5], [0, -5]]), 38375.0 * PI, 0.0, 15.0, 57.5),
+    ];
+    for (label, points, volume, disc_z, annulus_z, annulus_r) in profiles {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "Z", "body_name": "Turned"}));
+        let got = exact_volume(&s, "Turned");
+        assert!((got - volume).abs() < 1e-6 * volume, "{label}: {got} vs {volume}");
+        assert_eq!(flat_faces(&s).len(), 3, "{label}: each square edge is one whole flat face: {:?}", flat_faces(&s));
+        assert_eq!(sketch_and_extrude_on_every_flat_face(&s, &dir, label), 3, "{label}");
+
+        // One face after another on the same body (#10781).
+        let up = if annulus_z < disc_z { Vec3::Z } else { -Vec3::Z };
+        let on_disc = Vec3::new(20.0, 0.0, disc_z);
+        let pick = face_at(&s, "Turned", up, on_disc);
+        let attached = circle_on_face(&mut s, pick, on_disc, 2.0, 5.0, "join");
+        assert_eq!(attached, json!("exact_face"), "{label}: the outer disc");
+        let joined = exact_volume(&s, "Turned");
+        assert!((joined - volume - 20.0 * PI).abs() < 1e-6 * volume, "{label}: {joined}");
+        let on_annulus = Vec3::new(annulus_r, 0.0, annulus_z);
+        let pick = face_at(&s, "Turned", -up, on_annulus);
+        let attached = circle_on_face(&mut s, pick, on_annulus, 2.0, -5.0, "cut");
+        assert_eq!(attached, json!("exact_face"), "{label}: the annulus after the join");
+        let cut = exact_volume(&s, "Turned");
+        assert!((cut - volume).abs() < 1e-6 * volume, "{label}: {cut}");
+        assert!(timeline_errors(&s).is_empty(), "{label}: {:?}", timeline_errors(&s));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2505, as reported in inches: two concentric circles of 4.25 and 6.25 in, the ring between
+/// them extruded 0.75 in; the centre disc of the same sketch extruded 0.125 in and joined; a
+/// sketch on the bottom with a concentric 1.5 in circle cut through all (here 0.75 in deep, the
+/// part's full height). Create Sketch on the top
+/// of the centre portion (the annulus from 0.75 in to 2.125 in radius at z = 0.125 in) was
+/// refused, "this face can't keep an attachment". Every flat face of the result (the bottom,
+/// the ring's top and the centre's top) takes an attached sketch now. The body is
+/// π ((79.375² - 53.975²) · 19.05 + (53.975² - 19.05²) · 3.175) mm³ (radii and heights in mm).
+#[test]
+fn the_top_of_a_ring_parts_thin_centre_takes_a_sketch_after_a_cut_through_all() {
+    use std::f64::consts::PI;
+    let inch = 25.4;
+    let (outer, inner, hole) = (3.125 * inch, 2.125 * inch, 0.75 * inch);
+    let (ring_h, centre_h) = (0.75 * inch, 0.125 * inch);
+    let mut s = Session::default();
+    let base = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": inner}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": outer}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ring_at = (inner + outer) / 2.0;
+    run(&mut s, "solid.extrude", json!({"sketch": base, "profiles": [{"point": [ring_at, 0]}], "distance": ring_h, "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": base, "profiles": [{"point": [0, 0]}], "distance": centre_h, "operation": "join", "targets": ["Part"]}),
+    );
+    let pick = face_at(&s, "Part", -Vec3::Z, Vec3::new(0.0, 0.0, 0.0));
+    let bottom = run(&mut s, "sketch.create", json!({"plane": pick, "project_edges": false}));
+    let id = bottom["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let centre = [(Vec3::ZERO - plane.origin).dot(plane.x), (Vec3::ZERO - plane.origin).dot(plane.y)];
+    run(&mut s, "sketch.circle.center", json!({"center": centre, "radius": hole}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": id, "distance": ring_h, "direction": "negative", "operation": "cut", "targets": ["Part"]}));
+    let volume = PI * ((outer * outer - inner * inner) * ring_h + (inner * inner - hole * hole) * centre_h);
+    let got = exact_volume(&s, "Part");
+    assert!((got - volume).abs() < 1e-6 * volume, "{got} vs {volume}");
+    let top = face_at(&s, "Part", Vec3::Z, Vec3::new(1.5 * inch, 0.0, centre_h));
+    let made = run(&mut s, "sketch.create", json!({"plane": top}));
+    assert_eq!(made["attachment"], json!("exact_face"), "{made}");
+    run(&mut s, "sketch.finish", json!({}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-2505-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The bottom, the ring's top and the centre's top (the bottom may stay in two coplanar pieces).
+    assert!(sketch_and_extrude_on_every_flat_face(&s, &dir, "ring-part") >= 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #13250: a 60 x 60 x 10 plate with a 4 mm hole cut from its top, the hole mirrored across XZ,
+/// and a modeled M4 thread in each hole. Create Sketch on the plate's top was refused, "this face
+/// can't keep an attachment". It attaches now, and a 1 mm square on it, well clear of the holes,
+/// extrudes 1 mm out of it: the body grows by exactly 1 mm³.
+#[test]
+fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10, "body_name": "Plate"}));
+    let hole = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "diameter": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": hole, "distance": 10, "direction": "negative", "operation": "cut", "targets": ["Plate"], "name": "Hole"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": "XZ"}));
+    for y in [15.0, -15.0] {
+        run(&mut s, "solid.thread", json!({"face": [17, y, 5], "designation": "M4", "modeled": true}));
+    }
+    assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
+    let before = exact_volume(&s, "Plate");
+    let pick = face_at(&s, "Plate", Vec3::Z, Vec3::new(-15.0, 0.0, 10.0));
+    let made = run(&mut s, "sketch.create", json!({"plane": pick, "project_edges": false}));
+    assert_eq!(made["attachment"], json!("exact_face"), "{made}");
+    let id = made["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let at = [(Vec3::new(-15.0, 0.0, 10.0) - plane.origin).dot(plane.x), (Vec3::new(-15.0, 0.0, 10.0) - plane.origin).dot(plane.y)];
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 0.5, at[1] - 0.5], "p1": [at[0] + 0.5, at[1] + 0.5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 1, "operation": "join", "targets": ["Plate"]}));
+    let after = exact_volume(&s, "Plate");
+    assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
+    assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
+}
+
+/// #17638: a disc of radius 20 extruded 30, with a Hole at the centre of its top carrying a
+/// modeled M8 thread (20 deep, or through all). Create Sketch on the top was refused, "this face
+/// can't keep an attachment". It attaches now, and a 1 mm square on it, clear of the hole,
+/// extrudes 1 mm out of it: the body grows by exactly 1 mm³.
+#[test]
+fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
+    for extent in [json!({"depth": 20}), json!({"through_all": true})] {
+        let mut s = Session::default();
+        let disc = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": disc, "distance": 30, "body_name": "Disc"}));
+        let mut hole = json!({"position": [0, 0, 30], "thread": "M8", "modeled": true});
+        hole.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+        let before = exact_volume(&s, "Disc");
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [12, 0, 30]}, "project_edges": false}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{extent}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        let at = [(Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.x), (Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.y)];
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 0.5, at[1] - 0.5], "p1": [at[0] + 0.5, at[1] + 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 1, "operation": "join", "targets": ["Disc"]}));
+        let after = exact_volume(&s, "Disc");
+        assert!((after - before - 1.0).abs() < 1e-6, "{extent}: {before} -> {after}");
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+    }
 }

@@ -6,8 +6,8 @@
 //! are not touched. Each body is placed on its own, so several land on the origin together and
 //! the slicer arranges them.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::{ModelState, PrintFace};
 use solidcraft_geom::prelude::*;
 
@@ -135,19 +135,18 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 }
 
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
-/// A body that is one of several parts of a 3MF object (`parts`, `objects: component`) stays as it
-/// lies, so the object keeps its shape: turning one part on its own would pull it out of the rest.
+/// The bodies that are parts of one 3MF object (`parts`, `objects: component`) move together, so
+/// the object keeps its shape: turning one part on its own would pull it out of the rest. The
+/// object is laid on the print face of its one part that has one (#27495); with print faces on
+/// several of its parts none says which way is down, and the object stays as it lies.
 pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
     let mut laid = Laid::default();
-    let mut moves = Vec::new();
+    // Each move: the bodies it turns, the one whose print face it is, and the transform.
+    let mut moves: Vec<(Vec<usize>, usize, [[f64; 4]; 4])> = Vec::new();
+    let mut object_faces: Vec<Vec<(usize, [[f64; 4]; 4])>> = vec![Vec::new(); parts.len()];
+    let sent = |name: &String| bodies.is_empty() || bodies.contains(name);
     for (i, b) in state.bodies.iter().enumerate() {
-        if !bodies.is_empty() && !bodies.contains(&b.name) {
-            continue;
-        }
-        if let Some((object, _)) = parts.iter().find(|(_, members)| members.contains(&b.name)) {
-            if s.doc.print_faces.contains_key(b.definition_name()) {
-                laid.warnings.push(format!("`{}` was exported as it lies: it is a part of the object `{object}`, which keeps its shape", b.name));
-            }
+        if !sent(&b.name) {
             continue;
         }
         let face = match s.doc.print_face(state, b) {
@@ -165,16 +164,41 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
                 continue;
             }
         };
-        moves.push((i, bed_matrix(face, centre)));
+        let m = bed_matrix(face, centre);
+        match parts.iter().position(|(_, members)| members.contains(&b.name)).and_then(|o| object_faces.get_mut(o)) {
+            Some(faces) => faces.push((i, m)),
+            None => moves.push((vec![i], i, m)),
+        }
     }
-    for (i, m) in moves {
-        let Some(b) = state.bodies.get_mut(i) else { continue };
-        match solidcraft_kernel::transform_matrix(&b.body, m) {
-            Ok(body) => {
-                b.body = body;
-                laid.bodies.push(b.name.clone());
+    for ((object, members), faces) in parts.iter().zip(&object_faces) {
+        if let [(with_face, m)] = faces.as_slice() {
+            let together = state.bodies.iter().enumerate().filter(|(_, b)| sent(&b.name) && members.contains(&b.name)).map(|(i, _)| i).collect();
+            moves.push((together, *with_face, *m));
+            continue;
+        }
+        for (i, _) in faces {
+            let Some(b) = state.bodies.get(*i) else { continue };
+            laid.warnings.push(format!(
+                "`{}` was exported as it lies: it is a part of the object `{object}`, which keeps its shape and has print faces on several parts",
+                b.name
+            ));
+        }
+    }
+    for (together, with_face, m) in moves {
+        // All of an object's parts or none: one part left behind would pull the object apart.
+        let turned: std::result::Result<Vec<_>, _> =
+            together.iter().filter_map(|i| state.bodies.get(*i)).map(|b| solidcraft_kernel::transform_matrix(&b.body, m)).collect();
+        let name = state.bodies.get(with_face).map(|b| b.name.clone()).unwrap_or_default();
+        match turned {
+            Ok(turned) => {
+                for (i, body) in together.into_iter().zip(turned) {
+                    if let Some(b) = state.bodies.get_mut(i) {
+                        b.body = body;
+                    }
+                }
+                laid.bodies.push(name);
             }
-            Err(e) => laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name)),
+            Err(e) => laid.warnings.push(format!("`{name}` was exported as it lies: {e}")),
         }
     }
     laid
@@ -240,21 +264,46 @@ mod tests {
         (a - b).abs() < 1e-6
     }
 
+    /// The bodies named: each one's box after `lay_on_print_faces` with `parts`, and what was reported.
+    fn laid_parts(s: &Session, parts: &[(String, Vec<String>)], names: &[&str]) -> (Vec<solidcraft_geom::Aabb3>, Laid) {
+        let mut state = s.doc.painted(&s.world_state().unwrap());
+        let laid = lay_on_print_faces(s, &mut state, &[], parts);
+        let boxes = names
+            .iter()
+            .map(|n| solidcraft_kernel::measure_mass(&state.bodies.iter().find(|b| b.name == *n).expect("the body").body).expect("measure").bbox)
+            .collect();
+        (boxes, laid)
+    }
+
     #[test]
     fn a_part_of_a_3mf_object_keeps_its_place_in_the_object() {
         // With `objects: component` the bodies of a component are the parts of one object:
-        // turning one of them on its own would pull it out of the others, so it stays as it lies.
+        // turning one of them on its own would pull it out of the others. The object is laid on
+        // the print face of its one part that has one, all its parts together (#27495): Bar,
+        // floating 3 mm above Block, is still 3 mm from it afterwards.
         let mut s = block();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 10, "height": 2, "corner": [0, 0, 8], "operation": "new", "body_name": "Bar"}));
         run(&mut s, "body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]}));
-        let mut state = s.doc.painted(&s.world_state().unwrap());
-        let parts = [("Bracket".to_string(), vec!["Block".to_string(), "Other".to_string()])];
-        let laid = lay_on_print_faces(&s, &mut state, &[], &parts);
+        let parts = [("Bracket".to_string(), vec!["Block".to_string(), "Bar".to_string()])];
+        let (boxes, laid) = laid_parts(&s, &parts, &["Block", "Bar"]);
+        assert_eq!(laid.bodies, ["Block"], "{:?}", laid.warnings);
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let [block, bar] = boxes.as_slice() else { panic!("two boxes") };
+        // Block's +X face is down: it stands 20 mm high on Z = 0, 5 mm thick along X.
+        assert!(near(block.min.z, 0.) && near(block.max.z, 20.) && near(block.max.x - block.min.x, 5.), "{block:?}");
+        // Bar went with it: still 3 mm beyond Block's top face (now a side), and as long as before.
+        let gap = (bar.min.x - block.max.x).max(block.min.x - bar.max.x);
+        assert!(near(gap, 3.) && near(bar.max.z - bar.min.z, 4.), "{bar:?} {block:?}");
+
+        // Print faces on two parts: neither says which way is down, so the object stays as it lies.
+        run(&mut s, "body.print_face", json!({"body": "Bar", "point": [4, 5, 9]}));
+        let (boxes, laid) = laid_parts(&s, &parts, &["Block", "Bar"]);
         assert!(laid.bodies.is_empty(), "{:?}", laid.bodies);
-        assert_eq!(laid.warnings.len(), 1, "{:?}", laid.warnings);
-        assert!(laid.warnings.first().is_some_and(|w| w.contains("Block") && w.contains("Bracket")), "{:?}", laid.warnings);
-        let block = state.bodies.iter().find(|b| b.name == "Block").expect("Block");
-        let bbox = solidcraft_kernel::measure_mass(&block.body).expect("measure").bbox;
-        assert!(near(bbox.min.x, 0.) && near(bbox.max.x, 20.) && near(bbox.max.z, 5.), "{bbox:?}");
+        assert_eq!(laid.warnings.len(), 2, "{:?}", laid.warnings);
+        assert!(laid.warnings.iter().all(|w| w.contains("Bracket") && w.contains("several parts")), "{:?}", laid.warnings);
+        let [block, bar] = boxes.as_slice() else { panic!("two boxes") };
+        assert!(near(block.min.x, 0.) && near(block.max.x, 20.) && near(block.max.z, 5.), "{block:?}");
+        assert!(near(bar.min.z, 8.) && near(bar.max.z, 10.), "{bar:?}");
     }
 
     #[test]
@@ -551,6 +600,77 @@ mod tests {
         }
     }
 
+    /// How many sides of `triangles` are not shared by exactly two triangles running opposite
+    /// ways, corners compared as the file stores them: an open or non-manifold mesh has some.
+    fn unmatched_sides(triangles: &[[[f32; 3]; 3]]) -> usize {
+        // Adding 0 turns -0 into 0, so a corner on Z = 0 has one key.
+        let key = |p: [f32; 3]| p.map(|v| (v + 0.).to_bits());
+        let mut sides: std::collections::HashMap<([u32; 3], [u32; 3]), (usize, i64)> = std::collections::HashMap::new();
+        for t in triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (key(a), key(b));
+                let side = sides.entry((a.min(b), a.max(b))).or_default();
+                side.0 += 1;
+                side.1 += if a < b { 1 } else { -1 };
+            }
+        }
+        sides.values().filter(|&&(uses, turn)| uses != 2 || turn != 0).count()
+    }
+
+    /// Every triangle of the STL or 3MF file at `path`, its corners as the file stores them.
+    fn mesh_triangles(path: &str) -> Vec<[[f32; 3]; 3]> {
+        let bytes = std::fs::read(path).expect("the mesh file");
+        if path.ends_with(".stl") {
+            return solidcraft_io::read_stl(&bytes).expect("an STL file");
+        }
+        let (objects, _) = solidcraft_io::read_3mf(&bytes).expect("a 3MF file");
+        objects
+            .iter()
+            .flat_map(|o| {
+                o.triangles.iter().map(|t| {
+                    t.map(|i| {
+                        let p = o.positions[i as usize];
+                        [p.x as f32, p.y as f32, p.z as f32]
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_body_laid_on_its_print_face_is_written_as_a_closed_mesh() {
+        // A 3MF laid on its print face for a slicer had open and non-manifold sides where the
+        // same body written as it lies had none (#13151). Laying turns the exact body before it
+        // is meshed, so the file holds the same closed surface, turned: every side of a triangle
+        // is shared with exactly one other triangle, running the other way. A 40 x 30 x 10 block
+        // with its four upright edges rounded (curved faces), laid on its long side (a quarter
+        // turn), and one with its top back edge chamfered 3 mm, laid on the 45° face (a turn about
+        // a slanted axis). Both formats a slicer is sent.
+        let cases = [
+            ("solid.fillet", json!({"edges": [[40, 30, 5], [0, 30, 5], [40, 0, 5], [0, 0, 5]], "radius": 4}), [20., 0., 5.]),
+            ("solid.chamfer", json!({"edges": [[20, 30, 10]], "distance": 3}), [20., 28.5, 8.5]),
+        ];
+        for (edit, params, point) in cases {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+            run(&mut s, edit, params);
+            run(&mut s, "body.print_face", json!({"body": "Block", "point": point}));
+            for (id, name) in [("file.export_3mf", "laid.3mf"), ("file.export_stl", "laid.stl")] {
+                let path = temp_path("closed", name);
+                let reply = run(&mut s, id, json!({"path": path, "lay_on_print_faces": true}));
+                assert_eq!(reply["print_faces"], json!(["Block"]), "{edit} {id}: {reply}");
+                assert!(reply.get("warnings").is_none(), "{edit} {id}: {reply}");
+                let triangles = mesh_triangles(&path);
+                assert!(!triangles.is_empty(), "{edit} {id}: no triangles");
+                assert_eq!(unmatched_sides(&triangles), 0, "{edit} {id}: {} triangles", triangles.len());
+                // The count sees a hole: one triangle fewer leaves its three sides open.
+                assert_eq!(unmatched_sides(&triangles[1..]), 3, "{edit} {id}");
+                let lowest = triangles.iter().flatten().map(|p| f64::from(p[2])).fold(f64::INFINITY, f64::min);
+                assert!(near_f32(lowest, 0.), "{edit} {id}: the print face is at Z = {lowest}");
+            }
+        }
+    }
+
     #[test]
     fn an_export_with_lay_on_print_faces_writes_a_body_without_one_as_it_lies() {
         // A second body with no print face lies where it is; a print face cut away is reported.
@@ -580,6 +700,8 @@ mod tests {
             ("file.export", "a.obj", json!(true)),
             ("file.export", "a.glb", json!(true)),
             ("file.export", "a.json", json!(true)),
+            ("file.export", "a.urdf", json!(true)),
+            ("file.export", "a.sdf", json!(true)),
             ("file.export", "b.stl", json!("yes")),
             ("file.export_stl", "c.stl", json!(1)),
             ("file.export_3mf", "d.3mf", json!([true])),
@@ -590,6 +712,11 @@ mod tests {
             assert!(e.contains("lay_on_print_faces"), "{id} {name}: {e}");
             assert!(std::fs::metadata(&path).is_err(), "{id} {name}: a refused export writes nothing");
         }
+        // MJCF is named by its format: it was written unlaid, the flag ignored.
+        let path = temp_path("refused", "robot.xml");
+        let e = s.execute("file.export", &json!({"path": path, "format": "mjcf", "lay_on_print_faces": true})).expect_err("mjcf").to_string();
+        assert!(e.contains("lay_on_print_faces"), "mjcf: {e}");
+        assert!(std::fs::metadata(&path).is_err(), "mjcf: a refused export writes nothing");
         // False is accepted for any format: the file is written as the design has it.
         let path = temp_path("false", "a.step");
         run(&mut s, "file.export", json!({"path": path, "lay_on_print_faces": false}));

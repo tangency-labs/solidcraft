@@ -1,8 +1,8 @@
 //! Exact planar face capture for sketch attachment. World labels are lookup keys only.
 use crate::params::{bad, vec3};
 use crate::{Result, Session};
+use cad_values::Plane;
 use serde_json::Value;
-use solidcore_record::Plane;
 use solidcraft_doc::{EmbossFace, PlaneRef, apply_point, apply_vector, mat_inverse, mat_mul};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::SketchPlane;
@@ -29,19 +29,27 @@ pub(in crate::cmd) fn capture(s: &Session, value: &Value, cmd: &str) -> Result<P
 
 /// [`capture`], with how the pick's face index is read.
 pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index: IndexMode) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, index)
+    capture_attempt(s, value, cmd, false, index, false)
+}
+
+/// [`capture`], with the plane's origin at the middle of the face (its area centroid) instead of
+/// where the world origin falls on it: what Offset Plane builds on. Attached, the origin follows
+/// the face's middle as the face changes ([`PlaneRef::Face`]'s `centred`); fixed, it stays where
+/// the middle is now.
+pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
+    capture_attempt(s, value, cmd, false, IndexMode::Exact, true)
 }
 
 /// Internal face-profile compatibility only; never exposed as a command parameter.
 pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, true, IndexMode::Exact)
+    capture_attempt(s, value, cmd, true, IndexMode::Exact, false)
 }
 
 /// A planar face pick `{face, fixed?, body?, index?, path?}` as [`capture`] reads it before it
 /// looks at the design.
 pub(crate) struct FacePickForm<'a> {
     /// The picked point, in world coordinates.
-    pub point: solidcore_record::Vec3,
+    pub point: cad_values::Vec3,
     /// Keep the plane as it is now instead of following the face.
     pub fixed: bool,
     /// The exact pick: the world body and the face's index, given together.
@@ -98,8 +106,13 @@ const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose an
 /// index is retried after, told apart from every other by its type. Holds the refusal.
 struct NoSuchFace(crate::EngineError);
 
-fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode) -> Result<PlaneRef> {
-    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true)? {
+/// A sketch on a face is built where the design has the face. On the copy that a flexible
+/// occurrence of a linked subassembly has in another pose than its linked design was saved in,
+/// that is not where the face is shown, so the sketch would not be on the face picked.
+const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
+
+fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
+    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
         Ok(plane) => return Ok(plane),
         Err(none) => none,
     };
@@ -109,12 +122,24 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     // Only a caller that says so retries by the point on the same body, and the retry's own
     // refusal is the answer (two faces holding the point are refused as ambiguous).
     if index == IndexMode::MayBeStale && value.get("index").is_some() {
-        return capture_impl(s, value, cmd, internal, false)?.map_err(|NoSuchFace(error)| error);
+        return capture_impl(s, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
     }
     Err(refused)
 }
 
-fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index: bool) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
+/// Finds the one planar face a pick names, among the placements that show it, and gives the
+/// plane to sketch on in the active component's frame: attached to the face, which it then
+/// follows, or with `fixed` as the plane is now. `internal` lets a face that cannot keep an
+/// attachment through without one, for `capture_internal` alone. `centred` puts the origin at the
+/// face's middle ([`capture_centred`]).
+fn capture_impl(
+    s: &Session,
+    value: &Value,
+    cmd: &str,
+    internal: bool,
+    use_index: bool,
+    centred: bool,
+) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
     let requested_index = requested_index.filter(|_| use_index);
@@ -133,8 +158,12 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
             .map(|occurrence| occurrence.component)
             .unwrap_or(0);
         let frame = EmbossFace::component_frame(&doc, component, &path)?;
+        if doc.path_is_posed(&path) {
+            return Err(bad(cmd, POSED));
+        }
         vec![(component, path, frame)]
     } else {
+        // Every placement, where the world shows it: the pick is a point on what is seen.
         crate::cmd::component::properties::placements(&doc, cmd)?
     };
     let mut by_component: std::collections::BTreeMap<u64, Vec<_>> = std::collections::BTreeMap::new();
@@ -234,6 +263,9 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 if chosen.is_some() {
                     return Err(bad(cmd, "face point is ambiguous; pick an exact body and face index"));
                 }
+                if doc.path_is_posed(&path) {
+                    return Err(bad(cmd, POSED));
+                }
                 let relative = mat_mul(&author_inverse, &frame);
                 let normal = apply_vector(&relative, normal).normalized().ok_or_else(|| bad(cmd, "invalid planar face normal"))?;
                 let on_plane = apply_point(&relative, on_plane);
@@ -244,6 +276,15 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                     None => Plane::from_normal(normal * on_plane.dot(normal), normal),
                 }
                 .ok_or_else(|| bad(cmd, "invalid selected planar face"))?;
+                // The face's middle, on its plane; the axes stay as the face gives them.
+                let picked = match centred.then(|| solidcraft_doc::face_anchor::face_centroid(body, &[index])).flatten() {
+                    Some(middle) => {
+                        let middle = apply_point(&relative, middle);
+                        Plane::new(picked.to_world(picked.to_local(middle)), picked.x, picked.y)
+                            .ok_or_else(|| bad(cmd, "invalid selected planar face"))?
+                    }
+                    None => picked,
+                };
                 chosen = Some((body, index, path.clone(), picked));
             }
         }
@@ -291,12 +332,12 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 cmd,
                 "this face can't keep an attachment: its history can't tell it apart from other faces (an edit reshaped it, \
                  or more than one face could claim its name). \
-                 Pick another face, or use a fixed plane here (fixed:true), which won't follow later changes to the face",
+                 Pick another face, or use a fixed plane here (add \"fixed\": true to the face pick), which won't follow later changes to the face",
             ));
         }
-        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or explicitly use fixed:true"))),
+        Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or add \"fixed\": true to the face pick"))),
     };
-    Ok(Ok(PlaneRef::Face { plane, at, name, anchor }))
+    Ok(Ok(PlaneRef::Face { plane, at, name, anchor, centred }))
 }
 
 /// The sole durable face attachment beneath an offset/angle wrapper.

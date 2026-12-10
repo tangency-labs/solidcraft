@@ -3,6 +3,7 @@
 //!
 //! The profiles are built straight into solidcore curves from the curve lists.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::mpsc;
@@ -136,16 +137,16 @@ fn case(name: &str) -> Case {
         // Leaning in by θ, the walls' offsets overlap at the corners and are trimmed where they
         // cross, under every rule: the frustum from side 20 to 20 - 2 h tanθ.
         "extrude_square_drafted_round" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * theta.det_tan();
             c(Op::Extrude(square(0.0, 0.0, 20.0, 0.0), Z, 10.0, theta, DraftCorner::Round, true), Expect::Volume(frustum(400.0, top * top, 10.0)))
         }
         "extrude_square_drafted_curvature" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * theta.det_tan();
             c(Op::Extrude(square(0.0, 0.0, 20.0, 0.0), Z, 10.0, theta, DraftCorner::Curvature, true), Expect::Volume(frustum(400.0, top * top, 10.0)))
         }
         // No corner: the cone frustum from radius 5 to 5 - h tanθ.
         "extrude_circle_drafted" => {
-            let r2 = 5.0 - 10.0 * theta.tan();
+            let r2 = 5.0 - 10.0 * theta.det_tan();
             c(Op::Extrude(disc(), Z, 10.0, theta, DraftCorner::default(), true), Expect::Volume(frustum(PI * 25.0, PI * r2 * r2, 10.0)))
         }
         // A strip 2 wide leaning in 10° over 10: the long walls meet across the short ones
@@ -160,7 +161,7 @@ fn case(name: &str) -> Case {
                 DraftCorner::Curvature,
                 true,
             ),
-            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().tan())),
+            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().det_tan())),
         ),
         // The same strip leaning in so that its long walls meet just at the far end
         // (10 tan θ = 1): the far end would pinch to the ridge, so it is refused.
@@ -169,7 +170,7 @@ fn case(name: &str) -> Case {
                 polygon(&[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 2.0, 0.0], [0.0, 2.0, 0.0]]),
                 Z,
                 10.0,
-                0.1f64.atan(),
+                0.1f64.det_atan(),
                 DraftCorner::Curvature,
                 true,
             ),
@@ -232,6 +233,13 @@ fn case(name: &str) -> Case {
                 Op::Sweep(polygon(&[[0.0, -22.0, -1.5], [0.0, -18.0, -1.5], [0.0, -18.0, 1.5], [0.0, -22.0, 1.5]]), path, SweepFrame::Follow, true),
                 Expect::About(12.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI), 1e-4),
             )
+        }
+        // The same rectangle with a 2 x 1 hole in its middle round the same path: each loop sweeps
+        // a tube closing on itself, the hole's taken from the outline's. Pappus: (12 - 2) L.
+        "sweep_a_ring_round_a_closed_path" => {
+            let Op::Sweep(mut profile, path, frame, cap) = case("sweep_round_a_closed_path").op else { panic!() };
+            profile.extend(polygon(&[[0.0, -21.0, -0.5], [0.0, -21.0, 0.5], [0.0, -19.0, 0.5], [0.0, -19.0, -0.5]]));
+            c(Op::Sweep(profile, path, frame, cap), Expect::About(10.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI), 1e-9))
         }
         // The frustum of a square pyramid: side 20 to 10 over 10.
         "loft_two_squares" => {
@@ -400,6 +408,7 @@ cases!(
     sweep_circle_along_an_arc,
     sweep_along_a_bent_path,
     sweep_round_a_closed_path,
+    sweep_a_ring_round_a_closed_path,
     loft_two_squares,
     loft_two_circles,
     loft_to_point_pyramid,
@@ -450,7 +459,7 @@ fn same_motion(a: &Affine, b: &Affine) -> bool {
 /// The motions of a quarter turn about the z axis: by 0, π/4 and π/2.
 fn quarter_turn() -> [Affine; 3] {
     [0.0, FRAC_PI_2 / 2.0, FRAC_PI_2].map(|a: f64| {
-        let (c, s) = (a.cos(), a.sin());
+        let (c, s) = (a.det_cos(), a.det_sin());
         Affine { m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], t: [0.0; 3] }
     })
 }
@@ -529,7 +538,7 @@ fn samples(got: &[(Curve, [f64; 2])], n: usize) -> Vec<Vec<[f64; 3]>> {
 
 /// The length of the section curves, from chords.
 fn length(pts: &[Vec<[f64; 3]>]) -> f64 {
-    pts.iter().flat_map(|p| p.windows(2)).map(|w| (0..3).map(|i| (w[1][i] - w[0][i]).powi(2)).sum::<f64>().sqrt()).sum()
+    pts.iter().flat_map(|p| p.windows(2)).map(|w| (0..3).map(|i| (w[1][i] - w[0][i]).det_powi(2)).sum::<f64>().sqrt()).sum()
 }
 
 /// A loft from a 10 x 10 square at z = 0 to a 6 x 6 one at z = 10 (degree 1): its front wall

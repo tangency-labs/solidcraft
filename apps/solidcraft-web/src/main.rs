@@ -11,12 +11,16 @@
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
+#[cfg(target_arch = "wasm32")]
+mod compute_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod disk;
 #[cfg(target_arch = "wasm32")]
 mod easyprint;
 #[cfg(target_arch = "wasm32")]
 mod files;
+#[cfg(target_arch = "wasm32")]
+mod form_check_worker;
 #[cfg(target_arch = "wasm32")]
 mod install;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -25,6 +29,10 @@ mod keep;
 mod linked;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pen_detection;
+#[cfg(any(target_arch = "wasm32", test))]
+mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
@@ -45,6 +53,17 @@ const FONTS: &str = "fonts";
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
     ctrl && key == "Tab"
+}
+
+/// The keys the browser owns in its own window: its tab-switching keys
+/// ([browser_switches_tabs]) and F11, which toggles the browser's fullscreen. The page leaves
+/// them to the browser. Taken as well, one F11 press both went fullscreen and entered Clean
+/// Window, and the next press only left fullscreen, so the app stayed in Clean Window in a normal
+/// window (#26128). The desktop app keeps F11 for Clean Window; in the browser that is the View
+/// layout menu's item, and Escape still leaves it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn browser_owns_key(key: &str, ctrl: bool) -> bool {
+    browser_switches_tabs(key, ctrl) || key == "F11"
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -271,6 +290,18 @@ fn prefs_key() -> String {
     channel::key(solidcraft_ui_egui::prefs::STORAGE_KEY)
 }
 
+/// Where the browser keeps each design's views for "Reopen a design's views next time it opens"
+/// (#23271): the desktop app keeps them in a file in the user's data folder, which a browser has
+/// not.
+#[cfg(target_arch = "wasm32")]
+const VIEW_MEMORY_KEY: &str = "solidcraft.view-memory";
+
+/// The remembered views' key of `channel` (see [`channel`]).
+#[cfg(target_arch = "wasm32")]
+fn view_memory_key() -> String {
+    channel::key(VIEW_MEMORY_KEY)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use std::rc::Rc;
@@ -377,13 +408,17 @@ mod web {
     /// With "keep unsaved work in this browser" on, the page brings every unsaved design's copy up
     /// to date when it is hidden or goes (`pagehide`, `visibilitychange`): the browser may not
     /// wait for that write, so the copies are written shortly after each change as well
-    /// (`Shell::keep_tick`, #10220).
+    /// (`Shell::keep_tick`, #10220). With "Reopen a design's views next time it opens" on, the
+    /// open designs' views are remembered then too: a page closed or reloaded never quits the app,
+    /// which is where the desktop app remembers them (#23271).
     fn keep_when_hidden(window: &web_sys::Window, runner: &eframe::WebRunner) {
         let keep_now = {
             let runner = runner.clone();
             move || {
                 if let Some(mut shell) = runner.app_mut::<Shell>() {
                     shell.keep_tick(None, true);
+                    solidcraft_ui_egui::documents::remember_all_views(&mut shell.app);
+                    shell.store_view_memory();
                 }
             }
         };
@@ -413,17 +448,29 @@ mod web {
     /// One open design followed for its kept copy: its revision, when that last changed, and since
     /// when its copy has lacked a change (`None`: current, or being written).
     struct Track {
-        revision: u64,
+        revision: files::KeptRevision,
         last_change: f64,
         first_unwritten: Option<f64>,
     }
 
+    type AutosaveRevision = (u64, files::KeptRevision, Option<String>);
+
+    fn autosave_revision(session: &Session) -> AutosaveRevision {
+        (session.uid, (session.revision, solidcraft_engine::recovery::form_revision(session)), session.path.clone())
+    }
+
+    struct PendingAutosave {
+        revision: Option<AutosaveRevision>,
+        done: std::sync::mpsc::Receiver<bool>,
+    }
+
     /// eframe cancels the browser's action for every Tab it gets, so the browser couldn't switch
-    /// tabs while the app has the keyboard. Its tab-switching keys stop here, on the way down to
-    /// the canvas, before eframe sees them; the browser then acts on them as usual.
-    fn leave_tab_switching_to_browser(window: &web_sys::Window) {
+    /// tabs while the app has the keyboard. The keys the browser owns ([crate::browser_owns_key])
+    /// stop here, on the way down to the canvas, before eframe sees them; the browser then acts on
+    /// them as usual.
+    fn leave_browser_keys_to_the_browser(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
-            if crate::browser_switches_tabs(&e.key(), e.ctrl_key()) {
+            if crate::browser_owns_key(&e.key(), e.ctrl_key()) {
                 e.stop_propagation();
             }
         });
@@ -459,22 +506,40 @@ mod web {
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
+    enum FormRestoreAfter {
+        Kept { id: String, drop: bool },
+        Recovery,
+    }
+    struct FormRestoring {
+        opening: Box<files::FormOpening>,
+        after: FormRestoreAfter,
+    }
     struct Shell {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
         full_url: Option<String>,
         api: Api,
+        form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         files: Rc<Files>,
-        /// When the last autosave was (seconds), and the revision it holds (none stored: `None`).
+        /// When the last autosave attempt was made (seconds).
         autosaved_at: f64,
-        autosaved: Option<(u64, u64)>,
+        autosaved: Option<AutosaveRevision>,
+        /// The write or deletion in flight, which must succeed before tracking changes.
+        autosave_pending: Option<PendingAutosave>,
+        /// An archive may exist after a partial write, or until an explicit discard completes.
+        autosave_exists: bool,
+        autosave_discard: bool,
         /// A stored design being renamed: (its name, the new name).
         renaming: Option<(String, String)>,
+        /// Renames whose copy is being stored: (old name, new name, the store's reply).
+        rename_pending: Vec<(String, String, std::sync::mpsc::Receiver<files::SaveOutcome>)>,
         /// The rename field takes the keyboard when it appears.
         rename_focus: bool,
         /// The start page's recent designs were filled from the stored ones.
         recents_synced: bool,
+        /// The recent designs last checked for one file on the computer listed twice.
+        recents_checked: Vec<String>,
         /// On-demand script fonts: fetched only when a CJK language is selected.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
@@ -499,6 +564,8 @@ mod web {
         wheel_samples: Rc<std::cell::RefCell<Vec<solidcraft_ui_egui::wheel_hint::WheelSample>>>,
         /// The mouse buttons the browser holds, which egui's are kept to (`mouse_buttons`).
         mouse_buttons: Rc<std::cell::RefCell<crate::mouse_buttons::Tracker>>,
+        /// The canvas's pointer events since the last frame, source and all (`pointer_stream`).
+        pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
         prefs_warning: Option<String>,
@@ -510,6 +577,7 @@ mod web {
         /// A kept copy or recovered work being opened, in stages with progress and Cancel
         /// (#10198): the answer to come and what follows it ([`Shell::restored`]).
         restoring: Option<(std::sync::mpsc::Receiver<serde_json::Value>, keep::AfterOpen)>,
+        form_restoring: Option<FormRestoring>,
     }
 
     impl Shell {
@@ -568,6 +636,29 @@ mod web {
             }
         }
 
+        /// The designs' remembered views go to the browser's storage once they change: a design
+        /// closed, or the page going away ([`keep_when_hidden`], #23271). Other pages of the app
+        /// keep theirs in the same entry, so what is stored now is read first and this page's
+        /// changes go on top. Changes the storage refuses (full) stay, and go with the next one.
+        fn store_view_memory(&mut self) {
+            use solidcraft_ui_egui::documents::{view_memory_changed, view_memory_saved, view_memory_to_save};
+            if !view_memory_changed(&self.app) {
+                return;
+            }
+            let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+                view_memory_saved(&mut self.app, false);
+                return;
+            };
+            let key = crate::view_memory_key();
+            let saved = storage.get_item(&key).ok().flatten();
+            let Some(text) = view_memory_to_save(&mut self.app, saved.as_deref()) else { return };
+            let taken = storage.set_item(&key, &text).is_ok();
+            view_memory_saved(&mut self.app, taken);
+            if !taken {
+                log::warn!("the browser's storage did not take the designs' remembered views; they are saved again with the next change");
+            }
+        }
+
         /// Files from the computer, writes to store, messages and the autosave.
         fn files_tick(&mut self, ctx: &egui::Context) {
             if !self.launch.persists() {
@@ -600,6 +691,23 @@ mod web {
             for path in self.files.gone.borrow_mut().drain(..) {
                 self.app.home.recent.retain(|r| *r != path);
                 self.app.home.opened_at.remove(&path);
+            }
+            // The same file picked again is listed once, under its newest entry (#23033). The list
+            // may have changed while the browser compared the files: drop only an entry still
+            // listed after the one that stays.
+            for (kept, repeat) in self.files.same_file.borrow_mut().drain(..) {
+                let recent = &mut self.app.home.recent;
+                if let (Some(k), Some(r)) = (recent.iter().position(|p| *p == kept), recent.iter().position(|p| *p == repeat))
+                    && k < r
+                {
+                    recent.remove(r);
+                    self.app.home.opened_at.remove(&repeat);
+                }
+            }
+            // Each change of the recent designs is checked for one file listed twice.
+            if self.recents_synced && self.app.home.recent != self.recents_checked {
+                self.recents_checked = self.app.home.recent.clone();
+                disk::find_same_files(&self.files, self.recents_checked.clone());
             }
             for (text, error) in self.files.messages.borrow_mut().drain(..) {
                 self.app.set_status(text, error);
@@ -643,41 +751,100 @@ mod web {
                 self.recents_synced = true;
                 self.sync_recents();
             }
-            let now = ctx.input(|i| i.time);
-            // With "keep unsaved work in this browser" on, each design's own copy takes over from
-            // the single autosave (#10220).
-            if self.app.preferences.keep_unsaved_in_browser && self.autosaved.is_some() {
-                files::autosave(&self.files, None);
-                self.autosaved = None;
-            }
-            // Unsaved work is kept (at most every AUTOSAVE_S); saved work needs no autosave.
-            if self.files.ready.get() && self.files.recovery.borrow().is_none() && !self.app.preferences.keep_unsaved_in_browser {
-                // A clean tab must not remove the previous tab's recovery copy while its
-                // design is still unsaved. A different dirty tab still gets its regular turn.
-                let owner = self
-                    .autosaved
-                    .filter(|_| !self.app.session.is_dirty())
-                    .and_then(|(uid, _)| solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == uid && s.is_dirty()));
-                let s = owner.unwrap_or(&self.app.session);
-                let key = (s.uid, s.revision);
-                let changed = s.is_dirty() && self.autosaved != Some(key);
-                let wait = AUTOSAVE_S - (now - self.autosaved_at);
-                if changed && wait <= 0.0 {
-                    files::autosave(&self.files, Some((&s.design(), s.path.as_deref())));
-                    self.autosaved = Some(key);
-                    self.autosaved_at = now;
-                } else if changed {
-                    // Come back for it even when nothing else happens.
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-                } else if !s.is_dirty() && self.autosaved.is_some() {
-                    files::autosave(&self.files, None);
-                    self.autosaved = None;
-                }
-            }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
+            self.autosave_tick(ctx);
+            self.rename_tick();
+        }
+
+        /// A rename whose copy is stored moves the design's references to the new name; one whose
+        /// copy failed leaves them, and the design, under the old name.
+        fn rename_tick(&mut self) {
+            let mut i = 0;
+            while let Some((_, _, done)) = self.rename_pending.get(i) {
+                let result = match done.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the browser stopped storing the copy".into()),
+                };
+                let (from, name, _) = self.rename_pending.remove(i);
+                if let Err(e) = result {
+                    self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    continue;
+                }
+                // Recent designs follow the new name.
+                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
+                for r in &mut self.app.home.recent {
+                    if *r == old {
+                        *r = new.clone();
+                    }
+                }
+                if let Some(at) = self.app.home.opened_at.remove(&old) {
+                    self.app.home.opened_at.insert(new.clone(), at);
+                }
+                // A forgotten design follows its new name.
+                if self.app.home.forgotten.remove(&old) {
+                    self.app.home.forgotten.insert(new.clone());
+                }
+                // An open tab of that file keeps its path and, when the name came from the file,
+                // the title that matches the file list (#11375).
+                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+            }
+        }
+
+        fn autosave_tick(&mut self, ctx: &egui::Context) {
+            if !self.files.ready.get() {
+                return;
+            }
+            let now = ctx.input(|i| i.time);
+            if let Some(pending) = &mut self.autosave_pending {
+                let result = match pending.done.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+                };
+                if result {
+                    self.autosave_exists = pending.revision.is_some();
+                    self.autosaved = pending.revision.take();
+                    self.autosave_discard = false;
+                } else {
+                    self.autosaved = None;
+                }
+                self.autosave_pending = None;
+            }
+            if self.files.recovery.borrow().is_some() {
+                return;
+            }
+            // A clean active tab leaves the previous owner's dirty design recoverable.
+            let owner =
+                self.autosaved.as_ref().filter(|_| !self.app.session.is_dirty()).and_then(|(uid, _, _)| {
+                    solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty())
+                });
+            let session = owner.unwrap_or(&self.app.session);
+            let per_design = self.app.preferences.keep_unsaved_in_browser;
+            let desired = (!per_design && !self.autosave_discard && session.is_dirty()).then(|| autosave_revision(session));
+            // Wait until the per-design copy is current before giving up the single archive.
+            let remove = self.autosave_discard || (self.autosave_exists && desired.is_none() && (!per_design || self.all_kept));
+            if !remove && (desired.is_none() || self.autosaved == desired) {
+                return;
+            }
+            let wait = AUTOSAVE_S - (now - self.autosaved_at);
+            if wait > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            } else {
+                let (finished, done) = std::sync::mpsc::channel();
+                files::autosave(&self.files, desired.as_ref().map(|_| session), finished);
+                // If the archive succeeds and its metadata fails, it still needs removal later.
+                self.autosave_exists |= desired.is_some();
+                self.autosave_pending = Some(PendingAutosave { revision: desired, done });
+                self.autosaved_at = now;
+                ctx.request_repaint();
+            }
         }
 
         /// Keep each open design's unsaved changes in the browser, when the preference asks for
@@ -701,12 +868,13 @@ mod web {
                 for s in solidcraft_ui_egui::documents::open_sessions(app).into_iter().filter(|s| s.is_dirty()) {
                     let id = keep::entry_id(&page, s.uid);
                     wanted.insert(s.uid);
-                    let t = keep_track.entry(s.uid).or_insert(Track { revision: s.revision, last_change: time, first_unwritten: None });
-                    if t.revision != s.revision {
-                        t.revision = s.revision;
+                    let revision = (s.revision, solidcraft_engine::recovery::form_revision(s));
+                    let t = keep_track.entry(s.uid).or_insert(Track { revision, last_change: time, first_unwritten: None });
+                    if t.revision != revision {
+                        t.revision = revision;
                         t.last_change = time;
                     }
-                    if files.kept.borrow().get(&id).copied().flatten() == Some(s.revision) {
+                    if files.kept.borrow().get(&id).copied().flatten() == Some(revision) {
                         t.first_unwritten = None;
                         continue;
                     }
@@ -723,7 +891,7 @@ mod web {
                         continue;
                     }
                     if now || keep::due(time, first, t.last_change) {
-                        match solidcraft_engine::io::write_design_container(&s.design()) {
+                        match solidcraft_engine::recovery::capture_bytes(s) {
                             Ok(bytes) => {
                                 let entry = keep::Entry {
                                     id,
@@ -732,7 +900,7 @@ mod web {
                                     changed_at: t.last_change,
                                     preserve_from_save: solidcraft_ui_egui::save_job::protects_host_recovery(app, s),
                                 };
-                                files::write_kept(files, &entry, bytes, s.revision);
+                                files::write_kept(files, &entry, bytes, revision);
                                 t.first_unwritten = None;
                             }
                             Err(e) => {
@@ -774,7 +942,7 @@ mod web {
         /// (when it has a file) and Discard.
         fn keep_prompt(&mut self, ctx: &egui::Context) {
             let offered = self.files.keep_offered.borrow().clone();
-            if offered.is_empty() || !self.files.ready.get() || self.restoring.is_some() {
+            if offered.is_empty() || !self.files.ready.get() || self.restoring.is_some() || self.form_restoring.is_some() {
                 return;
             }
             let now = (js_sys::Date::now() / 1000.0) as u64;
@@ -807,23 +975,35 @@ mod web {
         fn keep_answer(&mut self, entry: &keep::Entry, answer: keep::Answer) {
             let Some(plan) = keep::plan(answer, entry, self.saved_exists(entry)) else { return };
             if plan.open_copy {
-                let copy = match files::prepare_kept(&entry.id, entry.path.as_deref()) {
-                    Ok(copy) => copy,
+                if self.app.file_picker_busy() {
+                    return;
+                }
+                if !solidcraft_ui_egui::documents::active_is_blank(&self.app) && self.app.docs.count() >= solidcraft_ui_egui::documents::MAX_OPEN {
+                    self.app.set_status("close a design before recovering another", true);
+                    return;
+                }
+                match files::recovered_kept(&entry.id, entry.path.as_deref()) {
+                    Ok(files::RecoveredCopy::Design(copy)) => {
+                        let after = keep::AfterOpen::KeptCopy {
+                            opened: copy.clone(),
+                            id: entry.id.clone(),
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                            drop: plan.drop_copy,
+                        };
+                        self.restore(&copy, after);
+                        return;
+                    }
+                    Ok(files::RecoveredCopy::Form(opening)) => {
+                        self.form_restoring =
+                            Some(FormRestoring { opening, after: FormRestoreAfter::Kept { id: entry.id.clone(), drop: plan.drop_copy } });
+                        return;
+                    }
                     Err(error) => {
                         self.app.set_status(error, true);
                         return;
                     }
-                };
-                // Finished in `restored` once it is in.
-                let after = keep::AfterOpen::KeptCopy {
-                    opened: copy.clone(),
-                    id: entry.id.clone(),
-                    path: entry.path.clone(),
-                    name: entry.name.clone(),
-                    drop: plan.drop_copy,
-                };
-                self.restore(&copy, after);
-                return;
+                }
             }
             if let Some(path) = &plan.open_saved {
                 if vfs::exists(path) {
@@ -900,7 +1080,7 @@ mod web {
                     self.app.session.mark_unsaved();
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
-                    files::autosave(&self.files, None);
+                    self.autosave_exists = true;
                 }
             }
         }
@@ -948,7 +1128,7 @@ mod web {
                             files::pick_from_disk(&self.files, Intent::Open);
                         }
                         if ui_kit::button(ui, "Insert from computer…", ui_kit::Button::Normal)
-                            .backing_on_hover_text(solidcraft_ui_text::tr("web.files.insert_drawings_hint"))
+                            .backing_on_hover_text(solidcraft_ui_egui::tr!("web.files.insert_drawings_hint"))
                             .clicked()
                         {
                             files::pick_from_disk(&self.files, Intent::Insert);
@@ -1002,7 +1182,7 @@ mod web {
                                         let design = solidcraft_engine::io::is_design_path(&e.name);
                                         if !design
                                             && ui_kit::button(ui, "Insert", ui_kit::Button::Small)
-                                                .backing_on_hover_text(solidcraft_ui_text::tr("web.files.insert_stored_drawings_hint"))
+                                                .backing_on_hover_text(solidcraft_ui_egui::tr!("web.files.insert_stored_drawings_hint"))
                                                 .clicked()
                                         {
                                             act = Some(("insert", e.name.clone()));
@@ -1069,6 +1249,10 @@ mod web {
                     Err(e) => self.app.set_status(e.to_string(), true),
                 },
                 "download_open" => {
+                    if self.app.session.forms_prototype.is_some() {
+                        self.app.set_status(solidcraft_ui_egui::tr!(self.app, "forms.prototype.finish_before_save").to_owned(), true);
+                        return;
+                    }
                     let d = &self.app.session.doc;
                     let result = self
                         .app
@@ -1090,25 +1274,8 @@ mod web {
                 "rename" => {
                     if let Some((from, _)) = self.renaming.take() {
                         match files::rename(&self.files, &from, &name) {
-                            Ok(()) => {
-                                // Recent designs follow the new name.
-                                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
-                                for r in &mut self.app.home.recent {
-                                    if *r == old {
-                                        *r = new.clone();
-                                    }
-                                }
-                                if let Some(at) = self.app.home.opened_at.remove(&old) {
-                                    self.app.home.opened_at.insert(new.clone(), at);
-                                }
-                                // A forgotten design follows its new name.
-                                if self.app.home.forgotten.remove(&old) {
-                                    self.app.home.forgotten.insert(new.clone());
-                                }
-                                // An open tab of that file keeps its path and, when the name came
-                                // from the file, the title that matches the file list (#11375).
-                                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
-                            }
+                            // The design takes its new name once the copy is stored (`rename_tick`).
+                            Ok(done) => self.rename_pending.push((from, name.trim().to_string(), done)),
                             Err(e) => self.app.set_status(e, true),
                         }
                     }
@@ -1119,40 +1286,99 @@ mod web {
 
         /// Offer the autosave an earlier session left.
         fn recovery_prompt(&mut self, ctx: &egui::Context) {
-            if self.restoring.is_some() {
+            if self.restoring.is_some() || self.form_restoring.is_some() {
                 return;
             }
             let Some((name, path)) = self.files.recovery.borrow().clone() else { return };
             let mut answer = None;
-            let _ = solidcraft_ui_egui::ui_kit::Window::new(egui::Id::unique("sc_browser_recovery"), "restore", "Recover unsaved work?")
+            let _ = ui_kit::Window::new(egui::Id::unique("sc_browser_recovery"), "restore", self.app.tr_label("Recover unsaved design?"))
                 .required()
                 .show_body(ctx, |ui| {
-                    ui.label(format!("“{name}” had unsaved changes when this page last closed."));
+                    ui.label(self.app.tr_label("SolidCraft closed before these designs were saved. Their last autosave can be opened."));
+                    ui.label(&name);
                     ui.horizontal(|ui| {
-                        if ui_kit::button(ui, "Recover", ui_kit::Button::Normal).clicked() {
+                        let restore = ui_kit::button(ui, self.app.tr_label("Recover"), ui_kit::Button::Normal);
+                        let discard = ui_kit::button(ui, self.app.tr_label("Discard"), ui_kit::Button::Normal);
+                        solidcraft_ui_egui::scenario::publish_handle("browser_recovery:recover", restore.rect.center());
+                        solidcraft_ui_egui::scenario::publish_handle("browser_recovery:discard", discard.rect.center());
+                        if restore.clicked() {
                             answer = Some(true);
                         }
-                        if ui_kit::button(ui, "Discard", ui_kit::Button::Normal).clicked() {
+                        if discard.clicked() {
                             answer = Some(false);
                         }
                     });
                 });
             let Some(recover) = answer else { return };
             if recover {
-                let recovery = match files::prepare_recovery(path.as_deref()) {
-                    Ok(recovery) => recovery,
+                if self.app.file_picker_busy() {
+                    return;
+                }
+                if !solidcraft_ui_egui::documents::active_is_blank(&self.app) && self.app.docs.count() >= solidcraft_ui_egui::documents::MAX_OPEN {
+                    self.app.set_status("close a design before recovering another", true);
+                    return;
+                }
+                match files::recovered_session(path.as_deref()) {
+                    Ok(files::RecoveredCopy::Design(recovery)) => {
+                        let after = keep::AfterOpen::Recovery { opened: recovery.clone(), path, name };
+                        self.restore(&recovery, after);
+                        return;
+                    }
+                    Ok(files::RecoveredCopy::Form(opening)) => {
+                        self.form_restoring = Some(FormRestoring { opening, after: FormRestoreAfter::Recovery });
+                        return;
+                    }
                     Err(error) => {
                         self.app.set_status(error, true);
                         return;
                     }
-                };
-                // Finished in `restored` once it is in; until then the prompt stays away.
-                let after = keep::AfterOpen::Recovery { opened: recovery.clone(), path, name };
-                self.restore(&recovery, after);
-                return;
+                }
+            } else {
+                self.autosave_discard = true;
             }
             *self.files.recovery.borrow_mut() = None;
-            files::autosave(&self.files, None);
+            ctx.request_repaint();
+        }
+
+        fn restore_form(&mut self, ctx: &egui::Context) {
+            let Some(pending) = self.form_restoring.as_ref() else { return };
+            let (done, total) = pending.opening.progress();
+            let mut cancel = false;
+            let _ =
+                ui_kit::Window::new(egui::Id::unique("sc_browser_form_recovery"), "restore", solidcraft_ui_egui::tr!(self.app, "file_load.opening"))
+                    .required()
+                    .show_body(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{done} / {total}"));
+                        });
+                        cancel = ui_kit::button(ui, solidcraft_ui_egui::tr!(self.app, "ui.cancel"), ui_kit::Button::Normal).clicked();
+                    });
+            let Some(mut pending) = self.form_restoring.take() else { return };
+            if cancel {
+                return;
+            }
+            match pending.opening.step() {
+                Ok(None) => self.form_restoring = Some(pending),
+                Ok(Some(session)) => {
+                    // Neither the recovery copy nor the open design is changed until
+                    // both the timeline and its draft have restored successfully.
+                    if solidcraft_ui_egui::documents::adopt(&mut self.app, *session) {
+                        self.app.home.open = false;
+                        match pending.after {
+                            FormRestoreAfter::Kept { id, drop: true } => self.drop_kept(&id),
+                            FormRestoreAfter::Kept { .. } => {}
+                            FormRestoreAfter::Recovery => {
+                                self.autosaved = Some(autosave_revision(&self.app.session));
+                                self.autosave_exists = true;
+                                *self.files.recovery.borrow_mut() = None;
+                            }
+                        }
+                    }
+                }
+                Err(error) => self.app.set_status(error, true),
+            }
+            ctx.request_repaint();
         }
 
         /// Whether leaving the page asks through the browser's own box (`keep::asks_before_unload`).
@@ -1324,18 +1550,23 @@ mod web {
             self.tick_font(ctx);
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
+            self.form_check_worker.poll(ctx);
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
+            self.store_view_memory();
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
-            let taps = crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            // Match named and unnamed pen mirrors before duplicate-press recovery runs.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            let pen_touches = self.app.pointers.pen_touch_ids(&input, &raw.events);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
-            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &pen_touches);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -1350,7 +1581,7 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            self.app.raw_input_hook_with_taps(ctx, raw, taps);
+            self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
@@ -1358,7 +1589,7 @@ mod web {
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
                 ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome).edge("embed_header", ui_kit::Edge::Top).show(ui, |ui| {
-                    if ui_kit::button(ui, solidcraft_ui_text::tr("web.open_full"), ui_kit::Button::Normal).clicked()
+                    if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.open_full"), ui_kit::Button::Normal).clicked()
                         && let (Some(window), Some(url)) = (web_sys::window(), &self.full_url)
                     {
                         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
@@ -1369,6 +1600,7 @@ mod web {
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             let ctx = ui.ctx().clone();
+            self.restore_form(&ctx);
             if self.launch.persists() {
                 self.file_panel(&ctx);
                 self.recovery_prompt(&ctx);
@@ -1431,13 +1663,15 @@ mod web {
     /// the browser's device draws it, else the supported default. WebGL draws 1x, as desktop
     /// OpenGL does. eframe's web painter has no stencil buffer.
     fn install_viewport(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState) {
+        // The window device's lost flag, for the panels and pictures drawn on it; eframe's web
+        // painter draws egui 1x.
+        solidcraft_ui_egui::gpu::watch_window(rs, 1);
         let backend = rs.adapter.get_info().backend;
         let depth = eframe::egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0);
-        let supported = eframe::egui_wgpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth);
+        let supported = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth);
         let requested = solidcraft_ui_egui::gpu::scene_samples(backend, app.preferences.msaa, &supported);
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
-        // After the install, which sets egui's own counts: those leave out the scene's depth
-        // buffer, and they include counts WebGL would draw at 1x.
+        // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
@@ -1467,7 +1701,7 @@ mod web {
             if launch.persists() {
                 ask_before_unload(&window);
             }
-            leave_tab_switching_to_browser(&window);
+            leave_browser_keys_to_the_browser(&window);
             keep_ctrl_w_for_the_design(&window);
             let Some(document) = window.document() else { return };
             let Some(canvas) = document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else {
@@ -1485,7 +1719,7 @@ mod web {
                 // meshes are drawn a call per pipeline (`solidcraft_viewport_gpu::INDIRECT_DRAWS`).
                 let base = create.device_descriptor.clone();
                 create.device_descriptor = std::sync::Arc::new(move |adapter| {
-                    let mut d = base(adapter);
+                    let mut d = solidcraft_viewport_gpu::window_device_request(adapter, base(adapter));
                     d.required_features |= adapter.features() & eframe::wgpu::Features::INDIRECT_FIRST_INSTANCE;
                     d
                 });
@@ -1497,28 +1731,35 @@ mod web {
                     canvas,
                     options,
                     Box::new(move |cc| {
+                        solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
-                        let services = if !launch.persists() { Services::default() } else { Services {
+                        let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
                             // (Insert DXF or SVG, an image, a mesh, settings) gets a file dialog
                             // offering that kind, and runs on the picked file.
-                            pick_open: Some(Box::new(move |exts: &[&str]| match disk::open_route(disk::supported(), exts) {
-                                disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
-                                disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, exts)),
-                                disk::OpenRoute::Panel => {
-                                    panel.panel.set(true);
-                                    Box::pin(std::future::ready(None))
+                            pick_open: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                // The browser offers the files of every group the command names: its
+                                // dialog has one list of types, not a filter per kind of file.
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => Box::pin(disk::pick_open(&opener)),
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_upload(&opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        panel.panel.set(true);
+                                        Box::pin(std::future::ready(None))
+                                    }
                                 }
                             })),
                             // A design is saved to a file the user picks, or kept in the browser
                             // where the browser can't pick one; everything else is downloaded.
                             pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
-                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT);
+                                let design = exts.contains(&solidcraft_engine::io::DESIGN_EXT) || exts.contains(&solidcraft_engine::io::DRAWING_EXT);
                                 match disk::save_target(disk::supported(), design) {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
@@ -1546,10 +1787,14 @@ mod web {
                             usage_http: Some(std::sync::Arc::new(crate::usage::post)),
                             ..Default::default()
                         }};
+                        services.browser_safari = crate::install::safari();
                         // Thumbnails of saves and start-page cards.
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
-                        let mut app = SolveApp::new(Session::default(), services).with_control(receiver);
+                        let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let mut app = SolveApp::new(Session::default(), services)
+                            .with_control(receiver)
+                            .with_browser_form_check(form_check_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
                         // Listening before reading: settings another tab writes from now on are
@@ -1560,6 +1805,11 @@ mod web {
                         }
                         if launch.persists() && let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(&crate::channel::key(k)))) {
                             app.load_prefs(&p);
+                        }
+                        // Before any design opens: it may get its remembered views back (#23271).
+                        if launch.persists() {
+                            let saved = window.local_storage().ok().flatten().and_then(|s| s.get_item(&crate::view_memory_key()).ok().flatten());
+                            solidcraft_ui_egui::documents::use_host_view_memory(&mut app, saved.as_deref());
                         }
                         if launch.persists() {
                             files::start(&files, crate::suppress_recovery_after_leave(&app.preferences));
@@ -1590,6 +1840,8 @@ mod web {
                             }
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
+                        crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
@@ -1601,12 +1853,18 @@ mod web {
                             linked,
                             full_url,
                             api,
+                            form_check_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
                             autosaved: None,
+                            autosave_pending: None,
+                            autosave_exists: false,
+                            autosave_discard: false,
                             renaming: None,
+                            rename_pending: Vec::new(),
                             rename_focus: false,
                             recents_synced: false,
+                            recents_checked: Vec::new(),
                             font: Default::default(),
                             font_result: Rc::new(std::cell::RefCell::new(None)),
                             cjk_bytes: None,
@@ -1621,12 +1879,14 @@ mod web {
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
                             wheel_samples,
                             mouse_buttons,
+                            pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
                             all_kept: false,
                             restoring: None,
+                            form_restoring: None,
                         }))
                     }),
                 )
@@ -1651,8 +1911,21 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
+    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
+    // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
+    // it answers the page's checks, previews and transforms, with no window, UI or GPU.
+    if compute_worker::start() {
+        return;
+    }
     web::start();
 }
 
@@ -1777,6 +2050,19 @@ mod tests {
         // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
         assert!(!browser_switches_tabs("Tab", false));
         assert!(!browser_switches_tabs("s", true));
+    }
+
+    #[test]
+    fn f11_is_left_to_the_browser_and_the_app_keeps_its_own_keys() {
+        // F11 is the browser's fullscreen key, so the page leaves it to the browser: taking it
+        // as well made one press both go fullscreen and enter Clean Window, and the next press
+        // only left fullscreen (#26128).
+        assert!(browser_owns_key("F11", false));
+        // Ctrl+Tab and Ctrl+Shift+Tab (the event's key is "Tab" either way) switch browser tabs.
+        assert!(browser_owns_key("Tab", true));
+        // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
+        assert!(!browser_owns_key("Tab", false));
+        assert!(!browser_owns_key("s", true));
     }
 
     #[test]

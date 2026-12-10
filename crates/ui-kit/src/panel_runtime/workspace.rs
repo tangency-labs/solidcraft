@@ -136,8 +136,8 @@ pub struct HostOptions {
     /// Content toolbar space, separate from the shared title and tabs. The
     /// content/body split may fit transiently within the bounded outer host.
     pub content_header_height: f32,
-    /// Panels that Float leaves where they show, at their shown size; any other
-    /// panel floats at the free area's top-left corner at its saved size.
+    /// Panels that Float leaves at their shown size. Every panel floats from where
+    /// it shows; one not listed here floats at its saved size.
     pub float_in_place: Vec<InstanceId>,
 }
 impl Default for HostOptions {
@@ -255,12 +255,20 @@ enum HostCommand {
     OpenMenu { menu: HostMenu, anchor: LogicalRect, source: egui::Id, secondary: bool },
 }
 
+#[derive(Default)]
+struct MenuPick {
+    source: Option<egui::Id>,
+    keyboard_source: Option<egui::Id>,
+    close: bool,
+}
+
 struct PendingHostCommands {
     scope: LocalScope,
     window: HostId,
     frame_number: u64,
     allow_actions: bool,
     commands: Vec<HostCommand>,
+    menu_pick: MenuPick,
     pointer_events: Vec<(egui::Id, HostPointerEvent)>,
     mount: PanelResult<()>,
     drag_cards: Vec<CardPaint>,
@@ -337,6 +345,10 @@ pub struct WorkspacePanelHost {
     side_card_key: Option<(InstanceId, u64, LogicalRect, u64)>,
     drag_paint: DragPaint,
     pending_escape: bool,
+    /// Input events of a pass that egui discards during a drag. egui runs that pass again without
+    /// its events, so the host reads them in the repeated pass; a release there still ends the
+    /// drag (#27762).
+    carried_events: Vec<egui::Event>,
     last_rejection: Option<PanelError>,
     overlays: BTreeMap<InstanceId, Vec<RegisteredOverlay>>,
     observed_focus: Option<InstanceId>,
@@ -349,7 +361,6 @@ pub struct WorkspacePanelHost {
     restore_content_focus: bool,
     menu_opener: Option<egui::Id>,
     menu_entry: Option<egui::Id>,
-    menu_reveal: Option<egui::Id>,
     menu_items: Vec<egui::Id>,
     keyboard_shortcuts: Vec<(ContextualPanelAction, egui::KeyboardShortcut)>,
     pending: Option<PendingHostCommands>,
@@ -383,14 +394,12 @@ impl WorkspacePanelHost {
         self.options.float_in_place = panels;
     }
 
-    /// Where Float starts from for `instance`: its card as shown, while it is expanded and
-    /// listed in `HostOptions::float_in_place`.
-    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<LogicalRect> {
-        if !self.options.float_in_place.contains(instance) {
-            return None;
-        }
+    /// Where Float starts from for `instance`: its card as shown. It keeps the shown size only
+    /// while it is expanded and listed in `HostOptions::float_in_place`.
+    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<FloatFrom> {
         let section = runtime.layout().layout().containing(instance).ok()?;
-        layout.sections.iter().find(|card| card.section == section.id && !card.collapsed).map(|card| card.outer)
+        let card = layout.sections.iter().find(|card| card.section == section.id)?;
+        Some(FloatFrom { shown: card.outer, keep_size: !card.collapsed && self.options.float_in_place.contains(instance) })
     }
 
     /// Override host paint opacity for this runtime only, without changing saved layout.
@@ -581,6 +590,7 @@ impl WorkspacePanelHost {
             side_card_key: None,
             drag_paint: DragPaint::default(),
             pending_escape: false,
+            carried_events: Vec::new(),
             last_rejection: None,
             overlays: BTreeMap::new(),
             observed_focus: None,
@@ -593,7 +603,6 @@ impl WorkspacePanelHost {
             restore_content_focus: false,
             menu_opener: None,
             menu_entry: None,
-            menu_reveal: None,
             menu_items: Vec::new(),
             keyboard_shortcuts: [
                 (ContextualPanelAction::ResizeLeft, egui::Key::ArrowLeft),
@@ -816,6 +825,11 @@ impl WorkspacePanelHost {
     }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    /// The shared menu's proven keyboard activation, before deferred admission.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_menu_keyboard_source(&self) -> Option<egui::Id> {
+        self.pending.as_ref().and_then(|pending| pending.menu_pick.keyboard_source)
     }
     pub fn prepared_geometry(&self) -> Option<(LogicalRect, LogicalRect, Vec<LogicalRect>)> {
         Some((self.last_domain?, self.last_capacity?, self.last_chrome.clone()))
@@ -1412,9 +1426,19 @@ impl WorkspacePanelHost {
                 }
             }
         }
-        self.paint_menu(ui, runtime, native.capabilities(), &metadata, &owners, &mut frame, &mut commands, allow_actions, locale);
-        self.pending =
-            Some(PendingHostCommands { scope, window, frame_number, allow_actions, commands, pointer_events, mount: mount.clone(), drag_cards });
+        let mut menu_pick = MenuPick::default();
+        self.paint_menu(ui, runtime, native.capabilities(), &metadata, &owners, &mut frame, &mut commands, &mut menu_pick, allow_actions, locale);
+        self.pending = Some(PendingHostCommands {
+            scope,
+            window,
+            frame_number,
+            allow_actions,
+            commands,
+            menu_pick,
+            pointer_events,
+            mount: mount.clone(),
+            drag_cards,
+        });
         self.overlays = overlays;
         self.frame = Some(frame);
         mount
@@ -1445,7 +1469,7 @@ impl WorkspacePanelHost {
         }
         self.capture_metrics(runtime, services.models)?;
         self.capture_reservations(runtime, store)?;
-        let PendingHostCommands { scope, frame_number, allow_actions, mut commands, mut pointer_events, mount, drag_cards, .. } = pending;
+        let PendingHostCommands { scope, frame_number, allow_actions, mut commands, menu_pick, mut pointer_events, mount, drag_cards, .. } = pending;
         let Some(mut frame) = self.frame.take() else {
             ui.ctx().request_repaint();
             return Ok(());
@@ -1479,6 +1503,7 @@ impl WorkspacePanelHost {
             pointer_events.clear();
             self.clear_menu();
             self.pending_escape = false;
+            self.carried_events.clear();
             self.preview_started = None;
             self.focus_request = None;
             self.last_input_frame = Some(frame_number);
@@ -1530,7 +1555,6 @@ impl WorkspacePanelHost {
                 frame.preview = None;
                 pointer_events.clear();
             }
-            self.menu_keyboard(ui, &frame);
             for (action, shortcut) in &self.keyboard_shortcuts {
                 let pressed = ui.input(|input| {
                     input.events.iter().any(|event| {
@@ -1566,9 +1590,22 @@ impl WorkspacePanelHost {
                     frame.events.push(HostEvent::Focus { target: control.target.clone() });
                 }
             }
-        } else if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
-            self.interaction.cancel();
-            frame.preview = None;
+        } else if ui.is_enabled() && ui.ctx().will_discard() && ui.input(|input| input.focused) {
+            // A pass that content asked to discard also reads as not visible. egui runs it again
+            // with the held buttons and the pointer position, but without its events: keep a drag
+            // in progress and hand its events to the repeated pass, so a release there still ends
+            // the drag (#27762).
+            if self.interaction.is_captured() {
+                let room = 4097usize.saturating_sub(self.carried_events.len());
+                let events = ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>());
+                self.carried_events.extend(events);
+            }
+        } else {
+            self.carried_events.clear();
+            if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
+                self.interaction.cancel();
+                frame.preview = None;
+            }
         }
         if let Some(preview) = &frame.preview
             && !(self.live_drag && self.interaction.move_source().is_some())
@@ -1622,6 +1659,10 @@ impl WorkspacePanelHost {
         let mut overlays = std::mem::take(&mut self.overlays);
         let mut accepted = Vec::new();
         let mut dismiss_popup_peek = false;
+        let mut close_picked_menu = false;
+        // Only this frame's shared menu pick can use focus as keyboard proof.
+        // Mouse commands retain their click and pointer-layer admission.
+        let keyboard_menu_action = |source| menu_pick.keyboard_source == Some(source) && owns_focused_action(ui.ctx(), source);
         for command in commands {
             let (command, source) = match command {
                 HostCommand::Contextual(action, source) => {
@@ -1637,13 +1678,13 @@ impl WorkspacePanelHost {
                     }
                 }
                 HostCommand::WidgetLayout(action, source) => {
-                    if !owns_widget_action(ui.ctx(), source) {
+                    if !owns_widget_action(ui.ctx(), source) && !keyboard_menu_action(source) {
                         continue;
                     }
                     (HostCommand::Layout(action), Some(source))
                 }
                 HostCommand::Content(instance, action, source) => {
-                    if !owns_widget_action(ui.ctx(), source) {
+                    if !owns_widget_action(ui.ctx(), source) && !keyboard_menu_action(source) {
                         continue;
                     }
                     (HostCommand::Content(instance, action, source), Some(source))
@@ -1658,7 +1699,7 @@ impl WorkspacePanelHost {
                     (HostCommand::Scroll { horizontal, offset, source }, Some(source))
                 }
                 HostCommand::OpenMenu { menu, anchor, source, secondary } => {
-                    if !allow_actions || dismiss_menu || !owns_menu_action(ui.ctx(), source, secondary) {
+                    if !allow_actions || dismiss_menu || !(owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source)) {
                         continue;
                     }
                     (HostCommand::OpenMenu { menu, anchor, source, secondary }, Some(source))
@@ -1666,7 +1707,12 @@ impl WorkspacePanelHost {
                 other => (other, None),
             };
             dismiss_popup_peek |= source.is_some_and(|source| self.popup_action_dismisses_peek(runtime, &frame, ui.ctx(), source));
+            close_picked_menu |= menu_pick.close && source.is_some() && source == menu_pick.source;
             accepted.push(command);
+        }
+        // Peek admission above still needs the identity of the picked menu.
+        if close_picked_menu {
+            self.clear_menu();
         }
         if dismiss_popup_peek
             && !accepted.iter().any(|command| {
@@ -1791,7 +1837,7 @@ impl WorkspacePanelHost {
                     frame.events.push(HostEvent::ContentAction { instance, action, result });
                 }
                 HostCommand::OpenMenu { menu, anchor, source, secondary } => {
-                    if allow_actions && !dismiss_menu && owns_menu_action(ui.ctx(), source, secondary) {
+                    if allow_actions && !dismiss_menu && (owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source)) {
                         // A submenu row replaces its parent menu, so retain the
                         // live root launcher for Escape while tracking the row
                         // separately for the next menu's keyboard entry.
@@ -1800,7 +1846,6 @@ impl WorkspacePanelHost {
                             self.menu_opener = Some(source);
                         }
                         self.menu_entry = Some(source);
-                        self.menu_reveal = None;
                         self.menu = Some(menu);
                         self.menu_anchor = Some(anchor);
                         // This pass still reports only the menu actually painted.
@@ -1924,68 +1969,7 @@ impl WorkspacePanelHost {
         self.menu_anchor = None;
         self.menu_opener = None;
         self.menu_entry = None;
-        self.menu_reveal = None;
         self.menu_items.clear();
-    }
-
-    fn menu_keyboard(&mut self, ui: &mut egui::Ui, frame: &HostFrame) {
-        let Some(_bounds) = frame.menu_bounds else {
-            return;
-        };
-        let items: Vec<_> =
-            self.menu_items.iter().copied().filter(|id| ui.ctx().read_response(*id).is_some_and(|response| response.enabled())).collect();
-        if items.is_empty() {
-            return;
-        }
-        let focused = ui.memory(|memory| memory.focused());
-        let index = items.iter().position(|control| Some(*control) == focused);
-        if let Some(source) = self.menu_entry.take()
-            && (focused == Some(source) || focused.is_none())
-        {
-            ui.memory_mut(|memory| memory.request_focus(items[0]));
-            self.menu_reveal = Some(items[0]);
-            ui.ctx().request_repaint();
-        }
-        let focused = ui.memory(|memory| memory.focused());
-        let index = index.or_else(|| items.iter().position(|control| Some(*control) == focused));
-        if let Some(index) = index {
-            ui.memory_mut(|memory| {
-                memory.set_focus_lock_filter(items[index], egui::EventFilter { vertical_arrows: true, escape: true, ..Default::default() })
-            });
-            let destination = ui.input_mut(|input| {
-                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                    Some((index + 1) % items.len())
-                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                    Some((index + items.len() - 1) % items.len())
-                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
-                    Some(0)
-                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
-                    Some(items.len() - 1)
-                } else {
-                    None
-                }
-            });
-            if let Some(destination) = destination {
-                ui.memory_mut(|memory| memory.request_focus(items[destination]));
-                self.menu_reveal = Some(items[destination]);
-                // The next row paint requests scrolling while its ScrollArea
-                // is active; a request after ScrollArea::show is too late.
-                ui.ctx().request_repaint();
-            }
-            if self.pending_escape || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                let opener = self.menu_opener;
-                self.clear_menu();
-                self.pending_escape = false;
-                if let Some(opener) = opener.filter(|opener| {
-                    frame.controls.iter().any(|control| control.id == *opener && control.enabled)
-                        && ui.ctx().read_response(*opener).is_some_and(|response| response.enabled())
-                }) {
-                    ui.memory_mut(|memory| memory.request_focus(opener));
-                    self.owned_focus = Some(opener);
-                }
-                ui.ctx().request_repaint();
-            }
-        }
     }
 
     fn input_rects(&self, frame: &HostFrame) -> Vec<LogicalRect> {
@@ -2072,7 +2056,7 @@ impl WorkspacePanelHost {
         for (horizontal, bounds) in scroll_tracks(&frame.layout) {
             let target = HostControlTarget::Scroll { horizontal };
             let id = scoped_id(scope, window, None, &target);
-            let label = solidcraft_ui_text::tr(if horizontal { "ui.panel_host.scroll_horizontal" } else { "ui.panel_host.scroll_vertical" });
+            let label = solidcraft_ui_text::tr_by_id(if horizontal { "ui.panel_host.scroll_horizontal" } else { "ui.panel_host.scroll_vertical" });
             let (visible, total, offset) = if horizontal {
                 (frame.layout.capacity.size.width, frame.layout.extent.width, frame.layout.allocation_environment.scroll.x)
             } else {
@@ -2143,7 +2127,9 @@ impl WorkspacePanelHost {
         extra: Vec<(egui::Id, HostPointerEvent)>,
     ) {
         self.interaction.set_drag_out(self.drag_out_context(ui));
-        let raw = ui.input(|input| input.events.iter().take(4097).cloned().collect::<Vec<_>>());
+        let mut raw = std::mem::take(&mut self.carried_events);
+        let room = 4097usize.saturating_sub(raw.len());
+        raw.extend(ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>()));
         if raw.len() > 4096 {
             self.interaction.cancel();
             frame.preview = None;
@@ -2874,7 +2860,14 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                         | HostPointerTarget::HeaderAction { .. }
                                 ),
                                 attention: data.is_some_and(|value| value.attention),
-                                selected: matches!(target, HostPointerTarget::Tab { instance } if *instance == section.instance),
+                                selected: match target {
+                                    HostPointerTarget::Tab { instance } => *instance == section.instance,
+                                    HostPointerTarget::HeaderAction { action, .. } => data
+                                        .and_then(|presentation| presentation.actions.iter().find(|entry| entry.id == *action))
+                                        .and_then(|entry| entry.pressed)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                },
                                 enabled: control.enabled,
                                 drag: matches!(target, HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }),
                                 title: matches!(target, HostPointerTarget::Header { .. }),
@@ -3438,6 +3431,7 @@ impl WorkspacePanelHost {
         owners: &BTreeMap<InstanceId, ContentOwner>,
         frame: &mut HostFrame,
         commands: &mut Vec<HostCommand>,
+        menu_pick: &mut MenuPick,
         allow_actions: bool,
         locale: solidcraft_ui_text::Locale,
     ) {
@@ -3447,6 +3441,7 @@ impl WorkspacePanelHost {
         let layout = runtime.layout().layout();
         let mut groups = Vec::new();
         let mut content_actions = Vec::new();
+        let mut content_heading: Option<String> = None;
         let mut tabs = Vec::new();
         match &menu {
             HostMenu::Panel(instance) => {
@@ -3506,6 +3501,7 @@ impl WorkspacePanelHost {
                         groups.push(admitted);
                     }
                 }
+                content_heading = metadata.get(instance).and_then(|presentation| presentation.menu_heading.clone());
                 let actions = metadata.get(instance).into_iter().flat_map(|presentation| &presentation.actions);
                 content_actions.extend(actions.filter(|entry| {
                     !frame.controls.iter().any(|control| {
@@ -3524,173 +3520,214 @@ impl WorkspacePanelHost {
                 }
             }
         }
-        let has_shared = !groups.is_empty();
-        let has_content = !content_actions.is_empty();
-        let rows = groups.iter().map(Vec::len).sum::<usize>() + content_actions.len() + 2 * tabs.len() + usize::from(self.last_rejection.is_some());
-        let separators = (groups.len() + usize::from(has_content) + tabs.len()).saturating_sub(1);
-        let Some(bounds) = menu_geometry(frame.layout.capacity, anchor, rows, separators) else {
+        let id = panel_menu_id(runtime, &menu);
+        let mut items = Vec::new();
+        let mut bindings: Vec<(String, HostControlTarget, HostCommand)> = Vec::new();
+        if let Some(reason) = &self.last_rejection {
+            let mut item = ui_kit::Item::action("layout_rejection", locale.text(rule_key(reason.rule)), "").on_if(false);
+            item.danger = true;
+            items.push(item);
+        }
+        if let HostMenu::Panel(instance) = &menu {
+            let collapsed = layout.containing(instance).is_ok_and(|section| section.collapsed);
+            for group in groups {
+                if !items.is_empty() {
+                    items.push(ui_kit::Item::sep());
+                }
+                for (shared, action) in group {
+                    let target = HostControlTarget::Shared { instance: instance.clone(), action: shared.clone() };
+                    let label = shared_label(&shared, instance, runtime, metadata, locale);
+                    let widget = control_id(runtime, owners, &target);
+                    let mut item = panel_menu_item(widget, &label, true);
+                    item.icon = shared_menu_icon(&shared, collapsed, frame.layout.direction);
+                    bindings.push((item.id.clone(), target, HostCommand::WidgetLayout(action, widget)));
+                    items.push(item);
+                }
+            }
+            if !content_actions.is_empty() && !items.is_empty() {
+                items.push(ui_kit::Item::sep());
+            }
+            // A heading names the panel's own section of rows.
+            if let Some(heading) = content_heading.as_deref().filter(|_| !content_actions.is_empty()) {
+                items.push(ui_kit::Item::heading(heading));
+            }
+            let spec = layout.instance(instance).and_then(|panel| runtime.layout().registry().get(&panel.kind)).ok();
+            for action in content_actions {
+                let target = HostControlTarget::Content { instance: instance.clone(), action: action.id.clone() };
+                let registered = spec.and_then(|spec| spec.header_actions.iter().find(|entry| entry.id == action.id));
+                let widget = control_id(runtime, owners, &target);
+                let mut item = panel_menu_item(widget, &action.label, action.enabled);
+                // Under a heading, an on/off row with no header icon shows its check where the icon goes.
+                item.icon = match registered {
+                    Some(entry) => entry.icon.as_str(),
+                    None if content_heading.is_some() && action.pressed.is_some() => "",
+                    None => "settings",
+                }
+                .into();
+                item.checked = action.pressed;
+                item.tip.clone_from(&action.disabled_reason);
+                let command = if registered.is_some() {
+                    HostCommand::WidgetLayout(
+                        apply_action(frame.layout.revision, vec![Mutation::HeaderAction { instance: instance.clone(), action: action.id.clone() }]),
+                        widget,
+                    )
+                } else {
+                    HostCommand::Content(instance.clone(), action.id.clone(), widget)
+                };
+                bindings.push((item.id.clone(), target, command));
+                items.push(item);
+            }
+        }
+        for instance in tabs {
+            if !items.is_empty() {
+                items.push(ui_kit::Item::sep());
+            }
+            let presentation = metadata.get(instance);
+            let label = presentation.map_or_else(|| locale.text("ui.panel_host.tab"), |value| value.title.as_str());
+            let target = HostControlTarget::Shared { instance: instance.clone(), action: HostSharedAction::Focus };
+            let widget = control_id(runtime, owners, &target);
+            let action = apply_action(runtime.layout().inspect().revision, vec![Mutation::Focus { instance: instance.clone() }]);
+            let check = runtime.layout().prepare(action.clone());
+            let accessible = locale.format("ui.panel_host.focus_target", &[("title", label)]);
+            let mut item = panel_menu_item(widget, &accessible, check.is_ok());
+            item.icon = presentation.map_or("list", |value| value.icon.as_str()).into();
+            if let Err(reason) = check {
+                item.tip = Some(locale.text(rule_key(reason.rule)).to_owned());
+            }
+            bindings.push((item.id.clone(), target, HostCommand::WidgetLayout(action, widget)));
+            items.push(item);
+            let target = HostControlTarget::PanelMenu { instance: instance.clone() };
+            let widget = control_id(runtime, owners, &target);
+            let label = format!("{label} — {}", locale.text("ui.panel_host.menu"));
+            let mut item = panel_menu_item(widget, &label, true);
+            item.icon = "dots".into();
+            bindings.push((
+                item.id.clone(),
+                target,
+                HostCommand::OpenMenu { menu: HostMenu::Panel(instance.clone()), anchor, source: widget, secondary: false },
+            ));
+            items.push(item);
+        }
+        if items.is_empty() {
             self.clear_menu();
             return;
-        };
-        let id = egui::Id::unique((
-            "universal_panel_menu",
-            &runtime.environment().workspace,
-            &runtime.environment().document,
-            &runtime.environment().window,
-            &runtime.environment().viewport,
-        ));
-        // Distinct menus retain their own scroll position. A long overflow
-        // list must not start its shorter nested panel menu at the old offset.
-        let scroll_id = match &menu {
-            HostMenu::Panel(instance) => egui::Id::unique(("panel", instance)),
-            HostMenu::Tabs(section) => egui::Id::unique(("tabs", section)),
-        };
-        self.menu_items.clear();
-        ui_kit::panel_host_popup(ui, id, bounds, |ui| {
-            if !ui.is_visible() || ui.is_sizing_pass() {
-                return;
+        }
+        let entry = self.menu_entry.take();
+        let keyboard_entry = entry.is_some_and(|source| ui.memory(|memory| memory.focused().is_none_or(|focused| focused == source)));
+        if self.pending_escape {
+            ui_kit::Menu::dismiss(ui.ctx(), id);
+            let opener = self.menu_opener;
+            self.clear_menu();
+            self.pending_escape = false;
+            if let Some(opener) = opener {
+                ui.memory_mut(|memory| memory.request_focus(opener));
+                self.owned_focus = Some(opener);
             }
-            frame.menu_bounds = Some(logical_rect(bounds));
-            egui::ScrollArea::vertical().id_salt(("items", scroll_id)).min_scrolled_height(0.0).max_height(ui.available_height()).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if let Some(reason) = &self.last_rejection {
-                    ui.colored_label(solidcraft_theme::Tokens::get().form_error, locale.text(rule_key(reason.rule)));
-                }
-                if let HostMenu::Panel(instance) = &menu {
-                    for (index, group) in groups.into_iter().enumerate() {
-                        if index > 0 {
-                            ui_kit::Menu::separator(ui);
-                        }
-                        for (shared, action) in group {
-                            let target = HostControlTarget::Shared { instance: instance.clone(), action: shared.clone() };
-                            let label = shared_label(&shared, instance, runtime, metadata, locale);
-                            let collapsed = layout.containing(instance).is_ok_and(|section| section.collapsed);
-                            let response = menu_row(
-                                ui,
-                                control_id(runtime, owners, &target),
-                                &label,
-                                shared_menu_icon(&shared, collapsed, frame.layout.direction),
-                                true,
-                                &mut self.menu_reveal,
-                            );
-                            self.menu_items.push(response.id);
-                            if shared == HostSharedAction::Collapse {
-                                ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(!collapsed));
-                            }
-                            record_control(frame, &response, target, &label, true, bounds.intersect(ui.clip_rect()));
-                            if allow_actions && response.clicked() {
-                                commands.push(HostCommand::WidgetLayout(action, response.id));
-                            }
-                        }
-                    }
-                    if has_content {
-                        if has_shared {
-                            ui_kit::Menu::separator(ui);
-                        }
-                        let spec = layout.instance(instance).and_then(|panel| runtime.layout().registry().get(&panel.kind)).ok();
-                        for action in content_actions {
-                            let target = HostControlTarget::Content { instance: instance.clone(), action: action.id.clone() };
-                            let registered = spec.and_then(|spec| spec.header_actions.iter().find(|entry| entry.id == action.id));
-                            let response = menu_row(
-                                ui,
-                                control_id(runtime, owners, &target),
-                                &action.label,
-                                registered.map_or("settings", |entry| entry.icon.as_str()).into(),
-                                action.enabled,
-                                &mut self.menu_reveal,
-                            );
-                            if response.enabled() {
-                                self.menu_items.push(response.id);
-                            }
-                            if let Some(pressed) = action.pressed {
-                                ui.ctx().accesskit_node_builder(response.id, |node| node.set_toggled(pressed.into()));
-                            }
-                            record_control(frame, &response, target, &action.label, action.enabled, bounds.intersect(ui.clip_rect()));
-                            if allow_actions && response.clicked() {
-                                if registered.is_some() {
-                                    commands.push(HostCommand::WidgetLayout(
-                                        apply_action(
-                                            frame.layout.revision,
-                                            vec![Mutation::HeaderAction { instance: instance.clone(), action: action.id.clone() }],
-                                        ),
-                                        response.id,
-                                    ));
-                                } else {
-                                    commands.push(HostCommand::Content(instance.clone(), action.id.clone(), response.id));
-                                }
-                            }
-                            if let Some(reason) = &action.disabled_reason {
-                                response.backing_on_disabled_hover_text(reason);
-                            }
-                        }
-                    }
-                }
-                for (index, instance) in tabs.into_iter().enumerate() {
-                    if has_shared || has_content || index > 0 {
-                        ui_kit::Menu::separator(ui);
-                    }
-                    menu_instance(
-                        ui,
-                        runtime,
-                        owners,
-                        metadata,
-                        frame,
-                        commands,
-                        &mut self.menu_items,
-                        &mut self.menu_reveal,
-                        instance,
-                        bounds,
-                        allow_actions,
-                        locale,
-                    );
-                }
-            });
-            self.menu_reveal = None;
+            return;
+        }
+        let keyboard_requested = ui.input(|input| {
+            input.modifiers == egui::Modifiers::NONE
+                && input.key_pressed(egui::Key::Enter)
+                && !input.pointer.any_pressed()
+                && !input.pointer.any_released()
         });
+        if keyboard_entry {
+            let first = items.iter().position(|item| item.enabled && !item.is_sep() && !item.is_heading());
+            ui_kit::Menu::set_cursor(ui.ctx(), id, 0, first);
+        }
+        let output = ui_kit::Menu::popup_with_bounds(
+            ui.ctx(),
+            id,
+            ui_kit::MenuAnchor::Rect(egui_rect(anchor)),
+            &items,
+            entry.is_some(),
+            egui_rect(frame.layout.capacity),
+        );
+        // Area's first pass only measures rows. Publish popup input
+        // and occlusion after the menu becomes visible, as with host chrome.
+        frame.menu_bounds = if output.sizing { None } else { output.rect.map(logical_rect) };
+        self.menu_items.clear();
+        for (item, response) in &output.rows {
+            if output.sizing {
+                continue;
+            }
+            if let Some((_, target, _)) = bindings.iter().find(|(id, _, _)| *id == item.id) {
+                if response.enabled() {
+                    self.menu_items.push(response.id);
+                }
+                if let HostControlTarget::Shared { instance, action: HostSharedAction::Collapse } = target {
+                    let expanded = layout.containing(instance).is_ok_and(|section| !section.collapsed);
+                    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
+                }
+                record_control(frame, response, target.clone(), &item.label, item.enabled, output.rect.unwrap_or(response.rect));
+            }
+        }
+        if !output.sizing
+            && keyboard_entry
+            && let Some((_, response)) = output.rows.iter().find(|(item, response)| item.enabled && response.enabled())
+        {
+            ui_kit::Menu::focus_row(response);
+            ui.ctx().request_repaint();
+        } else if keyboard_entry && output.sizing && output.open && ui.is_enabled() && output.rows.iter().any(|(item, _)| item.enabled) {
+            // A new popup Area first measures its rows with disabled input.
+            // Keep the source until the visible pass can actually take focus.
+            self.menu_entry = entry;
+            ui.ctx().request_repaint();
+        }
+        if let Some(picked) = output.picked {
+            if allow_actions && let Some((_, _, mut command)) = bindings.into_iter().find(|(id, _, _)| *id == picked.id) {
+                if let Some((_, response)) = output.rows.iter().find(|(item, _)| item.id == picked.id) {
+                    menu_pick.source = Some(response.id);
+                    if keyboard_requested && owns_focused_action(ui.ctx(), response.id) {
+                        menu_pick.keyboard_source = Some(response.id);
+                    }
+                    match &mut command {
+                        HostCommand::WidgetLayout(_, source) | HostCommand::Content(_, _, source) => *source = response.id,
+                        HostCommand::OpenMenu { anchor, source, .. } => {
+                            *anchor = logical_rect(response.rect);
+                            *source = response.id;
+                        }
+                        _ => {}
+                    }
+                }
+                let opens_context = matches!(command, HostCommand::OpenMenu { .. });
+                commands.push(command);
+                menu_pick.close = !opens_context;
+            }
+        } else if output.close {
+            let opener = self.menu_opener;
+            frame.controls.retain(|control| !self.menu_items.contains(&control.id));
+            frame.menu_bounds = None;
+            self.clear_menu();
+            ui.ctx().request_repaint();
+            if let Some(opener) = opener.filter(|opener| frame.controls.iter().any(|control| control.id == *opener && control.enabled)) {
+                ui.memory_mut(|memory| memory.request_focus(opener));
+                self.owned_focus = Some(opener);
+            }
+        }
     }
 }
 
-fn menu_geometry(capacity: LogicalRect, anchor: LogicalRect, rows: usize, separators: usize) -> Option<egui::Rect> {
-    let capacity = egui_rect(capacity);
-    if rows == 0 || !capacity.is_positive() || !capacity.is_finite() {
-        return None;
-    }
-    let t = solidcraft_theme::Tokens::get();
-    if capacity.width() <= t.space_6 * 2.0 || capacity.height() <= t.space_6 * 2.0 {
-        return None;
-    }
-    let width = ui_kit::LIST_W.min(capacity.width());
-    let content_height = rows as f32 * (t.control_height + t.space_2) + separators as f32 * (t.space_10 + 1.0);
-    let height = (content_height.min((t.control_height + t.space_2) * 12.0) + t.space_12).min(capacity.height());
-    let left = anchor.origin.x.min(capacity.right() - width).max(capacity.left());
-    let top = (anchor.origin.y + anchor.size.height).min(capacity.bottom() - height).max(capacity.top());
-    Some(egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height)))
+fn panel_menu_id(runtime: &PanelRuntime, menu: &HostMenu) -> egui::Id {
+    let target = match menu {
+        HostMenu::Panel(instance) => egui::Id::unique(("panel", instance)),
+        HostMenu::Tabs(section) => egui::Id::unique(("tabs", section)),
+    };
+    egui::Id::unique((
+        "universal_panel_menu",
+        &runtime.environment().workspace,
+        &runtime.environment().document,
+        &runtime.environment().window,
+        &runtime.environment().viewport,
+        target,
+    ))
 }
 
-fn menu_row(ui: &mut egui::Ui, id: egui::Id, label: &str, icon: ui_kit::Icon<'_>, enabled: bool, reveal: &mut Option<egui::Id>) -> egui::Response {
-    let response = ui
-        .push_id(id.with("menu"), |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                let registry_id = format!("panel:{id:?}");
-                let mut row = ui_kit::MenuItem::new(&registry_id, label, icon);
-                row.enabled = enabled;
-                row.show(ui)
-            })
-            .inner
-        })
-        .inner;
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_role(egui::accesskit::Role::MenuItem));
-    let requested = *reveal == Some(response.id);
-    if requested {
-        *reveal = None;
-    }
-    // Native Tab/AccessKit can focus during paint; our late keyboard requests
-    // need the explicit one-shot token because gained_focus is false next pass.
-    if response.enabled() && response.has_focus() && (requested || response.gained_focus()) {
-        response.scroll_to_me(None);
-    }
-    response.backing_on_hover_text(label)
+fn panel_menu_item(widget: egui::Id, label: &str, enabled: bool) -> ui_kit::Item {
+    let mut item = ui_kit::Item::action(&format!("panel:{:016x}", widget.value()), label, "").on_if(enabled);
+    item.widget_id = Some(widget);
+    item.tip = Some(label.to_owned());
+    item
 }
 
 /// Paints the handles of one card in two passes: `header_side` ones before the header controls, the rest after content.
@@ -3757,63 +3794,13 @@ fn record_control(frame: &mut HostFrame, response: &egui::Response, target: Host
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn menu_instance(
-    ui: &mut egui::Ui,
-    runtime: &PanelRuntime,
-    owners: &BTreeMap<InstanceId, ContentOwner>,
-    metadata: &BTreeMap<InstanceId, PanelPresentation>,
-    frame: &mut HostFrame,
-    commands: &mut Vec<HostCommand>,
-    items: &mut Vec<egui::Id>,
-    reveal: &mut Option<egui::Id>,
-    instance: &InstanceId,
-    clip: egui::Rect,
-    allow_actions: bool,
-    locale: solidcraft_ui_text::Locale,
-) {
-    let presentation = metadata.get(instance);
-    let label = presentation.map_or_else(|| locale.text("ui.panel_host.tab"), |value| value.title.as_str());
-    let icon = presentation.map_or("list", |value| value.icon.as_str());
-    let target = HostControlTarget::Shared { instance: instance.clone(), action: HostSharedAction::Focus };
-    let action = apply_action(runtime.layout().inspect().revision, vec![Mutation::Focus { instance: instance.clone() }]);
-    let check = runtime.layout().prepare(action.clone());
-    let accessible = locale.format("ui.panel_host.focus_target", &[("title", label)]);
-    let response = menu_row(ui, control_id(runtime, owners, &target), &accessible, icon.into(), check.is_ok(), reveal);
-    if response.enabled() {
-        items.push(response.id);
-    }
-    record_control(frame, &response, target, &accessible, check.is_ok(), clip.intersect(ui.clip_rect()));
-    if allow_actions && response.clicked() {
-        commands.push(HostCommand::WidgetLayout(action, response.id));
-    }
-    if let Err(reason) = check {
-        response.backing_on_disabled_hover_text(locale.text(rule_key(reason.rule)));
-    }
-    let target = HostControlTarget::PanelMenu { instance: instance.clone() };
-    let actions_label = format!("{label} — {}", locale.text("ui.panel_host.menu"));
-    let response = menu_row(ui, control_id(runtime, owners, &target), &actions_label, "dots".into(), true, reveal);
-    if response.enabled() {
-        items.push(response.id);
-    }
-    record_control(frame, &response, target, &actions_label, true, clip.intersect(ui.clip_rect()));
-    if allow_actions && response.clicked() {
-        commands.push(HostCommand::OpenMenu {
-            menu: HostMenu::Panel(instance.clone()),
-            anchor: logical_rect(response.rect),
-            source: response.id,
-            secondary: false,
-        });
-    }
-}
-
-fn shared_menu_icon(action: &HostSharedAction, collapsed: bool, direction: Direction) -> ui_kit::Icon<'static> {
+fn shared_menu_icon(action: &HostSharedAction, collapsed: bool, direction: Direction) -> ui_kit::ItemIcon {
     match action {
         HostSharedAction::Focus => "fit",
         HostSharedAction::Close => "close",
         HostSharedAction::ResetHeight => "panel_reset_height",
-        HostSharedAction::Collapse if collapsed => return ui_kit::Icon::Paint(&ui_kit::panel_expand_menu_icon),
-        HostSharedAction::Collapse => return ui_kit::Icon::Paint(&ui_kit::panel_collapse_menu_icon),
+        HostSharedAction::Collapse if collapsed => return ui_kit::ItemIcon::paint(ui_kit::panel_expand_menu_icon),
+        HostSharedAction::Collapse => return ui_kit::ItemIcon::paint(ui_kit::panel_collapse_menu_icon),
         HostSharedAction::Move(zone @ (Zone::Left | Zone::Right)) if matches!(direction.edge(*zone), Ok(PhysicalEdge::Left)) => "panel_dock_left",
         HostSharedAction::Move(Zone::Left | Zone::Right) => "panel_dock_right",
         HostSharedAction::Move(Zone::Bottom) => "panel_dock_bottom",
@@ -3888,13 +3875,20 @@ fn floated(shown: LogicalRect, capacity: LogicalRect) -> (Point, Size) {
     (Point { x: shown.origin.x + step, y: shown.origin.y - step }, Size { width, height: shown.size.height })
 }
 
+/// The card Float lifts a panel from, and whether the panel keeps the card's size.
+#[derive(Clone, Copy, Debug)]
+struct FloatFrom {
+    shown: LogicalRect,
+    keep_size: bool,
+}
+
 fn shared_action(
     runtime: &PanelRuntime,
     instance: &InstanceId,
     action: &HostSharedAction,
     native: &HostCapabilities,
     capacity: LogicalRect,
-    float_from: Option<LogicalRect>,
+    float_from: Option<FloatFrom>,
     reservations: &HostIdentityReservations,
 ) -> PanelResult<LayoutAction> {
     let service = runtime.layout();
@@ -3927,12 +3921,14 @@ fn shared_action(
             let location = if zone.docked() {
                 SectionLocation::Dock { zone: *zone }
             } else if *zone == Zone::Floating {
-                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |shown| floated(shown, capacity).0) }
+                // From where the panel shows, not the free area's top-left corner, where a
+                // left-docked Browser starts and the float would cover it (#17047).
+                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |from| floated(from.shown, capacity).0) }
             } else {
                 return Err(error(Rule::Capability, "window movement needs native pop-out"));
             };
             let size = match float_from {
-                Some(shown) if *zone == Zone::Floating => floated(shown, capacity).1,
+                Some(from) if *zone == Zone::Floating && from.keep_size => floated(from.shown, capacity).1,
                 _ => section.size,
             };
             vec![

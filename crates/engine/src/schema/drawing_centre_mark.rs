@@ -82,7 +82,3 @@ pub struct ChangeResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_centre_mark_tests.rs"]
-mod tests;

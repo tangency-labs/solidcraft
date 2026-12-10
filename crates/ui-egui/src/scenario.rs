@@ -8,7 +8,7 @@
 //!   text (with `near`: the one in that label's row)
 //! - `{"click": AT, "double"?, "shift"?, "ctrl"?, "button"?}`, `{"move": AT, "shift"?, "alt"?, "ctrl"?, "cmd"?}`,
 //!   `{"hold": AT, "frames"?}` (press and hold still: Select Other),
-//!   `{"drag": [AT, AT, ...], "shift"?, "ctrl"?, "steps"?}` (through any points between, `steps` moves
+//!   `{"drag": [AT, AT, ...], "shift"?, "ctrl"?, "steps"?, "button"?}` (through any points between, `steps` moves
 //!   each) where AT is `[x, y]` (screen), `{"world": [x,y,z]}`
 //!   or `{"sketch": [x,y]}` (the sketch being edited)
 //! - `{"queued": "engine.execute", "params": {…}, "min_frames"?: n, "max_frames"?: n}`: a request sent the way an
@@ -38,10 +38,12 @@
 //! - `{"note": "…"}`: a comment; `{"pending": "why"}`: the scenario waits for a fix (its test
 //!   is ignored)
 //! - `{"expect": {…}}`: checks, see [`check`]; `{"until": {…}}` waits (frames) until they pass
-//!   (`"status"` takes a substring of the status line, or null for none)
+//!   (`"status"` takes a substring of the status line, or null for none; the status message
+//!   ages on the harness clock, so it lasts 360 frames however slowly they run)
 //!
 //! The same files drive the live app over the control channel for screenshots.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -141,6 +143,8 @@ pub struct Harness {
     pub opened: Vec<String>,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
+    pub last_raw_events: Vec<egui::Event>,
     /// Files the scenario saves and opens live here; file pickers answer from it.
     pub dir: PathBuf,
     /// The file the next Open picker returns (a `choose_file` step).
@@ -152,8 +156,16 @@ pub struct Harness {
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
     pub screen_scale: Option<f32>,
+    /// The window does not have the platform's focus, as when a script drives the app while
+    /// another window is in front.
+    pub window_unfocused: bool,
+    /// `window_unfocused` as the last frame had it, to tell egui when it changes.
+    was_unfocused: bool,
     /// The camera as the last `camera` step left it.
     cam_mark: Option<solidcraft_viewport::Camera>,
+    /// The wall clock when the harness started, in ms: the status message's clock is this plus
+    /// the harness clock (see [`Harness::tick`]).
+    started_ms: f64,
 }
 
 impl Default for Harness {
@@ -186,14 +198,23 @@ impl Harness {
             output: Default::default(),
             opened: Vec::new(),
             shapes: Vec::new(),
+            last_raw_events: Vec::new(),
             dir: scratch_dir(),
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
             time: 0.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
+            window_unfocused: false,
+            was_unfocused: false,
             cam_mark: None,
+            started_ms: crate::now_ms(),
         };
+        // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
+        // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
+        // do. No test here is about the time limit; the engine's and the runtime's tests are.
+        #[cfg(test)]
+        h.app.session.plugin_state.set_time_limit_clock_stopped(true);
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();
@@ -201,9 +222,18 @@ impl Harness {
         h
     }
 
+    /// Use `dir` as this session's plugins folder and find its plugins again, on the worker as after
+    /// an install: a test's own plugins, not the process's (set once for a whole test binary) or
+    /// the user's. The plugins are listed once the scan has finished, some frames later.
+    pub fn use_plugins_dir(&mut self, dir: PathBuf) {
+        self.app.session.plugin_state.plugins_dir = Some(dir);
+        crate::plugin_slots::invalidate(&mut self.app);
+    }
+
     /// File pickers answer like a person would: save into the scenario's folder, open the file
-    /// the scenario chose.
+    /// the scenario chose. The status message ages on the harness clock (see [`Harness::tick`]).
     fn install(&mut self) {
+        self.stamp_status_clock();
         let dir = self.dir.clone();
         self.app.services.pick_save =
             Some(Box::new(move |name, _| Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))));
@@ -218,8 +248,21 @@ impl Harness {
 
     /// The next frame's time, 1/60 s on. A frame run without a time (the control channel's) moves
     /// the context's clock by egui's f32 `predicted_dt`, so follow it: time never goes backwards.
+    /// The status message ages on this clock too, not the wall clock: under load a step's few
+    /// frames can take longer than the message's six seconds, and the message a step posted would
+    /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
         self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
+        self.stamp_status_clock();
+    }
+
+    /// Hands the status message's clock to the app, and to any app swapped in before its first
+    /// frame ([`crate::test_support::set_harness_status_clock`]).
+    fn stamp_status_clock(&mut self) {
+        let now = self.started_ms + self.time * 1000.0;
+        self.app.status_clock_ms = Some(now);
+        #[cfg(test)]
+        crate::test_support::set_harness_status_clock(now);
     }
 
     /// Lay out and draw one frame (feeding queued pointer and key events).
@@ -244,15 +287,31 @@ impl Harness {
         self.frame_with_taps(events, crate::pencil::PlatformTaps { pen_release, ..Default::default() });
     }
 
+    /// One frame with the platform's raw pointer events beside egui's (`input_sources`), as the
+    /// web app hands them over.
+    pub fn frame_with_input(&mut self, events: Vec<egui::Event>, input: crate::input_sources::PointerFrame) {
+        let mut raw = self.input(events);
+        self.app.raw_input_hook_with_input(&self.ctx, &mut raw, input);
+        self.run_raw(raw);
+    }
+
     /// One frame with what the platform says about its taps (a pen tip lifted, a finger down).
     pub fn frame_with_taps(&mut self, events: Vec<egui::Event>, taps: crate::pencil::PlatformTaps) {
         let mut raw = self.input(events);
         self.app.raw_input_hook_with_taps(&self.ctx, &mut raw, taps);
+        self.run_raw(raw);
+    }
+
+    /// Run one frame of prepared input.
+    fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
+        let mut last_raw_events = Vec::new();
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
+            last_raw_events = ui.ctx().input(|i| i.raw.events.clone());
         });
+        self.last_raw_events = last_raw_events;
         // Nothing is painted: drop the frame's texture changes.
         out.textures_delta.clear();
         self.opened.extend(out.platform_output.commands.iter().filter_map(|c| match c {
@@ -269,12 +328,17 @@ impl Harness {
     }
 
     /// The next frame's input: the window's size on its screen, `events`, and the time a frame on.
-    fn input(&mut self, events: Vec<egui::Event>) -> egui::RawInput {
+    fn input(&mut self, mut events: Vec<egui::Event>) -> egui::RawInput {
         self.tick();
+        // A platform says when the focus changes; egui then lets go of held keys and modifiers.
+        if self.window_unfocused != self.was_unfocused {
+            self.was_unfocused = self.window_unfocused;
+            events.insert(0, egui::Event::WindowFocused(!self.window_unfocused));
+        }
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             time: Some(self.time),
-            focused: true,
+            focused: !self.window_unfocused,
             events,
             ..Default::default()
         };
@@ -282,6 +346,25 @@ impl Harness {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
         }
         raw
+    }
+
+    /// Background work `settle` waits for, as a person would: a file opening, recovering or saving
+    /// in the background, the offer to stand it up being worked out (its estimate can end frames
+    /// after the meshing), a view being drawn on a worker, a window checking what its material
+    /// does, a picked drawing being read before its placement window opens, or Drawing Settings
+    /// looking up its font's note.
+    fn busy(&self) -> bool {
+        !self.app.file_load.idle()
+            || self.app.saving.is_some()
+            || self.app.insert_read.is_some()
+            || crate::open_meshing::active(&self.app)
+            || self.app.stand_up_later.is_some()
+            || self.app.op_check.busy()
+            || crate::pattern_skip::busy(&self.app)
+            || !crate::drawing_jobs::idle(&self.app)
+            || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // A step solving, unless the study plays on (a looping study never ends).
+            || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
 
     pub fn frames(&mut self, n: usize) {
@@ -345,24 +428,20 @@ impl Harness {
             }
             self.frame();
         }
-        // A file opening, recovering or saving in the background, the offer to stand it up being
-        // worked out (its estimate can end frames after the meshing), a view being drawn on a
-        // worker, a window checking what its material does, or a picked drawing being read before
-        // its placement window opens: wait for it (as a person would).
+        // Wait for background work, then run a few frames. Work those frames start (a window opened
+        // by the last input starts its lookup in its first frame) is waited for too, under one bound.
         let began = std::time::Instant::now();
-        while (!self.app.file_load.idle()
-            || self.app.saving.is_some()
-            || self.app.insert_read.is_some()
-            || crate::open_meshing::active(&self.app)
-            || self.app.stand_up_later.is_some()
-            || self.app.op_check.busy()
-            || !crate::drawing_jobs::idle(&self.app))
-            && began.elapsed() < std::time::Duration::from_secs(120)
-        {
-            self.frame();
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let bound = std::time::Duration::from_secs(120);
+        loop {
+            while self.busy() && began.elapsed() < bound {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.frames(4);
+            if !self.busy() || began.elapsed() >= bound {
+                break;
+            }
         }
-        self.frames(4);
     }
 
     /// One control request, then frames until its input has been handled.
@@ -402,6 +481,7 @@ impl Harness {
         let out = match handle(&mut self.app, &self.ctx, &req) {
             Outcome::Done(v) => v,
             Outcome::Screenshot { .. } => json!({"ok": true, "result": null}),
+            Outcome::Deferred => json!({"ok": false, "error": "deferred request requires call_queued"}),
         };
         self.settle();
         out
@@ -425,11 +505,24 @@ impl Harness {
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
-            None => h.widget(text),
+            // A window with Apply calls its OK button Done: a step that says OK finds it too.
+            None => h.widget(text).or_else(|| (text == "OK").then(|| h.widget("Done")).flatten()).or_else(|| {
+                // A clipped tool editor can have bounds before its accessibility node is visible.
+                let rect = rect_of(&format!("dialog:widget:{text}"))?;
+                h.app.dialog.as_ref()?;
+                let point = rect.center();
+                Some([f64::from(point.x), f64::from(point.y)])
+            }),
         };
         for _ in 0..32 {
             let point = find(self).ok_or_else(|| format!("no widget `{text}` on screen"))?;
             let at = egui::pos2(point[0] as f32, point[1] as f32);
+            let menu_action = self.output.accesskit_update.as_ref().is_some_and(|tree| {
+                tree.nodes.iter().any(|(_, node)| node.supports_action(egui::accesskit::Action::Click) && widget_centre(node) == Some(point))
+            });
+            if menu_action && crate::ui_kit::Menu::contains_point(&self.ctx, at) {
+                return Ok(point);
+            }
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
             } else {
@@ -447,7 +540,11 @@ impl Harness {
             if page.contains(at) {
                 return Ok(point);
             }
-            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {100} else {-100}}));
+            // Scroll by the widget's distance from the page's middle, at least a notch: each scroll
+            // waits out the wheel's smoothing below, and a notch at a time took about 17 s to reach
+            // the driver choice on the 3D mouse page of Preferences (#25666).
+            let distance = (at.y - page.center().y).abs().max(100.0);
+            self.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":if at.y < page.top() {distance} else {-distance}}));
             // Follow the wheel's actual smoothing, rather than clicking its moving content.
             for _ in 0..120 {
                 if self.ctx.input(|input| !input.is_scrolling()) {
@@ -494,7 +591,7 @@ impl Harness {
         for i in 0..240 {
             self.frame();
             let now = basis(&self.app.cam);
-            let ang = |a: solidcore_record::Vec3, b: solidcore_record::Vec3| a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
+            let ang = |a: cad_values::Vec3, b: cad_values::Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees();
             let d = ang(prev.0, now.0).max(ang(prev.2, now.2));
             if d > worst.0 {
                 worst = (d, i);
@@ -588,6 +685,9 @@ impl Harness {
                 let mut p =
                     json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "steps": steps, "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 p["via"] = Value::Array(via);
+                if let Some(b) = s.get("button") {
+                    p["button"] = b.clone();
+                }
                 self.call("ui.drag", p)
             } else if let Some(m) = s.get("queued").and_then(Value::as_str) {
                 let (v, frames) = self.call_queued(m, s.get("params").cloned().unwrap_or(json!({})));

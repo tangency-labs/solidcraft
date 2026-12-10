@@ -24,6 +24,17 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
             Value::String(x) => (x.clone(), s.doc.find_feature(x)),
             _ => return Err(bad(cmd, "`sketch` must be an id or a name")),
         };
+        // An annotation plane's sketch is a sketch to every sketch command (RFC 0025): its id
+        // names it, or its name when no feature has that name.
+        if found.is_none() {
+            let plane = match v {
+                Value::Number(n) => n.as_u64().and_then(|id| s.doc.annotations.plane(id)),
+                _ => s.doc.annotations.planes.iter().find(|plane| plane.name == key || plane.id.to_string() == key),
+            };
+            if let Some(plane) = plane {
+                return Ok(plane.id);
+            }
+        }
         let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         if !matches!(f.kind, FeatureKind::Sketch { .. }) {
             return Err(bad(cmd, format!("`{key}` is not a sketch")));
@@ -34,12 +45,18 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 }
 
 /// The sketch being edited, if any; each command keeps its own refusal when there is none.
-pub(super) fn active(s: &Session) -> Option<u64> {
+pub fn active(s: &Session) -> Option<u64> {
     s.active_sketch
 }
 
+/// Whether sketch `id` is an annotation plane's (RFC 0025): it holds projected model geometry and
+/// driven dimensions only.
+pub(super) fn is_annotation(s: &Session, id: u64) -> bool {
+    s.doc.feature(id).is_none() && s.doc.annotations.plane(id).is_some()
+}
+
 /// Sketch `id`, to read.
-pub(super) fn read(doc: &Document, id: u64) -> Result<&Sketch> {
+pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
     Ok(doc.sketch(id)?)
 }
 
@@ -56,24 +73,28 @@ pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sket
 
 /// Keep `sk` as sketch `id`.
 pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
+    sk.validate_spline_handles()?;
     *doc.sketch_mut(id)? = sk;
     Ok(())
 }
 
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
-/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`].
+/// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
+/// but [`write`] still validates spline handles before keeping the edit. The copy is kept as it
+/// is: the command's undo step holds the design before, so `doc_mut` would copy it again (#28870).
 pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
     let mut doc = (*s.doc).clone();
     let mut sk = read(&doc, id)?.clone();
     let out = f(s, &doc, &mut sk)?;
     write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(out)
 }
 
 /// The checks an edited sketch passes before it is kept.
 pub(super) fn checked(sk: &Sketch) -> Result<()> {
     sk.validate_periodic_splines()?;
+    sk.validate_spline_handles()?;
     Ok(())
 }
 
@@ -126,10 +147,15 @@ pub(super) fn edit_sheet<T>(
     let design = s.doc.clone();
     let mut candidate = s.drawing(cmd)?.solve_sheet_sketch(&design, entry.sketch)?.sketch;
     let mut source = (*design).clone();
+    let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;
+    if let Some(guard) = &guard {
+        guard.check(&candidate, cmd)?;
+    }
     if source != *design {
         return Err(bad(cmd, "a sheet sketch cannot change the source design or its parameters"));
     }
+    checked(&candidate)?;
     let solved = s.edit_drawing(cmd, |drawing| {
         let (_, solved) = drawing.edit_sheet_sketch(&design, entry.sketch, |sketch| {
             *sketch = candidate;
@@ -148,6 +174,41 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
+
+    #[test]
+    fn inconsistent_spline_guides_are_refused_by_every_store_write_path() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let id = s.active_sketch.unwrap();
+        let out = s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [10, 8], [20, 0]]})).unwrap();
+        let spline = out["curves"][0].as_str().unwrap();
+        s.execute("sketch.spline.handles", &json!({"curve": spline})).unwrap();
+        let mut malformed = super::read(&s.doc, id).unwrap().clone();
+        let guide = malformed.curves.iter().position(|c| c.spline_handle_of.as_deref() == Some(spline)).unwrap();
+        malformed.curves.remove(guide);
+        assert!(matches!(&malformed.curves[malformed.curve_index(spline).unwrap()].kind,
+            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } if pts.len() == 3 && handles.len() == 3));
+        assert_eq!(malformed.curves.iter().filter(|c| c.spline_handle_of.as_deref() == Some(spline)).count(), 2);
+        let before = s.doc.to_json();
+        assert!(super::checked(&malformed).is_err());
+        let mut doc = (*s.doc).clone();
+        assert!(super::write(&mut doc, id, malformed.clone()).is_err());
+        assert_eq!(doc.to_json(), before);
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let drawing = s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.sketch.create", &json!({"owner": drawing["sheets"][0]["id"]})).unwrap();
+        // Prove the sheet target is valid before testing the malformed candidate.
+        super::edit_sheet(&mut s, &json!({}), "test", |_, _| Ok(())).unwrap();
+        let before = s.doc.to_json();
+        assert!(
+            super::edit_sheet(&mut s, &json!({}), "test", |sk, _| {
+                *sk = malformed;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(s.doc.to_json(), before);
+    }
 
     /// No `sketch`, or a null one, is the sketch being edited; anything else that isn't an id or
     /// a name is refused (#6336: sketch.inspect's callers send null for "none given").
@@ -246,5 +307,95 @@ mod tests {
         }
         assert!(scanned > 50, "the command sources were scanned ({scanned} files)");
         assert!(offenders.is_empty(), "a sketch read or written outside cmd::sketch_store; go through it:\n{}", offenders.join("\n"));
+    }
+
+    /// Store edits keep their edited copy of the design (#28870) instead of copying it again.
+    mod one_design_copy {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use solidcraft_doc::Document;
+        use solidcraft_sketch::Sketch;
+
+        use crate::tests::doc_copies;
+        use crate::{Result, Session};
+
+        /// [`super::super::update`] before #28870, the reference: `*doc_mut() = doc` copied a
+        /// design the undo step still held, only to overwrite the copy.
+        fn update_before<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
+            let mut doc = (*s.doc).clone();
+            let mut sk = super::super::read(&doc, id)?.clone();
+            let out = f(s, &doc, &mut sk)?;
+            super::super::write(&mut doc, id, sk)?;
+            *s.doc_mut() = doc;
+            Ok(out)
+        }
+
+        fn design() -> (Session, u64) {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            let id = s.execute("sketch.create", &json!({"plane": "XY", "name": "Tag"})).unwrap()["sketch"].as_u64().unwrap();
+            s.execute("sketch.circle.center", &json!({"center": [5, 5], "radius": 2})).unwrap();
+            (s, id)
+        }
+
+        /// The same reply, design, revision step and refusal as the reference, one copy fewer,
+        /// and the held design (an undo step's) untouched.
+        #[test]
+        fn update_keeps_what_the_reference_kept_with_one_copy_fewer() {
+            let point =
+                |_: &Session, _: &Document, sk: &mut Sketch| -> Result<bool> { Ok(sk.add_point(cad_values::Vec2::new(1.0, 2.0), None).is_ok()) };
+            let refuse = |_: &Session, _: &Document, _: &mut Sketch| -> Result<bool> { Err(crate::EngineError::Other("refused".into())) };
+            let (mut s, id) = design();
+            // Held, as the command's undo step holds it.
+            let held = s.doc.clone();
+            let start = held.to_json();
+            let mut runs = Vec::new();
+            for reference in [true, false] {
+                s.doc = held.clone();
+                let revision = s.doc_revision();
+                doc_copies::take();
+                let out = if reference { update_before(&mut s, id, point) } else { super::super::update(&mut s, id, point) }.unwrap();
+                runs.push((doc_copies::take(), out, s.doc.to_json(), s.doc_revision() - revision));
+                assert!(!Arc::ptr_eq(&s.doc, &held) && held.to_json() == start, "the held design is untouched");
+                let kept = s.doc.clone();
+                let e = if reference { update_before(&mut s, id, refuse) } else { super::super::update(&mut s, id, refuse) }.unwrap_err();
+                assert!(e.to_string().contains("refused"), "{e}");
+                assert!(Arc::ptr_eq(&s.doc, &kept), "a refusal keeps the design");
+            }
+            let (new, old) = (runs.pop().unwrap(), runs.pop().unwrap());
+            assert_eq!((old.0, new.0), (1, 0), "the reference copied the held design a second time");
+            assert_eq!((old.1, &old.2, old.3), (new.1, &new.2, new.3), "same reply, design and revision step");
+            assert_ne!(new.2, start);
+        }
+
+        /// Through the commands: Sketch Color copies nothing more, and undo and redo of each store
+        /// edit go back to the design before and forward to the same design.
+        #[test]
+        fn store_commands_undo_to_the_design_before() {
+            let (mut s, id) = design();
+            let made = s.execute("sketch.project", &json!({"refs": [{"edge": [20, 0, 20]}]})).unwrap();
+            let link = made["links"][0]["link"].clone();
+            s.execute("sketch.freeze_link", &json!({"link": link})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            for (cmd, p) in [
+                ("sketch.set_color", json!({"sketch": id, "color": "#ff0000"})),
+                ("sketch.project", json!({"sketch": id, "refs": [{"edge": [40, 15, 20]}]})),
+                ("sketch.resume_link", json!({"sketch": id, "link": link})),
+            ] {
+                let before = s.doc.clone();
+                doc_copies::take();
+                s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                if cmd == "sketch.set_color" {
+                    assert_eq!(doc_copies::take(), 0, "{cmd}: the edited copy is kept");
+                }
+                let after = s.doc.to_json();
+                assert_ne!(after, before.to_json(), "{cmd} changed the design");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(Arc::ptr_eq(&s.doc, &before), "{cmd}: undo goes back to the design before");
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(s.doc.to_json(), after, "{cmd}: redo");
+            }
+        }
     }
 }

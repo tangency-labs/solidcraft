@@ -13,10 +13,13 @@
 //! [`fit_aspect`], [`offset_quad`], [`parallelogram_point`]), and a direction turned to the
 //! sense of another ([`same_sense`]).
 
+use solidcore::geom::affine_fit;
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::AxisRefusal;
 use solidcore::{Transform, Vec3};
+use solidcore_convert::{record_vec3, vec3 as kernel_vec3};
+use solidcore_record::Vec3 as RecordVec3;
 
 use crate::body::REGULAR_RATIO;
 use crate::{Error, Result};
@@ -39,15 +42,38 @@ fn taken(map: solidcore::Result<Transform>) -> Result<Matrix> {
     map.map(|t| t.m).map_err(|_| Error::Argument)
 }
 
+/// Signed volume scale, ignoring translation.
+pub fn linear_determinant(matrix: &Matrix) -> f64 {
+    cad_geom::affine::linear_determinant(matrix)
+}
+
+/// Unit direction with the input's sense, even for very large or very small axes.
+pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
+    cad_geom::affine::directed_unit(axis)
+}
+
+/// Point carried by a displacement in the same frame.
+pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+    cad_geom::affine::translated_point(point, by)
+}
+
+/// Compose the two axis-angle turns in application order.
+pub fn compose_turn(
+    first: [f64; 3],
+    radians: f64,
+    world: [f64; 3],
+    turn: f64,
+) -> Option<([f64; 3], f64)> {
+    solidcore::math::compose_turn(vec3(first), radians, vec3(world), turn)
+        .map(|(axis, angle)| (axis.to_array(), angle))
+}
+
 /// The move by `by`.
 ///
 /// # Errors
 /// [`Error::Argument`] for a number not finite.
 pub fn translation(by: [f64; 3]) -> Result<Matrix> {
-    if !finite(&by) {
-        return Err(Error::Argument);
-    }
-    Ok(Transform::translation(vec3(by)).m)
+    cad_geom::affine::translation(by).map_err(|_| Error::Argument)
 }
 
 /// The turn by `angle` radians, right-handed about `axis`, about the line through `point`
@@ -56,7 +82,7 @@ pub fn translation(by: [f64; 3]) -> Result<Matrix> {
 /// # Errors
 /// [`Error::Argument`] for a point, axis or angle not finite, or an axis of no length.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix> {
-    taken(Transform::rotation(vec3(point), vec3(axis), angle))
+    cad_geom::affine::rotation(point, axis, angle).map_err(|_| Error::Argument)
 }
 
 /// Whether a map is a rotation or reflection and a translation, with the caller's
@@ -107,8 +133,7 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2]> {
 /// `y` would follow the rounding and not `v`. Past that, `y`'s direction is off `v`'s part square
 /// to `d` by about `4ε / sin`; a caller that needs it closer compares that sine itself.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2]> {
-    let [x, y] = Transform::frame_axes(vec3(d), vec3(v)).ok_or(Error::Argument)?;
-    Ok([[x.x, x.y, x.z], [y.x, y.y, y.z]])
+    cad_geom::affine::frame_axes(d, v).ok_or(Error::Argument)
 }
 
 /// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit
@@ -163,6 +188,24 @@ pub fn rigid_plane_through(
     Ok(([o.x, o.y, o.z], [[u.x, u.y, u.z], [v.x, v.y, v.z]]))
 }
 
+/// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
+/// through `at` along the unit direction `dir`, through [`solidcore::math::plane_onto_line`]:
+/// tilted by the least turn that makes it parallel to the line, then moved along its normal until
+/// it holds the line; a plane that already holds it comes back unchanged. The new origin and axes;
+/// `None` for a number not finite or a line square to the plane (within
+/// [`solidcore::math::PLANE_ONTO_LINE_SQUARE_SIN`] of its normal).
+pub fn plane_onto_line(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    at: [f64; 3],
+    dir: [f64; 3],
+) -> Option<([f64; 3], [[f64; 3]; 2])> {
+    let (o, x, y) =
+        solidcore::math::plane_onto_line(vec3(origin), vec3(x), vec3(y), vec3(at), vec3(dir))?;
+    Some(([o.x, o.y, o.z], [[x.x, x.y, x.z], [y.x, y.y, y.z]]))
+}
+
 /// The scale by `factor` in every direction about `centre`, which it keeps.
 ///
 /// # Errors
@@ -188,14 +231,7 @@ pub fn reflection(origin: [f64; 3], normal: [f64; 3]) -> Result<Matrix> {
 /// # Errors
 /// [`Error::Argument`] for a map with a number not finite, given or made.
 pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix> {
-    if !finite(first.as_flattened()) || !finite(second.as_flattened()) {
-        return Err(Error::Argument);
-    }
-    let both = Transform { m: *first }.concat(&Transform { m: *second }).m;
-    if !finite(both.as_flattened()) {
-        return Err(Error::Argument);
-    }
-    Ok(both)
+    cad_geom::affine::then(first, second).map_err(|_| Error::Argument)
 }
 
 /// The map that undoes `matrix` (same convention): `then(matrix, inverse(matrix))` is the
@@ -210,6 +246,100 @@ pub fn inverse(matrix: &Matrix) -> Result<Matrix> {
         return Err(Error::Argument);
     }
     taken(map.inverse())
+}
+
+/// The kernel's inverse of `matrix`, without [`inverse`]'s check that the map is regular first.
+pub fn inverse_unchecked(matrix: &Matrix) -> Result<Matrix> {
+    taken(Transform { m: *matrix }.inverse())
+}
+
+/// The rigid or affine map that takes every source point to its supplied target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// A translation or rotation preserves all pair distances.
+    Rigid(Matrix),
+    /// A proper affine map includes a non-rigid stretch.
+    Affine(Matrix),
+}
+
+/// Match ordered points to a proper rigid or affine map, when one fits all the pairs.
+pub fn fit_between(from: &[RecordVec3], to: &[RecordVec3]) -> Option<Fit> {
+    if from.len() != to.len() {
+        return None;
+    }
+    let pairs = from
+        .iter()
+        .zip(to)
+        .map(|(&p, &q)| (kernel_vec3(p), kernel_vec3(q)));
+    Some(match affine_fit::between(pairs)? {
+        affine_fit::Fit::Rigid(map) => Fit::Rigid(map.m),
+        affine_fit::Fit::Affine(map) => Fit::Affine(map.m),
+    })
+}
+
+/// Rotate about the line through `origin`, then translate, with editor axis tolerances.
+pub fn rigid_motion(
+    translation: RecordVec3,
+    origin: RecordVec3,
+    axis: RecordVec3,
+    angle: f64,
+) -> Result<Matrix> {
+    affine_fit::rigid_motion(
+        kernel_vec3(translation),
+        kernel_vec3(origin),
+        kernel_vec3(axis),
+        angle,
+        1e-12,
+    )
+    .map(|map| map.m)
+    .ok_or(Error::Argument)
+}
+
+/// Check the axes of a proper orthonormal frame at a caller's tolerance.
+pub fn proper_axes(axes: [RecordVec3; 3], tolerance: f64) -> bool {
+    affine_fit::proper_axes(axes.map(kernel_vec3), tolerance)
+}
+
+/// Orthonormalise the first two directions of an affine image of a frame.
+pub fn mapped_axes(matrix: &Matrix, axes: [RecordVec3; 3]) -> Option<[RecordVec3; 3]> {
+    affine_fit::mapped_axes(&Transform { m: *matrix }, axes.map(kernel_vec3))
+        .map(|axes| axes.map(record_vec3))
+}
+
+/// Build a frame's matrix from its supplied axes and origin.
+pub fn from_frame(origin: RecordVec3, axes: [RecordVec3; 3]) -> Matrix {
+    affine_fit::from_frame(kernel_vec3(origin), axes.map(kernel_vec3)).m
+}
+
+/// Map a point using a qualified affine matrix.
+pub fn point(matrix: &Matrix, point: RecordVec3) -> RecordVec3 {
+    let map = Transform { m: *matrix };
+    record_vec3(affine_fit::point(&map, kernel_vec3(point)))
+}
+
+/// Map a displacement using a qualified affine matrix.
+pub fn vector(matrix: &Matrix, vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::vector(
+        &Transform { m: *matrix },
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a vector's components in a qualified orthonormal frame.
+pub fn frame_vector(axes: [RecordVec3; 3], vector: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_vector(
+        axes.map(kernel_vec3),
+        kernel_vec3(vector),
+    ))
+}
+
+/// Resolve a point relative to a qualified orthonormal frame and its origin.
+pub fn frame_point(origin: RecordVec3, axes: [RecordVec3; 3], point: RecordVec3) -> RecordVec3 {
+    record_vec3(affine_fit::frame_point(
+        kernel_vec3(origin),
+        axes.map(kernel_vec3),
+        kernel_vec3(point),
+    ))
 }
 
 /// Express a line's point and direction in the local coordinates of a frame that maps
@@ -276,16 +406,21 @@ pub fn placed_axis(
 /// with `direction`, which is as many lengths as `direction` is long (a unit direction gives
 /// the distance itself). Negative behind `origin`.
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
-    Vec3::from(point).distance_along(Vec3::from(origin), Vec3::from(direction))
+    cad_geom::affine::distance_along(origin, direction, point)
 }
 
 /// `point` under `matrix` (the row-vector convention above: `p·A + t`), through
 /// [`Transform::transform_points`].
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
-    let mut points = [point];
-    Transform { m: *matrix }.transform_points(&mut points);
-    let [p] = points;
-    p
+    cad_geom::affine::apply_point(matrix, point)
+}
+
+/// The translation that brings `from` to `to`.
+///
+/// # Errors
+/// [`Error::Argument`] for a displacement that is not finite.
+pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix> {
+    cad_geom::affine::translation_between(from, to).map_err(|_| Error::Argument)
 }
 
 /// The corners of a parallelogram on a plane, in that plane's coordinates, through
@@ -308,6 +443,44 @@ pub fn rect_of_aspect(
         aspect,
     )?;
     Some(corners.map(|p| [p.x, p.y]))
+}
+
+/// An axis-aligned rectangle corner from the kernel's [`solidcore::math::rectangle_corner`].
+/// Sizes are full side lengths; a single size defines a square, and two sizes override it.
+/// Normal rectangles may have a collapsed extent during placement. Returns `None` for invalid
+/// sizes, non-finite or overflowing numbers, or a collapsed square.
+pub fn rectangle_corner(
+    a: [f64; 2],
+    h: [f64; 2],
+    centered: bool,
+    square: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Option<[f64; 2]> {
+    solidcore::math::rectangle_corner(a, h, centered, square, width, height)
+}
+
+/// A rectangle's base length and signed perpendicular cursor height, through
+/// [`solidcore::math::rectangle_three_point_dimensions`]. A zero height is valid; a zero base,
+/// non-finite input or overflowing arithmetic returns `None`.
+pub fn rectangle_three_point_dimensions(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+) -> Option<(f64, f64)> {
+    solidcore::math::rectangle_three_point_dimensions(a, b, h)
+}
+
+/// The four corners on an edge and the cursor's side, through
+/// [`solidcore::math::rectangle_three_point`]. A square keeps the first edge's length;
+/// otherwise the cursor sets the perpendicular height. `None` for collapsed or bad geometry.
+pub fn rectangle_three_point(
+    a: [f64; 2],
+    b: [f64; 2],
+    h: [f64; 2],
+    square: bool,
+) -> Option<[[f64; 2]; 4]> {
+    solidcore::math::rectangle_three_point(a, b, h, square)
 }
 
 /// How a rectangle `aspect` (height over width) times as high as wide fits a frame pinned at `bl`,
@@ -460,6 +633,41 @@ pub fn ray_meets_box(
     )
 }
 
+/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to the
+/// rounding of working it out, through [`Extent3d::may_reach_point`]: `false` only when it lies
+/// farther than that, with a margin for rounding, on some axis. Conservative (`true`) on an empty
+/// box, numbers that are not finite, a negative `reach` and huge coordinates.
+#[must_use]
+pub fn point_may_reach_box(min: [f64; 3], max: [f64; 3], point: [f64; 3], reach: f64) -> bool {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z)
+        .may_reach_point(vec3(point), reach)
+}
+
+/// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
+/// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
+/// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
+/// [`ray_meets_box`] is `false`. No hit on what the box bounds is nearer, so a caller can fire
+/// at boxes nearest entry first and stop at one that starts beyond its nearest hit.
+/// Conservative on non-finite inputs (`Some(0.0)`).
+#[must_use]
+pub fn ray_box_entry(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Option<f64> {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z).ray_entry(
+        vec3(origin),
+        vec3(direction),
+        tolerance,
+    )
+}
+
 /// The axis-aligned box around the corners of the box `lo`..`hi` moved by `matrix`, through
 /// [`Transform::transformed_box`]: it holds the moved box, a little larger for a turn. An empty box
 /// (`lo` above `hi` on an axis) comes back as it is.
@@ -507,6 +715,11 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3]> 
     Ok(d)
 }
 
+/// Cosine of the angle between two directions, computed by the kernel.
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vec3(a).direction_cosine(vec3(b), 1e-9)
+}
+
 /// `direction`, reversed when it points more than a right angle away from `like`, through
 /// [`Vec3::with_sense_of`]: a line's direction given the sense of another (a turn about an edge
 /// found again keeps the sense it was picked with). `None` when either has no length or a
@@ -538,6 +751,36 @@ pub fn chord_coordinates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The calls answered by cad-geom refuse in ops' own words, as they did before.
+    #[test]
+    fn cad_geom_refusals_read_as_ops_refusals() {
+        assert_eq!(cad_geom::Refused.to_string(), Error::Argument.to_string());
+        assert_eq!(translation([f64::NAN, 0.0, 0.0]), Err(Error::Argument));
+        assert_eq!(
+            translation_between([f64::MAX, 0.0, 0.0], [-f64::MAX, 0.0, 0.0]),
+            Err(Error::Argument)
+        );
+        let big = [[f64::MAX; 4]; 4];
+        assert_eq!(then(&big, &big), Err(Error::Argument));
+    }
+
+    #[test]
+    fn direction_cosine_uses_unit_directions() {
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, 3.0]),
+            Some(1.0)
+        );
+        assert_eq!(
+            direction_cosine([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]),
+            Some(-1.0)
+        );
+        assert_eq!(direction_cosine([0.0; 3], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            direction_cosine([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            None
+        );
+    }
 
     /// A frame's axes along a direction: `y` keeps the part of `v` square to `d`, `x = y × d`;
     /// a `v` along `d` or a `d` of no length is refused.
@@ -1173,5 +1416,50 @@ mod tests {
             [0.0, 0.0, -1.0],
             1e-6
         ));
+    }
+
+    /// The entry is the kernel's: the distance to the padded box (pad 1e-4 here), 0 from
+    /// inside, `None` where the ray misses, conservative on non-finite inputs.
+    #[test]
+    fn ray_box_entry_is_the_distance_to_the_padded_box() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let entry = ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, -3.0], 1e-6);
+        assert!(
+            entry.is_some_and(|t| (t - (40.0 - 1e-4)).abs() < 1e-9),
+            "{entry:?}"
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 5.0], [1.0, 0.0, 0.0], 1e-6),
+            Some(0.0)
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [5.0, 5.0, 50.0], [0.0, 0.0, 1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(min, max, [25.0, 5.0, 50.0], [0.0, 0.0, -1.0], 1e-6),
+            None
+        );
+        assert_eq!(
+            ray_box_entry(
+                [f64::NAN, 0.0, 0.0],
+                max,
+                [5.0, 5.0, 50.0],
+                [0.0, 0.0, -1.0],
+                1e-6
+            ),
+            Some(0.0)
+        );
+    }
+
+    /// The box test is the kernel's ([`Extent3d::may_reach_point`], tested there), on the box
+    /// and point as given (#29324).
+    #[test]
+    fn point_may_reach_box_forwards_to_the_kernel() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        assert!(point_may_reach_box(min, max, [11.0, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [11.1, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [5.0, 5.0, -2.0], 1.0));
+        assert!(point_may_reach_box(min, max, [f64::NAN, 5.0, 5.0], 1.0));
     }
 }

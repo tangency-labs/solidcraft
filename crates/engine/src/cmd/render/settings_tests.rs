@@ -1,4 +1,6 @@
 use super::*;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_doc::render_settings::RenderJob;
 use solidcraft_geom::prelude::*;
 
@@ -240,7 +242,7 @@ fn light_fixture(s: &mut Session, method: &str) {
 #[test]
 fn render_lights_small_area_pose_and_resize_preserve_aspect_and_emitting_side() {
     use crate::schema::render_lights::Geometry;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = Session::default();
     save(
         &mut s,
@@ -943,8 +945,8 @@ fn render_lights_shape_falloff_and_world_vectors_lower_to_existing_fields_with_u
         assert_eq!(lights[0].colour.map(|c| c * lights[0].intensity), [8.0, 4.0, 2.0]);
         let Geometry::Area { position_mm, edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz] } = lights[0].geometry else { panic!("area") };
         assert_eq!(position_mm, [2.0, 3.0, 40.0]);
-        assert!((ux.hypot(uy).hypot(uz) - 60.0).abs() < 1e-9);
-        assert!((vx.hypot(vy).hypot(vz) - 40.0).abs() < 1e-9);
+        assert!((ux.det_hypot(uy).det_hypot(uz) - 60.0).abs() < 1e-9);
+        assert!((vx.det_hypot(vy).det_hypot(vz) - 40.0).abs() < 1e-9);
         let changed = s.doc.clone();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc, before);

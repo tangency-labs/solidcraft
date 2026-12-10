@@ -1,6 +1,8 @@
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::{Units, Updates, template};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_geom::cell::Projection;
@@ -19,6 +21,46 @@ fn design() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
     s
+}
+
+/// A through-hole gives the front view one automatic centre mark beside the manual centre line.
+#[test]
+fn centre_annotations_use_the_iso_chain_on_iso_sheets() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_group": "0.7"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    run(&mut s, "drawing.center_line.add", json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2}));
+
+    let check = |s: &mut Session, expected: [f64; 4]| {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap();
+        for (kind, count) in [("centre_mark", 2), ("centre_line", 1)] {
+            let group = groups.iter().find(|group| group["kind"] == kind).unwrap();
+            let items = group["items"].as_array().unwrap();
+            assert_eq!(items.len(), count, "{kind}");
+            for stroke in items {
+                assert_eq!(stroke["width_mm"], 0.35, "{kind}");
+                let lengths = stroke["pattern"]["lengths_mm"].as_array().unwrap();
+                assert_eq!(lengths.len(), expected.len(), "{kind}");
+                for (actual, expected) in lengths.iter().zip(expected) {
+                    let actual = actual.as_f64().unwrap();
+                    assert!((actual - expected).abs() < 1e-12, "{kind}: expected {expected} mm, got {actual} mm");
+                }
+            }
+        }
+    };
+    check(&mut s, [8.4, 1.05, 0.175, 1.05]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "size": {"standard": "ansi_b"}}));
+    check(&mut s, [7.0, 1.05, 0.35, 1.05]);
 }
 
 /// A sheet's general tolerances, as `drawing.inspect` lists its cells.
@@ -192,13 +234,13 @@ fn a_template_applied_restyles_the_sheets_and_moves_nothing() {
 
 /// A drawing saved as a template file starts new drawings and restyles others, with nothing of its
 /// model: a copy of the built-in with a company's changes is a template of its own. A later save
-/// changes no drawing made from it. Only a .json path is taken, and only inside
-/// the folders an agent may use while a scope is active.
+/// changes no drawing made from it. Only a .scdwgt path (or a .scdwg or .json name) is taken,
+/// and only inside the folders an agent may use while a scope is active.
 #[test]
 fn a_template_file_saves_and_starts_drawings() {
     let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
     let folder = Folder::new("drawing-template");
-    let path = folder.path("company-a3.scdwg");
+    let path = folder.path("company-a3.scdwgt");
     // The company's name written into the built-in block, and its general tolerances typed over it.
     let mut block = solidcraft_geom::title_block::default_block();
     let owner = block.cells.iter_mut().find(|cell| cell.name == "legal_owner").unwrap();
@@ -226,8 +268,8 @@ fn a_template_file_saves_and_starts_drawings() {
     let applied = run(&mut s, "drawing.template.apply", json!({"template": path, "dry_run": true}));
     assert_eq!(applied["changed"], json!([]), "the file now holds this drawing's own format: {applied}");
     for (command, p, why) in [
-        ("drawing.template.save", json!({"path": folder.path("company.txt")}), "`path` must be a .json or .scdwg file"),
-        ("drawing.template.save", json!({}), "`path` must be a .json or .scdwg file"),
+        ("drawing.template.save", json!({"path": folder.path("company.txt")}), "`path` must be a .scdwgt file"),
+        ("drawing.template.save", json!({}), "`path` must be a .scdwgt file"),
         ("drawing.create", json!({"template": folder.path("missing.json")}), "template `"),
         ("drawing.create", json!({"template": "company"}), "no template `company`"),
     ] {
@@ -245,8 +287,39 @@ fn a_template_file_saves_and_starts_drawings() {
         let refusal = refused(&mut s, "drawing.create", json!({"template": path}));
         assert!(refusal.contains("outside the folders this agent may use"), "{refusal}");
     });
-    // A .json name gets the .scdwg file beside it, inside the scope as the name asked.
-    assert!(std::path::Path::new(&inside.path("ok.scdwg")).is_file() && !std::path::Path::new(&outside.path("no.scdwg")).exists());
+    // A .json name gets the .scdwgt file beside it, inside the scope as the name asked.
+    assert!(std::path::Path::new(&inside.path("ok.scdwgt")).is_file() && !std::path::Path::new(&outside.path("no.scdwgt")).exists());
+}
+
+/// Templates are .scdwgt files. One saved before as .scdwg (the same drawing container, only named
+/// so) still starts drawings and applies, and a save asked for under a .scdwg or .json name goes
+/// beside it as .scdwgt, the reply naming the name asked for.
+#[test]
+fn templates_save_as_scdwgt_and_scdwg_templates_still_open() {
+    let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
+    let folder = Folder::new("drawing-template-extension");
+    let current = folder.path("Shop.scdwgt");
+    let saved = run(&mut s, "drawing.template.save", json!({"path": current}));
+    assert_eq!((saved["path"].as_str(), saved.get("renamed_from")), (Some(current.as_str()), None), "{saved}");
+    let upper = folder.path("Upper.SCDWGT");
+    assert_eq!(run(&mut s, "drawing.template.save", json!({"path": upper}))["path"].as_str(), Some(upper.as_str()), "any case");
+    // A template saved before as a drawing file: the same bytes under the drawing extension.
+    let older = folder.path("Older.scdwg");
+    std::fs::copy(&current, &older).unwrap();
+    let first = open_one(&s);
+    run(&mut s, "drawing.template.apply", json!({"template": "iso-a4-part"}));
+    let applied = run(&mut s, "drawing.template.apply", json!({"template": older, "dry_run": true}));
+    assert_ne!(applied["changed"], json!([]), "the .scdwg file is read and differs from A4: {applied}");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.create", json!({"name": "From the drawing file", "template": older}));
+    assert_eq!(open_one(&s).sheets[0].sheet, first.sheets[0].sheet, "the .scdwg file's sheet");
+    // Saving under a .scdwg or .json name writes .scdwgt beside it and never the name asked.
+    for asked in [folder.path("Again.scdwg"), folder.path("Again.SCDWG"), folder.path("Plain.json")] {
+        let saved = run(&mut s, "drawing.template.save", json!({"path": asked}));
+        let written = std::path::Path::new(&asked).with_extension("scdwgt").to_string_lossy().into_owned();
+        assert_eq!((saved["path"].as_str(), saved["renamed_from"].as_str()), (Some(written.as_str()), Some(asked.as_str())), "{saved}");
+        assert!(std::path::Path::new(&written).is_file() && !std::path::Path::new(&asked).exists(), "{asked}");
+    }
 }
 
 /// Save the open drawing as a template and start another from the file.
@@ -401,6 +474,41 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
     assert_eq!(open_one(&s).name, s.doc.name);
 }
 
+/// A new drawing's first sheet documents the design it draws (#19009), so its title block shows the
+/// design's name, material and mass, and the design's name as its number until the drawing has one,
+/// also with standard views, a sheet named or no title block,
+/// and after a template is applied. A template saved from it still documents nothing.
+#[test]
+fn a_new_drawings_title_block_shows_the_design() {
+    let mut s = design();
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let cell = |made: &Value, name: &str| {
+        let cells = made["sheets"][0]["title_block_cells"].as_array().unwrap();
+        cells.iter().find(|cell| cell["name"] == name).map(|cell| cell["text"].clone()).unwrap_or(Value::Null)
+    };
+    let own = |s: &Session| json!({"source": ids::encode(open_one(s).own_source().unwrap()), "component": 0});
+    let made = run(&mut s, "drawing.create", json!({}));
+    assert_eq!(made["sheets"][0]["documents"], own(&s));
+    assert_eq!(cell(&made, "title"), json!(s.doc.name));
+    assert_eq!(cell(&made, "identification_number"), json!(s.doc.name), "the design's name until the drawing has a number");
+    assert_eq!(cell(&made, "material"), json!("Steel"));
+    let mass = cell(&made, "mass");
+    assert!(mass.as_str().is_some_and(|mass| mass.ends_with(" kg") && mass != "0.00 kg"), "{mass}");
+    for p in [json!({"standard_views": true}), json!({"first_sheet_name": "Front", "omit_first_sheet_title_block": true})] {
+        run(&mut s, "drawing.close", json!({}));
+        let made = run(&mut s, "drawing.create", p.clone());
+        assert_eq!(made["sheets"][0]["documents"], own(&s), "{p}");
+    }
+    run(&mut s, "drawing.template.apply", json!({"template": "iso-a2-part"}));
+    let applied = run(&mut s, "drawing.inspect", json!({}));
+    assert_eq!((&applied["sheets"][0]["documents"], cell(&applied, "title")), (&own(&s), json!(s.doc.name)), "kept by a template");
+    let folder = Folder::new("drawing-documents-template");
+    let template = run(&mut s, "drawing.template.save", json!({"path": folder.path("plain.scdwgt")}))["path"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let made = run(&mut s, "drawing.create", json!({"template": template}));
+    assert_eq!(made["sheets"][0]["documents"], own(&s), "a drawing from a saved template documents its own design");
+}
+
 /// A drawing's ids come from the session's id source: two sessions seeded alike make a drawing
 /// with the same ids (where a crash replay starts), another seed other ids. A file change keeps
 /// the source, so the same holds for a drawing made after `file.new`.
@@ -493,6 +601,7 @@ fn a_drawing_of_another_designs_file_is_made_only_of_a_design_there() {
     let made = run(&mut s, "drawing.create", json!({"source": folder.path("plate.sc")}));
     assert_eq!(made["sources"], json!([{"id": made["sources"][0]["id"], "path": "plate.sc"}]), "kept beside the design");
     assert_eq!(open_one(&s).own_source(), None);
+    assert_eq!(made["sheets"][0]["documents"], Value::Null, "a linked design's file can't be read yet, so it documents nothing");
     let drawn = s.doc.clone();
     let e = refused(&mut s, "drawing.view.base", json!({"sheet": made["sheets"][0]["id"]}));
     assert!(e.contains("not supported yet") && e.contains("linked design"), "{e}");
@@ -533,11 +642,9 @@ fn a_linked_source_is_never_read_as_the_design_the_drawing_is_in() {
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     assert_eq!(cells(&mut s), nothing);
-    // Its own source reads the design it is in.
+    // Its own source reads the design it is in, as a new drawing's first sheet does.
     run(&mut s, "drawing.close", json!({}));
-    let made = run(&mut s, "drawing.create", json!({}));
-    let own = json!({"source": made["sources"][0]["id"]});
-    run(&mut s, "drawing.sheet.set", json!({"sheet": made["sheets"][0]["id"], "documents": own}));
+    run(&mut s, "drawing.create", json!({}));
     assert_ne!(cells(&mut s), nothing, "the design's own fields");
 }
 
@@ -575,6 +682,42 @@ fn an_unknown_key_is_refused_and_changes_nothing() {
         (Updates::Deferred, LineGroup::Mm1, "Liberation Sans", 0)
     );
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
+}
+
+/// A drawing writes its lengths as decimals unless told to use fractional inches. `drawing.set`
+/// switches it, with the fraction kept when only the format is named again, and refuses what it
+/// can't round to, with nothing changed. The format is in what `drawing.inspect` reads.
+#[test]
+fn a_drawing_chooses_decimal_or_fractional_inches() {
+    use solidcraft_doc::drawing::length_format::LengthFormat;
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "Plate", "template": "iso-a4-part", "units": "in"}));
+    assert_eq!(open_one(&s).length_format, LengthFormat::Decimal);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!("decimal"));
+    let fraction = |s: &Session| open_one(s).length_format;
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 16 }, "16 unless told");
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 64}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "the fraction alone changes a fractional drawing");
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "named again, it keeps its fraction");
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!({"fractional_inch": {"denominator": 64}}));
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for (p, why) in [
+        (json!({"fraction_denominator": 12}), "1/2, 1/4"),
+        (json!({"fraction_denominator": 128}), "1/2, 1/4"),
+        (json!({"length_format": "fractional_inch", "fraction_denominator": 0}), "1/2, 1/4"),
+        (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
+        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+    ] {
+        let e = refused(&mut s, "drawing.set", p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(fraction(&s), LengthFormat::Decimal);
+    let e = refused(&mut s, "drawing.set", json!({"fraction_denominator": 8}));
+    assert!(e.contains("needs length_format fractional_inch"), "{e}");
 }
 
 /// The model's commands run with a drawing open or not, and the drawing's only while one is:
@@ -706,6 +849,55 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
         assert!(refused(&mut s, "drawing.set", json!({"line_group": bad})).ends_with(LINE_GROUP_REFUSED), "{bad}");
     }
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
+}
+
+/// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
+#[test]
+fn ansi_paper_keeps_the_template_line_group() {
+    let mut params = json!({
+        "template": "iso-a3-part",
+        "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+    });
+    assert_eq!(run(&mut design(), "drawing.create", params.clone())["line_group"], "0.5");
+    params["line_group"] = json!("0.7");
+    assert_eq!(run(&mut design(), "drawing.create", params)["line_group"], "0.7");
+}
+
+/// A drawing chooses whether its views draw tangent edges: hide when nothing chooses, so an older
+/// drawing draws as before. `drawing.set` changes it as one undo step and every view that doesn't
+/// choose follows it; a view's own choice wins. A template keeps it, so every drawing made from the
+/// template gets it, and the design saves it.
+#[test]
+fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
+    let folder = Folder::new("drawing-tangent-edges");
+    let (mut s, [front, top, _]) = crate::cmd::drawing_view::tests::three_views();
+    let edges = |s: &mut Session, view: u64| run(s, "drawing.view.inspect", json!({"view": ids::encode(view)}))["settings"]["tangent_edges"].clone();
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("hide"), &json!("default")));
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "drawing.set", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("show"), &json!("drawing")));
+    // A view that chooses keeps its choice.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"tangent_edges": "hide"}}));
+    assert_eq!((&edges(&mut s, top)["value"], &edges(&mut s, top)["from"]), (&json!("hide"), &json!("this")));
+
+    let path = folder.path("shop-a3.scdwgt");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    run(&mut s, "file.save", json!({"path": folder.path("block.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("block.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].tangent_edges, Some(solidcraft_doc::drawing_view::TangentEdges::Show));
+    let mut fresh = design();
+    assert_eq!(run(&mut fresh, "drawing.create", json!({"template": path}))["tangent_edges"], "show", "the template's choice");
+    assert_eq!(run(&mut design(), "drawing.create", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(run(&mut design(), "drawing.create", json!({}))["tangent_edges"], "hide", "the built-ins hide them");
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert!(refused(&mut s, "drawing.set", json!({"tangent_edges": "thin"})).contains("thin"));
 }
 
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";
@@ -893,6 +1085,36 @@ fn deleting_a_drawing_is_a_step_of_the_model() {
     assert!(Arc::ptr_eq(&s.doc.drawings[0], &a) && Arc::ptr_eq(&s.doc.drawings[1], &b), "back as they were");
     assert_eq!(s.open_drawing, None);
     assert!(refused(&mut s, "drawing.open", the(1)).contains("has no drawing"));
+}
+
+/// A drawing is opened or deleted by its name as well as its id, as a sheet is named: a name only
+/// one drawing has opens it, one two drawings share is refused naming both ids (the drawing open
+/// stays open), and a name no drawing has is refused. An id is tried first.
+#[test]
+fn a_drawing_is_opened_and_deleted_by_its_name() {
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "A"}));
+    let a = open_one(&s);
+    run(&mut s, "drawing.create", json!({"name": "B"}));
+    let b = open_one(&s);
+    run(&mut s, "drawing.create", json!({"name": "B"}));
+    let other = open_one(&s);
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!(run(&mut s, "drawing.open", json!({"drawing": "A"}))["id"], json!(ids::encode(a.id)));
+    assert_eq!(s.open_drawing, Some(a.id));
+    let e = refused(&mut s, "drawing.open", json!({"drawing": "B"}));
+    assert!(e.contains(&ids::encode(b.id)) && e.contains(&ids::encode(other.id)), "{e}");
+    assert!(refused(&mut s, "drawing.open", json!({"drawing": "Nope"})).contains("has no drawing"));
+    assert_eq!(s.open_drawing, Some(a.id));
+    assert!(refused(&mut s, "drawing.delete", json!({"drawing": "B"})).contains("give one's id"));
+    assert_eq!(run(&mut s, "drawing.delete", json!({"drawing": "A"})), json!({"deleted": ids::encode(a.id)}));
+    assert_eq!((names(&s), s.open_drawing), (vec!["B", "B"], None));
+    // A drawing named as another's id is found by that id.
+    run(&mut s, "drawing.open", the(b.id));
+    run(&mut s, "drawing.set", json!({"name": ids::encode(other.id)}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(other.id)}));
+    assert_eq!(s.open_drawing, Some(other.id));
 }
 
 /// A refused change leaves the drawing as it was, with no step, and a refused opening leaves the
@@ -1166,7 +1388,9 @@ fn inspect_lists_each_sheets_views_in_order() {
         settings: Default::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
+        rotation: 0.0,
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
@@ -1307,7 +1531,9 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
+        rotation: 0.0,
     })]);
     for _ in 1..MAX_VIEW_DEPTH {
         let id = d.allocate_id(&mut source).unwrap();
@@ -1321,7 +1547,9 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
+            rotation: 0.0,
         })]);
         made.push(id);
     }
@@ -1341,7 +1569,9 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
+        rotation: 0.0,
     };
     let more: Vec<Arc<View>> = (d.views.len()..MAX_VIEWS).map(|_| Arc::new(base(d.allocate_id(&mut source).unwrap()))).collect();
     let mut many = d.clone();
@@ -1362,7 +1592,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
 #[test]
 fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_doc::drawing::{Owner, SheetSketch};
     use solidcraft_sketch::Sketch;
 
@@ -1384,6 +1614,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
                 owner: Owner::Sheet(drawing.sheets[0].id),
                 name: "Sheet sketch".into(),
                 sketch: sheet_sketch.clone(),
+                format: false,
             }));
         }
         Ok(())
@@ -1408,7 +1639,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
 #[test]
 fn receiver_store_callback_failure_preserves_model_drawings_and_history() {
     use crate::cmd::sketch_store;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2011,7 +2242,7 @@ fn sheet_hatch_dots_are_eighty_real_disks_and_never_zero_length_strokes() {
         let Item::Fill { region } = item else { panic!("dot became a stroke: {item:?}") };
         assert!(region.holes.is_empty());
         let area = region.outer.signed_area().abs();
-        assert!((area - std::f64::consts::PI * 0.125_f64.powi(2)).abs() < 1e-10, "dot area {area}");
+        assert!((area - std::f64::consts::PI * 0.125_f64.det_powi(2)).abs() < 1e-10, "dot area {area}");
     }
     let prepared = built.scene.prepare().unwrap();
     let (svg, _) = solidcraft_io::paper::paper_svg(&prepared, &solidcraft_geom::paper::NoPictures, 300.0).unwrap();
@@ -2154,6 +2385,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         curve: record.sketch.curves[0].id.clone(),
         x: None,
         y: "x".into(),
+        z: None,
         start: "0".into(),
         end: "1".into(),
         variable_unit: solidcraft_sketch::VariableUnit::Number,
@@ -2295,7 +2527,7 @@ fn sheet_editor_owner_deletion_requires_finish_and_explicit_contents() {
 
 #[test]
 fn sheet_editor_existing_tools_make_paper_geometry_without_evaluating_the_model() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let (mut s, d, sk, made) = sheet_editor();
     let source = s.doc.clone();
     let model = s.model.state();
@@ -2657,7 +2889,13 @@ fn sheet_editor_same_numeric_id_in_two_drawings_and_model_never_retargets_geomet
     let model = s.doc.sketch(id).unwrap().clone();
     run(&mut s, "drawing.create", json!({"name": "First"}));
     s.edit_drawing("test", |drawing| {
-        drawing.sketches.push(Arc::new(SheetSketch { id, owner: Owner::Sheet(drawing.sheets[0].id), name: "Same id".into(), sketch: Sketch::new() }));
+        drawing.sketches.push(Arc::new(SheetSketch {
+            id,
+            owner: Owner::Sheet(drawing.sheets[0].id),
+            name: "Same id".into(),
+            sketch: Sketch::new(),
+            format: false,
+        }));
         Ok(())
     })
     .unwrap();
@@ -2724,7 +2962,7 @@ fn sheet_review_publication_revalidates_unchanged_sketch_records() {
     let mut other = (*next.sheet_sketch(sk).unwrap().as_ref()).clone();
     other.id = next.allocate_id(&mut IdSource::seeded(7608)).unwrap();
     other.name = "Unchanged invalid payload".into();
-    other.sketch.add_point(solidcore_record::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
+    other.sketch.add_point(cad_values::Vec2::new(4.0, 5.0), Some("invalid_point")).unwrap();
     other.sketch.points[1].pos.x = solidcraft_sketch::MAX_COORD;
     let invalid = Arc::new(other);
     next.sketches.push(invalid.clone());
@@ -2757,7 +2995,7 @@ fn sheet_review_shared_store_noop_keeps_the_document_and_record_arcs() {
 // W38a R6: existing 2D constructors use the sheet receiver and never its model's snaps.
 #[test]
 fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut s = design();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let model_id = s.active_sketch.unwrap();
@@ -2800,7 +3038,7 @@ fn sheet_next_snap_directives_cannot_modify_an_active_model_sketch() {
 
 #[test]
 fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params) in [
         ("sketch.circle.center", json!({"center":[30,40],"radius":5})),
@@ -2832,7 +3070,7 @@ fn sheet_next_circles_keep_analytic_centres_radii_and_paper_units() {
 
 #[test]
 fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, end, reversed) in [
         ("sketch.arc.center_point", json!({"center":[30,40],"start":[35,40],"sweep":90}), [30.0, 45.0], false),
@@ -2864,7 +3102,7 @@ fn sheet_next_arcs_keep_signed_direction_and_analytic_endpoints() {
 
 #[test]
 fn sheet_next_rectangle_variants_keep_their_constraints_and_construction_geometry() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     for (command, params, corners, construction) in [
         ("sketch.rectangle.center", json!({"center":[35,20],"corner":[55,30]}), [[15.0, 10.0], [55.0, 10.0], [55.0, 30.0], [15.0, 30.0]], 2),
         (
@@ -2972,7 +3210,7 @@ fn sheet_next_accept_computed_adopts_the_open_owner_entry_and_cancel_boundary() 
 
 #[test]
 fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_only() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     let mut s = design();
     s.doc_mut().units = "in".into();
@@ -3003,7 +3241,7 @@ fn sheet_next_curved_point_expressions_use_paper_defaults_and_keep_source_read_o
 // W38a R7: reuse the existing polygon and slot constructors as paper-sketch tools.
 #[test]
 fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{ConstraintKind, CurveKind};
     // Hand-derived vertices. A circumscribed square with apothem 10 has
     // vertices at (+/-10, +/-10); the edge-defined square has centre (40,30).
@@ -3128,7 +3366,7 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 
 #[test]
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
     for (command, params, centres) in [
         ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
@@ -3212,7 +3450,7 @@ fn sheet_next_polygon_and_slot_rejections_leave_the_source_and_history_untouched
 // W38a R8: the six point-parser sites not covered by R6's inch drawing.
 #[test]
 fn sheet_reviewer_curved_parser_sites_use_paper_mm_and_keep_expressions() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let cases = [
         (
             "circle through",
@@ -4079,7 +4317,7 @@ fn sheet_batch_move_scale_break_trim_and_drag_publish_only_the_selected_drawing(
 #[test]
 fn sheet_batch_extend_and_path_trim_keep_paper_geometry_without_model_pruning() {
     let (mut s, drawing, sketch, _) = sheet_editor();
-    s.doc_mut().new_model_param("10 mm", "mm");
+    s.doc_mut().new_model_param("10 mm", "mm").unwrap();
     run(&mut s, "sketch.line", json!({"points": [[30, 5], [30, 45]], "connect": false, "infer": false}));
     let extending = run(&mut s, "sketch.line", json!({"points": [[5, 25], [15, 25]], "connect": false, "infer": false}))["curves"][0]
         .as_str()
@@ -4398,7 +4636,7 @@ fn sheet_batch_command_capability_matrix_refuses_unsafe_record_families() {
 /// while its model path still interprets bare strings in the model's design unit.
 #[test]
 fn sheet_batch_typed_creator_points_use_paper_units_without_changing_model_units() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     fn typed(value: &mut Value, source: bool) {
         match value {
@@ -4971,7 +5209,7 @@ fn sheet_editor_restore_editor_preserves_ids_consumed_after_its_original() {
 /// Source A puts the inner rectangle wholly outside its former outer boundary;
 /// B returns it to [25,35], while C moves it to [30,40]. The actual source fields
 /// use millimetres even though sheet_editor's display/source units are inches.
-fn w38d_source_history_fixture() -> (Session, u64, u64, solidcore_record::Region2) {
+fn w38d_source_history_fixture() -> (Session, u64, u64, cad_values::Region2) {
     let (mut s, drawing, _, made, boundary) = sheet_fill_fixture(true);
     s.doc_mut().set_param("FillHistoryShift", "40 mm", Some("mm"), None).unwrap();
     let mut owner = (**s.doc.drawing(drawing).unwrap()).clone();
@@ -5195,4 +5433,63 @@ fn sheet_circumscribed_polygon_keeps_a_parameter_named_size_as_a_sheet_expressio
             .expect("the support circle is dimensioned");
         assert_eq!(dim.param.as_deref(), Some(expr), "{key}: the authored expression stays on the dimension");
     }
+}
+
+/// A drawing kept in a drawing file of its own (`.scdwg`, a Linked design): `drawing.save_file`
+/// writes it beside the part it draws, which it names relative to its folder, and the part's own
+/// file leaves it out from its next save. `doc.open` of the drawing file opens the part with the
+/// drawing open and nothing to save; an edit of the drawing saved with the design goes back to the
+/// drawing file, and the part's file still holds no drawing.
+#[test]
+fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
+    let folder = Folder::new("drawing-file");
+    let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    let made = run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.len(), 1, "a Unified design keeps it");
+    assert!(refused(&mut s, "drawing.save_file", json!({"path": folder.path("bracket.sc")})).contains(".scdwg"));
+    let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!((&saved["drawing"], &saved["moved_out"]), (&made["id"], &json!(true)), "the part's file holds it until saved");
+    let on_disk = solidcraft_io::read_drawing_file(&file).unwrap();
+    let paths: Vec<Option<&str>> = on_disk.sources.iter().map(|source| source.path.as_deref()).collect();
+    assert_eq!(paths, [Some("bracket.scprt")], "the part, relative to the drawing file's folder");
+    run(&mut s, "file.save", json!({}));
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty(), "the part's file leaves it out");
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.path.as_deref(), Some(part.as_str()), "the design it draws opens");
+    assert_eq!((&reply["drawing_file"]["drawing"], &reply["drawing_file"]["name"]), (&made["id"], &json!("Bracket drawing")));
+    assert_eq!(opened.open_drawing.map(ids::encode), made["id"].as_str().map(str::to_string));
+    assert!(!opened.is_dirty(), "opening a drawing file is no change to save");
+    assert_eq!(open_one(&opened).sources[0].path, None, "it draws the design it is in");
+    run(&mut opened, "drawing.set", json!({"name": "Renamed"}));
+    assert!(opened.is_dirty());
+    run(&mut opened, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Renamed", "saved back to its own file");
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty());
+    // Opened again on the same design, the drawing is the one already there.
+    let again = run(&mut opened, "drawing.open_file", json!({"path": file}));
+    assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
+}
+
+/// A drawing file opens only on the design it draws, and only a saved design keeps one.
+#[test]
+fn a_drawing_file_opens_only_on_the_design_it_draws() {
+    let folder = Folder::new("drawing-file-other");
+    let (part, file) = (folder.path("plate.scprt"), folder.path("plate.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({}));
+    let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert!(saved.get("moved_out").is_none() && !s.is_dirty(), "a new drawing kept in its own file is saved: {saved}");
+    let mut other = design();
+    let why = refused(&mut other, "drawing.save_file", json!({"path": folder.path("other.scdwg")}));
+    assert!(why.contains("open a drawing") || why.contains("save the design first"), "{why}");
+    assert!(refused(&mut other, "drawing.open_file", json!({"path": file})).contains("save the design first"));
+    run(&mut other, "file.save_as", json!({"path": folder.path("other.scasm")}));
+    let why = refused(&mut other, "drawing.open_file", json!({"path": file}));
+    assert!(why.contains("not this design") && other.doc.drawings.is_empty(), "{why}");
 }

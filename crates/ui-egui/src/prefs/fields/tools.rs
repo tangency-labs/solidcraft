@@ -13,6 +13,10 @@ macro_rules! tools_preferences {
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");
+            /// Creative Mode: pulls apply on release and a command pill floats above the selection
+            /// (`creative_mode`); off by default. The title-bar switch turns it on and off and this
+            /// remembers it; Settings shows no row for it.
+            creative_mode: bool = false, PAGE_TOOLS;
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).
@@ -74,11 +78,11 @@ macro_rules! tools_preferences {
             /// keeps it, as if New Body were picked by hand: `auto_operation` doesn't choose for it (#19870).
             /// Off by default: the window opens and chooses as before. Editing a feature keeps its operation.
             new_body_default: bool = false, PAGE_TOOLS => check_id("prefs.new_body_default");
-            /// Handles on the preview of a feature placed on a face (Rest, Boss, Snap Fit, and the Box,
-            /// Cylinder, Cone, Sphere, Torus and Coil): a marker that drags it across the model and, where
-            /// it can turn in the face, a ring that turns it. Off by default: a Rest, Boss or Snap Fit is
-            /// then placed by its click only, as before, and its Position input takes faces only; a
-            /// primitive by its fields, its inputs or the selection it opened with.
+            /// Handles on the preview of a feature placed on a face (Rest, Boss, Snap Fit, Emboss, and the
+            /// Box, Cylinder, Cone, Sphere, Torus and Coil): a marker that drags it across the model and,
+            /// where it can turn in the face, a ring that turns it. Off by default: a Rest, Boss or Snap
+            /// Fit is then placed by its click only, as before, and its Position input takes faces only; an
+            /// Emboss by its fields; a primitive by its fields, its inputs or the selection it opened with.
             placement_handles: bool = false, PAGE_TOOLS => check_tr("ui.placement_handles");
             /// Reuse a command's safe values and options after it succeeds, until the app closes. Off by default: each dialog opens with its usual defaults.
             remember_dialog_values: bool = false, PAGE_TOOLS => check_id_help("prefs.remember_dialog_values", "prefs.remember_dialog_values.help");

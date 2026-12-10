@@ -176,6 +176,162 @@ fn every_primitive_is_valid_at_every_level() {
     }
 }
 
+/// The check of some faces and edges of a valid body passes at every level, named through the
+/// body's record order; a face or edge past the record's is an argument error.
+#[test]
+fn a_local_check_passes_where_the_body_does() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let all_faces: Vec<usize> = (0..order.faces.len()).collect();
+    let all_edges: Vec<usize> = (0..order.edges.len()).collect();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        for (faces, edges) in [
+            (vec![0], vec![]),
+            (vec![1, 2], vec![0, 3]),
+            (all_faces.clone(), all_edges.clone()),
+        ] {
+            let r = b.check_local(&order, &faces, &edges, level).unwrap();
+            assert!(r.is_valid(), "{faces:?} {edges:?}, {level:?}: {r}");
+            assert_eq!(r.text, "");
+        }
+    }
+    let past = |faces: &[usize], edges: &[usize]| {
+        matches!(
+            b.check_local(&order, faces, edges, CheckLevel::All),
+            Err(Error::Argument)
+        )
+    };
+    assert!(past(&[order.faces.len()], &[]));
+    assert!(past(&[], &[order.edges.len()]));
+}
+
+/// A box's faces are planes whose u and v directions are square everywhere: none has a flat
+/// corner. A face past the record's is an argument error. (A surface with flat corners is
+/// SolidCraft's boundary surface over a loop of tangent arcs, tested where it is built.)
+/// The shared check's gap measure: a box's record from the kernel holds its curves on its
+/// vertices and its pcurves on its curves to rounding, and a vertex moved off its corner by 1e-4
+/// is measured at that distance, past the tolerance the agreement check refuses it at.
+#[test]
+fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(gap.gap < 1e-9, "a box's record agrees to rounding: {gap:?}");
+    assert!(gap.gap <= gap.tolerance);
+    crate::record_check::agreement(&record).unwrap();
+    let v = record.vertices.first_mut().unwrap();
+    v.point[0] += 1e-4;
+    let tolerance = v.tolerance;
+    assert!(
+        tolerance < 1e-4,
+        "the vertex's tolerance is under the move: {tolerance}"
+    );
+    assert!(crate::record_check::agreement(&record).is_err());
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(
+        (gap.gap - 1e-4).abs() < 1e-9,
+        "the moved vertex is the largest gap: {gap:?}"
+    );
+    assert!(
+        matches!(gap.record, crate::record_check::Record::Edge(_)),
+        "{gap:?}"
+    );
+}
+
+#[test]
+fn a_box_has_no_flat_corners() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    for f in 0..order.faces.len() {
+        assert_eq!(
+            b.face_flat_corners(&order, f).unwrap(),
+            Vec::<[f64; 3]>::new(),
+            "face {f}"
+        );
+    }
+    assert!(matches!(
+        b.face_flat_corners(&order, order.faces.len()),
+        Err(Error::Argument)
+    ));
+}
+
+/// A box's faces are rectangles: no loop crosses itself, and an index past the record's faces is
+/// an argument error. (A bow-tie loop is SolidCraft's Delete Face heal that grows a wall past a
+/// round, tested where the heal is built, T-3331.)
+#[test]
+fn a_box_has_no_crossing_loop() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let all: Vec<usize> = (0..order.faces.len()).collect();
+    assert_eq!(
+        b.faces_with_crossing_loop(&order, &all).unwrap(),
+        Vec::<usize>::new()
+    );
+    assert!(matches!(
+        b.faces_with_crossing_loop(&order, &[order.faces.len()]),
+        Err(Error::Argument)
+    ));
+}
+
+/// The local check runs the tolerance pass on the edges it is given. A box edge whose curve is
+/// moved 0.01 off its two faces (its tolerance is 5e-6) fails it there, with the pass's own
+/// reports (`SmBrep` list 2 about the edge's uses): its vertex/edge gaps (tests 0 and 2) and its
+/// edge/face gap (test 4). The whole check refuses the body too. The local check of an edge with
+/// no vertex or face of the moved one still passes.
+#[test]
+fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    // an edge with no vertex and no face of the moved one
+    let apart = with_body("move an edge", &b, |k, br| {
+        // the identity frame at (0.01, 0.01, 0.01): a move, as a placement holds it
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        let ends = |br: &Brep, e| solidcore::topology::edge::vertices(br, e, None);
+        let faces = |br: &Brep, e| solidcore::topology::edge::faces(br, e, None);
+        let (mv, mf) = (ends(br, moved)?, faces(br, moved)?);
+        for i in 1..order.edges.len() {
+            let e = crate::order::edge(&order, i).expect("a record edge");
+            if ends(br, e)?.iter().all(|v| !mv.contains(v))
+                && faces(br, e)?.iter().all(|f| !mf.contains(f))
+            {
+                return Ok(i);
+            }
+        }
+        panic!("a box has an edge apart from each of its edges");
+    })
+    .unwrap();
+    assert!(!b.check(CheckLevel::Basic).unwrap().is_valid());
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    assert!(!local.is_valid(), "{local}");
+    let pass = |test: u32| {
+        local.text.lines().any(|l| {
+            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.ends_with("[owner SmEdgeuse]")
+        })
+    };
+    assert!(pass(4), "the edge/face gap: {local}");
+    assert!(pass(0) && pass(2), "the vertex/edge gaps: {local}");
+    let r = b
+        .check_local(&order, &[], &[apart], CheckLevel::Basic)
+        .unwrap();
+    assert!(r.is_valid(), "edge {apart}: {r}");
+}
+
 /// A vertex whose tolerance is below the body's fails the check with its numbered line; a
 /// vertex pointing at no vertexuse fails `ValidatePointers`, and `AssertValid` is then skipped.
 #[test]
@@ -942,6 +1098,7 @@ fn scramble(br: &mut Brep) {
 /// ([`Error::Empty`]), a solid's result that is no solid ([`Error::NotSolidBecause`]), and a kernel
 /// error after the body was edited. Each edit first changes what the body carries.
 #[test]
+#[allow(deprecated)] // the refusal is a bare status
 fn a_refused_edit_leaves_the_body_as_it_was() {
     all_fixes();
     let b = kept_body();
@@ -1796,6 +1953,18 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     crate::record_check::validate(&completed).unwrap();
     crate::record_check::agreement(&completed).unwrap();
     assert!(crate::pcurve::import_check_failure(&completed).is_none());
+    // The completed record is the kernel's own, so it is not held to the item cap for input:
+    // the budget is the file's, set where the file is read. A record past that cap may still
+    // disagree with its geometry, but its size is not the reason it is refused.
+    let mut large = completed.clone();
+    large.edges[0].curve = Curve::Polyline {
+        points: (0..solidcore_record::brep::MAX_ITEMS)
+            .map(|i| [i as f64 * 1e-6, 0., 0.])
+            .collect(),
+    };
+    assert_eq!(large.validate().map_err(|e| e.0), Err("item budget"));
+    let why = crate::pcurve::import_check_failure(&large).unwrap_or_default();
+    assert!(!why.contains("the completed record is invalid"), "{why}");
     // A completion that leaves a trim over only the first half of its edge's interval, as
     // rebuilding a split edge's trim by sampling did for a real model, is refused by the
     // record's validity check, so the import keeps the record it had.
@@ -1894,4 +2063,126 @@ fn pcurves_of_malformed_records_are_refused_as_invalid() {
     assert!(matches!(one(&collapsed, [0., 1.]), Err(Error::Invalid(_))));
     // And a well-formed one still gets its pcurve.
     assert!(one(&line, [0., 1.]).is_ok());
+}
+
+/// The public reducer must carry the new Core orientation refusal through Ops,
+/// rather than flattening its typed cause into an unexplained `SM_ERR` status.
+#[test]
+#[allow(deprecated)] // the other mass failures keep their bare status
+fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
+    use solidcore::error::mass::MassFailure;
+    let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.], [0.5, 0.5, 0.]];
+    // Four nondegenerate coplanar facets form a zero-volume tetrahedral incidence;
+    // the fifth record repeats the first, so this is only the new duplicate path.
+    let indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3, 0, 2, 1];
+    let error = crate::reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+    assert_eq!(
+        error,
+        Error::Refused {
+            operation: "mesh.reduce",
+            reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "mesh.reduce: {}",
+            MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON
+        )
+    );
+    // Existing mass failures still retain their old status-only policy.
+    let other = solidcore::error::Failure::new("mass::op", MassFailure::Integrand).into_error();
+    assert_eq!(
+        crate::error::status(other),
+        Error::Status(solidcore::error::SM_ERR)
+    );
+}
+
+/// Periodic seam completion on a solid with an internal void (3 regions, 2 shells): shifting a
+/// periodic cylindrical wall's trims by one full period triggers a real seam completion through
+/// `to_kernel_enclosing_first` + `to_record`, and the completed record keeps its void region
+/// and outer-first shell order intact.
+#[test]
+fn periodic_seams_complete_on_a_voided_solid() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::brep::enclosing::containment_tests;
+    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_record::brep::{Curve2, Loop, Surface};
+
+    let mut k = solidcore::Kernel::default();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+    let inner = create_box(&mut k, Point3::new(-2.0, -2.0, 6.0), 4.0, 4.0, 8.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (mut record, _) = to_record(&mut k, &mut b).unwrap();
+    assert_eq!(record.regions.len(), 3);
+    assert_eq!(record.shells.len(), 2);
+
+    // Shift every UV trim of the cylindrical wall by one period (+period in u) without moving
+    // `face.domain` past its natural domain, so `complete_periodic_seams_noted` must translate
+    // them back into the base period.
+    let mut shifted = false;
+    for face in &mut record.faces {
+        if !matches!(face.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let surface = solidcore_convert::surface(face.parameters()).unwrap();
+        let period = solidcore::eval::SurfaceEval::new(&surface)
+            .unwrap()
+            .domain()
+            .period[0]
+            .expect("cylinder u-period");
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                match &mut u.pcurve {
+                    Curve2::Spline { points, .. } => {
+                        for p in points {
+                            p[0] += period;
+                        }
+                    }
+                    Curve2::RationalSpline { homogeneous, .. } => {
+                        for p in homogeneous {
+                            p[0] += period * p[2];
+                        }
+                    }
+                }
+            }
+        }
+        shifted = true;
+    }
+    assert!(shifted, "expected at least one cylindrical face");
+
+    let before_ctrl = containment_tests();
+    let _ = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ctrl,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_seam = containment_tests();
+    let (completed, skipped) = crate::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert_eq!(
+        containment_tests() - before_seam,
+        0,
+        "complete_periodic_seams_noted must skip containment tests"
+    );
+    assert!(skipped.is_none(), "unexpected skip: {skipped:?}");
+    let (completed, _origins) = completed.expect("shifted periodic trims should complete");
+    assert_eq!(completed.regions.len(), 3);
+    assert_eq!(completed.shells.len(), 2);
+    let material = completed
+        .regions
+        .iter()
+        .find(|r| r.shells.len() == 2 && !r.void)
+        .expect("material region with 2 shells");
+    let void = completed
+        .regions
+        .iter()
+        .find(|r| r.void)
+        .expect("void region");
+    assert_eq!(void.shells, vec![material.shells[1]]);
+    crate::record_check::validate(&completed).unwrap();
+    crate::record_check::agreement(&completed).unwrap();
 }

@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -9,7 +10,7 @@ use solidcraft_engine::geom::prelude::*;
 /// the pointer's reach, the reach every other snap uses.
 #[test]
 fn a_line_end_that_turns_to_an_axis_stays_within_the_pointer_reach() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -38,7 +39,7 @@ fn a_line_end_that_turns_to_an_axis_stays_within_the_pointer_reach() {
 /// Horizontal constraint: the inference is bounded, not gone (#16994).
 #[test]
 fn a_line_end_within_the_pointer_reach_still_turns_to_the_axis() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -156,7 +157,7 @@ fn repeated_first_point_is_neutral_and_drawing_can_continue() {
 /// with.
 #[test]
 fn a_squared_corner_keeps_its_snap_only_where_it_was_clicked() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     for command in ["sketch.rectangle.two_point", "sketch.rectangle.center"] {
         let mut tool = super::Tool::for_command(command).unwrap();
         tool.pts.push((Vec2::new(20.0, 0.0), None));
@@ -170,4 +171,103 @@ fn a_squared_corner_keeps_its_snap_only_where_it_was_clicked() {
         assert_eq!(moved, (Vec2::new(50.0, 30.0), None), "{command}: moved to the square");
         assert_eq!(free, (Vec2::new(50.0, 25.0), snap), "{command}: without the chord");
     }
+}
+
+/// Circle r 10 at (20, 10), a tool's first click at (-20, -10), then the pointer onto the
+/// circle 0.53 mm along the rim from the point a line from the first click would touch it at
+/// (#26395). Returns the hovered point, the tangent point and the sketch points after the click.
+fn click_near_a_tangent_point(command: &str, align_points: bool) -> (cad_values::Vec2, cad_values::Vec2, Vec<cad_values::Vec2>) {
+    use cad_values::Vec2;
+    let (o, r, first) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
+    let to_first = first - o;
+    let turn = (r / to_first.length()).det_acos();
+    let along = to_first.y.det_atan2(to_first.x) + turn;
+    let tangent = o + Vec2::new(along.det_cos(), along.det_sin()) * r;
+    let pointer = o + Vec2::new((along + 0.053).det_cos(), (along + 0.053).det_sin()) * r;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.sketch_align_points = align_points;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [o.x, o.y], "radius": r})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.step(&json!({"start": command})).unwrap();
+    h.step(&json!({"move": {"sketch": [first.x, first.y]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [first.x, first.y]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move": {"sketch": [pointer.x, pointer.y]}})).unwrap();
+    h.frames(2);
+    let at = h.call("ui.at", json!({"sketch": [pointer.x, pointer.y]}))["result"].clone();
+    let at = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let (hovered, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+    h.step(&json!({"click": {"sketch": [pointer.x, pointer.y]}})).unwrap();
+    h.frames(2);
+    if h.app.tool.as_ref().is_some_and(|t| !t.pts.is_empty()) {
+        // 3-Point Arc and Slot take one more point, away from the circle.
+        h.step(&json!({"move": {"sketch": [-20, 20]}})).unwrap();
+        h.step(&json!({"click": {"sketch": [-20, 20]}})).unwrap();
+        h.frames(2);
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    (hovered, tangent, sk.points.iter().map(|p| p.pos).collect())
+}
+
+/// #26395: a drawing tool's second click lands where its hover showed, with "Line up with other
+/// sketch points" off or on. A click takes the tool out of the app while it runs, and with the
+/// preference off "no tool" read as the Line tool, so the click took the Line's tangent point.
+#[test]
+fn a_tools_click_near_a_tangent_point_lands_where_it_hovered_26395() {
+    let mut off = Vec::new();
+    for command in ["sketch.rectangle.two_point", "sketch.circle.center", "sketch.arc.three_point", "sketch.slot.center_to_center"] {
+        for align_points in [false, true] {
+            let (hovered, tangent, points) = click_near_a_tangent_point(command, align_points);
+            assert!(hovered.dist(tangent) > 0.4, "{command}: the hover is off the tangent point: {hovered:?}");
+            let placed = points.iter().copied().min_by(|a, b| a.dist(hovered).total_cmp(&b.dist(hovered))).unwrap();
+            if placed.dist(hovered) > 1e-6 {
+                off.push(format!("{command}, align {align_points}: placed {placed:?}, hovered {hovered:?}, tangent {tangent:?}"));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{off:#?}");
+}
+
+/// The Line tool keeps its tangent inference on the click, preference off or on.
+#[test]
+fn a_line_click_near_a_tangent_point_takes_the_tangent_point() {
+    for align_points in [false, true] {
+        let (hovered, tangent, points) = click_near_a_tangent_point("sketch.line", align_points);
+        assert!(hovered.dist(tangent) < 1e-6, "align {align_points}: the hover shows the tangent point: {hovered:?}, {tangent:?}");
+        assert!(points.iter().any(|p| p.dist(tangent) < 1e-6), "align {align_points}: no point at {tangent:?}: {points:?}");
+    }
+}
+
+/// #29215: in a 3D sketch, a corner added with Include 3D Geometry is offered as a 3D point
+/// (`{wire}:0`). The Coincident tool takes it as that included point, which holds a 3D line's
+/// end where the corner is, not as the model vertex under it, which it would project onto the
+/// sketch plane. A tool that takes no 3D point still sees no point there.
+#[test]
+fn coincident_takes_an_included_3d_corner_as_itself() {
+    use crate::viewport::Hit;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let link = h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap()["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wire = {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let node = Hit::SketchPoint3d { sketch, id: format!("{wire}:0"), at: cad_values::Vec3::new(40.0, 20.0, 10.0) };
+    assert_eq!(super::active_entity(&h.app, std::slice::from_ref(&node), "sketch.constraint.coincident"), Some((wire, false)));
+    assert_eq!(super::active_entity(&h.app, &[node], "sketch.constraint.horizontal"), None);
 }

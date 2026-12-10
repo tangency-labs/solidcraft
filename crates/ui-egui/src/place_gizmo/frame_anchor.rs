@@ -20,12 +20,13 @@
 //! no option. The handles are published as `frame_anchor:<anchor>`, `frame_anchor:position`,
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, vec2};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
 use solidcraft_engine::doc::{Document, ModelState};
@@ -85,10 +86,10 @@ const FINE_TURN_STEP_DEG: f64 = 1.0;
 /// Sections kept laid out: the view's (with `locate`) and the dialog's (without), and a few more.
 const CACHED: usize = 4;
 /// The tooltips.
-const DOT_TIP: &str = "ui.frame_hot_point_tip";
-const MARKER_TIP: &str = "ui.frame_locate_tip";
+const DOT_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_hot_point_tip");
+const MARKER_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_locate_tip");
 const ARROW_TIPS: [&str; 2] = ["ui.frame_arrow_a_tip", "ui.frame_arrow_b_tip"];
-const ROTATE_TIP: &str = "ui.frame_rotate_tip";
+const ROTATE_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_rotate_tip");
 /// The arrows' letters, as in the dialog's Offset A and Offset B, and their handles' names.
 const ARROW_LETTERS: [&str; 2] = ["A", "B"];
 const ARROW_HANDLES: [&str; 2] = ["frame_anchor:arrow_a", "frame_anchor:arrow_b"];
@@ -420,7 +421,7 @@ impl Moved {
     const NONE: Moved = Moved { turn: 0.0, shift: [0.0, 0.0] };
 
     fn apply(&self, at: Vec2, p: Vec2) -> Vec2 {
-        let (c, s) = (self.turn.cos(), self.turn.sin());
+        let (c, s) = (self.turn.det_cos(), self.turn.det_sin());
         let (dx, dy) = (p.x - at.x, p.y - at.y);
         Vec2::new(at.x + dx * c - dy * s + self.shift[0], at.y + dx * s + dy * c + self.shift[1])
     }
@@ -493,7 +494,7 @@ fn turn_of(sh: &Shown, proj: &Proj) -> Option<Turn> {
 /// out from the circle and `t_px` along it (screen points), as [`ring`] takes it.
 fn arc_point(view: &SectionView, proj: &Proj, arc: Turn, a: f64, r_px: f32, t_px: f32) -> Option<Pos2> {
     let (r, t) = (arc.radius + f64::from(r_px) * arc.per_px, f64::from(t_px) * arc.per_px);
-    let (c, s) = (a.cos(), a.sin());
+    let (c, s) = (a.det_cos(), a.det_sin());
     proj.to_screen(view.world(Vec2::new(view.at.x + r * c - t * s, view.at.y + r * s + t * c)))
 }
 
@@ -607,11 +608,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
             Target::Arrow(i) => {
                 if let (Some(slot), Some(id), Some(Some(a))) = (arrow_hits.get_mut(i), arrow_ids.get(i), arrows.get(i)) {
-                    *slot = Some(ui.interact(arrow_area(a), *id, egui::Sense::drag()));
+                    *slot = Some(motion::handle(ui, arrow_area(a), *id, egui::Sense::drag()));
                 }
             }
-            Target::Rotate => rotate = Some(ui.interact(press_area(at), rotate_id, egui::Sense::drag())),
-            Target::Marker => marker = Some(ui.interact(press_area(at), marker_id, egui::Sense::drag())),
+            Target::Rotate => rotate = Some(motion::handle(ui, press_area(at), rotate_id, egui::Sense::drag())),
+            Target::Marker => marker = Some(motion::handle(ui, press_area(at), marker_id, egui::Sense::drag())),
         }
     }
     if marker.iter().chain(arrow_hits.iter().flatten()).chain(rotate.iter()).any(egui::Response::dragged) {
@@ -813,7 +814,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(tip));
+            r.clone().backing_on_hover_text(app.tr_by_id(tip));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });

@@ -154,7 +154,8 @@ impl<P: DeserializeOwned + JsonSchema + 'static> Contract for TypedContract<P> {
 }
 
 /// The most keys of one call that are looked at, and the longest key given a suggestion.
-pub(crate) const MAX_KEYS: usize = 64;
+#[doc(hidden)]
+pub const MAX_KEYS: usize = 64;
 const MAX_KEY_LEN: usize = 64;
 const MAX_MESSAGE_LEN: usize = 300;
 const MAX_WHOLE_LEN: usize = 4096;
@@ -197,7 +198,7 @@ fn error_path(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
 
 /// The top-level property names of a schema, following `allOf`/`anyOf`/`oneOf` and `$ref`s
 /// into the root's `$defs`.
-pub(crate) fn schema_keys(root: &Value) -> BTreeSet<String> {
+pub fn schema_keys(root: &Value) -> BTreeSet<String> {
     fn walk(root: &Value, node: &Value, out: &mut BTreeSet<String>, depth: usize) {
         if depth > 16 {
             return;
@@ -345,9 +346,24 @@ pub fn run_checked_as(s: &mut Session, p: &Value, id: &str, handler: Run) -> Res
 /// this is exactly `handler(s, p)`.
 pub fn run_checked(s: &mut Session, p: &Value, id: &str, contract: &dyn Contract, handler: Run) -> Result<Value> {
     let level = s.param_check;
+    checked_value(level, p, id, contract, || handler(s, p))
+}
+
+/// Check a read-only query against its registered command contract without
+/// constructing or cloning an editing session on the caller's thread.
+pub fn run_read_query_checked(level: ParamCheck, p: &Value, id: &str, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    run_detached_checked(level, p, id, handler)
+}
+
+pub(crate) fn run_detached_checked(level: ParamCheck, p: &Value, id: &str, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let Some(contract) = crate::cmd::find_command(id).and_then(|command| command.contract) else { return handler() };
+    checked_value(level, p, id, contract, handler)
+}
+
+fn checked_value(level: ParamCheck, p: &Value, id: &str, contract: &dyn Contract, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let recording = record::enabled();
     if level == ParamCheck::Off && !recording {
-        return handler(s, p);
+        return handler();
     }
     let issues = contract.check(p);
     if level == ParamCheck::Strict
@@ -358,7 +374,7 @@ pub fn run_checked(s: &mut Session, p: &Value, id: &str, contract: &dyn Contract
         }
         return Err(bad(id, first.message.clone()));
     }
-    let result = handler(s, p);
+    let result = handler();
     if recording && !issues.is_empty() {
         record::note(id, &issues, Some(&result), p);
     }

@@ -1,20 +1,78 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
+use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::weld::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
+use solidcraft_feature_weld::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
+/// The longest id or system name a point's [`PickSource`] holds, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
 pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
-pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area"];
+/// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
+/// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
+/// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
+pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
+/// accepts them; the panel does not list them yet (Q277).
+pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
+/// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
+/// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
+pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
+/// The roots on a backing strip, the only ones a `backing` pick goes with.
+pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
+/// ISO 6947:2019 main welding positions.
+pub const POSITIONS: &[&str] = &["PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PJ", "PK"];
+/// Quality-level standards, each with levels B, C and D; saved as e.g. `ISO 10042-C`.
+pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1", "ISO 13919-2"];
+
+/// A design's execution class to EN 1090-2 (#24180 W43): the class name only; the app derives no
+/// requirement from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionClass {
+    #[serde(rename = "EXC1")]
+    Exc1,
+    #[serde(rename = "EXC2")]
+    Exc2,
+    #[serde(rename = "EXC3")]
+    Exc3,
+    #[serde(rename = "EXC4")]
+    Exc4,
+}
+impl ExecutionClass {
+    pub const ALL: [ExecutionClass; 4] = [Self::Exc1, Self::Exc2, Self::Exc3, Self::Exc4];
+    /// Its name, `EXC1` to `EXC4`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exc1 => "EXC1",
+            Self::Exc2 => "EXC2",
+            Self::Exc3 => "EXC3",
+            Self::Exc4 => "EXC4",
+        }
+    }
+    /// The class named `name`, if it is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+/// A saved execution class, read leniently: a name this build does not know is dropped rather than
+/// refusing the design.
+pub fn deserialize_execution_class<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ExecutionClass>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.as_ref().and_then(serde_json::Value::as_str).and_then(ExecutionClass::named))
+}
+pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
+/// A label shown in place of W<n>.
+pub const MAX_LABEL_BYTES: usize = 16;
+const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
-        "fillet" => &["a", "z", "z1", "z2", "s"],
+        "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w"],
+        "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -53,6 +111,60 @@ pub struct WeldPick {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
+    /// The persistent name of the face or edge picked (`F2:+z`, `F1:+x|F1:+z`), which finds it
+    /// again after its part changes ([`crate::weld_follow`], T80). Older designs have none: their
+    /// picks are named the first time the weld follows its parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where a weld's place (a spot's or stud's point, a seam's corner) sits on its flat face: its
+    /// distance in from two straight edges of the face, found again by their names, so a face that
+    /// slides in its own plane takes the place along ([`crate::weld_follow`]). Set the first time
+    /// the weld follows its parts; older designs and places on curved faces have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_edges: Option<FromEdges>,
+    /// The id a spot weld's point has in the system it came from (#24180), kept for good: on the
+    /// point, so spots that share one weld keep their own ids, and apart from the weld's label,
+    /// which the user may change. On a fixed point of a spot weld only. Older designs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PickSource>,
+}
+/// Where a spot weld's point came from ([`WeldPick::source`]): its id there, and the system (the
+/// originating program or data set, as the user named it; never a file's path). The two together
+/// identify the spot: one id is used once in a system, and once among the points with no system.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickSource {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+impl PickSource {
+    pub fn validate(&self) -> Result<(), String> {
+        let text = |t: &str| !t.is_empty() && t.len() <= MAX_SOURCE_BYTES && t.trim() == t && !t.chars().any(char::is_control);
+        if !text(&self.id) || self.system.as_deref().is_some_and(|system| !text(system)) {
+            return Err(format!(
+                "a point's source id and system are 1 to {MAX_SOURCE_BYTES} bytes of text, with no control characters or spaces around them"
+            ));
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Display for PickSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.system {
+            Some(system) => write!(f, "`{}` of `{system}`", self.id),
+            None => write!(f, "`{}`", self.id),
+        }
+    }
+}
+/// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromEdges {
+    /// The two edges' persistent names.
+    pub edges: [String; 2],
+    /// How far in from each, square to it, mm.
+    pub inward: [f64; 2],
 }
 impl WeldPick {
     pub fn validate(&self) -> Result<(), String> {
@@ -60,15 +172,54 @@ impl WeldPick {
         if points.iter().flatten().count() > 1 || points.iter().flatten().flatten().any(|v| !v.is_finite() || v.abs() >= 1e9) {
             return Err("a pick accepts at most one finite point, edge or face coordinate".into());
         }
+        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
+            return Err("a pick's name must be 1 byte to 1 MiB long".into());
+        }
+        if let Some(from) = &self.from_edges
+            && (from.edges.iter().any(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN)
+                || from.inward.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
+                || self.face.is_none())
+        {
+            return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
+        }
+        if let Some(source) = &self.source {
+            source.validate()?;
+            if self.point.is_none() {
+                return Err("a source id belongs to a fixed point".into());
+            }
+        }
         if self.point.is_some() {
-            if self.body.is_some() || self.index.is_some() {
-                return Err("a fixed point has no body or index".into());
+            if self.body.is_some() || self.index.is_some() || self.name.is_some() {
+                return Err("a fixed point has no body, index or name".into());
             }
         } else if self.body.as_ref().is_none_or(|b| b.trim().is_empty() || b.len() > 1024) || self.index.is_none_or(|i| i > 1_000_000) {
             return Err("an edge or face pick needs body and index".into());
         }
         Ok(())
     }
+}
+/// A weld's treatment, in the user's words: what the WPS or drawing asks for, not values the app
+/// picks or checks (#24180 W39).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldTreatment {
+    /// Pre-heat, e.g. `min 100 °C, interpass max 250 °C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, e.g. `stress relief 580 °C 2 h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub low_hydrogen: bool,
+}
+/// Non-destructive testing: each method's extent in per cent of the weld, and a free note.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeldNdt {
+    pub methods: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 /// Values evaluated at creation: millimetres except count and density (kg/m³).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,19 +244,80 @@ pub struct WeldSettings {
     pub both_sides: bool,
     pub staggered: bool,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// The user keeps the all-around mark off: a weld that runs closed round its joint does not get
+    /// it by itself ([`crate::weld_build::build_record`], T326). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_around_kept_off: bool,
     pub passes_shown: bool,
+    /// The pass layout shown when `passes_shown` is on: passes per layer, root first (none: one
+    /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<u32>,
     pub penetration_shown: bool,
     pub side: String,
     pub ends: String,
     pub process: Option<String>,
     pub spot_look: String,
+    /// A resistance seam's nugget depth (T353): the fraction, over 0 and under 1, of each of its
+    /// two sheets the nugget reaches into from the faying face; none: half
+    /// ([`crate::weld_seam::NUGGET_DEPTH`]). Drawn when `spot_look` shows the nugget. Left out of
+    /// the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
     pub overlap: Option<f64>,
+    /// The user's own silent bands by deviation key (`weld_tolerance::Deviation::key`), mm or
+    /// degrees; empty = the standards' values. Left out of the file when empty, so files without
+    /// it read as before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tolerances: BTreeMap<String, f64>,
+    /// ISO 6947 position, one of [`POSITIONS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    /// Quality level, `<one of QUALITY_STANDARDS>-<B|C|D>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Welding procedure specification reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wps: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ndt: Option<WeldNdt>,
+    /// Free text for the symbol's tail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail_text: Option<String>,
+    /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filler: Option<String>,
+    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, post-weld heat treatment, low
+    /// hydrogen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub treatment: Option<WeldTreatment>,
+    /// This weld's process texture switched off (Q266); otherwise its process's look shows
+    /// ([`crate::weld_process::look_of`]). Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain_texture: bool,
+    /// The stretch of its joint the weld runs along, where another part stands on the joint and
+    /// cuts it (T241): its start and end as fractions of the joint's run between the two parts
+    /// alone ([`crate::weld_joints::find_joints`]), `0 <= start < end <= 1`. None: the whole run.
+    /// Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<[f64; 2]>,
+    /// Which run of its two faces the weld lies along, where they meet in more than one (a wall's
+    /// edge crossing a hole in the face it stands on): `[place, runs]`, its place among those runs,
+    /// counted from 0 in the order [`crate::weld_joints::find_joints`] gives them, which each
+    /// part's own edges fix, so it holds as the parts move (T216), and how many runs there were.
+    /// The weld is refused when the faces no longer meet in that many runs, so a run that is gone
+    /// never moves it onto another (until it names its run with its faces, T306). None where the
+    /// faces meet once. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<[usize; 2]>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -129,27 +341,50 @@ impl Default for WeldSettings {
             both_sides: false,
             staggered: false,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
             all_around: false,
+            all_around_kept_off: false,
             passes_shown: false,
+            passes: Vec::new(),
             penetration_shown: false,
             side: "arrow".into(),
             ends: "square".into(),
             process: None,
             spot_look: "marks".into(),
+            nugget_depth: None,
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
+            tolerances: BTreeMap::new(),
+            position: None,
+            quality: None,
+            wps: None,
+            ndt: None,
+            tail_text: None,
+            filler: None,
+            treatment: None,
+            plain_texture: false,
+            stretch: None,
+            contact: None,
         }
     }
 }
 impl WeldSettings {
     /// Build the supported annotation subset from evaluated settings, also used by the form.
     /// The caller retains unsupported choices in this settings record; no symbol is invented.
-    pub fn symbol(&self) -> solidcraft_geom::weld::Result<Weld> {
-        use solidcraft_geom::weld::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+    pub fn symbol(&self) -> solidcraft_feature_weld::symbol_drawing::Result<Weld> {
+        use solidcraft_feature_weld::symbol_drawing::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+        if self.weld_type == "tack" {
+            // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
+            // "tack" goes in the tail after the process
+            let tail = Some(self.process.as_ref().map_or_else(|| "tack".to_owned(), |p| format!("{p}/tack")));
+            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail };
+            symbol.validate()?;
+            return Ok(symbol);
+        }
         let kind = match self.weld_type.as_str() {
             "fillet" => Kind::Fillet,
             "butt" if self.groove == "square" => Kind::SquareButt,
@@ -208,6 +443,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// The source ids its points carry ([`WeldPick::source`]).
+    pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
+        self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
@@ -215,7 +455,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -230,11 +471,18 @@ impl WeldSettings {
         for pick in self.picks.values().flatten() {
             pick.validate()?;
         }
+        if self.picks.iter().any(|(group, picks)| (group != "point" || self.weld_type != "spot") && picks.iter().any(|pick| pick.source.is_some())) {
+            return Err("a source id belongs to a spot weld's point".into());
+        }
+        let mut sources = BTreeSet::new();
+        if let Some(twice) = self.sources().find(|source| !sources.insert(*source)) {
+            return Err(format!("the source id {twice} is on two points"));
+        }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
-            ("groove", self.groove.as_str(), GROOVES),
+            ("groove", self.groove.as_str(), if FLARE_GROOVES.contains(&self.groove.as_str()) { FLARE_GROOVES } else { GROOVES }),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
-            ("root", self.root.as_str(), &["as_welded", "melt_through", "backing_run"][..]),
+            ("root", self.root.as_str(), ROOTS),
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),
             ("side", self.side.as_str(), &["arrow", "other"][..]),
             ("ends", self.ends.as_str(), &["square", "tapered", "rounded"][..]),
@@ -244,6 +492,18 @@ impl WeldSettings {
             if !allowed.contains(&value) {
                 return Err(format!("unknown {name}"));
             }
+        }
+        if let Some(backing) = self.picks.get("backing")
+            && (self.weld_type != "butt"
+                || !BACKING_ROOTS.contains(&self.root.as_str())
+                || !matches!(backing.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some()))
+        {
+            return Err("a backing pick is one face of a butt weld with a backing strip root".into());
+        }
+        if let Some(start) = self.picks.get("start")
+            && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
+        {
+            return Err("a start pick is one face".into());
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
@@ -260,20 +520,98 @@ impl WeldSettings {
                 return Err("tack sizes must match its mode; n must be a positive integer".into());
             }
         }
+        if !self.passes.is_empty() {
+            if !["fillet", "butt", "edge", "plug", "surfacing"].contains(&self.weld_type.as_str()) {
+                return Err("pass layouts are for fillet, butt, edge, plug and surfacing welds".into());
+            }
+            crate::weld_passes::check_layout(&self.passes).map_err(|e| e.to_string())?;
+        }
         if self.root_gap.is_some_and(|v| !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(&v)) {
             return Err("root gap must be finite and between 0 and 100000 mm".into());
         }
-        if self.process.as_ref().is_some_and(|p| !(1..=3).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_digit())) {
-            return Err("process must be 1-3 ASCII digits".into());
+        if self.process.as_deref().is_some_and(|p| !process_valid(p)) {
+            return Err("process must be ISO 4063 numbers of 1-3 digits, each with an optional variant (131-D), joined by + for a hybrid".into());
+        }
+        if self.position.as_deref().is_some_and(|p| !POSITIONS.contains(&p)) {
+            return Err("unknown welding position".into());
+        }
+        if self
+            .quality
+            .as_deref()
+            .is_some_and(|q| !q.rsplit_once('-').is_some_and(|(std, level)| QUALITY_STANDARDS.contains(&std) && ["B", "C", "D"].contains(&level)))
+        {
+            return Err("quality must be a known standard and level, e.g. ISO 5817-C".into());
+        }
+        for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128)] {
+            plain(name, value.as_deref(), max)?;
+        }
+        if let Some(t) = &self.treatment {
+            plain("pre-heat", t.preheat.as_deref(), 64)?;
+            plain("post-weld heat treatment", t.pwht.as_deref(), 128)?;
+            if t.preheat.is_none() && t.pwht.is_none() && !t.low_hydrogen {
+                return Err("treatment needs a pre-heat, a post-weld heat treatment or low hydrogen".into());
+            }
+        }
+        if let Some(ndt) = &self.ndt {
+            plain("ndt note", ndt.note.as_deref(), 256)?;
+            if (ndt.methods.is_empty() && ndt.note.is_none())
+                || ndt.methods.iter().any(|(m, e)| !NDT_METHODS.contains(&m.as_str()) || !e.is_finite() || *e <= 0. || *e > 100.)
+            {
+                return Err("ndt needs a method or a note; methods VT, PT, MT, UT, RT with an extent above 0 and at most 100 %".into());
+            }
         }
         if let Some(spans) = &self.spans {
             spans.validate()?;
         }
+        if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
+            return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
+        }
+        if let Some(f) = self.nugget_depth
+            && (self.weld_type != "seam" || !(f.is_finite() && f > 0. && f < 1.))
+        {
+            return Err("a nugget depth is a seam weld's, over 0 and under 1".into());
+        }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());
         }
+        if self
+            .tolerances
+            .iter()
+            .any(|(k, v)| !Deviation::ALL.iter().any(|d| d.key() == k) || !v.is_finite() || !(0.0..=MAX_DIMENSION_MM).contains(v))
+        {
+            return Err("tolerances need known deviation keys and finite values between 0 and 100000".into());
+        }
         Ok(())
     }
+
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
+    pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
+            .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
+    }
+}
+/// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.
+// shortcut: a variant is 1-3 capital letters, not checked against ISO 4063:2023's own list (paywalled); narrow once it is read.
+pub fn process_valid(p: &str) -> bool {
+    let digits = |n: &str| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    p.len() <= 32
+        && p.split('+').all(|part| match part.split_once('-') {
+            Some((n, v)) => digits(n) && (1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_uppercase()),
+            None => digits(part),
+        })
+}
+fn plain(name: &str, text: Option<&str>, max: usize) -> Result<(), String> {
+    if text.is_some_and(|t| t.trim().is_empty() || t.len() > max || !solidcraft_geom::plain_text::is_plain_line(t)) {
+        return Err(format!("{name} must be one plain line of at most {max} bytes"));
+    }
+    Ok(())
+}
+fn label_valid(label: &str) -> bool {
+    // A label like "W12" would read as another weld's number; spaces round it would hide that ("W3 ").
+    let number_like = label.strip_prefix('W').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    plain("label", Some(label), MAX_LABEL_BYTES).is_ok() && label.trim() == label && !number_like
 }
 fn dimension(v: f64) -> bool {
     v.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&v)
@@ -283,30 +621,90 @@ fn dimension(v: f64) -> bool {
 pub struct WeldRecord {
     pub id: u64,
     pub number: u32,
+    /// Shown in place of W<number> when set (Q210); the number stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub settings: WeldSettings,
     pub symbol: Option<Weld>,
+    /// Where its symbol sits in the 3D view when the user moved it (T309,
+    /// [`crate::weld_symbol_place`]); none: the default place. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WrittenRecord {
     id: u64,
     number: u32,
+    #[serde(default)]
+    label: Option<String>,
     settings: WeldSettings,
     #[serde(default)]
     symbol: Option<Weld>,
+    #[serde(default)]
+    symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
     fn try_from(r: WrittenRecord) -> Result<Self, String> {
-        if r.id == 0 || r.id > crate::MAX_FEATURE_ID || r.number == 0 || r.number > 1_000_000 {
+        if r.id == 0 || r.id > crate::MAX_FEATURE_ID || r.number == 0 || r.number > MAX_NUMBER || r.label.as_deref().is_some_and(|l| !label_valid(l))
+        {
             return Err("invalid weld identity".into());
         }
         r.settings.validate()?;
         if let Some(symbol) = &r.symbol {
             symbol.validate().map_err(|e| e.to_string())?;
         }
-        Ok(Self { id: r.id, number: r.number, settings: r.settings, symbol: r.symbol })
+        if let Some(place) = &r.symbol_place {
+            place.validate()?;
+        }
+        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place })
     }
+}
+impl WeldRecord {
+    /// What the table, the map and drawings show: the label, else W<number>.
+    pub fn name(&self) -> String {
+        self.label.clone().unwrap_or_else(|| format!("W{}", self.number))
+    }
+}
+/// The weld among `welds` that already has a point with one of `settings`' source ids, and that
+/// id: a source id names one spot in the design, so a weld that repeats one is refused.
+pub fn source_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Option<(&'a WeldRecord, &'a PickSource)> {
+    let wanted: BTreeSet<&PickSource> = settings.sources().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    welds.iter().find_map(|weld| weld.settings.sources().find(|source| wanted.contains(source)).map(|source| (weld, source)))
+}
+/// The number a new weld gets: one past the highest; None past the limit.
+pub fn next_number(welds: &[WeldRecord]) -> Option<u32> {
+    welds.iter().map(|w| w.number).max().unwrap_or(0).checked_add(1).filter(|n| *n <= MAX_NUMBER)
+}
+/// W1..Wn in creation order (ids grow with creation); labels stay.
+pub fn renumber(welds: &mut [WeldRecord]) {
+    let mut order: Vec<usize> = (0..welds.len()).collect();
+    order.sort_by_key(|&i| welds[i].id);
+    for (n, i) in (1..).zip(order) {
+        welds[i].number = n;
+    }
+}
+/// The number typed for weld `id` (W7 typed as W12); refused when another weld has it.
+pub fn set_number(welds: &mut [WeldRecord], id: u64, number: u32) -> Result<(), String> {
+    if !(1..=MAX_NUMBER).contains(&number) || welds.iter().any(|w| w.id != id && w.number == number) {
+        return Err(format!("W{number} is taken or out of range"));
+    }
+    welds.iter_mut().find(|w| w.id == id).ok_or("weld does not exist")?.number = number;
+    Ok(())
+}
+/// A label shown in place of W<n> for weld `id`, or None for W<n> again; unique among the welds.
+pub fn set_label(welds: &mut [WeldRecord], id: u64, label: Option<String>) -> Result<(), String> {
+    if let Some(l) = &label
+        && (!label_valid(l) || welds.iter().any(|w| w.id != id && w.label.as_ref() == Some(l)))
+    {
+        return Err(format!("label must be one plain line of at most {MAX_LABEL_BYTES} bytes, not W<number>, and unique"));
+    }
+    welds.iter_mut().find(|w| w.id == id).ok_or("weld does not exist")?.label = label;
+    Ok(())
 }
 /// Stream the list with a cap rather than allocating an unbounded saved list first.
 pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WeldRecord>, D::Error> {
@@ -320,8 +718,15 @@ pub(crate) fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Res
             let mut records = Vec::new();
             let mut ids = BTreeSet::new();
             let mut numbers = BTreeSet::new();
+            let mut labels = BTreeSet::new();
+            let mut sources = BTreeSet::new();
             while let Some(record) = seq.next_element::<WeldRecord>()? {
-                if records.len() >= MAX_WELDS || !ids.insert(record.id) || !numbers.insert(record.number) {
+                if records.len() >= MAX_WELDS
+                    || !ids.insert(record.id)
+                    || !numbers.insert(record.number)
+                    || record.label.as_ref().is_some_and(|l| !labels.insert(l.clone()))
+                    || record.settings.sources().any(|source| !sources.insert(source.clone()))
+                {
                     return Err(serde::de::Error::custom("too many welds or repeated weld identity"));
                 }
                 records.push(record);

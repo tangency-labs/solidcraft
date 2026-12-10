@@ -5,6 +5,19 @@
 
 use std::io::{Error, ErrorKind, Result};
 
+/// File metadata returned by [`stat`] / [`design_path_stat`]: whether the path names a regular
+/// file and its modification-time/size stamp (`None` when the platform keeps no times, as on
+/// wasm32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub is_file: bool,
+    pub stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+/// A file opened for reading at any position: what [`with_reader`] lends.
+pub trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -46,12 +59,30 @@ mod imp {
         touched();
         std::fs::metadata(path).map(|m| m.len())
     }
+    /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
+    /// of a file too large to [`read`], such as a `.zip`'s list of entries.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        check(path)?;
+        touched();
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(f(&mut file))
+    }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
         check(path).ok()?;
         touched();
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
+    }
+    /// Single metadata lookup returning both the regular-file check and modification stamp.
+    pub fn stat(path: &str) -> Result<FileStat> {
+        check(path)?;
+        touched();
+        let meta = std::fs::metadata(path)?;
+        Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -165,9 +196,18 @@ mod imp {
     pub fn len(path: &str) -> Result<u64> {
         FILES.with(|f| f.borrow().get(path).map(|b| b.len() as u64)).ok_or_else(|| missing(path))
     }
+    /// `f` with the file's bytes open for reading, to match the native signature.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
+        Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
+    }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {
         None
+    }
+    /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
+    pub fn stat(path: &str) -> Result<FileStat> {
+        FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -263,6 +303,9 @@ pub struct PathScope {
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
     /// inside design folders ([`PathScope::without_hidden`]).
     roots_skip_hidden: bool,
+    /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
+    /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
+    follow_open_design: bool,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -514,6 +557,18 @@ impl PathScope {
         self
     }
 
+    /// Whether a bridged server using this scope may follow whichever design is open in the app
+    /// (true only when the caller passed no explicit `--allow-path` folders, #26031).
+    pub fn with_follow_open_design(mut self, allow: bool) -> PathScope {
+        self.follow_open_design = allow;
+        self
+    }
+
+    /// Whether a bridged server using this scope may follow whichever design is open in the app.
+    pub fn follows_open_design(&self) -> bool {
+        self.follow_open_design
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -742,6 +797,12 @@ fn device_name(name: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
+/// Public form of [`device_name`] for callers that rename reserved stems (export / split-to-files)
+/// instead of refusing the whole path.
+pub fn is_windows_device_name(name: &str) -> bool {
+    device_name(name)
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -911,11 +972,47 @@ pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time:
     design_path_refusal(path, design).is_none().then(|| stamp(path)).flatten()
 }
 
+/// [`stat`] of a path a design names; `None` when [`design_path_refusal`] refuses it, which asks
+/// nothing of the disk or the network.
+pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileStat>> {
+    design_path_refusal(path, design).is_none().then(|| stat(path))
+}
+
+/// A font read may also use Windows' installed-font folders. This grant applies
+/// only to font reads, never to general file access or writes.
+fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, None) {
+        return Err(design_path_error(path, &why));
+    }
+    match check_design_path(path, None) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // PathScope resolves both roots and the file, so a link or .. cannot
+            // turn the font-folder grant into access to another folder.
+            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
+        }
+    }
+}
+
+fn windows_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
+        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
+        if let Some(local) = env("LOCALAPPDATA") {
+            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_design_path(&p.to_string_lossy(), None).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -966,6 +1063,50 @@ pub fn long_names(path: &std::path::Path) -> std::path::PathBuf {
         rest.push(name);
         at = parent;
     }
+}
+
+/// Whether two paths name the same file, judged from their text alone. It never asks the disk, so it
+/// suits the window thread, a file on a slow network share and a file that is gone. The paths are
+/// equal as written or once made absolute: redundant separators and `.` don't count, nor on Windows
+/// `/` against `\` or the drive letter's case (#27583). It doesn't guess how symlinks resolve `..`,
+/// and it never lowercases other names, because Windows can host case-sensitive folders. In the
+/// browser the in-memory file names are exact strings. A caller that may touch the disk can
+/// `canonicalize` both paths first.
+pub fn same_path_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
+        return a == b;
+    }
+    false
+}
+
+/// Whether two paths name the same file, asking the disk where that is safe: the one answer for
+/// "is this the open design / the file being moved / the linked file" (#27594). Equal text is the
+/// same file. Natively both paths are then canonicalized, which resolves symlinks and, on a
+/// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
+/// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
+/// not allowed, other than the host the other path is on, or a device) is never resolved: on
+/// Windows that connects to the host before any "network location" question. When either path
+/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
+/// file still matches its open editing session. In the browser it is [`same_path_text`].
+pub fn same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        if reachable(a, b)
+            && reachable(b, a)
+            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+        {
+            return a == b;
+        }
+    }
+    same_path_text(a, b)
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -1140,6 +1281,51 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A design's link to a network location not allowed is never resolved to see whether it is
+    /// an open design (Edit in Place asks that before the "network location" question), nor the
+    /// file a file command moves or trashes (#27594).
+    #[test]
+    fn same_file_never_resolves_a_refused_network_path() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
+        let calls = super::file_calls();
+        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
+            assert!(!super::same_file(&open, link), "{link}");
+            assert!(!super::same_file(link, &open), "{link}");
+        }
+        assert_eq!(super::file_calls(), calls, "a refused path was resolved");
+        // Two paths on the same server (a design opened from it) are still compared.
+        assert!(super::same_file(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_file_uses_the_filesystem_without_folding_case() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let path = dir.join("design.solidcraft");
+        std::fs::write(&path, b"identity test").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(super::same_file(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
+        assert!(!super::same_file(&text(&path), &text(&dir.join("other/design.solidcraft"))));
+        #[cfg(windows)]
+        assert!(super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+        #[cfg(unix)]
+        {
+            let link = dir.join("alias.solidcraft");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(super::same_file(&text(&path), &text(&link)));
+            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
+            if std::fs::read(&path).unwrap() != b"distinct" {
+                assert!(!super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::same_file(&text(&path), &text(&dir.join("./design.solidcraft"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn files_round_trip() {
         let dir = std::env::temp_dir().join(format!("solidcraft-vfs-{}", std::process::id()));
@@ -1772,6 +1958,32 @@ mod tests {
         assert!(!NetworkPolicy::default().allows("files.corp"), "empty by default");
     }
 
+    #[test]
+    fn installed_font_folders_grant_only_contained_font_reads() {
+        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let fonts = root.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        let font = fonts.join("Bold.ttf");
+        let outside = root.join("Outside.ttf");
+        std::fs::write(&font, b"font").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        super::scoped(Some(super::PathScope::new([])), || {
+            let dirs = || vec![fonts.clone()];
+            assert!(super::check_font_path(&font.to_string_lossy(), dirs()).is_ok());
+            assert!(super::check(&font.to_string_lossy()).is_err());
+            assert!(super::check_font_path(&outside.to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(&fonts.join("../Outside.ttf").to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(r"\\evil.example\fonts\Bold.ttf", dirs()).is_err());
+            #[cfg(unix)]
+            {
+                let link = fonts.join("Escape.ttf");
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                assert!(super::check_font_path(&link.to_string_lossy(), dirs()).is_err());
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The font file a design's sketch text names follows the same rule.
     #[test]
     fn a_design_font_file_on_a_network_location_is_refused() {
@@ -1842,7 +2054,7 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false };
+        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);

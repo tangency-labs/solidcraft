@@ -56,7 +56,18 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent,
+            centre_marks: None,
+            breaks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -70,12 +81,15 @@ pub(crate) fn plate() -> Drawing {
     let iso = ViewKind::Base { source: plate_id, view: ViewDirection::Named(NamedView::IsoFrontRight) };
     let full_size = ViewOverrides { scale: Some("1:1".parse().unwrap()), tangent_edges: Some(TangentEdges::Show), ..ViewOverrides::default() };
     add(&mut d, bolt_sheet, iso, ViewPlace::At([105.0, 148.5]), full_size, 5.0);
-    let corner = |edges: [&str; 2]| ModelPoint {
-        body: "Plate".into(),
-        origin_feature: 1,
-        edges: edges.map(String::from).to_vec(),
-        centre: false,
-        path: Vec::new(),
+    let corner = |edges: [&str; 2]| {
+        ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+            body: "Plate".into(),
+            origin_feature: 1,
+            edges: edges.map(String::from).to_vec(),
+            centre: false,
+            end_of_first: None,
+            path: Vec::new(),
+        })
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
     let measures = [
@@ -99,6 +113,7 @@ pub(crate) fn plate() -> Drawing {
             text,
             decimals: 1,
             override_text,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -416,7 +431,14 @@ fn full_block() -> TitleBlock {
     use solidcraft_geom::cell::{Content, Fit, HAlign, Part};
     let cell = |i: usize| {
         let (x, y) = ((i % 8) as f64 * 20.0 - 160.0, (i / 8) as f64 * 6.75);
-        let value = TextCell { content: Content(vec![Part::Text("-".into())]), cap_mm: 2.5, align: HAlign::Left, fit: Fit::default(), image: None };
+        let value = TextCell {
+            content: Content(vec![Part::Text("-".into())]),
+            cap_mm: 2.5,
+            align: HAlign::Left,
+            fit: Fit::default(),
+            image: None,
+            mass_unit: None,
+        };
         Cell { name: format!("cell_{i}"), rect_mm: [x, y, x + 20.0, y + 6.75], label: None, kind: CellKind::Text(value) }
     };
     TitleBlock { size_mm: Vec2::new(160.0, 54.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells: (0..64).map(cell).collect() }
@@ -1085,7 +1107,13 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
     use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
 
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
     // The readable origin and the unknown sketch entities together use the full budget.
@@ -1255,7 +1283,7 @@ fn paper_sketch_file() -> Value {
     let mut sketch = solidcraft_sketch::Sketch::new();
     let pts = [(15.0, 10.0), (55.0, 10.0), (55.0, 30.0), (15.0, 30.0)];
     for (i, (x, y)) in pts.into_iter().enumerate() {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..4 {
         sketch.add_line_pts(i + 1, (i + 1) % 4 + 1, Some(&format!("l{i}"))).unwrap();
@@ -1277,6 +1305,40 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
     assert_eq!(saved["sketches"][0]["sketch"]["constraints"][0]["value"], json!(40.0));
     assert_eq!(saved["sketches"][0]["sketch"]["constraints"][0]["param"], json!("Width"));
     assert_eq!(read(&saved).unwrap().to_json().unwrap(), loaded.to_json().unwrap());
+}
+
+#[test]
+fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    let mut sketch = Sketch::new();
+    for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
+        sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
+    }
+    sketch
+        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .unwrap();
+    let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
+    sketch.curves[line].construction = true;
+    sketch.curves[line].spline_handle_of = Some("s1".into());
+    assert!(sketch.validate_spline_handles().is_err());
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"] = json!(sketch);
+    let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
+    let loaded = read(&input).unwrap();
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
+    let repaired = &loaded.sketches[0].sketch;
+    repaired.validate_spline_handles().unwrap();
+    assert!(repaired.curves.iter().any(|curve| {
+        curve.construction && curve.spline_handle_of.as_deref() == Some("s1") && matches!(curve.kind, CurveKind::Line { a: 2, b: 4 })
+    }));
+    assert!(read(&file(&loaded)).unwrap().load_warnings.is_empty());
+
+    // Embedded drawings report the same repair through the design's load warnings.
+    let mut design = serde_json::to_value(crate::Document::new("Sheet repair")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+    design.drawings[0].sketches[0].sketch.validate_spline_handles().unwrap();
 }
 
 #[test]
@@ -1673,7 +1735,7 @@ fn sheet_sketch_resolution_reads_source_values_without_changing_the_record_or_mo
     assert_eq!(solved.report.dof, 0);
     let (width, height) = sheet_rectangle_size(&solved.sketch);
     assert!((width - 40.0).abs() < 1e-6 && (height - 20.0).abs() < 1e-6);
-    assert_eq!(solved.sketch.points[1].pos, solidcore_record::Vec2::new(15.0, 10.0));
+    assert_eq!(solved.sketch.points[1].pos, cad_values::Vec2::new(15.0, 10.0));
     assert_eq!(solved.sketch.points[1].exprs, owner.sketches[0].sketch.points[1].exprs);
     assert_eq!(solved.sketch.constraints[0].param.as_deref(), Some("Width"));
     assert_eq!(doc.to_json(), before);
@@ -1903,7 +1965,7 @@ fn staged_sheet_sketch_edit_changes_only_the_given_drawing_not_the_source_design
     assert!((sheet_rectangle_size(&staged.sheet_sketch(41).unwrap().sketch).0 - 60.0).abs() < 1e-6);
     assert_eq!(doc.to_json(), source, "a staged Drawing operation never publishes to the source design");
     assert!(Arc::ptr_eq(doc.drawing(id).unwrap().sheet_sketch(41).unwrap(), &old_record));
-    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, solidcore_record::Vec2::ZERO);
+    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, cad_values::Vec2::ZERO);
     assert_eq!(staged.sheet_sketch(41).unwrap().owner, Owner::Sheet(staged.sheets[0].id));
 }
 
@@ -1913,7 +1975,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let mut d = bare();
     let mut payload = Sketch::new();
     for i in 1..80 {
-        payload.add_point(solidcore_record::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
+        payload.add_point(cad_values::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..1000 {
         d.sketches.push(Arc::new(SheetSketch {
@@ -1921,6 +1983,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             owner: Owner::Sheet(d.sheets[0].id),
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
+            format: false,
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -1930,7 +1993,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let record = d.sheet_sketch(1000).unwrap().clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 1000, |sketch| {
-            sketch.add_point(solidcore_record::Vec2::new(3.0, 4.0), Some("over_cap"))?;
+            sketch.add_point(cad_values::Vec2::new(3.0, 4.0), Some("over_cap"))?;
             Ok(())
         })
         .unwrap_err()
@@ -1942,7 +2005,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
 
 #[test]
 fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{Constraint, ConstraintKind as K, Sketch};
     let mut sk = Sketch::new();
     let line = sk.add_line(Vec2::new(20.0, 15.0), Vec2::new(60.0, 15.0), None, None, None).unwrap();
@@ -1952,7 +2015,17 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     // current deduplication only in this hostile-size fixture, preserving the
     // original validation work at both sides of the production limit.
     for i in 0..703 {
-        sk.constraints.push(Constraint { id: format!("budget_h{i}"), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+        sk.constraints.push(Constraint {
+            id: format!("budget_h{i}"),
+            kind: K::Horizontal { l: line },
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
     sk.add_constraint(K::Radius { c: b, value: 5.0 }, None).unwrap();
@@ -1960,13 +2033,23 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 41, |sketch| {
-            sketch.constraints.push(Constraint { id: "budget_h703".into(), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+            sketch.constraints.push(Constraint {
+                id: "budget_h703".into(),
+                kind: K::Horizontal { l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
+            });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);
             Ok(())
@@ -2207,7 +2290,7 @@ fn sheet_fill_typed_caps_cover_zero_piece_holes_and_cumulative_identity_storage(
     let (doc, id, _) = w38d_record_fixture(false);
     let original = doc.drawing(id).unwrap();
     let mut holes = (**original).clone();
-    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![solidcore_record::Loop2 { segs: vec![] }; 129];
+    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![cad_values::Loop2 { segs: vec![] }; 129];
     assert!(holes.validate().unwrap_err().to_string().contains("128 holes"));
     let mut families = (**original).clone();
     let family = families.patterns[0].pattern.families[0].clone();
@@ -2270,7 +2353,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let CurveKind::Conic { rho, .. } = source.curves[0].kind else { panic!("missing authored conic") };
             assert!(rho > 0.0 && rho < 1.0 && 1.0 - rho < 1e-9);
             let pieces = source.exact_segs(0).unwrap();
-            let solidcore_record::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
+            let cad_values::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
             assert!(w < rho / (1.0 - rho), "precondition: shared conversion clamps the actual authored weight");
         } else {
             let CurveKind::Arc { c, a, b } = source.curves[0].kind else { panic!("missing authored arc") };
@@ -2279,7 +2362,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let authored = ((end - center).angle() - (start - center).angle()).rem_euclid(std::f64::consts::TAU);
             assert!(authored > 0.0 && authored <= 1e-12);
             let pieces = source.segs(0);
-            let solidcore_record::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
+            let cad_values::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
             assert!(sweep >= std::f64::consts::TAU, "precondition: shared conversion widens the actual noncoincident tiny arc");
         }
         let why = reopened.sheet_fill_profiles(&doc, 41).unwrap_err().to_string();
@@ -2301,6 +2384,7 @@ fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),
+                z: None,
                 start: "0".into(),
                 end: "1".into(),
                 tolerance: 0.01,
@@ -2340,4 +2424,106 @@ fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     let layout = read.sheets[0].title_block_layout().unwrap().unwrap();
     assert_eq!(layout.cells.iter().filter_map(|c| c.symbol_mm).collect::<Vec<_>>(), [2.5]);
+}
+
+/// Issue #21257: current-version drawings take the direct streaming path without building a
+/// whole-document `serde_json::Value` tree, while keeping legacy v1 upgrades and error contracts.
+#[test]
+fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
+    assert!(!DRAWING.needs_upgrade(DRAWING.current(), None));
+    assert!(DRAWING.needs_upgrade(1, None));
+
+    let d = plate();
+    let text = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap(), d);
+
+    // Format 1 drawing still upgrades cleanly via the bounded Value path.
+    let f1 = DRAWING.format_string(1);
+    let legacy = format!(
+        r#"{{"format":"{f1}","id":"0000000000002","name":"Legacy","sources":[],"language":"en","sheets":[{{"id":"0000000000003","name":"S","sheet":{{"size":{{"standard":"a4"}}}}}}]}}"#,
+    );
+    let upgraded = Drawing::from_json(&legacy).unwrap();
+    assert_eq!(upgraded.format, DRAWING.format_string(DRAWING.current()));
+    assert_eq!(upgraded.name, "Legacy");
+
+    // Current-version unknown fields, deep nesting, and out-of-range floats keep exact errors.
+    let current = DRAWING.format_string(DRAWING.current());
+    let deep = format!(r#"{{"format":"{current}","annotations":{}1{}}}"#, "[".repeat(70), "]".repeat(70));
+    assert_eq!(Drawing::from_json(&deep).unwrap_err().to_string(), "damaged drawing: nested too deeply");
+    let huge = format!(r#"{{"format":"{current}","annotations":1e10}}"#);
+    let why = Drawing::from_json(&huge).unwrap_err().to_string();
+    assert!(why.starts_with("damaged drawing: the number ") && why.ends_with(" is out of range"), "{why}");
+
+    // `"images": null` without `image_files` is rejected (matching `from_value`), while
+    // set-aside `image_files` + `placed_images` still restore cleanly when `"images": null` is present.
+    let mut null_images: Value = serde_json::from_str(&text).unwrap();
+    null_images["images"] = Value::Null;
+    assert!(Drawing::from_json(&null_images.to_string()).is_err());
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(16u32.to_be_bytes());
+    png.extend(16u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    let mut with_image = plate();
+    let mut id_source = IdSource::seeded(SEED + 99);
+    let img_id = with_image.allocate_id(&mut id_source).unwrap();
+    let placed_id = with_image.allocate_id(&mut id_source).unwrap();
+    with_image.images.add([Arc::new(image::ImageFile::from_file(img_id, &png).unwrap())]);
+    with_image.sheet_images.add([Arc::new(image::SheetImage {
+        id: placed_id,
+        sheet: with_image.sheets[0].id,
+        rect_mm: [10.0, 20.0, 40.0, 50.0],
+        image: img_id,
+    })]);
+    let (saved, parts) = crate::blob::collecting_parts(|| with_image.to_json());
+    let mut with_null_legacy: Value = serde_json::from_str(&saved.unwrap()).unwrap();
+    with_null_legacy["images"] = Value::Null;
+    let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
+    assert_eq!(restored, with_image);
+}
+
+/// The field names a derived `Deserialize` of a struct asks its deserializer for (serde's own
+/// list: renames applied, skipped fields left out).
+fn serde_fields<'a, T: serde::Deserialize<'a>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut Vec<&'static str>);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("fields read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = Vec::new();
+    let _ = T::deserialize(Probe(&mut fields));
+    fields
+}
+
+/// The streamed reader of a current drawing (`DrawingWire`, #21257) refuses any field it doesn't
+/// list, so a field a drawing saves and the reader misses makes every drawing that has it fail to
+/// open (`placed_symbols` and `centre_circles` were missed in two merges). Each field
+/// [`Drawing`] saves is one the reader reads, and the reader reads exactly [`RECORD_FIELDS`].
+#[test]
+fn the_streamed_reader_reads_every_field_a_drawing_saves() {
+    let mut wire = serde_fields::<DrawingWire>();
+    let drawing = serde_fields::<Drawing>();
+    assert!(!drawing.is_empty() && !wire.is_empty(), "serde lists both structs' fields");
+    let missed: Vec<_> = drawing.iter().filter(|f| !wire.contains(f)).collect();
+    assert!(missed.is_empty(), "Drawing saves {missed:?}, which DrawingWire doesn't read");
+    let mut record = RECORD_FIELDS.to_vec();
+    wire.sort_unstable();
+    record.sort_unstable();
+    assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
 }

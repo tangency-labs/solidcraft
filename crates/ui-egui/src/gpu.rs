@@ -27,7 +27,7 @@ fn background_uv(image: egui::Vec2, rect: egui::Rect, window: egui::Rect) -> egu
 fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
     // Upright, as every viewer shows it: a photo stored turned by its EXIF orientation (#19138).
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
-    let (mut image, _) = solidcraft_engine::upright_image::decode_upright(reader).map_err(|e| e.to_string())?;
+    let (mut image, _) = solidcraft_engine::render::image_orientation::decode_upright(reader).map_err(|e| e.to_string())?;
     if image.width().max(image.height()) > limit {
         image = image.resize(limit, limit, image::imageops::FilterType::Triangle);
     }
@@ -55,11 +55,15 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         let picture = BackgroundPicture { path: path.clone(), decoded: Default::default(), texture: None };
         let (path, slot, repaint) = (path.clone(), picture.decoded.clone(), ctx.clone());
         let limit = ctx.input(|i| i.max_texture_side) as u32;
-        std::thread::spawn(move || {
+        let spawned = crate::worker::spawn("background picture", move || {
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| decode_background(&bytes, limit));
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             repaint.request_repaint();
         });
+        // No thread to read it on: reported like a picture that can't be read, not a crash.
+        if let Err(e) = spawned {
+            *picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(e.to_string()));
+        }
         picture
     });
     let done = picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -68,7 +72,7 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
             let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
             picture.texture = Some(ctx.load_texture("background-picture", image, options));
         }
-        Some(Err(error)) => app.set_status(format!("{}: {error}", solidcraft_ui_text::tr("prefs.background_unreadable")), true),
+        Some(Err(error)) => app.set_status(format!("{}: {error}", tr!("prefs.background_unreadable")), true),
         None => {}
     }
     if let Some(texture) = &picture.texture {
@@ -110,7 +114,7 @@ pub(crate) fn report_gpu_error(e: &wgpu::Error) {
 /// count the device can't draw falls back to the largest supported count up to the default (4x),
 /// not to 1x, so an 8x chosen on another device still antialiases here.
 pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
-    let requested = egui_wgpu::effective_msaa_samples(backend, chosen.max(1));
+    let requested = backend_samples(backend, chosen.max(1));
     if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
         requested
     } else {
@@ -122,8 +126,52 @@ pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> 
 /// that the backend draws as such. A choice the backend would draw at 1x (OpenGL and WebGL) then
 /// shows as unavailable, instead of being offered and doing nothing.
 pub fn scene_sample_choices(backend: wgpu::Backend, supported: Vec<u32>) -> Vec<u32> {
-    supported.into_iter().filter(|&n| egui_wgpu::effective_msaa_samples(backend, n) == n).collect()
+    supported.into_iter().filter(|&n| backend_samples(backend, n) == n).collect()
 }
+
+/// The sample count `backend` draws a requested count with: OpenGL and WebGL 1x (their resolve
+/// presented black frames with MSAA, Mesa and llvmpipe among them), the others as asked.
+fn backend_samples(backend: wgpu::Backend, requested: u32) -> u32 {
+    if backend == wgpu::Backend::Gl { 1 } else { requested.max(1) }
+}
+
+/// The MSAA sample counts `device` can draw `target` with `depth` (ascending, starting at 1): the
+/// adapter's sample counts for each format (`TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`), and a
+/// multisampled target must also resolve.
+pub fn supported_msaa_samples(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    target: wgpu::TextureFormat,
+    depth: Option<wgpu::TextureFormat>,
+) -> Vec<u32> {
+    let specific = device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let counts = |format: wgpu::TextureFormat| {
+        if specific { adapter.get_texture_format_features(format).flags } else { format.guaranteed_format_features(device.features()).flags }
+    };
+    let target_flags = counts(target);
+    let resolves = target_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
+    let depth_flags = depth.map(counts);
+    let mut supported = vec![1];
+    for n in [2, 4, 8, 16] {
+        let both = target_flags.sample_count_supported(n) && depth_flags.is_none_or(|d| d.sample_count_supported(n));
+        if resolves && both {
+            supported.push(n);
+        }
+    }
+    supported
+}
+
+pub use solidcraft_viewport_egui::{WindowDevice, watch_window, window_device};
+
+/// From the moment the host has the window's device: a GPU error no error scope catches is logged
+/// and noted ([`report_gpu_error`]), never wgpu's default handler, which panics and would close
+/// the app. The 3D view's setup installs the same handler again later
+/// (`solidcraft_viewport_egui::build`); before this, only egui's own startup pipelines ran.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn log_window_errors(rs: &egui_wgpu::RenderState) {
+    solidcraft_viewport_egui::log_uncaptured_errors(&rs.device, report_gpu_error);
+}
+pub use solidcraft_viewport_gpu::DeviceLost;
 
 /// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
 /// designs and saves) on the app's own device, with the viewport's pipelines (native only: a
@@ -132,7 +180,7 @@ pub fn scene_sample_choices(backend: wgpu::Backend, supported: Vec<u32>) -> Vec<
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
     match solidcraft_viewport_gpu::capture::Capturer::new(&rs.adapter, rs.device.clone(), rs.queue.clone()) {
-        Ok(capturer) => install_capturer(capturer.watching(rs.device_lost.flag())),
+        Ok(capturer) => install_capturer(capturer.watching(solidcraft_viewport_egui::window_device(rs).lost.flag())),
         Err(e) => {
             log::warn!("pictures of the model are drawn by the CPU rasterizer: the GPU cannot draw them: {e}");
             install_cpu_picture_renderer();
@@ -140,12 +188,56 @@ pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuSequence {
+    seq: solidcraft_viewport_gpu::capture::CaptureSequence,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl solidcraft_engine::capture::Sequence for GpuSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.seq.renderer();
+        sequence_result(self.seq.render(cam, motions), renderer, self.seq.is_transparent())
+    }
+}
+
+/// Whether a captured RGBA buffer holds only zero-alpha pixels.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_all_transparent_rgba(rgba: &[u8]) -> bool {
+    !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0)
+}
+
+/// Validates one frame returned by [`CaptureSequence::render`], rejecting device loss and
+/// all-zero-alpha readbacks on opaque sequences so the caller can fall back per frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn sequence_result(
+    captured: solidcraft_viewport_gpu::Result<Vec<u8>>,
+    renderer: &'static str,
+    transparent: bool,
+) -> Result<solidcraft_engine::capture::Picture, String> {
+    let rgba = captured.map_err(|e| e.to_string())?;
+    if !transparent && is_all_transparent_rgba(&rgba) {
+        log::warn!("GPU sequence frame was fully transparent; falling back to per-frame renderer");
+        return Err("GPU picture was fully transparent".into());
+    }
+    Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+}
+
 /// Draw this process's headless pictures with `capturer`; once its device is lost (the graphics
 /// driver was reset, #4172) the CPU rasterizer draws them, so saving still writes a thumbnail.
 #[cfg(not(target_arch = "wasm32"))]
 fn install_capturer(capturer: solidcraft_viewport_gpu::capture::Capturer) {
     let capturer = std::sync::Arc::new(capturer);
+    let for_seq = std::sync::Arc::clone(&capturer);
     solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| picture(&capturer, scene, cam, w, h)));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(move |scene, w, h| {
+        let seq = for_seq.begin_sequence(scene, w, h).map_err(|e| e.to_string())?;
+        Ok(Some(Box::new(GpuSequence { seq })))
+    }));
 }
 
 /// `scene` drawn by `capturer`, or by the CPU rasterizer if the device is lost or the picture is invisible.
@@ -170,7 +262,7 @@ fn picture_result(
     match captured {
         // Capturer draws an opaque backdrop before the model. An entirely transparent picture
         // cannot be a successful capture, even when the readback reports no error (#15986).
-        Ok(rgba) if !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) => {
+        Ok(rgba) if is_all_transparent_rgba(&rgba) => {
             log::warn!("GPU picture was fully transparent; drawing it with the CPU rasterizer");
             Ok(cpu())
         }
@@ -184,6 +276,7 @@ fn picture_result(
 /// picture says so. The app uses it when its device cannot draw pictures; the web app always
 /// does, since a browser cannot wait for the GPU to hand a picture back.
 pub fn install_cpu_picture_renderer() {
+    solidcraft_engine::capture::clear_sequence();
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| Ok(cpu_picture(scene, cam, w, h))));
 }
 
@@ -199,7 +292,7 @@ mod cpu_picture_tests {
     /// backdrop over transparent pixels, as the GPU does: a part's library card shows no backdrop.
     #[test]
     fn a_cpu_picture_with_no_backdrop_is_clear_around_the_part() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
@@ -212,6 +305,20 @@ mod cpu_picture_tests {
         assert_eq!(&p.rgba[..4], &[0, 0, 0, 0], "a corner is clear");
         let centre = (32 * 64 + 32) * 4;
         assert_eq!(p.rgba[centre + 3], 255, "the part is opaque");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sequence_result_rejects_opaque_transparent_and_device_lost() {
+        let transparent_buf = vec![0u8; 4 * 4 * 4];
+        let err_opaque = super::sequence_result(Ok(transparent_buf.clone()), "gpu", false).err().unwrap();
+        assert!(err_opaque.contains("transparent"), "{err_opaque}");
+
+        let ok_transparent = super::sequence_result(Ok(transparent_buf), "gpu", true).unwrap();
+        assert_eq!(ok_transparent.renderer, "gpu");
+
+        let err_lost = super::sequence_result(Err(solidcraft_viewport_gpu::GpuError::DeviceLost), "gpu", false).err().unwrap();
+        assert!(!err_lost.is_empty());
     }
 }
 
@@ -324,15 +431,16 @@ mod test_support {
                 renderer.update_texture(device, queue, id, &delta);
             }
         }
-        if let Some(effect) = &renderer.frame_compositor {
+        // As our own runner's painter does (`solidcraft_window_gpu::painter`).
+        let compositor = renderer.callback_resources.get::<solidcraft_window_gpu::Compositor>().map(|c| std::sync::Arc::clone(&c.0));
+        if let Some(effect) = &compositor {
             effect.begin_viewport(viewport.0.value());
+            effect.screen(&screen, &mut renderer.callback_resources);
         }
         let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
         let target = output.create_view(&Default::default());
-        let composed = renderer
-            .frame_compositor
-            .as_ref()
-            .is_some_and(|effect| effect.render(&renderer, &mut encoder, &target, &jobs, &screen, [0.0, 0.0, 0.0, 1.0]));
+        let composed =
+            compositor.as_ref().is_some_and(|effect| effect.render(&renderer, &mut encoder, &target, &jobs, &screen, [0.0, 0.0, 0.0, 1.0]));
         if !composed {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -352,7 +460,7 @@ mod test_support {
             renderer.render(&mut pass, &jobs, &screen);
         }
         queue.submit(extra.into_iter().chain([encoder.finish()]));
-        if let Some(effect) = &renderer.frame_compositor {
+        if let Some(effect) = &compositor {
             effect.submitted();
         }
         for id in out.textures_delta.free.drain() {
@@ -443,18 +551,25 @@ fn offscreen_starting() -> std::sync::MutexGuard<'static, ()> {
 /// unset) wgpu's default adapter, as before; under `hardware` or `software` the one
 /// `solidcraft_viewport_gpu::select` picks for headless pictures of that tier, so `software` keeps the
 /// tests off the hardware GPU; under `cpu`, as for pictures, none. `None` when none qualifies.
+///
+/// The test process lists its adapters once (`select::native_adapters`), and asks wgpu for its
+/// default one once: a test that listed them again while other tests drew crashed the process
+/// inside the Vulkan loader (#18368).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn offscreen_adapter(policy: solidcraft_viewport_gpu::select::Policy) -> Option<wgpu::Adapter> {
-    use solidcraft_viewport_gpu::select::Policy;
-    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
-    desc.backends = offscreen_backends();
-    let instance = solidcraft_viewport_gpu::select::start_instance(desc);
+    use solidcraft_viewport_gpu::select::{self, Policy};
     match policy {
-        Policy::Auto => pollster::block_on(instance.request_adapter(&Default::default())).ok(),
-        Policy::Hardware | Policy::Software => {
-            let found = pollster::block_on(instance.enumerate_adapters(offscreen_backends()));
-            solidcraft_viewport_gpu::select::pick_among(found, policy).map(|(adapter, _)| adapter)
+        Policy::Auto => {
+            static DEFAULT: std::sync::Mutex<Option<wgpu::Adapter>> = std::sync::Mutex::new(None);
+            let mut default = DEFAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if default.is_none() {
+                let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
+                desc.backends = offscreen_backends();
+                *default = pollster::block_on(select::start_instance(desc).request_adapter(&Default::default())).ok();
+            }
+            default.clone()
         }
+        Policy::Hardware | Policy::Software => select::pick_among(select::native_adapters(), policy).map(|(adapter, _)| adapter),
         Policy::Cpu => None,
     }
 }
@@ -1048,6 +1163,26 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
+    /// #26214: a background picture the operating system has no thread to read is reported like
+    /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
+    /// ended the app.
+    #[test]
+    fn a_background_picture_without_a_thread_reads_as_unreadable() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.background_image = "background.png".into();
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        let Some((text, _, error)) = &app.status else { panic!("no status: the failure went unreported") };
+        assert!(*error && text.contains("failed to spawn thread"), "{text}");
+        // The next frame keeps that picture: no other thread is asked for, and nothing is reported
+        // again (a second refusal would say so a second time).
+        app.status = None;
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        assert_eq!(app.status, None, "a later frame asked for another thread");
+    }
+
     /// The web app drew its scene at 1x whatever Graphics said (#11622). It now takes its sample
     /// count by the desktop's rule: the saved choice where the browser's device draws it, else
     /// the default it supports, and 1x on WebGL, where Graphics offers 1x alone.
@@ -1076,13 +1211,13 @@ mod tests {
             let (actual, offset) = schedule(radius).unwrap();
             assert_eq!(actual, steps);
             assert!(offset.is_finite() && offset > 0.0);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - radius / 2.0).abs() < 0.0001);
         }
         for cap in 2..=5 {
             let (steps, offset) = crate::blur::schedule_capped(40.0, cap).unwrap();
             assert_eq!(steps, cap);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - 20.0).abs() < 0.0001, "tier cap must preserve target radius");
         }
     }
@@ -1242,7 +1377,7 @@ mod tests {
             // These fixtures check blur caching against stable display geometry.
             app.viewport.suspend_refinement = true;
             app.cam.distance = 110.0;
-            app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.5);
+            app.cam.target = cad_values::Vec3::new(20.0, 15.0, 12.5);
             let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false };
             let scene = GpuTarget { depth: Some(solidcraft_viewport_gpu::depth_format(&device, true)), ..window };
             let view = Renderer::with_window_target(&device, scene, window, None);
@@ -1360,7 +1495,7 @@ mod tests {
         assert_eq!((counts.textures_created, counts.buffers_created, counts.bind_groups_created, counts.pipelines_created), (0, 0, 0, 0));
         assert_eq!((counts.markers_emitted, counts.markers_drawn), (0, 0));
         assert_eq!(counts.live_bytes, 0);
-        assert!(f.renderer.read().frame_compositor.is_none());
+        assert!(f.renderer.read().callback_resources.get::<solidcraft_window_gpu::Compositor>().is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1387,7 +1522,7 @@ mod tests {
         for (name, count) in counters.as_object().unwrap() {
             assert_eq!(count, 0, "{name}");
         }
-        assert!(f.renderer.read().frame_compositor.is_none());
+        assert!(f.renderer.read().callback_resources.get::<solidcraft_window_gpu::Compositor>().is_none());
         assert!(f.app.blur.painted_frame().is_none());
     }
 
@@ -1439,8 +1574,14 @@ mod tests {
                 s.animation_time = 0.0;
             });
             let choices = [
-                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
-                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading), ..Default::default() },
+                SearchChoice {
+                    value: "two",
+                    label: "Two",
+                    tip: "Second choice detail",
+                    group: (target != "heading").then_some("Other"),
+                    ..Default::default()
+                },
             ];
             let mut widget = egui::Id::NULL;
             let mut time = 0.0;
@@ -1476,6 +1617,7 @@ mod tests {
                                     note: Some(&note),
                                     open_group: None,
                                     enabled: true,
+                                    ..Default::default()
                                 },
                             );
                             widget = result.response.id;
@@ -1702,7 +1844,7 @@ mod tests {
             assert_eq!(before.textures_created, f.app.blur.counters().textures_created);
             assert_eq!(before.markers_emitted, f.app.blur.counters().markers_emitted);
             assert_eq!(f.app.blur.counters().live_bytes, 0);
-            assert!(f.renderer.read().frame_compositor.is_none());
+            assert!(f.renderer.read().callback_resources.get::<solidcraft_window_gpu::Compositor>().is_none());
             assert!(plain.iter().any(|v| *v != 0));
             assert!(plain_jobs > 0);
         }
@@ -1981,11 +2123,11 @@ mod tests {
             eprintln!("skipping: no GPU adapter");
             return;
         };
-        let lost = egui_wgpu::DeviceLost::watch(&device);
+        let lost = solidcraft_viewport_gpu::DeviceLost::watch(&device);
         let capturer = solidcraft_viewport_gpu::capture::Capturer::new(&adapter, device.clone(), queue.clone()).unwrap().watching(lost.flag());
         let (scene, cam) = (solidcraft_viewport::Scene::default(), solidcraft_viewport::Camera::default());
         assert_ne!(super::picture(&capturer, &scene, &cam, 16, 16).unwrap().renderer, "cpu");
-        assert!(!lost.probe(&device, &queue), "a working device isn't lost");
+        assert!(!lost.is_lost(), "a working device isn't lost");
 
         // egui's renderer is made with the window, before any loss (made on a lost device, its
         // uniform buffer's `create_buffer_init` panics).
@@ -1993,7 +2135,7 @@ mod tests {
 
         device.destroy();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        assert!(lost.is_lost() && lost.probe(&device, &queue), "the lost callback marked the device");
+        assert!(lost.is_lost(), "the lost callback marked the device");
         assert!(lost.reason().is_some_and(|r| r.starts_with("Destroyed")), "{:?}", lost.reason());
 
         // The next frame's uploads, as the painter would make them were it not skipping: wgpu
@@ -2005,67 +2147,6 @@ mod tests {
         // A save's thumbnail still comes: from the CPU rasterizer.
         let picture = super::picture(&capturer, &scene, &cam, 16, 16).unwrap();
         assert_eq!((picture.renderer, picture.rgba.len()), ("cpu", 16 * 16 * 4));
-    }
-
-    /// The probe runs after a panicked frame and before every capture, so on a working device it
-    /// must cost nothing visible: no error for any scope or handler, and the uploads after it go
-    /// through. On a reset D3D12 device an empty submission went through and the upload after it
-    /// panicked inside wgpu (#6528); the probe now opens a command list, the driver call that
-    /// upload's queue write would make first. A driver reset can't be made here: `destroy` loses the
-    /// device in wgpu itself, before any driver call.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn the_lost_device_probe_is_clean_on_a_working_device() {
-        use egui_wgpu::wgpu;
-        let Some((adapter, device, queue)) = super::offscreen_own_device() else {
-            eprintln!("skipping: no GPU adapter");
-            return;
-        };
-        let lost = egui_wgpu::DeviceLost::watch(&device);
-        let capturer = solidcraft_viewport_gpu::capture::Capturer::new(&adapter, device.clone(), queue.clone()).unwrap().watching(lost.flag());
-        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
-        let image = egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::WHITE)));
-        let delta = egui::epaint::ImageDelta::full(image, egui::TextureOptions::LINEAR);
-        let (scene, cam) = (solidcraft_viewport::Scene::default(), solidcraft_viewport::Camera::default());
-        for frame in 0..3 {
-            // The probe, then a queue write, as a frame after a survived panic makes them.
-            let (was_lost, error) = egui_wgpu::capture_errors(&device, || {
-                let was_lost = lost.probe(&device, &queue);
-                renderer.update_texture(&device, &queue, egui::TextureId::Managed(0), &delta);
-                was_lost
-            });
-            assert!(!was_lost && error.is_none(), "frame {frame}: lost {was_lost}, {error:?}");
-            // A save's thumbnail, which probes too, still comes from the GPU.
-            assert_ne!(super::picture(&capturer, &scene, &cam, 16, 16).unwrap().renderer, "cpu");
-        }
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        assert!(!lost.is_lost() && lost.reason().is_none(), "{:?}", lost.reason());
-    }
-
-    /// A driver reset that lands mid-frame is met by a queue write (or the present),
-    /// which panics inside wgpu (#10240). The painter survives that panic once the device turns
-    /// out lost, and draws nothing more; on a working device a panic is a bug and carries on. A
-    /// driver reset can't be made here: `destroy` loses the device in wgpu itself, so the probe
-    /// after the panic finds it already marked.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_frame_that_meets_a_lost_device_is_survived() {
-        use egui_wgpu::wgpu;
-        let Some((_, device, queue)) = super::offscreen_own_device() else {
-            eprintln!("skipping: no GPU adapter");
-            return;
-        };
-        let lost = egui_wgpu::DeviceLost::watch(&device);
-        let met = || -> f32 { std::panic::panic_any(String::from("called `Result::unwrap()` on an `Err` value: Lost")) };
-        assert_eq!(lost.survive(&device, &queue, || 0.5), Some(0.5));
-        let bug = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lost.survive(&device, &queue, met)));
-        assert!(bug.is_err(), "a panic on a working device carries on");
-        assert!(!lost.is_lost());
-
-        device.destroy();
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        assert_eq!(lost.survive(&device, &queue, met), None, "the frame's panic was the loss");
-        assert!(lost.is_lost());
     }
 }
 

@@ -1,11 +1,13 @@
-//! Constraint tool picks: the Symmetry tool's third pick may be the origin point or an origin axis
+//! Constraint tool picks: the Symmetry tool's centre may be the origin point or an origin axis
 //! (#1075); with three lines, the construction line between the other two is the symmetry line in
-//! any pick order (#1796); a model edge or another sketch's curve is projected into the sketch first.
+//! any pick order (#1796); two lines or circles and a point take the point as the centre, and two
+//! circles and a line take the line, in any pick order (#24226); a model edge or another sketch's
+//! curve is projected into the sketch first.
 //! A constraint tool's pick may be a body's edge, a mirrored copy's too (#6348), and Collinear's or
 //! Tangent's an origin axis (#15461).
 
+use cad_values::Vec2;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
@@ -113,6 +115,156 @@ fn three_selected_lines_take_the_construction_line_as_the_symmetry_line() {
     assert_eq!(params["line"], "mid");
 }
 
+/// The six orders three picks can come in.
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+/// Starts Symmetry and clicks the sketch at `points`, in that order.
+fn pick_in_order(h: &mut Harness, points: &[[f64; 2]]) {
+    h.app.start("sketch.constraint.symmetry");
+    for xy in points {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+}
+
+fn circle_radius(h: &Harness, id: &str) -> f64 {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    match sk.curves.iter().find(|c| c.id == id).map(|c| &c.kind) {
+        Some(solidcraft_engine::sketch::CurveKind::Circle { r, .. }) => *r,
+        other => panic!("{id} is not a circle: {other:?}"),
+    }
+}
+
+/// Lines `left` (x = -10) and `right` (x = 12) and the point `c` at (0, 10) between them.
+fn two_lines_and_a_point() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[-10,20]],"ids":["left"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[12,2],[12,22]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,10],"id":"c"})).unwrap();
+    h.app.cam.distance = 90.0;
+    h.settle();
+    h
+}
+
+/// True when each end of `left` has an end of `right` mirrored through `c`.
+fn lines_mirrored_through_c(h: &Harness) -> bool {
+    let c = point(h, "c");
+    let right = [point(h, "right.start"), point(h, "right.end")];
+    ["left.start", "left.end"].iter().all(|end| right.iter().any(|r| (point(h, end) + *r - c * 2.0).len() < 1e-6))
+}
+
+/// #24226: two lines and a point picked in any order take the point as the centre. Before, the
+/// point worked only as the last pick; first or second, the command was refused.
+#[test]
+fn two_lines_and_a_point_take_the_point_as_the_centre_whatever_the_pick_order() {
+    let at = [[-10.0, 10.0], [12.0, 12.0], [0.0, 10.0]];
+    for order in ORDERS {
+        let mut h = two_lines_and_a_point();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        assert!(lines_mirrored_through_c(&h), "{order:?}: {:?}", h.app.status);
+    }
+}
+
+/// #24226: with a construction line and a line, a picked point is still the centre: a point and
+/// a line can't mirror each other, so the construction line can't be the symmetry line.
+#[test]
+fn a_construction_line_a_line_and_a_point_take_the_point_as_the_centre() {
+    let mut h = two_lines_and_a_point();
+    h.app.run("sketch.construction", json!({"curves":["left"],"value":true})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert!(sk.curves.iter().any(|c| c.id == "left" && c.construction));
+    let ids = ["left", "right", "c"];
+    for order in ORDERS {
+        let sel = order.map(|i| match ids[i] {
+            "c" => solidcraft_engine::Sel::SketchPoint { id: "c".into() },
+            id => solidcraft_engine::Sel::SketchCurve { id: id.into(), sketch: None },
+        });
+        let params = crate::tools::constraint_preselection("sketch.constraint.symmetry", &sel, Some(sk)).unwrap();
+        assert_eq!(params["line"], "c", "{order:?}");
+    }
+}
+
+/// Circles `c1` at (-10, 5) radius 3 and `c2` at (12, 6) radius 4, and the origin shown.
+fn two_circles() -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-10,5],"radius":3,"id":"c1"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[12,6],"radius":4,"id":"c2"})).unwrap();
+    h.app.cam.distance = 90.0;
+    h
+}
+
+/// #24226: two circles and the origin point picked in any order are mirrored through the origin.
+#[test]
+fn two_circles_and_the_origin_point_take_the_origin_as_the_centre_whatever_the_pick_order() {
+    // The top of each circle, and the origin.
+    let at = [[-10.0, 8.0], [12.0, 10.0], [0.0, 0.0]];
+    for order in ORDERS {
+        let mut h = two_circles();
+        h.settle();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        let (a, b) = (point(&h, "c1.center"), point(&h, "c2.center"));
+        assert!((a + b).len() < 1e-6, "{order:?}: centres {a:?} {b:?} ({:?})", h.app.status);
+        assert!((circle_radius(&h, "c1") - circle_radius(&h, "c2")).abs() < 1e-6, "{order:?}: equal radii");
+    }
+}
+
+/// #24226: two circles and a line (not a construction line) picked in any order are mirrored in
+/// the line. Before, the line worked only as the last pick.
+#[test]
+fn two_circles_and_a_line_take_the_line_as_the_symmetry_line_whatever_the_pick_order() {
+    let at = [[-10.0, 8.0], [12.0, 10.0], [0.0, 15.0]];
+    for order in ORDERS {
+        let mut h = two_circles();
+        h.app.run("sketch.line", json!({"points":[[0,-10],[0,20]],"ids":["axis"]})).unwrap();
+        h.settle();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        let x = point(&h, "axis.start").x;
+        assert!((point(&h, "axis.end").x - x).abs() < 1e-6, "{order:?}: the line stays upright");
+        let (a, b) = (point(&h, "c1.center"), point(&h, "c2.center"));
+        assert!((a.x + b.x - 2.0 * x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6, "{order:?}: centres {a:?} {b:?} about x = {x} ({:?})", h.app.status);
+    }
+}
+
+/// #24226: an origin axis is taken as any pick, not only the third: it can only be the line the
+/// other two mirror about.
+#[test]
+fn an_origin_axis_picked_first_is_the_symmetry_line() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    // The Y axis away from the origin point, then p and q.
+    pick_in_order(&mut h, &[[0.0, 6.0], [10.0, 5.0], [-12.0, -3.0]]);
+    let (p, q) = (point(&h, "p"), point(&h, "q"));
+    assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
+}
+
+/// Picks whose kinds leave more than one way of giving the roles keep the rule from before #24226:
+/// three points take the last as the centre.
+#[test]
+fn three_points_keep_the_last_pick_as_the_centre() {
+    use solidcraft_engine::Sel::SketchPoint;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for (id, xy) in [("p", [10, 5]), ("q", [-12, -3]), ("m", [0, 1])] {
+        h.app.run("sketch.point", json!({"point":xy,"id":id})).unwrap();
+    }
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    for ids in [["p", "q", "m"], ["m", "p", "q"]] {
+        let sel = ids.map(|id| SketchPoint { id: id.into() });
+        let params = crate::tools::constraint_preselection("sketch.constraint.symmetry", &sel, Some(sk)).unwrap();
+        assert_eq!((params["a"].clone(), params["b"].clone(), params["line"].clone()), (json!(ids[0]), json!(ids[1]), json!(ids[2])));
+    }
+}
+
 /// A plate from x = 20 to 120 (y 0..50, 20 thick) mirrored about YZ, a sketch on its top with the
 /// plate's top face projected, and a line at x = -100 over the copy, whose outer top edge is at
 /// x = -120 and not in the sketch. Collinear: the line, then that edge. The click on the edge
@@ -127,7 +279,7 @@ fn collinear_with_an_edge_of_a_mirrored_body_projects_the_edge() {
     h.app.run("solid.mirror", json!({"bodies":["Body1"],"plane":"YZ"})).unwrap();
     h.app.run("sketch.create", json!({"plane":{"face":[70,25,20]},"name":"Top"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[-100,10],[-100,40]],"ids":["side"]})).unwrap();
-    h.app.cam.target = solidcore_record::Vec3::new(-60.0, 25.0, 20.0);
+    h.app.cam.target = cad_values::Vec3::new(-60.0, 25.0, 20.0);
     h.app.cam.distance = 300.0;
     h.settle();
     let sketch = h.app.session.active_sketch.unwrap();
@@ -177,7 +329,7 @@ fn coincident_with_a_body_edge_at_its_middle_takes_the_middle() {
         h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY","offset":"30 mm"})).unwrap();
         h.app.run("sketch.point", json!({"point":[20,45],"id":"q"})).unwrap();
-        h.app.cam.target = solidcore_record::Vec3::new(20.0, 20.0, 20.0);
+        h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 20.0);
         h.app.cam.distance = 200.0;
         h.settle();
         h.app.start("sketch.constraint.coincident");
@@ -216,45 +368,256 @@ fn coincident_onto_a_model_edge_projects_the_edge_first() {
     assert!(end.y.abs() < 1e-6, "{end:?}");
 }
 
+/// Both sketches contain c1: clicking the foreign circle must project it and constrain the
+/// projection, never the active sketch's same-id curve (#23472; the collision #12897 reports).
 #[test]
-fn another_sketchs_curve_uses_legacy_picks_or_the_enhanced_projection_workflow() {
-    for enhanced in [false, true] {
-        let mut h = Harness::new();
-        h.app.ui.project_link_tools = enhanced;
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":10})).unwrap();
-        h.app.finish_sketch();
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        // Both sketches contain c1. Enhanced picking projects the foreign curve; the default
-        // retains main's original ID routing and hit order.
-        h.app.run("sketch.circle.center", json!({"center":[35,-20],"radius":3})).unwrap();
-        let receiver_line = h.app.run("sketch.line", json!({"points":[[20,20],[30,25]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
-        h.app.cam.distance = 120.0;
-        h.settle();
-        h.app.start(if enhanced { "sketch.constraint.tangent" } else { "sketch.constraint.symmetry" });
-        let line = h.call("ui.at", json!({"sketch":[25,22.5]}))["result"].clone();
-        h.step(&json!({ "click": line })).unwrap();
-        let before = h.app.session.doc.to_json();
-        let circle = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
-        h.step(&json!({ "click": circle })).unwrap();
-        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        if !enhanced {
-            assert_eq!(h.app.session.doc.to_json(), before, "the default pick does not create a projection");
-            assert_eq!(h.app.tool.as_ref().unwrap().picks, [receiver_line, "c1".to_string()], "main's entity IDs remain in hit order");
-            continue;
-        }
-        assert_eq!(sk.links.len(), 1, "{:?}", h.app.status);
-        assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Tangent { .. })), "{:?}", h.app.status);
-    }
+fn another_sketchs_curve_is_projected_even_when_ids_collide() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":10})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    // Both sketches contain c1, at different places.
+    h.app.run("sketch.circle.center", json!({"center":[35,-20],"radius":3})).unwrap();
+    let receiver_line = h.app.run("sketch.line", json!({"points":[[20,20],[30,25]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.app.start("sketch.constraint.tangent");
+    let line = h.call("ui.at", json!({"sketch":[25,22.5]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let circle = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
+    h.step(&json!({ "click": circle })).unwrap();
+    let status = h.app.status.as_ref().expect("the pick says what it projected");
+    assert_eq!(status.0, tr!(h.app, "sketch.projected_curve"), "the status names the projection");
+    assert!(!status.2, "the projection note is not an error");
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert_eq!(sk.links.len(), 1, "the foreign circle is projected: {:?}", h.app.status);
+    let projected = sk.link_curves(&sk.links[0].id)[0];
+    let local = sk.curve_index("c1").unwrap();
+    assert_ne!(projected, local, "the projection has its own identity, not the local c1's");
+    let receiver = sk.curve_index(&receiver_line).unwrap();
+    // The tangent runs between the receiver's line and the projection of the clicked
+    // circle — never the active sketch's own same-id circle.
+    assert!(
+        sk.constraints.iter().any(|c| match c.kind {
+            solidcraft_engine::sketch::ConstraintKind::Tangent { a, b } => (a == receiver && b == projected) || (a == projected && b == receiver),
+            _ => false,
+        }),
+        "tangent to the projection: {:?}",
+        h.app.status
+    );
+    // The click is one undo step (#28355): the constraint and the projection go together,
+    // and no projection is left behind without its constraint.
+    let constraints = sk.constraints.len();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(sk.links.is_empty(), "the projection is undone with the constraint: {:?}", sk.links.len());
+    assert_eq!(sk.constraints.len(), constraints - 1, "the constraint is undone");
 }
 
 #[test]
-fn fix_keeps_the_generic_constraint_hint_with_projection_ui_off_or_on() {
-    for enhanced in [false, true] {
-        let mut h = Harness::new();
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        h.app.ui.project_link_tools = enhanced;
-        h.app.start("sketch.constraint.fix");
-        assert_eq!(h.app.status.as_ref().unwrap().0, h.app.tr("sketch.hint.constraint.generic"));
+fn fix_keeps_the_generic_constraint_hint() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.start("sketch.constraint.fix");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "sketch.hint.constraint.generic"));
+}
+
+/// The axis wins a click it shares with a foreign curve: sketch A's line lies exactly on the
+/// X axis, and Collinear's second pick lands on it. The constraint goes to the axis, and A's
+/// line is never projected — the accepted axis-shadow residue of the design, pinned here.
+#[test]
+fn the_axis_wins_a_click_it_shares_with_a_foreign_curve() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,0],[20,0]],"infer":false,"connect":false})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[5,8],[25,11]],"infer":false,"connect":false})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.app.start("sketch.constraint.collinear");
+    // The receiver line's middle, then a point A's line and the X axis both cover.
+    for xy in [[15.0, 9.5], [6.0, 0.0]] {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
     }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(
+        sk.links.iter().all(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::SketchAxis { .. })),
+        "the foreign line on the axis is not projected: {:?}",
+        sk.links.iter().map(|l| &l.source).collect::<Vec<_>>()
+    );
+    let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
+    assert!(a.y.abs() < 1e-6 && b.y.abs() < 1e-6, "collinear with the X axis: {a:?} {b:?} ({:?})", h.app.status);
+}
+
+/// Re-picking a curve the sketch already holds a projection of uses that projection (#28355):
+/// with the projected copy hidden, the click reaches the foreign curve again; it is not
+/// projected a second time, and the constraint is tied to the copy that is there.
+#[test]
+fn repicking_an_already_projected_curve_uses_its_projection() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,-10],[-10,10]],"infer":false})).unwrap();
+    h.app.finish_sketch();
+    let source = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
+    // Project the foreign line once, then hide the copy so the click reaches the original.
+    h.app.run("sketch.project", json!({"refs":[{"sketch":source,"curve":"l1"}]})).unwrap();
+    h.app.run("sketch.options", json!({"show_projected":false})).unwrap();
+    h.app.cam.distance = 160.0;
+    h.settle();
+    let active = h.app.session.active_sketch.unwrap();
+    let constraints = |h: &Harness| h.app.session.doc.sketch(active).unwrap().constraints.len();
+    let before = constraints(&h);
+    h.app.start("sketch.constraint.parallel");
+    let line = h.call("ui.at", json!({"sketch":[40,30]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let foreign = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
+    h.step(&json!({ "click": foreign })).unwrap();
+    assert!(h.app.status.as_ref().is_none_or(|status| !status.0.contains("already projected")), "{:?}", h.app.status);
+    let sk = h.app.session.doc.sketch(active).unwrap();
+    assert_eq!(sk.links.len(), 1, "no second link");
+    assert_eq!(constraints(&h), before + 1, "the constraint is made: {:?}", h.app.status);
+    // The drawn line is parallel to the copy now: vertical, as the foreign line is.
+    let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
+    assert!((a.x - b.x).abs() < 1e-6, "parallel to the copy: {a:?} {b:?}");
+    // A frozen projection does not follow its source, so the pick projects the source as it is
+    // now. Here the source has not moved: that is refused as already there, and the frozen
+    // copy, which still lies on the source, is the pick.
+    let link = h.app.session.doc.sketch(active).unwrap().links[0].id.clone();
+    h.app.run("sketch.freeze_link", json!({"link":link})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,-30],[60,-10]],"infer":false,"connect":false})).unwrap();
+    h.settle();
+    let before = constraints(&h);
+    h.app.start("sketch.constraint.parallel");
+    let line = h.call("ui.at", json!({"sketch":[40,-20]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let foreign = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
+    h.step(&json!({ "click": foreign })).unwrap();
+    assert_eq!(h.app.session.doc.sketch(active).unwrap().links.len(), 1, "still one link");
+    assert_eq!(constraints(&h), before + 1, "the frozen copy is picked: {:?}", h.app.status);
+}
+
+/// A click that hits both a body's edge and a foreign sketch's curve takes the edge: the
+/// model reference is the command's to project, and the foreign curve is never projected.
+#[test]
+fn a_model_edge_wins_a_click_it_shares_with_a_foreign_curve() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":10,"height":10,"corner":[-10,5,0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    // Directly under the box's top-front edge (y = 5, z = 10), seen from the top.
+    h.app.run("sketch.line", json!({"points":[[-10,5],[10,5]],"infer":false,"connect":false})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,3]],"infer":false,"connect":false})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 160.0;
+    h.settle();
+    h.app.start("sketch.constraint.collinear");
+    let line = h.call("ui.at", json!({"sketch":[10,1.5]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let shared = h.call("ui.at", json!({"sketch":[-5,5]}))["result"].clone();
+    h.step(&json!({ "click": shared })).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(
+        sk.links.iter().all(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::Edge { .. })),
+        "the body's edge is the reference, not the foreign curve: {:?}",
+        sk.links.iter().map(|l| &l.source).collect::<Vec<_>>()
+    );
+    let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
+    assert!((a.y - 5.0).abs() < 1e-6 && (b.y - 5.0).abs() < 1e-6, "collinear with the edge at y = 5: {a:?} {b:?} ({:?})", h.app.status);
+}
+
+/// A foreign curve on a parallel, offset plane projects through the click too: seen from
+/// the top, the curve at z = 20 covers the same screen point as its place on the active
+/// sketch's plane, and the projection drops it straight down.
+#[test]
+fn a_foreign_curve_on_a_parallel_plane_projects_through_the_click() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[-10,20]],"infer":false,"connect":false})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,3]],"infer":false,"connect":false})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 160.0;
+    h.settle();
+    h.app.start("sketch.constraint.collinear");
+    let line = h.call("ui.at", json!({"sketch":[10,1.5]}))["result"].clone();
+    h.step(&json!({ "click": line })).unwrap();
+    let foreign = h.call("ui.at", json!({"sketch":[-10,10]}))["result"].clone();
+    h.step(&json!({ "click": foreign })).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert_eq!(sk.links.len(), 1, "the offset-plane curve is projected: {:?}", h.app.status);
+    assert!(matches!(sk.links[0].source, solidcraft_engine::sketch::LinkSource::SketchCurve { .. }));
+    assert!(
+        sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Collinear { .. })),
+        "collinear with the projection: {:?}",
+        h.app.status
+    );
+}
+
+/// #24334: two points and the Y axis selected in the view, in any order, then the Symmetry
+/// button: the points are mirrored in the axis at once. Before, nothing was applied and the tool
+/// started without picks, though a selected line in place of the axis was taken.
+#[test]
+fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
+    // p, q, and the Y axis away from the origin point.
+    let at = [[10.0, 5.0], [-12.0, -3.0], [0.0, 6.0]];
+    for order in ORDERS {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(true);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+        h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+        h.app.cam.distance = 120.0;
+        h.settle();
+        for (n, i) in order.iter().enumerate() {
+            let xy = at[*i];
+            let spot = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+            h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
+        }
+        assert!(
+            h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }),
+            "{order:?}: {:?}",
+            h.app.session.selection
+        );
+        assert_eq!(h.app.session.selection.len(), 3, "{order:?}: {:?}", h.app.session.selection);
+        h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+        let (p, q) = (point(&h, "p"), point(&h, "q"));
+        assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{order:?}: mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
+        assert!(h.app.tool.is_none(), "{order:?}: no tool is left waiting for picks");
+    }
+}
+
+/// A point, another sketch's line and a line of this sketch: the point is the centre the two
+/// lines mirror through, as with two lines of this sketch. The other sketch's line goes to the
+/// command as a reference (#28355), and its kind still takes part in choosing the roles; read as
+/// unknown, the last line became the symmetry line and the command refused the point and line.
+#[test]
+fn a_point_another_sketchs_line_and_a_line_take_the_point_as_the_centre() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[-10,20]]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[12,2],[12,22]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,10],"id":"c"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let before = h.app.session.doc.sketch(sid).unwrap().constraints.len();
+    pick_in_order(&mut h, &[[0., 10.], [-10., 14.], [12., 16.]]);
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "the constraint is made: {:?}", h.app.status);
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert_eq!(sk.links.len(), 1, "the other sketch's line is projected");
+    assert!(sk.constraints.len() > before, "the symmetry is made: {:?}", h.app.status);
 }

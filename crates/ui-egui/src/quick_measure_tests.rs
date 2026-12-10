@@ -1,8 +1,8 @@
 //! Quick measurement in the view's corner (#7000): what the selection measures, computed off the
 //! window thread, shown above History, copied on a click.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -131,6 +131,28 @@ fn two_points_show_their_distance() {
     assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 1400f64.sqrt(), 1))), "{rows:?}");
 }
 
+/// A vertex and a tilted construction plane show the distance square to the plane, in either pick
+/// order; they used to show nothing, as planes were left out of quick measurement. A vertex and a
+/// flat face show theirs too.
+#[test]
+fn a_point_and_a_plane_show_the_distance_to_the_plane() {
+    let mut h = block();
+    h.app.run("construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "45 deg", "name": "Tilted"})).unwrap();
+    h.frames(2);
+    // (0, 20, 30) lies 30 · cos 45° from a plane through the Y axis tilted 45° either way.
+    let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 20.0, 30.0) };
+    let plane = Sel::Plane { name: "Tilted".into(), feature: None };
+    let distance = row("Distance", crate::prefs::show_mm(&h.app, 30.0 * std::f64::consts::FRAC_1_SQRT_2, 1));
+    for selection in [vec![vertex.clone(), plane.clone()], vec![plane, vertex]] {
+        h.app.session.selection = selection;
+        let rows = readout(&mut h);
+        assert!(rows.contains(&distance), "{rows:?}");
+    }
+    h.app.session.selection = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 0.0) }, face_at_height(&h, 30.0)];
+    let rows = readout(&mut h);
+    assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+}
+
 /// A circle and a line: the distance from the line to the circle's centre is named so.
 #[test]
 fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
@@ -141,12 +163,12 @@ fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
     h.app.session.selection = ["c1", "l1"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).collect();
     let rows = readout(&mut h);
     assert!(rows.contains(&row("Line to center", crate::prefs::show_mm(&h.app, 20.0, 1))), "{rows:?}");
-    assert!(!rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr("Centre to centre")), "{rows:?}");
+    assert!(!rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr_by_id("Centre to centre")), "{rows:?}");
 
     h.app.run("sketch.circle.center", json!({"center": [50, 0], "radius": 5})).unwrap();
     h.app.session.selection = ["c1", "c2"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).collect();
     let rows = readout(&mut h);
-    assert!(rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr("Centre to centre")), "two circles still measure centre to centre: {rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr_by_id("Centre to centre")), "two circles still measure centre to centre: {rows:?}");
 }
 
 #[test]
@@ -154,6 +176,53 @@ fn several_edges_show_their_count_and_total_length() {
     let mut h = block();
     h.app.session.selection = [[5.0, 0.0, 0.0], [5.0, 20.0, 0.0], [5.0, 0.0, 30.0]].map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
+}
+
+/// Two edges show their total length as several do, with their distance and angle (#6560).
+#[test]
+fn two_edges_show_their_total_length_with_their_distance() {
+    let mut h = block();
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0)), edge(&h, Vec3::new(0.0, 10.0, 0.0))];
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == "Distance" || l == "Angle"), "the distance or angle stays: {rows:?}");
+    // A sketch line and an edge are two edges too.
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 40]]})).unwrap();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 60.0, 1))), "{rows:?}");
+}
+
+/// A whole circle in the selection more than once is one edge: a rim the kernel has in pieces is
+/// picked as all of them, and each piece measures as the circle. Alone it measures as the circle,
+/// among other edges it counts once (#6560).
+#[test]
+fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.frames(2);
+    let (rim, bottom) = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let m = st.body("Body1").unwrap().mesh();
+        let circle_at = |z: f64| m.edges.iter().enumerate().find(|(_, e)| e.len() > 2 && e.iter().all(|p| (p.z - z).abs() < 1e-9)).expect("a circle");
+        let (index, top) = circle_at(10.0);
+        // Two picks on the one circle, as its two halves would be.
+        let rim = [top[1], top[top.len() / 2]].map(|point| Sel::Edge { body: "Body1".into(), index, point }).to_vec();
+        let (index, circle) = circle_at(0.0);
+        (rim, Sel::Edge { body: "Body1".into(), index, point: circle[1] })
+    };
+    h.app.session.selection = rim.clone();
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
+    assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
+    // With the bottom circle as well: two edges, each circumference once.
+    let mut picks = rim;
+    picks.push(bottom);
+    h.app.session.selection = picks;
+    let total = 2.0 * std::f64::consts::TAU * 5.0;
+    assert_eq!(readout(&mut h), vec![row("2 edges", crate::prefs::show_mm(&h.app, total, 1))]);
 }
 
 /// Off by default: nothing shows until Preferences › Interface turns it on.
@@ -215,6 +284,46 @@ fn the_readout_sits_above_history_and_a_click_copies_it() {
     h.frame_with(vec![button(false)]);
     let copied = h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
     assert_eq!(copied, Some(format!("Length {}", crate::prefs::show_mm(&h.app, 10.0, 1))));
+}
+
+/// Two items' distance (#24308): a click on the readout opens its X, Y and Z distances, the
+/// Measure tool's ΔX, ΔY and ΔZ, copies them with it and draws their path in the view; another
+/// click closes them.
+#[test]
+fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
+    let mut h = block();
+    h.app.session.selection = [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]].map(|p| Sel::Vertex { body: "Body1".into(), point: p.into() }).to_vec();
+    let closed = readout(&mut h);
+    assert!(!closed.iter().any(|(label, _)| label.starts_with('Δ')), "closed at first: {closed:?}");
+    h.frames(2);
+    assert!(crate::scenario::rect_of("measure:label").is_none(), "no path in the view yet");
+    let click = |h: &mut Harness| {
+        let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![button(false)]);
+        h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
+    };
+    let copied = click(&mut h).expect("the readout is copied");
+    let mm = |v: f64| crate::prefs::show_mm(&h.app, v, 1);
+    let open = h.app.quick_measure.lines(&h.app);
+    for (label, value) in [("ΔX", 10.0), ("ΔY", 20.0), ("ΔZ", 30.0)] {
+        assert!(open.contains(&row(label, mm(value))), "{label} listed: {open:?}");
+        assert!(copied.contains(&format!("{label} {}", mm(value))), "{label} copied: {copied}");
+    }
+    assert!(copied.contains(&format!("Distance {}", mm(1400f64.sqrt()))), "{copied}");
+    h.frames(2);
+    assert!(crate::scenario::rect_of("measure:label").is_some(), "the distance and its X, Y and Z path are drawn in the view");
+    click(&mut h);
+    assert_eq!(h.app.quick_measure.lines(&h.app), closed, "a second click closes them");
+    // One item has no X, Y and Z distances: a click only copies.
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    let one = readout(&mut h);
+    h.frames(2);
+    click(&mut h);
+    assert_eq!(h.app.quick_measure.lines(&h.app), one);
 }
 
 /// The measurement is computed off the window thread and lands a frame or so after the selection

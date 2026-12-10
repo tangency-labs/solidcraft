@@ -24,14 +24,38 @@ pub struct RemovedTree {
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
+    /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
+    /// left out, so the parts stand where they did before it (#26617).
     pub fn active_assembly(&self) -> Cow<'_, Document> {
         let inactive = self.inactive_pattern_occurrences();
-        if inactive.is_empty() {
+        let waiting = self.joints_waiting_for_marker();
+        if inactive.is_empty() && waiting.is_empty() {
             return Cow::Borrowed(self);
         }
         let mut active = self.clone();
-        active.remove_occurrences(&inactive);
+        if !inactive.is_empty() {
+            active.remove_occurrences(&inactive);
+        }
+        for j in active.assembly.joints.iter_mut().filter(|j| waiting.contains(&j.id)) {
+            j.suppressed = true;
+        }
         Cow::Owned(active)
+    }
+
+    /// The joints held from a Capture Position marker at or after the history marker.
+    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+        let Some(marker) = self.marker else { return Vec::new() };
+        self.assembly
+            .joints
+            .iter()
+            .filter(|j| !j.suppressed)
+            .filter(|j| {
+                j.starts_at.and_then(|m| self.feature_index(m)).is_some_and(|at| {
+                    at >= marker && self.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
+                })
+            })
+            .map(|j| j.id)
+            .collect()
     }
 
     /// Did feature `f` make the component tree it sits at the top of: an inserted file
@@ -69,15 +93,50 @@ impl Document {
         if !self.components.iter().any(|c| c.id == root) {
             return Err(DocError::Unknown(format!("component {root}")));
         }
-        let tree: BTreeSet<u64> = self.components.iter().filter(|c| self.component_within(c.id, root)).map(|c| c.id).collect();
-        let kept = self.components_kept_by_outside_placements(root, &tree);
+        self.remove_trees(&BTreeSet::from([root]), keep_root)
+    }
+
+    /// The components inside any of `roots`, those included: found in one walk down from them,
+    /// where asking each component of the design whether it is inside would search the design
+    /// for each.
+    pub fn components_within(&self, roots: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut children: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+        for c in &self.components {
+            children.entry(c.parent).or_default().push(c.id);
+        }
+        let mut inside: BTreeSet<u64> = BTreeSet::new();
+        let mut todo: Vec<u64> = roots.iter().copied().filter(|root| *root != 0 && self.components.iter().any(|c| c.id == *root)).collect();
+        while let Some(id) = todo.pop() {
+            if inside.insert(id) {
+                todo.extend(children.get(&id).into_iter().flatten().copied());
+            }
+        }
+        inside
+    }
+
+    /// [`Self::remove_component_tree`] for every one of `roots` at once: one pass over the
+    /// design, however many they are. The design itself and unknown components among them are
+    /// passed over.
+    pub fn remove_component_trees(&mut self, roots: &BTreeSet<u64>) -> Result<RemovedTree> {
+        self.remove_trees(roots, false)
+    }
+
+    /// The removal behind [`Self::remove_component_trees`], one root at a time or several at
+    /// once. `keep_root` keeps the one root of [`Self::remove_component_contents`] and its
+    /// placements, and takes everything inside it.
+    fn remove_trees(&mut self, roots: &BTreeSet<u64>, keep_root: bool) -> Result<RemovedTree> {
+        let tree = self.components_within(roots);
+        let mut kept: BTreeSet<u64> = BTreeSet::new();
+        for root in roots {
+            kept.extend(self.components_kept_by_outside_placements(*root, &tree));
+        }
         let components: Vec<u64> =
-            self.components.iter().map(|c| c.id).filter(|c| tree.contains(c) && !kept.contains(c) && !(keep_root && *c == root)).collect();
+            self.components.iter().map(|c| c.id).filter(|c| tree.contains(c) && !kept.contains(c) && !(keep_root && roots.contains(c))).collect();
         let removed_components: BTreeSet<u64> = components.iter().copied().collect();
-        // What the removal reaches into: the components that go and, when it stays, the root.
+        // What the removal reaches into: the components that go and, when they stay, the roots.
         let mut inside: BTreeSet<u64> = removed_components.clone();
         if keep_root {
-            inside.insert(root);
+            inside.extend(roots.iter().copied());
         }
         if self.features.iter().any(|feature| {
             !inside.contains(&feature.component)
@@ -130,17 +189,31 @@ impl Document {
         self.appearances.faces.retain(|face| !gone(&face.body));
         self.collision_shapes.retain(|name, _| !gone(name));
         self.edgeless_bodies.retain(|name| !gone(name));
+        self.triangle_edge_bodies.retain(|name| !gone(name));
         self.print_faces.retain(|name, _| !gone(name));
         self.plastic.assigned.retain(|name, _| !gone(name));
         // A kept component sat under the tree it was made in: it moves up to the component the
-        // removed root sat in, which is left (read before the root goes).
-        let up = if keep_root { root } else { self.components.iter().find(|c| c.id == root).map_or(0, |c| c.parent) };
+        // removed root sat in, which is left (read before the root goes) — or into the root
+        // itself when that one stays.
+        let ups: std::collections::BTreeMap<u64, u64> = roots
+            .iter()
+            .map(|root| (*root, if keep_root { *root } else { self.components.iter().find(|c| c.id == *root).map_or(0, |c| c.parent) }))
+            .collect();
+        let mut kept_up: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        for c in self.components.iter().filter(|c| kept.contains(&c.id) && inside.contains(&c.parent)) {
+            if let Some(up) = ups.iter().find(|(root, _)| self.component_within(c.id, **root)).map(|(_, up)| *up) {
+                kept_up.insert(c.id, up);
+            }
+        }
         self.components.retain(|c| !removed_components.contains(&c.id));
-        for c in self.components.iter_mut().filter(|c| kept.contains(&c.id) && inside.contains(&c.parent)) {
-            c.parent = up;
+        for c in self.components.iter_mut() {
+            if let Some(up) = kept_up.get(&c.id) {
+                c.parent = *up;
+            }
         }
         self.assembly.rigid_groups.retain(|g| !inside.contains(&g.component));
         self.parts.retain(|c, _| !removed_components.contains(c));
+        self.gears.retain(|c, _| !removed_components.contains(c));
         self.links.retain(|c, _| !removed_components.contains(c));
         self.remove_configuration_components(&components);
         let mut removed =
@@ -206,7 +279,19 @@ impl Document {
         for group in &mut assembly.rigid_groups {
             group.members.retain(|o| !occurrences.contains(o));
         }
+        let gone = |p: &crate::joints::PlacedPose| {
+            occurrences.contains(&p.occurrence) || occurrences.contains(&p.inner) || p.through.iter().any(|under| occurrences.contains(under))
+        };
+        assembly.poses.retain(|p| !gone(p));
+        for tree in self.links.values_mut().filter_map(|link| link.tree.as_mut()) {
+            tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
+            tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
+        }
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
+        if !joints.is_empty() {
+            let removed: Vec<u64> = joints.iter().copied().collect();
+            self.remove_configuration_joints(&removed);
+        }
         joints
     }
 }

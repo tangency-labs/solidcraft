@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
 /// a round keeps the ball's words.
@@ -9,12 +10,13 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why) }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
-    let round = Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit) }.to_string();
+    let round =
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -27,6 +29,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         at: Some([5.0, 0.0, 10.0]),
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
+        builds: false,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -169,18 +172,35 @@ const ANSWERING: &[&str] = &[
     "union_all_tagged",
     "boolean2d",
     "imprint",
+    "imprint_edges",
     "solid_count",
     "fillet",
     "chamfer",
     "blend",
     "blend_dropping",
+    "blend_dropping_turns",
+    "blend_dropping_turns_edges",
+    "blend_dropping_edges",
     "blend_setback",
+    "blend_setback_edges",
     "blend_setback_open",
+    "blend_setback_open_edges",
     "fillet_variable",
+    "fillet_variable_edge",
+    "fillet_variable_chain",
+    "fillet_variable_chain_edges",
     "chamfer_sides",
+    "chamfer_sides_edges",
+    "chamfer_sides_firsts",
+    "chamfer_sides_firsts_edges",
+    "chamfer_end",
+    "fillet_two_distances",
     "shell",
+    "shell_faces",
     "offset_faces",
+    "transform_face",
     "thicken",
+    "thicken_closed",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -193,8 +213,10 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "face_points",
+    "face_points_of",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_uncovered",
     "offset_sheet",
     "classify_point",
     "classify_points",
@@ -207,6 +229,8 @@ const ANSWERING: &[&str] = &[
     "tagged",
     "history",
     "check",
+    "check_local",
+    "face_flat_corners",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -219,6 +243,7 @@ const ANSWERING: &[&str] = &[
     "planar_faces",
     "extrude",
     "revolve",
+    "revolve_joining_arcs",
     "sweep",
     "sweep_placed",
     "project_curves",
@@ -226,8 +251,11 @@ const ANSWERING: &[&str] = &[
     "loft",
     "sweep_stations",
     "loft_to_point",
+    "loft_to_point_tangent",
     "loft_to_point_through",
     "screw_sweep",
+    "screw_sweep_faces",
+    "screw_section_holds_axis",
     "screw_sweep_radial",
     "screw_sweep_with_options",
 ];
@@ -311,19 +339,44 @@ fn every_entry_point_answers() {
     says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
     says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
     says("imprint", a.imprint(&t));
+    says("imprint_edges", a.imprint_edges(&t));
     says("solid_count", a.solid_count());
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
     says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
     says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
+    says(
+        "blend_dropping_turns",
+        a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
+    );
+    says(
+        "blend_dropping_turns_edges",
+        a.blend_dropping_turns_edges(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &[0], &[1.0]),
+    );
+    says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_edges", a.blend_setback_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_open_edges", a.blend_setback_open_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
+    says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
+    says("shell_faces", a.shell_faces(&[0], 1.0));
+    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
+    let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
+    assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
@@ -342,8 +395,11 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
+    says("face_points_of", a.face_points_of(&[0]));
+    assert!(matches!(a.face_points_of(&[usize::MAX]), Err(crate::Error::Argument)));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
@@ -357,6 +413,8 @@ fn every_entry_point_answers() {
     says("history", says("tagged", a.tagged(0)).unwrap().history());
     says("check", a.check(CheckLevel::All));
     says("check_stitched", a.check_stitched(CheckLevel::All));
+    says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
+    says("face_flat_corners", a.face_flat_corners(0));
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
@@ -367,6 +425,7 @@ fn every_entry_point_answers() {
     says("to_native_prepared", a.to_native_prepared().map_err(|_| Error::Argument));
     says("extrude", Brep::extrude(&lines, p(0.0, 0.0, 1.0), 1.0, 0.0, DraftCorner::Curvature, true));
     says("revolve", Brep::revolve(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
+    says("revolve_joining_arcs", Brep::revolve_joining_arcs(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
     let run = [Curve::Line { start: p(5.0, 5.0, 5.0), end: p(5.0, 5.0, 15.0) }];
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
@@ -379,9 +438,12 @@ fn every_entry_point_answers() {
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
+    says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
     // The base twice, at one height: its own refusal.
     says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
     says(
         "screw_sweep_with_options",
@@ -680,7 +742,7 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
                     let cut = shared.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
                     let rounded = Brep::make_box([0.0; 3], [10.0; 3]).unwrap().fillet(&[[5.0, 0.0, 0.0]], 1e-6, 1.0).unwrap();
                     let lost = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
-                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.powi(3))).abs() < 1e-5);
+                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.det_powi(3))).abs() < 1e-5);
                     assert!((rounded.volume(1e-7).unwrap() - (1000.0 - lost)).abs() < 1e-4);
                 }
             })
@@ -886,7 +948,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/offset.rs", 5), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {

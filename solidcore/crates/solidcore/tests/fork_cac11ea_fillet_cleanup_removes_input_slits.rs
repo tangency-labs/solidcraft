@@ -30,7 +30,10 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det::{cos, sin};
 use solidcore::math::{Point3, Vec3};
+use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::primitive::api_primitives::create_cylinder;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::p1;
@@ -183,4 +186,81 @@ fn wr602_input_slit_removed_seam_kept() {
     assert_eq!(after.1, before.1 - 1, "no other edge goes");
     let want = core::f64::consts::PI * R * R * 11.0;
     assert!((v - want).abs() <= 1e-6 * want, "volume {v}, want {want}");
+}
+
+/// #26436: a wall closed only to within its tolerance (a profile whose ends are `gap` apart,
+/// as a round's ends are when it goes right round a closed edge), its seam the one edge with
+/// the wall on both sides. The seam test of `IsTopological` reads the surface as open, so the
+/// clean-up removes the seam, and the merged face's seam completion, which reads it as closed,
+/// puts a new one back. That one is the face's own seam, not an input slit: the clean-up must
+/// not take it out again, or it never ends.
+fn near_closed_wall(k: &mut Kernel, gap: f64) -> Brep {
+    // 12 points on a 40 x 24 ellipse, and the midpoint of the last and the first before them
+    // and (a `gap` off it) after them: clamped there, the profile runs on smoothly through
+    // its start, the end a `gap` short of it
+    let ring: Vec<Point3> = (0..12)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * core::f64::consts::TAU / 12.0;
+            Point3::new(20.0 * cos(t), 12.0 * sin(t), 0.0)
+        })
+        .collect();
+    let start = Point3::new(0.5 * (ring[0].x + ring[11].x), 0.0, 0.0);
+    let mut cps = vec![start];
+    cps.extend(ring);
+    cps.push(Point3::new(start.x, gap, 0.0));
+    let knots: Vec<f64> = (0..=11).map(f64::from).collect();
+    let mut mults = vec![1; 12];
+    mults[0] = 4;
+    mults[11] = 4;
+    let profile = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &cps,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap(),
+    );
+    create_linear_sweep(k, &[Some(&profile)], Vec3::new(0.0, 0.0, 1.0), 10.0, true).unwrap()
+}
+
+#[test]
+fn issue_26436_cleanup_keeps_the_seam_it_completes() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut k = Kernel::default();
+        let mut b = near_closed_wall(&mut k, 1e-7);
+        let before = (one_face_edges(&b).len(), volume(&k, &mut b));
+        b.set_editing_enabled(true);
+        let cleaned = boolean_post_process(&mut k, &mut b, &CleanupRelations::default(), true);
+        let after = cleaned
+            .map(|()| {
+                (
+                    is_manifold_solid(&b).unwrap(),
+                    one_face_edges(&b).len(),
+                    volume(&k, &mut b),
+                )
+            })
+            .map_err(|e| e.to_string());
+        let _ = done.send((before, after));
+    });
+    // A clean-up that takes the completed seam out again never ends; it takes milliseconds,
+    // so 120 s only bounds the wait.
+    let (before, after) = finished
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the clean-up ends");
+    let (solid, seams, v) = after.expect("the clean-up succeeds");
+    assert_eq!(before.0, 1, "the wall has its seam");
+    assert!(solid, "a solid");
+    assert_eq!(seams, 1, "the wall keeps one seam");
+    assert!(
+        (v - before.1).abs() <= 1e-6 * before.1,
+        "volume {v}, was {}",
+        before.1
+    );
 }

@@ -12,8 +12,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, apply_vector, expr::Kind, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 
@@ -181,7 +181,7 @@ impl Cached {
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, self.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut still, mesh, removed);
             }
         }
@@ -335,9 +335,14 @@ impl MovePreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
+            evaluated: None,
+            report: None,
             tapered: Vec::new(),
+            grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
@@ -368,7 +373,7 @@ impl MovePreview {
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, cache.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut scene, mesh, removed);
             }
         }
@@ -398,20 +403,29 @@ type Look = ([u8; 4], Vec<[u8; 4]>);
 fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, hidden_edges: bool, bounds: &mut Aabb3) {
     let body = scene.color(look.0);
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
+    // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
+    // vanishes: the view's silhouettes are only those of the bodies that stand.
+    let wireframe = colors.wireframe && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
     for (ti, t) in mesh.triangles.iter().enumerate() {
+        // Wireframe draws no faces; the extent below is still the moved body's.
         let colour = mesh.tri_face.get(ti).and_then(|f| faces.get(*f as usize)).copied().unwrap_or(body);
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (mesh.positions.get(i), mesh.normals.get(i)) {
                 let p = apply_point(m, *p);
                 bounds.add(p);
-                scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                if !wireframe {
+                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                }
             }
         }
     }
-    let edge = scene.color(colors.edge);
+    // In wireframe, the view's own wireframe line colour. The outline below covers a B-rep edge;
+    // a mesh's outline, which is not picked, shows in it.
+    let edge = scene.color(if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge });
     for (ei, e) in mesh.edges.iter().enumerate() {
-        if !mesh.shaded_edge_visible(ei) {
+        // Wireframe shows the smooth edges too, as it does where the body stands.
+        if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
             continue;
         }
         for w in e.windows(2) {
@@ -426,10 +440,9 @@ mod tests {
     use super::*;
     use crate::{Services, SolveApp};
     use serde_json::json;
-    use solidcraft_engine::Session;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         SolveApp::new(s, Services::default())
     }
@@ -464,7 +477,7 @@ mod tests {
 
     /// A plate and a pin beside it, both at the root.
     fn plate_and_pin() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": [45, 10, 0], "operation": "new", "body_name": "Pin"})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
@@ -619,7 +632,7 @@ mod tests {
         let whole = built(&curves, &cmds);
         assert!(whole.layer.is_none() && !whole.scene.tris.is_empty() && !whole.scene.ghost.is_empty(), "isocurves shown");
         // Two placements of a part, one turned: a turn about each body's own origin differs.
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -648,7 +661,7 @@ mod tests {
     #[test]
     fn bodies_far_from_the_origin_are_built_where_they_land() {
         let pin_at = |base: [f64; 3]| {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": base, "operation": "new", "body_name": "Pin"})).unwrap();
             on_gpu(SolveApp::new(s, Services::default()))
         };
@@ -797,6 +810,41 @@ mod tests {
         check(moving.palette.entries(), "a layer");
     }
 
+    /// In wireframe what moves is drawn by its edges alone, with no faces and no ghost, built
+    /// where it lands and as a layer alike, and its extent is the same.
+    #[test]
+    fn a_move_in_wireframe_is_previewed_by_edges_alone() {
+        let cmds = turn_and_move();
+        let shaded = MovePreview::default().compute(&plate_and_pin(), &cmds, colors(&plate_and_pin())).unwrap().unwrap();
+        let mut app = plate_and_pin();
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(built.scene.tris.is_empty() && built.scene.ghost.is_empty() && !built.scene.lines.is_empty());
+        assert!(near(built.bounds.min, shaded.bounds.min) && near(built.bounds.max, shaded.bounds.max));
+        let wired = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap();
+        assert!(near(wired.bounds.min, shaded.bounds.min) && near(wired.bounds.max, shaded.bounds.max));
+        let (still, moving) = wired.layer.expect("a layer").scenes.expect("its scenes");
+        assert!(moving.tris.is_empty() && still.ghost.is_empty() && !moving.lines.is_empty());
+    }
+
+    /// A sphere has no edge to draw: in wireframe it keeps its faces while it moves, so it never
+    /// vanishes, built where it lands and as a layer alike.
+    #[test]
+    fn a_moved_sphere_shows_in_wireframe() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.sphere", &json!({"radius": 8, "body_name": "Ball"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let cmds = [("solid.move".to_string(), json!({"bodies": ["Ball"], "translate": ["12 mm", "0 mm", "0 mm"]}))];
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(!built.scene.tris.is_empty() && built.scene.ghost.is_empty());
+        let layer = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap().layer.expect("a layer");
+        let (still, moving) = layer.scenes.expect("its scenes");
+        assert!(!moving.tris.is_empty() && still.ghost.is_empty());
+    }
+
     /// The outline of what moves shows its hidden edges dimmed only with Preferences' Show
     /// hidden edges of selected bodies on, as a selected body's do.
     #[test]
@@ -817,7 +865,7 @@ mod tests {
     /// where a given origin is in the world too.
     #[test]
     fn a_turn_about_a_given_origin_is_previewed_where_the_move_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0], "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -842,7 +890,7 @@ mod tests {
     /// previewed about the world's, it was drawn far from where the feature puts it.
     #[test]
     fn a_placed_body_is_previewed_where_the_feature_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "30 deg", "translate": [130, 20, 20]})).unwrap();
@@ -882,7 +930,7 @@ mod tests {
     /// component itself left where it was, so the preview is not the scratch design's.
     #[test]
     fn a_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -909,7 +957,7 @@ mod tests {
     /// turns it, not about the origin of the component's frame as a body of it would.
     #[test]
     fn a_turned_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -931,7 +979,7 @@ mod tests {
     /// the world vector: drawn with the first body's frame, the other moved along its own axes.
     #[test]
     fn bodies_in_differently_turned_frames_are_previewed_where_the_move_puts_them() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();

@@ -47,6 +47,7 @@ use solidcore::SolidError;
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The first attribute id of the attributed `FromFaces` / `FromEdges`.
 const ATTRIBUTE_BASE: u64 = 10007;
@@ -882,6 +883,7 @@ fn rust_observation(k: &Kernel, body: &mut Brep, fine: bool) -> solidcore::Resul
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p1;
+    crate::soundness::measure_copy(body);
     let vertices = p1::vertices(body, None)?;
     let edges = p1::edges(body, None)?;
     if vertices.len() > 4096 || edges.len() > 4096 {
@@ -943,8 +945,8 @@ fn rust_observation(k: &Kernel, body: &mut Brep, fine: bool) -> solidcore::Resul
 /// A length scale: mostly moderate, sometimes tiny or huge.
 fn gen_scale(rng: &mut Rng) -> f64 {
     match rng.below(10) {
-        0 => 10f64.powi(-(rng.range_i64(3, 6) as i32)),
-        1 => 10f64.powi(rng.range_i64(3, 6) as i32),
+        0 => det::powi(10f64, -(rng.range_i64(3, 6) as i32)),
+        1 => det::powi(10f64, rng.range_i64(3, 6) as i32),
         _ => rng.uniform(0.2, 20.0),
     }
 }
@@ -1034,7 +1036,7 @@ fn gen_path(rng: &mut Rng, s: f64) -> CrvIn {
     let points = (0..4)
         .map(|i| {
             let t = f64::from(i) / 3.0;
-            [bend * (t * 3.0).sin(), 0.0, len * t]
+            [bend * det::sin(t * 3.0), 0.0, len * t]
         })
         .collect();
     CrvIn::Curve { points }

@@ -74,6 +74,9 @@ pub enum Turn {
     /// per corner before anything is built: never refused where a mitre is made. Chamfers are
     /// mitred.
     Auto,
+    /// Every turn [`Turn::Mitre`], and [`Turn::Auto`]'s turns only where that blend does not
+    /// build (solidcore-ops' `Turn::MitreFirst`).
+    MitreFirst,
 }
 
 impl Turn {
@@ -83,8 +86,19 @@ impl Turn {
             Turn::Mitre => "mitre",
             Turn::Swept => "swept",
             Turn::Auto => "auto",
+            Turn::MitreFirst => "mitre_first",
         }
     }
+}
+
+/// Per-edge turn rule for [`Brep::blend_dropping_turns`]: at a two-round sharp-side-edge Turn
+/// corner, whichever blended edge carries the highest `group` chooses how the corner turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTurn {
+    /// How turns owned by this edge's group close.
+    pub turn: Turn,
+    /// Chronological precedence group (higher wins where two groups meet at one Turn corner).
+    pub group: u32,
 }
 
 /// The second side of [`Brep::chamfer_sides`].
@@ -101,6 +115,15 @@ pub const MAX_UNION_BREPS: usize = 100_000;
 
 /// Most points one selection may hold.
 pub const MAX_POINTS: usize = 4096;
+
+/// A resolved face in the body's native face list, and the point and reach that selected it.
+/// Keeping the resolved index avoids picking a different piece at a shared edge.
+#[derive(Clone, Copy, Debug)]
+pub struct PickedFace {
+    pub index: usize,
+    pub at: [f64; 3],
+    pub tolerance: f64,
+}
 
 /// One edge round an opened corner's hole ([`Brep::blend_setback_open`]): its index in the
 /// sheet's edge order, the face beside it in its face order, and whether that face, run
@@ -197,11 +220,20 @@ impl Brep {
     }
 
     /// `self` with each face `tool` meets cut along the intersection, the pieces kept as faces of
-    /// one body: `None` when the tool meets no face. Tagged operands give the pieces' history
+    /// one body: `None` when the tool cuts no face. Tagged operands give the pieces' history
     /// (each piece is a split of the face it was cut from).
     pub fn imprint(&self, tool: &Brep) -> Result<Option<Brep>> {
         let r = core::boolean::imprint(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
         trace::maybe("imprint", &[self, tool], &r, || json!({}));
+        r
+    }
+
+    /// [`Brep::imprint`], `None` only when the imprint placed nothing on `self`: an edge placed
+    /// inside a face without cutting it (an intersection curve that ends inside the face) counts,
+    /// where [`Brep::imprint`] gives `None` for it as it cuts no face.
+    pub fn imprint_edges(&self, tool: &Brep) -> Result<Option<Brep>> {
+        let r = core::boolean::imprint_edges(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
+        trace::maybe("imprint_edges", &[self, tool], &r, || json!({}));
         r
     }
 
@@ -262,6 +294,79 @@ impl Brep {
         r
     }
 
+    /// [`Brep::blend_dropping`] with per-edge turn overrides ([`EdgeTurn`]), one per entry of
+    /// `edges` (or empty to use `turn` for every edge).
+    pub fn blend_dropping_turns(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edge_turns: &[EdgeTurn],
+        edges: &[[f64; 3]],
+        sizes: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_turns(self.core(), kind, turn, edge_turns, edges, sizes, tolerance).map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_turns",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                let turns: Vec<(&str, u32)> = edge_turns.iter().map(|t| (t.turn.word(), t.group)).collect();
+                json!({"kind": kind.word(), "turn": turn.word(), "edge_turns": turns,
+                    "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes})
+            },
+        );
+        r
+    }
+
+    /// [`Brep::blend_dropping_turns`] taking edge indices directly in SMLib's edge order instead of
+    /// picking them by 3D proximity.
+    pub fn blend_dropping_turns_edges(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edge_turns: &[EdgeTurn],
+        edges: &[usize],
+        sizes: &[f64],
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_turns_edges(self.core(), kind, turn, edge_turns, edges, sizes).map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_turns",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                let turns: Vec<(&str, u32)> = edge_turns.iter().map(|t| (t.turn.word(), t.group)).collect();
+                json!({"kind": kind.word(), "turn": turn.word(), "edge_turns": turns, "edges": traced_edge_indices(edges), "sizes": sizes})
+            },
+        );
+        r
+    }
+
+    /// [`Brep::blend_dropping`] taking edge indices directly in SMLib's edge order instead of
+    /// picking them by 3D proximity.
+    pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_edges(self.core(), kind, turn, edges, sizes).map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"kind": kind.word(), "turn": turn.word(), "edges": traced_edge_indices(edges), "sizes": sizes}),
+        );
+        r
+    }
+
     /// [`Brep::blend`] with corner setbacks: each of `corners` picks the vertex nearest it
     /// (within `tolerance`), a corner where every edge is blended, and that corner's patch starts
     /// `setbacks[j]` along each of its edges from the vertex (one distance per corner, as SMLib
@@ -288,6 +393,35 @@ impl Brep {
         let r = self.core_blend(kind, edges, sizes, tolerance, corners, setbacks, core::blend::Corners::Filled);
         trace::made("blend_setback", &[self], &r, || {
             json!({"kind": kind.word(), "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes,
+                "corners": trace::picks(self, PickKind::Vertex, corners, tolerance), "setbacks": setbacks})
+        });
+        r
+    }
+
+    /// [`Brep::blend_setback`] taking edge indices directly in SMLib's edge order instead of
+    /// picking edges by 3D proximity.
+    pub fn blend_setback_edges(
+        &self,
+        kind: Blend,
+        edges: &[usize],
+        sizes: &[f64],
+        corners: &[[f64; 3]],
+        setbacks: &[f64],
+        tolerance: f64,
+    ) -> Result<Brep> {
+        if edges.len() > MAX_POINTS
+            || edges.is_empty()
+            || sizes.len() != edges.len()
+            || corners.is_empty()
+            || corners.len() > MAX_POINTS
+            || setbacks.len() != corners.len()
+        {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_edges(self.core(), kind, edges, sizes, corners, setbacks, tolerance, core::blend::Corners::Filled)
+            .map(Brep::made_core);
+        trace::made("blend_setback", &[self], &r, || {
+            json!({"kind": kind.word(), "edges": traced_edge_indices(edges), "sizes": sizes,
                 "corners": trace::picks(self, PickKind::Vertex, corners, tolerance), "setbacks": setbacks})
         });
         r
@@ -331,6 +465,41 @@ impl Brep {
         r
     }
 
+    /// [`Brep::blend_setback_open`] taking edge indices directly in SMLib's edge order instead of
+    /// picking edges by 3D proximity.
+    pub fn blend_setback_open_edges(
+        &self,
+        kind: Blend,
+        edges: &[usize],
+        sizes: &[f64],
+        corners: &[[f64; 3]],
+        setbacks: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<Hole>)> {
+        if edges.len() > MAX_POINTS
+            || edges.is_empty()
+            || sizes.len() != edges.len()
+            || corners.is_empty()
+            || corners.len() > MAX_POINTS
+            || setbacks.len() != corners.len()
+        {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_holes_edges(self.core(), kind, edges, sizes, corners, setbacks, tolerance, core::blend::Corners::Open)
+            .map(|(b, holes)| (Brep::made_core(b), holes));
+        trace::call(
+            "blend_setback_open",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                json!({"kind": kind.word(), "edges": traced_edge_indices(edges), "sizes": sizes,
+                    "corners": trace::picks(self, PickKind::Vertex, corners, tolerance), "setbacks": setbacks})
+            },
+        );
+        r
+    }
+
     /// The one edge nearest to `edge` (within `tolerance`) rounded with a radius
     /// that varies along it: a clamped B-spline of `degree` (1 to 3) with `knots` and control
     /// `radii` over the position along the edge, 0 at its end nearest `start` and 1 at the other
@@ -342,6 +511,55 @@ impl Brep {
             &[self],
             &r,
             || json!({"edge": trace::picks(self, PickKind::Edge, &[edge], tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_variable`] taking an edge index directly in SMLib's edge order instead of
+    /// picking by 3D proximity.
+    pub fn fillet_variable_edge(&self, edge: usize, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_edge(self.core(), edge, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable",
+            &[self],
+            &r,
+            || json!({"edge": traced_edge_indices(&[edge]), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// The edges nearest to `edges` (each within `tolerance`), one tangent chain, rounded in one
+    /// blend with the radius law of `degree`, `knots` and `radii` along the whole chain, 0 at its
+    /// end nearest `start`: each edge takes the part of the law its interval in the joined-curve parameterization
+    /// gives, scaled by endpoint-speed ratios so speed agrees at joints. Edges that are not one open chain are [`Error::Unported`], naming why.
+    pub fn fillet_variable_chain(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chain(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable_chain",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_variable_chain`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_variable_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_variable_chain",
+            &[self],
+            &r,
+            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
         );
         r
     }
@@ -365,9 +583,101 @@ impl Brep {
         r
     }
 
+    /// [`Brep::chamfer_sides`] taking edge indices directly in SMLib's edge order instead of
+    /// picking by 3D proximity.
+    pub fn chamfer_sides_edges(&self, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_edges(self.core(), edges, distance, second, first).map(Brep::made_core);
+        trace::made("chamfer_sides", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": traced_edge_indices(edges), "distance": distance, "second": second, "first": first})
+        });
+        r
+    }
+
+    /// [`Brep::chamfer_sides`] with each edge's own direction, `firsts[i]` for the edge nearest
+    /// `edges[i]`: its first distance is along the one of its two faces whose outward normal
+    /// leans most along that direction.
+    pub fn chamfer_sides_firsts(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        distance: f64,
+        second: ChamferSecond,
+        firsts: &[[f64; 3]],
+    ) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts(self.core(), edges, tolerance, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
+    /// [`Brep::chamfer_sides_firsts`] taking edge indices directly in SMLib's edge order.
+    pub fn chamfer_sides_firsts_edges(&self, edges: &[usize], distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_firsts_edges(self.core(), edges, distance, second, firsts).map(Brep::made_core);
+        trace::made("chamfer_sides_firsts", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": traced_edge_indices(edges), "distance": distance, "second": second, "firsts": firsts})
+        });
+        r
+    }
+
+    /// A thread's end chamfered: the cut by the cone through the circle `distance` in from the
+    /// crest's (out from it in a `bore`) on the end's flat face and the circle `depth` down the
+    /// crest's wall, the crest the circle of `radius` about `axis` (the end face's outward
+    /// normal) through `centre`, whose wall runs on `wall` from the end. The construction and refusals of a chamfer of a threaded rim
+    /// picked by its edges, so the thread's chamfered end and a chamfer of its rim after it are
+    /// one result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chamfer_end(&self, centre: [f64; 3], axis: [f64; 3], radius: f64, distance: f64, depth: f64, bore: bool, wall: f64) -> Result<Brep> {
+        let r = core::blend::chamfer_end(self.core(), centre, axis, radius, distance, depth, bore, wall).map(Brep::made_core);
+        trace::made(
+            "chamfer_end",
+            &[self],
+            &r,
+            || json!({"centre": centre, "axis": axis, "radius": radius, "distance": distance, "depth": depth, "bore": bore, "wall": wall}),
+        );
+        r
+    }
+
+    /// Round the nearest edges with a tangent conic between two face setbacks.
+    pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip).map(Brep::made_core);
+        trace::made(
+            "fillet_two_distances",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip}),
+        );
+        r
+    }
+
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
-    /// a closed hollow body. An inward wall that leaves no room inside is [`Error::NoRoom`]; one
+    /// a closed hollow body. An inward wall that leaves no room inside is
+    /// [`Error::WallLeavesNoRoom`]; one
     /// whose walls would just meet (a hole exactly twice the wall from a side) is
     /// [`Error::WallsTouch`]. A shell that fails on a body with a face whose outline touches
     /// itself (a pad's corner on its face's edge) is [`Error::OutlineTouches`].
@@ -382,6 +692,17 @@ impl Brep {
         r
     }
 
+    /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
+    /// body's face order. An empty selection gives a closed hollow body.
+    pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        trace::made("shell", &[self], &r, || {
+            let picked: Vec<_> = open.iter().map(|face| json!({"index": face, "at": []})).collect();
+            json!({"open_faces": {"kind": "face", "picked": picked}, "thickness": thickness})
+        });
+        r
+    }
+
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
     /// along their outward normals (negative: into the body), onto their surfaces' offsets, the
     /// faces around them extended or trimmed to meet them. Faces moved in past all of the body
@@ -392,12 +713,38 @@ impl Brep {
         r
     }
 
+    /// Rotate the selected support about `axis` through `origin`, then translate it. The
+    /// boolean is false if the support was unchanged; no retrim took place in that case.
+    pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {
+        let r =
+            core::offset::transform_face(self.core(), face.index, translate, origin, axis, angle).map(|(b, changed)| (Brep::made_core(b), changed));
+        trace::call(
+            "transform_face",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || {
+                json!({"face": {"kind": "face", "points": [face.at], "tolerance": face.tolerance, "picked": [{"index": face.index, "at": []}]},
+                "translate": translate, "origin": origin, "axis": axis, "angle": angle})
+            },
+        );
+        r
+    }
+
     /// A sheet thickened into a solid by `thickness` along its surfaces' normals (negative:
     /// against them), or by half each way when `symmetric`, with ruled walls along its open
     /// edges. A closed solid is [`Error::Argument`].
     pub fn thicken(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
         let r = core::offset::thicken(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
+    /// its faces' normals (negative: against them), or half each way when `symmetric`.
+    pub fn thicken_closed(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_closed(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_closed", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
     }
 
@@ -476,6 +823,11 @@ impl Brep {
         }
         core::blend::blend(self.core(), kind, edges, sizes, tolerance, corners, setbacks, open).map(Brep::made_core)
     }
+}
+
+fn traced_edge_indices(edges: &[usize]) -> serde_json::Value {
+    let picked: Vec<_> = edges.iter().map(|edge| json!({"index": edge, "at": []})).collect();
+    json!({"kind": "edge", "picked": picked})
 }
 
 #[cfg(test)]

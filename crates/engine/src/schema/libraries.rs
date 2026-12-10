@@ -264,7 +264,3 @@ fn applied_schema(_: &mut SchemaGenerator) -> Schema {
         ]
     })
 }
-
-#[cfg(test)]
-#[path = "libraries_tests.rs"]
-mod tests;
