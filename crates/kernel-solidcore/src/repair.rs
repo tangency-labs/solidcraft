@@ -455,6 +455,20 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
 /// its volume proved positive), which proves the body's volume negative. Known limit: a solid with
 /// voids (several shells) is left as it is.
 fn turned_outward(body: &Body) -> Option<Body> {
+    // Tried on this record before and not turned: a function of the record alone
+    // (`crate::validation::Known`).
+    if crate::validation::tried(body).outward {
+        return None;
+    }
+    let turned = turned_outward_of(body);
+    if turned.is_none() && crate::validation::settled(body) {
+        crate::validation::know(body, |k| k.tried.outward = true);
+    }
+    turned
+}
+
+/// [`turned_outward`], run.
+fn turned_outward_of(body: &Body) -> Option<Body> {
     let r = body.record();
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
