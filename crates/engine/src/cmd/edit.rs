@@ -592,23 +592,33 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 /// `doc` with its drawing `id` as `step` has it.
 fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
     let mut doc = doc.clone();
-    if let Some(then) = step.drawing(id)
-        && !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(then, now))
-    {
-        let doc = Arc::make_mut(&mut doc);
-        doc.put_drawing(then.clone());
+    if let Some(then) = step.drawing(id) {
+        // Bodies renamed since the step keep their references.
+        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
+            Arc::make_mut(&mut doc).put_drawing(then);
+        }
     }
     doc
 }
 
-/// The model's step `step` with each of its drawings as `now` has it.
+/// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
+/// step does.
 fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
-    let current = |d: &Arc<Drawing>| now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n));
-    if step.drawings.iter().any(|d| current(d).is_some()) {
+    let current = |d: &Arc<Drawing>| {
+        let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
+        match now.drawing_as_named_in(n, &step) {
+            // The step's own `Arc` when only the rename differs, so the step's design is reused.
+            Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
+            None => Some(n.clone()),
+        }
+    };
+    let changed: Vec<_> = step.drawings.iter().map(current).collect();
+    if changed.iter().any(Option::is_some) {
         let mut drawings = step.drawings.clone();
-        for d in &mut drawings {
-            if let Some(n) = current(d) {
-                *d = n.clone();
+        for (d, n) in drawings.iter_mut().zip(changed) {
+            if let Some(n) = n {
+                *d = n;
             }
         }
         drawing::sort(&mut drawings);

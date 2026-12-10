@@ -5246,21 +5246,16 @@ fn pick_text(
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
-    } else if custom_axis {
-        if let Some(axis) = stored_revolve_axis(&d.kind) {
-            match axis.get("at") {
-                // A kept edge or face of the model (one no longer found).
-                Some(at) => format!("Custom axis\nThe edge or face at {at}\nClick to select a replacement axis"),
-                None => format!(
-                    "Custom axis\nOrigin: {}\nDirection: {}\nClick to select a replacement axis",
-                    axis.get("origin").map(ToString::to_string).unwrap_or_default(),
-                    axis.get("dir").map(ToString::to_string).unwrap_or_default()
-                ),
-            }
+        if alignment.is_some() && !selected_text.is_empty() {
+            format!("{selected_text}\n{}", input_hint())
+        } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
+            // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
+            custom_axis_help(s, reference)
         } else {
-            hint(inp).to_string()
+            reference.to_string()
         }
+    } else if custom_axis {
+        stored_revolve_axis(&d.kind).map_or_else(|| hint(inp).to_string(), |axis| custom_axis_help(s, axis))
     } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
         format!("{selected_text}\n{}", input_hint())
     } else {
@@ -5269,6 +5264,35 @@ fn pick_text(
     // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
     let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
+}
+
+/// The tooltip of an Axis row that holds a saved axis no pick stands for: a line by its origin and
+/// direction, or a kept edge or face of the model (one no longer found) by where it was.
+fn custom_axis_help(s: &Session, axis: &Value) -> String {
+    let coordinates = |v: Option<&Value>, length: bool| -> String {
+        let shown = |c: &Value| match (c.as_f64(), c.as_str()) {
+            (Some(n), _) if length => crate::length_input::shown(&s.doc, n),
+            (Some(n), _) => {
+                let text = format!("{n:.6}");
+                let text = text.trim_end_matches('0').trim_end_matches('.');
+                if text == "-0" { "0".to_owned() } else { text.to_owned() }
+            }
+            // A coordinate saved as an expression, shown as its value when it has one.
+            (None, Some(expr)) => s.doc.eval(expr, ValueKind::Length).map_or_else(|_| expr.to_owned(), |mm| crate::length_input::shown(&s.doc, mm)),
+            (None, None) => c.to_string(),
+        };
+        let text = v
+            .and_then(Value::as_array)
+            .map_or_else(|| v.map(ToString::to_string).unwrap_or_default(), |c| c.iter().map(shown).collect::<Vec<_>>().join(", "));
+        format!("({text})")
+    };
+    if let Some(at) = axis.get("at") {
+        tr!("dialog.custom_axis_help_at", point = &coordinates(Some(at), true))
+    } else if axis.get("origin").is_some() || axis.get("dir").is_some() {
+        tr!("dialog.custom_axis_help_line", origin = &coordinates(axis.get("origin"), true), direction = &coordinates(axis.get("dir"), false))
+    } else {
+        tr!("dialog.custom_axis_help").into()
+    }
 }
 
 /// An input named by where it was when its row was drawn and by its label: a control may add or
@@ -11816,6 +11840,14 @@ pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     best.map(|x| x.1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bodies [`face_sel_on`] measured triangles of, on this thread (a test counts them).
+    pub(crate) static FACE_BODIES_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Measure every body, as before the boxes (a bench times both).
+    pub(crate) static FACE_SCAN_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The body face containing a point (nearest triangle).
 pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
@@ -11831,8 +11863,23 @@ pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<S
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
     let mut best: Option<(f64, &solidcraft_engine::doc::ModelBody, usize, Vec3)> = None;
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
-        let p = stored_on(&frames, &b.name, p0);
+    let bodies: Vec<_> = st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)).map(|b| (b, stored_on(&frames, &b.name, p0))).collect();
+    // No face further than the tolerance below is taken (at most a body's chord tolerance and
+    // rounding): twice the widest one. A body whose box lies further holds no such face, so its
+    // triangles are not measured. A point that is not finite in some body's frame scans them all.
+    let reach = if bodies.iter().all(|(_, p)| p.is_finite()) {
+        2.0 * bodies.iter().map(|(b, p)| b.display_tol().max(1e-3) + 1e-6 * p.len()).fold(0.0, f64::max)
+    } else {
+        f64::INFINITY
+    };
+    #[cfg(test)]
+    let reach = if FACE_SCAN_ALL.with(std::cell::Cell::get) { f64::INFINITY } else { reach };
+    for &(b, p) in &bodies {
+        if b.mesh_bounds().distance_to(p) > reach {
+            continue;
+        }
+        #[cfg(test)]
+        FACE_BODIES_SCANNED.with(|n| n.set(n.get() + 1));
         let m = b.mesh();
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
@@ -12763,13 +12810,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 && let Some(first) = setbacks.first()
             {
                 let corners = fillet_corners(s, sels(&d, 0));
+                // The saved corners are in the body's own frame; the dialog's picks, and the command
+                // it hands them to, are where the body is shown (a moved part's corners too).
+                let frames = stored_frames(s);
+                let shown_on = d.picked_edges.iter().find_map(|e| match e {
+                    Sel::Edge { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+                let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
                 let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(c.vertex.0) < VERTEX_TOLERANCE));
+                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(c.vertex.0), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }

@@ -800,6 +800,50 @@ fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
     assert_eq!(s.doc.to_json(), before, "contour");
 }
 
+/// A bend's angle, radius, gap or setback given as no number or expression (a number past 1e9,
+/// `true`, a list) is refused naming it, never read as left out. Before, an angle of 1e10 bent a
+/// flange or a fold to the default 90° and a radius of `true` took the rule's. Each refusal leaves
+/// the design as it was; left out or blank, the default still applies.
+#[test]
+fn a_bend_value_that_is_no_number_is_refused_naming_it() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.2, "bend_radius": 1.2, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    let line = json!([[80, 0, 1.2], [80, 60, 1.2]]);
+    let cases: [(&str, Value, &[&str]); 3] = [
+        (
+            "sheet.flange",
+            json!({"edges": [[50, 0, 1.2]], "height": 20}),
+            &["angle", "radius", "corner_relief", "offset", "start_setback", "end_extension"],
+        ),
+        ("sheet.fold", json!({"points": line, "fixed": [10, 30, 1.2]}), &["angle", "radius"]),
+        ("sheet.hem", json!({"edges": [[50, 0, 1.2]], "length": 8}), &["gap"]),
+    ];
+    let before = s.doc.to_json();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number or an expression")),
+                (json!([]), format!("`{key}` must be a number or an expression")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: accepted")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+                assert_eq!(s.doc.to_json(), before, "{command} {key}={given}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Blank, as a dialog's empty field: the default 90° and the rule's radius.
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.2]], "height": 20, "angle": "", "radius": " "}));
+}
+
 /// #9623: `Thickness` in a rule's expressions is the rule's thickness, also when the design has a
 /// parameter of that name; the rule's own `thickness` may still use that parameter.
 #[test]
