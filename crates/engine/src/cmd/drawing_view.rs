@@ -2143,6 +2143,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
                 label: None,
                 centre_marks: None,
                 rotation: 0.0,
+                breaks: None,
             });
         }
         views
