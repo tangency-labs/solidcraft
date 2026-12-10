@@ -3377,21 +3377,16 @@ mod tests {
         assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
     }
 
-    /// #29335: an edge split keeps a UV trim curve whose parameter is not the edge's at the
-    /// split point, split where the split point lies on it. A trim fitted on import (and, on an
-    /// imported hole pattern, every hole's rim) is such a curve; upstream drops it and the next
-    /// caller that needs it builds it again from the 3D curve, 46 ms a hole there. Here each use
-    /// of a box edge gets its own trim as a straight line in UV with uneven speed (a quadratic
-    /// whose middle control point sits at a fifth of the way), so at the edge's middle parameter
-    /// the trim is at 35 % of the edge, far off the split point. Every piece must be kept, and
-    /// each must still run between its own edge's two vertices on its face.
-    #[test]
-    fn an_edge_split_keeps_a_trim_curve_parameterised_unlike_its_edge() {
+    /// A 10 x 20 x 30 box and its first edge, each of whose trim pairs gets a straight UV trim
+    /// with uneven speed (a quadratic whose middle control point is moved along it), so that at
+    /// the edge's middle parameter the trim's image is `slip_tolerances` times the edge's
+    /// tolerance off the edge's middle point: the most this quadratic slips from the edge at
+    /// equal parameters. For the #29335 split tests.
+    fn box_edge_with_uneven_trims(slip_tolerances: f64) -> (Kernel, Brep, EdgeId) {
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as NlCurve;
         use crate::nurbs::math::CPoint;
         use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
-        use crate::topology::face::p2 as face2;
         let mut k = Kernel::default();
         let mut b =
             crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
@@ -3399,6 +3394,12 @@ mod tests {
         b.set_editing_enabled(true);
         let edge = b.edge_list()[0];
         let interval = b.edge(edge).unwrap().interval;
+        let slip = slip_tolerances * crate::topology::edge::tolerance(&b, edge).unwrap();
+        let length = {
+            let curve = b.edge(edge).unwrap().curve.as_ref().unwrap();
+            let end = |t| curve.evaluate_point(&k, t).unwrap();
+            end(interval.min()).distance(end(interval.max()))
+        };
         for eu in b.edge(edge).unwrap().edgeuses.clone() {
             eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
             let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
@@ -3408,7 +3409,9 @@ mod tests {
                 trim.evaluate_point(&k, interval.min()).unwrap(),
                 trim.evaluate_point(&k, interval.max()).unwrap(),
             );
-            let mid = p0 + (p1 - p0) * 0.2;
+            // at its middle parameter the quadratic is (f + 1/2) / 2 of the way along, f its
+            // middle control point's place: f = 1/2 - 2 slip / length puts it `slip` short
+            let mid = p0 + (p1 - p0) * (0.5 - 2.0 * slip / length);
             let pw = [p0, mid, p1]
                 .iter()
                 .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
@@ -3426,6 +3429,23 @@ mod tests {
             )
             .unwrap();
         }
+        (k, b, edge)
+    }
+
+    /// #29335: an edge split keeps a UV trim curve whose parameter is not the edge's at the
+    /// split point, split where the split point lies on it. A trim fitted on import (and, on an
+    /// imported hole pattern, every hole's rim) is such a curve; upstream drops it and the next
+    /// caller that needs it builds it again from the 3D curve, 46 ms a hole there. Here the
+    /// trims slip half the edge's tolerance from it at the middle: past the split's own test (a
+    /// hundredth of the tolerance), so the projection keeps them, and within the tolerance at
+    /// equal parameters, so each piece is proved to stay on the edge. Every piece must be kept,
+    /// and each must still run between its own edge's two vertices on its face.
+    #[test]
+    fn an_edge_split_keeps_a_trim_curve_parameterised_unlike_its_edge() {
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::face::p2 as face2;
+        let (mut k, mut b, edge) = box_edge_with_uneven_trims(0.5);
+        let interval = b.edge(edge).unwrap().interval;
         let trimmed = |b: &Brep, edges: &[EdgeId]| {
             edges
                 .iter()
@@ -3486,6 +3506,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #29335 (CodeRabbit on #29381): an edge split drops a trim whose image slips from the edge
+    /// past the edge's tolerance at equal parameters, though the split point lies on it. Each
+    /// kept piece is remapped linearly onto its part of the edge, and a volume enclosure's strips
+    /// and a vertex's sectors pair it with the edge at one parameter, so a piece is kept only
+    /// where that gap is proved within the tolerance. Here the trims slip ten tolerances at the
+    /// middle, about a quarter of that on each half after the split: every trim must be dropped,
+    /// as upstream drops it. Without the proof the split keeps all four pieces.
+    #[test]
+    fn an_edge_split_drops_a_trim_curve_that_slips_from_its_edge_past_its_tolerance() {
+        let (mut k, mut b, edge) = box_edge_with_uneven_trims(10.0);
+        let interval = b.edge(edge).unwrap().interval;
+        let trimmed = |b: &Brep, edges: &[EdgeId]| {
+            edges
+                .iter()
+                .flat_map(|&e| b.edge(e).unwrap().edgeuses.clone())
+                .filter(|&u| b.edgeuse(u).unwrap().uv_trim_curve.is_some())
+                .count()
+        };
+        assert_eq!(trimmed(&b, &[edge]), 2, "one trim curve for each mate pair");
+        let (first, second, _) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            edge,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let edges: Vec<EdgeId> = [Some(edge), first, second].into_iter().flatten().collect();
+        assert_eq!(
+            trimmed(&b, &edges),
+            0,
+            "a trim slipping past the edge's tolerance was kept"
+        );
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

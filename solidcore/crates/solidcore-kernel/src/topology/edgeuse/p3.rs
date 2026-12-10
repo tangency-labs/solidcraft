@@ -4679,7 +4679,7 @@ fn trim_pair_surface(b: &Brep, eu: EdgeuseId) -> Result<Option<(EdgeId, Surface)
 }
 
 /// The fraction of the fit tolerance below which [`trim_deviation_bound`] stops tightening.
-const TRIM_BOUND_FLOOR: f64 = 1.0e-3;
+pub(crate) const TRIM_BOUND_FLOOR: f64 = 1.0e-3;
 
 /// [`get_or_create_uv_trim_curve`] of an edge use that has a UV trim curve (its own or
 /// its mate's), which reads the B-rep only; `None` without one.
