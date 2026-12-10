@@ -3922,6 +3922,14 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_setback
     }
 
+    /// Not the fork's (SolidCraft #27832): the open bound the fit of [`Self::fit_size`] is the
+    /// fit margin under (`FilletExecutive::fit_open_limit`): no size at or past it builds.
+    /// `None` where the fit is not such a bound less its margin.
+    #[must_use]
+    pub fn fit_open_limit(&self) -> Option<f64> {
+        self.executive.fit_open_limit()
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;
@@ -7368,6 +7376,68 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             true,
         )
     }
+    fn geometry_mixed_end_run(
+        &mut self,
+        k: &mut Kernel,
+        object: FilletObject,
+        executive: &FilletExecutive<FilletObject>,
+    ) -> Result<Option<crate::blend::fillet_executive::p3::EndRun<FilletObject>>> {
+        use crate::blend::fillet_executive::p3::{EndRun, FaceFit};
+
+        let FilletObject::Solver(id) = object else {
+            return Err(invalid("object is not a solver"));
+        };
+        let solver = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let mut context = SessionRollOver {
+            corners: &mut self.corners,
+            executive,
+        };
+        let runs = FilletSolver::mixed_end_runs_with_ops(
+            live_solver_ops(solver),
+            k,
+            self.target,
+            &mut self.pseudo,
+            &mut context,
+        )?;
+        // of several, a run clear into the material first, then one into the material, and
+        // the least size
+        let rank = |clear: bool, into_material: bool| u8::from(into_material) * 2 + u8::from(clear);
+        let mut found: Option<EndRun<FilletObject>> = None;
+        for run in runs {
+            let fit = fit_size::size_reaching(k, self.target, solver, run.face, run.past)?.map(
+                |(size, kind)| FaceFit {
+                    size,
+                    kind,
+                    face: Some(FilletObject::Topology(
+                        FilletBody::Target,
+                        EntityRef::Face(run.face),
+                    )),
+                    at: Some(run.past),
+                    smooth_bound: false,
+                },
+            );
+            let size = |fit: &Option<FaceFit<FilletObject>>| fit.map_or(f64::INFINITY, |f| f.size);
+            let better = found.as_ref().is_none_or(|best| {
+                let (mine, theirs) = (
+                    rank(run.clear, run.into_material),
+                    rank(best.clear, best.into_material),
+                );
+                mine > theirs || (mine == theirs && size(&fit) < size(&best.fit))
+            });
+            if better {
+                found = Some(EndRun {
+                    clear: run.clear,
+                    into_material: run.into_material,
+                    fit,
+                });
+            }
+        }
+        Ok(found)
+    }
     fn geometry_end_sections_fit(
         &mut self,
         k: &mut Kernel,
@@ -10073,15 +10143,13 @@ impl SessionObjects<'_> {
         {
             return self.make_closed_turn_corner_topology(k, id, executive);
         }
-        // The fork's (smlib 41a39ec): SmBlendCorner::MakeCornerTopology builds an End at a
-        // smooth vertex on the plane square to its edge (MakeEndAtSmoothVertex)
+        // The fork's (smlib 41a39ec): SmBlendCorner::MakeCornerTopology builds a capped End
+        // on the plane through its vertex (MakeEndAtSmoothVertex)
         if self
             .corners
             .get(id.0 as usize)
             .and_then(|corner| corner.blend)
-            .is_some_and(|blend| {
-                blend.is_end() && blend.end == crate::blend::blend_corner::BlendEnd::AtSmooth
-            })
+            .is_some_and(crate::blend::blend_corner::BlendCorner::has_end_cap)
         {
             return self.make_end_at_smooth_corner_topology(k, id, executive);
         }

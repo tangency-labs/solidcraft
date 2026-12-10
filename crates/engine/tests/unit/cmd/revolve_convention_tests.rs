@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -40,8 +41,8 @@ fn check_centered(s: &Session, opposed: bool) {
             .unwrap()
             .body;
         assert_eq!(body.classify_point(Vec3::new(0.0, 5.0, 3.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
         let bounds = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().bounds();
         assert!((bounds.min.z + 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
         assert!((bounds.max.z - 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
@@ -49,7 +50,7 @@ fn check_centered(s: &Session, opposed: bool) {
         assert!((inner_x - SQRT_2).abs() < 1e-6, "{bounds:?}");
         let centroid = solidcraft_kernel::measure(body).unwrap().centroid;
         let radial = (2.0 / 3.0) * (64.0 - 8.0) / (16.0 - 4.0);
-        let want_x = radial * (PI / 4.0).sin() / (PI / 4.0);
+        let want_x = radial * (PI / 4.0).det_sin() / (PI / 4.0);
         assert!((centroid.x - sign * want_x).abs() < 0.005, "{centroid:?}");
         assert!((centroid.y - 5.0).abs() < 1e-6);
         assert!(centroid.z.abs() < 1e-6);
@@ -325,14 +326,14 @@ fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
             let arcs: Vec<_> = state.bodies.iter().filter(|mb| mb.name != "Post").collect();
             assert_eq!(arcs.len(), if opposed { 2 } else { 1 });
             for side in if opposed { vec![1.0, -1.0] } else { vec![1.0] } {
-                let probe = Vec3::new(side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5);
+                let probe = Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5);
                 let arc = &arcs.iter().find(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside).unwrap().body;
                 assert_eq!(
-                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 assert_eq!(
-                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).cos(), -6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), -6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 let full = PI * (225.0 - 100.0) * 5.0;
@@ -519,7 +520,7 @@ fn vertical_line(s: &Session, x: f64) -> String {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 #[test]
@@ -702,7 +703,7 @@ fn a_translated_split_half_disc_revolves_to_a_sphere() {
     assert_eq!(result["body_count"], 1, "{result}");
     let b = &result["bodies"][0];
     assert_eq!(b["closed"], true, "{b}");
-    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.powi(3) / 3.0).abs() < 1e-6, "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.det_powi(3) / 3.0).abs() < 1e-6, "{b}");
     assert!((b["area_mm2"].as_f64().unwrap() - 4.0 * PI * 49.0).abs() < 1e-6, "{b}");
     for (i, (lo, hi, c)) in [(-2.0, 12.0, 5.0), (1.0, 15.0, 8.0), (4.0, 18.0, 11.0)].into_iter().enumerate() {
         assert!((b["bbox"]["min"][i].as_f64().unwrap() - lo).abs() < 1e-6, "{b}");
