@@ -970,8 +970,10 @@ impl LineNet {
     /// functions reach the box: with every weight there positive, each point of the surface
     /// over the box is a convex combination of those points. Looser than
     /// [`LineNet::value_over`], but it reads each point once, where that one encloses the
-    /// box piece by piece, one piece per pair of knot spans it crosses. `None` as
-    /// [`LineNet::value_over`], and where a weight there is not positive.
+    /// box piece by piece, one piece per pair of knot spans it crosses. It holds across a
+    /// break inside the box, where [`LineNet::value_over`] refuses. `None` where the box
+    /// leaves the knots' range, a weight there is not positive, the knots are not finite and
+    /// ascending in their count ([`reaching`]), or the hull is not finite.
     fn control_hull(&self, u: Ivl, v: Ivl, about: [f64; 3]) -> Option<I3> {
         if !self.holds(u, v) {
             return None;
@@ -1013,7 +1015,8 @@ impl LineNet {
 /// The control points, in one direction of a net of `count` points of degree `degree` over
 /// `knots`, whose basis functions are not zero everywhere on `x`: the `k` with
 /// `t_k <= x.hi` and `t_{k+degree+1} >= x.lo` (the closed support, so a point whose function
-/// only touches `x` at an end is read too). Empty where the knots are not `count + degree + 1`.
+/// only touches `x` at an end is read too). Empty where the knots are not `count + degree + 1`
+/// finite values in ascending order.
 fn reaching(knots: &[f64], degree: usize, count: usize, x: Ivl) -> core::ops::Range<usize> {
     let (Some(starts), Some(ends)) = (
         knots.get(..count),
@@ -1023,7 +1026,12 @@ fn reaching(knots: &[f64], degree: usize, count: usize, x: Ivl) -> core::ops::Ra
     ) else {
         return 0..0;
     };
-    if knots.len() != count.saturating_add(degree).saturating_add(1) {
+    // (a point left out would leave its part of the surface out of the hull: the search
+    // below reads the knots as finite and ascending, so any other knot vector has none)
+    if knots.len() != count.saturating_add(degree).saturating_add(1)
+        || !knots.iter().all(|t| t.is_finite())
+        || knots.windows(2).any(|w| matches!(w, [a, b] if a > b))
+    {
         return 0..0;
     }
     ends.partition_point(|&t| t < x.lo)..starts.partition_point(|&t| t <= x.hi)
@@ -8644,15 +8652,33 @@ mod tests {
     }
 
     /// The hull of the control points that reach a box ([`LineNet::control_hull`]) holds
-    /// the surface over the box: on the torus, boxes on its knot lines and between them,
-    /// one across all of it, each sampled on a grid of 9 by 9 points, every point inside,
-    /// about the origin and about a point off it.
+    /// the surface over the box, each box sampled on a grid of 9 by 9 points, every point
+    /// inside, about the origin and about a point off it: on the torus, boxes on its knot
+    /// lines and between them and one across all of it; and on a rational net whose corner
+    /// `(−4, 0, 0)`, the least x, has weight ½ (the surface passes through it, where the hull
+    /// of the homogeneous points, `(−2, 0, 0)` there, would leave it out) and whose middle row
+    /// has weight 2.
     #[test]
     fn the_control_hull_holds_the_surface_over_its_box() {
+        use crate::nurbs::math::CPoint;
         let k = Kernel::default();
-        let s = torus(&k);
-        let net = LineNet::of(&k, &s).unwrap().unwrap();
-        let [[u0, u1], [v0, v1]] = net.range;
+        let rows = [
+            ([-4.0, 0.0, 0.0], 0.5),
+            ([1.0, 0.0, 3.0], 2.0),
+            ([2.0, 0.0, 0.0], 1.0),
+        ]
+        .iter()
+        .map(|&([x, y, z], w)| {
+            (0..2)
+                .map(|j| CPoint::weighted(Vec3::new(x, y + f64::from(j), z), w))
+                .collect()
+        })
+        .collect();
+        let knots = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+        let rational = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(rows, 2, 1, knots(3), knots(2)).unwrap(),
+            false,
+        ));
         let at = |f: f64, a: f64, b: f64| a + f * (b - a);
         let boxes = [
             ([0.0, 1.0], [0.0, 1.0]),
@@ -8660,21 +8686,25 @@ mod tests {
             ([0.1, 0.3], [0.6, 0.95]),
             ([0.0, 0.05], [0.97, 1.0]),
         ];
-        for about in [[0.0; 3], [12.0, -7.0, 3.0]] {
-            for ([fu0, fu1], [fv0, fv1]) in boxes {
-                let u = Ivl::new(at(fu0, u0, u1), at(fu1, u0, u1));
-                let v = Ivl::new(at(fv0, v0, v1), at(fv1, v0, v1));
-                let hull = net.control_hull(u, v, about).unwrap();
-                for i in 0..=8_u32 {
-                    for j in 0..=8_u32 {
-                        let (fi, fj) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
-                        let (pu, pv) = (at(fi, u.lo, u.hi), at(fj, v.lo, v.hi));
-                        let point = net.at(pu, pv, about).unwrap();
-                        for (x, h) in point.iter().zip(&hull) {
-                            assert!(
-                                h.lo <= x.mid() && x.mid() <= h.hi,
-                                "({pu}, {pv}) {point:?} {hull:?}"
-                            );
+        for s in [torus(&k), rational] {
+            let net = LineNet::of(&k, &s).unwrap().unwrap();
+            let [[u0, u1], [v0, v1]] = net.range;
+            for about in [[0.0; 3], [12.0, -7.0, 3.0]] {
+                for ([fu0, fu1], [fv0, fv1]) in boxes {
+                    let u = Ivl::new(at(fu0, u0, u1), at(fu1, u0, u1));
+                    let v = Ivl::new(at(fv0, v0, v1), at(fv1, v0, v1));
+                    let hull = net.control_hull(u, v, about).unwrap();
+                    for i in 0..=8_u32 {
+                        for j in 0..=8_u32 {
+                            let (fi, fj) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
+                            let (pu, pv) = (at(fi, u.lo, u.hi), at(fj, v.lo, v.hi));
+                            let point = net.at(pu, pv, about).unwrap();
+                            for (x, h) in point.iter().zip(&hull) {
+                                assert!(
+                                    h.lo <= x.mid() && x.mid() <= h.hi,
+                                    "({pu}, {pv}) {point:?} {hull:?}"
+                                );
+                            }
                         }
                     }
                 }
