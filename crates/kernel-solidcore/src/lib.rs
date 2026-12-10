@@ -55,7 +55,7 @@ pub use build::{
 pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
-pub use offset_backend::transform_face;
+pub use offset_backend::{face_inner_points, transform_face};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;

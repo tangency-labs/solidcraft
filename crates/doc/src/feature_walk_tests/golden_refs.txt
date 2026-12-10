@@ -102,6 +102,8 @@ dome
 draft
   remap_refs: neutral.base.base.feature
   remap_bodies: body
+parting_draft
+  remap_refs: plane.base.base.feature
 construction_plane
   remap_refs: plane.base.base.feature
 construction_plane_square_to_line

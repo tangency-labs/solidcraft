@@ -173,6 +173,7 @@ impl Tokens {
             timeline: Color32::from_rgb(232, 235, 240),
             hover: Color32::from_rgb(226, 234, 246),
             sel_face: Color32::from_rgb(76, 127, 203),
+            sel_face_kept: Color32::from_rgb(60, 170, 90),
             sel_edge: Color32::from_rgb(0, 127, 255),
             sel_edge_rim: Color32::from_rgb(127, 191, 255),
             hover_edge: Color32::from_rgb(0, 0, 0),
@@ -539,6 +540,8 @@ impl Tokens {
         t.axis_x = Color32::from_rgb(200, 40, 40);
         t.axis_y = Color32::from_rgb(120, 210, 80);
         t.preview_sketch = Color32::from_rgb(80, 185, 145);
+        // Keep undrafted's faces: green merges with the cut preview's red for a red-green loss.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.analysis.draft = [positive, [0.95, 0.90, 0.60], negative];
         t.analysis.access = [positive, negative];
         t.analysis.hatch = true;
@@ -581,6 +584,9 @@ impl Tokens {
         // Green and blue status lights merge for tritan vision; use rose for working.
         t.agent_busy = Color32::from_rgb(232, 150, 190);
         t.preview_sketch = Color32::from_rgb(125, 180, 105);
+        // Keep undrafted's faces: the green merges with the selection and preview blues for a
+        // blue-yellow loss; a dark green stands apart by lightness.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.glyph_text = icon_primary(strokes::CONSTRAINT_BLUE_YELLOW[dark as usize]);
         t.construction_geom = icon_primary(strokes::CONSTRUCTION_BLUE_YELLOW[dark as usize]);
         // Conflicting sketch geometry (#7244) apart from the lost links and the construction and

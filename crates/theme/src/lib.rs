@@ -1226,6 +1226,10 @@ pub struct Tokens {
     // ---- viewport selection feedback ----
     /// Selected face (shaded fill).
     pub sel_face: Color32,
+    /// A face picked to be kept as drawn (Parting Draft's Keep undrafted, #12626): apart from
+    /// the selection blue and from a preview's new (blue) and removed (red) surface, which it
+    /// is shown with.
+    pub sel_face_kept: Color32,
     /// Selected edge core and its lighter rim.
     pub sel_edge: Color32,
     pub sel_edge_rim: Color32,
@@ -1660,6 +1664,7 @@ impl Tokens {
     pub fn with_viewport(self, view: Tokens) -> Tokens {
         Tokens {
             sel_face: view.sel_face,
+            sel_face_kept: view.sel_face_kept,
             sel_edge: view.sel_edge,
             sel_edge_rim: view.sel_edge_rim,
             hover_edge: view.hover_edge,

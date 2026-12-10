@@ -1594,6 +1594,11 @@ impl ModelState {
         self.tab_slots.get(&feature)
     }
 
+    /// What Parting Draft `feature` did with each face of its body in this evaluation.
+    pub fn parting_draft_report(&self, feature: u64) -> Option<&crate::parting_draft::PartingDraftReport> {
+        self.parting_drafts.get(&feature)
+    }
+
     /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
     /// for an Endplate Connector, the body-name slots it left empty
     /// ([`crate::Feature::body_name_slots_left_out`]).
@@ -1730,6 +1735,8 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each Parting Draft did with each face (by feature id), for its result.
+    pub(crate) parting_drafts: BTreeMap<u64, crate::parting_draft::PartingDraftReport>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
@@ -1919,6 +1926,7 @@ impl ModelState {
             fold_runs,
             hole_start_moved,
             dogbones,
+            parting_drafts,
             tab_slots,
             grown,
         } = self;
@@ -1950,6 +1958,7 @@ impl ModelState {
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
             dogbones: dogbones.clone(),
+            parting_drafts: parting_drafts.clone(),
             tab_slots: tab_slots.clone(),
             grown: grown.clone(),
         }
@@ -28887,6 +28896,9 @@ fn eval_feature_kind(
             }
             Ok(())
         }
+        FeatureKind::PartingDraft { plane, angle, method, split, normal, body, exclude } => {
+            crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, *method, *split, normal.0, body, &crate::plain(exclude))
+        }
         FeatureKind::ConstructionPlane { plane } => {
             // On a body face: follow the face as it is now, as a sketch on that face does.
             let pl = match crate::face_anchor::plane_face_anchor(plane) {
@@ -33120,7 +33132,7 @@ fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<T
 /// the face lying in the plane no longer meets the cut exactly, and the boolean nudges its tool
 /// and leaves a slab a few µm thick under the face (#6762). A plane with nothing to drop stays
 /// as it is.
-fn square_to_axes(plane: &Plane) -> Plane {
+pub(crate) fn square_to_axes(plane: &Plane) -> Plane {
     match solidcraft_kernel::affine::axis_squared_axes(plane.x.into(), plane.y.into(), 1e-12) {
         Some([x, y]) => Plane { origin: plane.origin, x: Vec3::new(x[0], x[1], x[2]), y: Vec3::new(y[0], y[1], y[2]) },
         None => *plane,

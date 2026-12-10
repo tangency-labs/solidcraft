@@ -651,6 +651,19 @@ fn face_points(op: &str, b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
     Ok(vecs(sb.face_points_of(&smlib_faces).map_err(|e| failed(op, "a point inside each chosen face", e))?))
 }
 
+/// A point inside each face `faces` of `b` (numbered as `b`'s faces are), the one [`draft`]
+/// works out for the faces under the points it is given: for a feature that knows its faces by
+/// number (Parting Draft) and drafts exactly those.
+///
+/// # Errors
+/// A face number past the body's faces, or one SMLib finds no point inside.
+pub fn face_inner_points(op: &str, b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
+    if let Some(f) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{op}: the body has no face {f}")));
+    }
+    face_points(op, b, faces)
+}
+
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {
     (*b - *a).cross(*c - *a).len()
 }

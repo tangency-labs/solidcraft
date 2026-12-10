@@ -1325,6 +1325,13 @@ solid.move .translate<PointExpr3>[] LengthExpr
 solid.offset_face .distance LengthExpr
 solid.offset_face .faces<FaceRefs>[]<FaceRef> Point3
 solid.offset_face .faces<FaceRefs>[]<FaceRef>.point Point3
+solid.parting_draft .exclude<FaceRefs>[]<FaceRef> Point3
+solid.parting_draft .exclude<FaceRefs>[]<FaceRef>.point Point3
+solid.parting_draft .plane<Plane>.origin PointExpr3
+solid.parting_draft .plane<Plane>.origin<PointExpr3>.x LengthExpr
+solid.parting_draft .plane<Plane>.origin<PointExpr3>.y LengthExpr
+solid.parting_draft .plane<Plane>.origin<PointExpr3>.z LengthExpr
+solid.parting_draft .plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.pattern.circular .axis<PatternAxis>.edge Point3
 solid.pattern.circular .axis<PatternAxis>.face Point3
 solid.pattern.circular .axis<PatternAxis>.origin PointExpr3

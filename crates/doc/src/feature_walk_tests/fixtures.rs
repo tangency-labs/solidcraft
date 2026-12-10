@@ -179,6 +179,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
+        (
+            "parting_draft",
+            json!({"type": "parting_draft", "plane": plane("parting_plane"), "angle": "parting_draft.angle", "normal": [0, 0, 1], "exclude": [o]}),
+        ),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
         (
             "construction_plane_square_to_line",

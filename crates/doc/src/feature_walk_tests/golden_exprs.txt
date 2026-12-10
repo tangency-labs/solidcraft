@@ -320,6 +320,12 @@ draft
     Angle = draft_neutral.angle (Angle)
     Offset = draft_neutral.offset (Length)
   expressions: draft.angle, draft_neutral.angle, draft_neutral.offset, 0, 0, 0
+parting_draft
+  inputs:
+    Angle = parting_plane.angle (Angle)
+    Offset = parting_plane.offset (Length)
+    Angle = parting_draft.angle (Angle)
+  expressions: parting_plane.angle, parting_plane.offset, parting_draft.angle, 0, 0, 0
 construction_plane
   inputs:
     Angle = cplane.angle (Angle)

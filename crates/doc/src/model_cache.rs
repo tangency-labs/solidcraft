@@ -1353,6 +1353,7 @@ impl SavedModel {
             let mut st = ModelState {
                 frame_bodies: Default::default(),
                 dogbones: Default::default(),
+                parting_drafts: Default::default(),
                 origin_frames: origin_frames.clone(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),

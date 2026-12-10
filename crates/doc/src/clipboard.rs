@@ -497,6 +497,7 @@ impl crate::Feature {
             | K::Mirror { plane, .. }
             | K::SurfaceTrim { plane, .. } => checked_plane(plane, 0)?,
             K::Draft { neutral, .. } => checked_plane(neutral, 0)?,
+            K::PartingDraft { plane, .. } => checked_plane(plane, 0)?,
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
@@ -635,6 +636,7 @@ impl crate::Feature {
             | K::Mirror { plane, .. }
             | K::SurfaceTrim { plane, .. } => remap_plane(plane, ids, bodies, 0, placements)?,
             K::Draft { neutral, .. } => remap_plane(neutral, ids, bodies, 0, placements)?,
+            K::PartingDraft { plane, .. } => remap_plane(plane, ids, bodies, 0, placements)?,
             K::ReplaceFace { target, .. } => remap_plane(target, ids, bodies, 0, placements)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => remap_plane(plane, ids, bodies, 0, placements)?,
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => remap_plane(plane, ids, bodies, 0, placements)?,

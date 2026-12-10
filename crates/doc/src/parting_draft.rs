@@ -1,0 +1,629 @@
+//! Parting Draft (#12626): every wall of a body drafted away from a parting plane, on both sides,
+//! with no face picking (`FeatureKind::PartingDraft`).
+//!
+//! Faces are sorted by their exact surface against the plane's normal ([`role`]):
+//! - walls, drafted: planes along the normal, and cylinders and cones whose axis runs along it;
+//! - left alone: planes across the normal (tops, bottoms), and cylinders, cones, rings and
+//!   spheres cut through their axis or center by the parting plane (natural draft: at φ round
+//!   from the parting line they already have φ);
+//! - on each side, any other face that already leans away from the parting plane by at least
+//!   the angle everywhere (a tapered plane, a cone, a dome) is left alone too, from the kernel's
+//!   proved range of the face's normals; a wall cone that already has the angle keeps its taper;
+//!   a round across the pull tangent to two planes that already have the angle (a full-round
+//!   end that followed an earlier draft, or a round added after one) is left alone with them;
+//! - refused, grouped by why and by the feature that made them: faces that lean back toward the
+//!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull, planes and wall cones
+//!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
+//!   less than the angle that can't follow a drafted wall yet, such as a round along a top edge.
+//!   A wall cone's draft is read from one exact normal ([`cone_lean`]), not the kernel's range.
+//!
+//! The body is cut at the plane, each side's walls are drafted away from it, and the sides are
+//! joined again (or kept apart with `split`). Drafting the sides separately is what works:
+//! drafting split faces one side at a time leaves a gap at the parting line, which the kernel
+//! refuses. A plane that misses the body is an error; one on a face of it (a flat-back pattern)
+//! drafts the whole body away from it.
+//!
+//! Methods:
+//! - Shrink: each side's walls keep their size at the parting line (neutral plane there).
+//! - Enlarge: both sides grow to one outline at the parting line, the taller side's height `H`
+//!   times tan(angle). Each side's neutral plane is `H` from the parting plane on its side: the
+//!   taller side's far end, and for the shorter side a plane beyond its end. The taller side's
+//!   far end keeps its size; the shorter side's end comes out oversize. There is never a step.
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Plane, Vec3};
+use solidcraft_kernel::history::{FaceOrigin, History};
+use solidcraft_kernel::parting_draft::{Done, PartingSide, Pull, Role, Why};
+use solidcraft_kernel::{self as kernel};
+
+use crate::expr::{Kind, Value};
+use crate::lineage::Traced;
+use crate::{BodyName, DocError, Document, Feature, ModelBody, ModelState, PartingMethod, PlaneRef, Result};
+
+/// A face name cut short at its first nested part (`F16:blend(F6:…` → `F16:blend…`).
+fn short_name(name: &str) -> String {
+    match name.find(['(', '#']) {
+        Some(i) => format!("{}…", &name[..i]),
+        None => name.to_string(),
+    }
+}
+
+/// An angle in degrees, without trailing zeros.
+fn degrees(a: f64) -> String {
+    let d = format!("{:.3}", a.to_degrees());
+    let d = d.trim_end_matches('0').trim_end_matches('.');
+    format!("{d}°")
+}
+
+/// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
+/// why and by the feature that made them, with a few short names and what to do.
+fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64) -> String {
+    let names = crate::naming::face_names(mb);
+    // The feature that made a face, and whether it is the one that made the body: drafting
+    // before that one can't be done, so its faces get other advice.
+    let feature_of = |name: &str| -> Option<(String, bool)> {
+        let id: u64 = name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+        doc.features.iter().find(|f| f.id == id).map(|f| (f.name.clone(), id == mb.feature))
+    };
+    let deg = degrees(angle);
+    let mut parts = Vec::new();
+    for why in [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved] {
+        let faces: Vec<String> =
+            refused.iter().filter(|(_, w)| *w == why).map(|&(k, _)| names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))).collect();
+        if faces.is_empty() {
+            continue;
+        }
+        // by feature, in timeline order of first appearance
+        let mut by_feature: Vec<(String, usize, bool)> = Vec::new();
+        for f in &faces {
+            let (feat, made_body) = feature_of(f).unwrap_or_else(|| ("an earlier feature".to_string(), false));
+            match by_feature.iter_mut().find(|(n, ..)| *n == feat) {
+                Some((_, c, _)) => *c += 1,
+                None => by_feature.push((feat, 1, made_body)),
+            }
+        }
+        let from = by_feature.iter().map(|(f, c, _)| format!("{c} from {f}")).collect::<Vec<_>>().join(", ");
+        let shown = faces.iter().take(3).map(|f| short_name(f)).collect::<Vec<_>>().join(", ");
+        let more = if faces.len() > 3 { ", …" } else { "" };
+        // The features a draft could go before, and the one that made the body (if it made any).
+        let later = by_feature.iter().filter(|(.., made)| !made).map(|(f, ..)| f.as_str()).collect::<Vec<_>>().join(", ");
+        let maker = by_feature.iter().find(|(.., made)| *made).map(|(f, ..)| f.as_str());
+        let before = if later.is_empty() { String::new() } else { format!(" (draft before {later}, or suppress, draft, then add them)") };
+        let one = faces.len() == 1;
+        // the full-round tip only where a face is shaped as one
+        let full_round = refused.iter().any(|&(k, w)| w == why && kernel::parting_draft::parting_full_round(&mb.body, k));
+        let tip = if full_round { "; a full-round end can be modeled square, drafted, then rounded" } else { "" };
+        // "suppress that draft" only where the design has an earlier draft to suppress
+        let drafted_before =
+            doc.features.iter().any(|f| f.id != this && matches!(f.kind, crate::FeatureKind::Draft { .. } | crate::FeatureKind::PartingDraft { .. }));
+        let (what, advice) = match why {
+            Why::Undercut => (
+                if one { "leans back toward the parting plane (an undercut)" } else { "lean back toward the parting plane (undercuts)" },
+                "keep them undrafted, add them after the draft (holes across the pull are drilled), or move the parting plane".to_string(),
+            ),
+            Why::HoleAcross => (
+                if one { "is a hole or inside round across the pull" } else { "are holes or inside rounds across the pull" },
+                match maker {
+                    None => format!("keep them undrafted, or drill the holes and add the inside rounds after the draft{before}"),
+                    Some(m) if later.is_empty() => {
+                        format!("keep them undrafted, or drill them after the draft: {m} made the body, so take them out of it and add them after")
+                    }
+                    Some(m) => format!(
+                        "keep them undrafted, or drill the holes and add the inside rounds after the draft{before}; those from {m}, which made the body, come out of it and go after"
+                    ),
+                },
+            ),
+            Why::DraftedLess => (
+                if one { "already leans away, but by less than the angle" } else { "already lean away, but by less than the angle" },
+                if drafted_before {
+                    format!(
+                        "drafting a face that's already tilted isn't supported yet: give it at least {deg} where it's made (an earlier draft, or its sketch), or suppress that draft and draft here"
+                    )
+                } else {
+                    format!("drafting a face that's already tilted isn't supported yet: give it at least {deg} where it's made (its sketch)")
+                },
+            ),
+            Why::TooLittle => (
+                if one {
+                    "has less than the draft angle and can't follow the drafted walls yet"
+                } else {
+                    "have less than the draft angle and can't follow the drafted walls yet"
+                },
+                match maker {
+                    None => format!("rounds go after the draft{before}{tip}"),
+                    Some(m) if later.is_empty() => {
+                        format!("{m} made the body, so draw those corners square there and round them with a fillet after the draft")
+                    }
+                    Some(m) => format!(
+                        "rounds go after the draft{before}; those from {m}, which made the body, can be drawn square there and rounded with a fillet after the draft"
+                    ),
+                },
+            ),
+            Why::KeptTangent => (
+                if one {
+                    "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn"
+                } else {
+                    "are kept undrafted but are tangent to a drafted wall, so they can't stay as drawn"
+                },
+                "take them out of Keep undrafted, or keep the walls they touch too".to_string(),
+            ),
+            Why::NearlySquare => (
+                if one {
+                    "is within 0.01° of square to the pull, but not exactly"
+                } else {
+                    "are within 0.01° of square to the pull, but not exactly"
+                },
+                "the draft takes walls exactly along the pull: square them up where they're made (their sketch)".to_string(),
+            ),
+            Why::Unproved => ("can't be checked for draft", "draft the faces by hand".to_string()),
+        };
+        parts.push(format!("{} {what} ({from}: {shown}{more}): {advice}", faces.len()));
+    }
+    let total = refused.len();
+    let head = if total == 1 { format!("can't draft one face at {deg}") } else { format!("can't draft {total} faces at {deg}") };
+    format!("{head}: {}", parts.join("; "))
+}
+
+/// What Parting Draft did with each face of its body (the body before the feature), by face
+/// name, from its last build: the reply lists them so a script or an agent sees what the tool
+/// did without comparing face lists. A face the plane cut is listed once, under what it had done
+/// on either side, in this order of precedence.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PartingDraftReport {
+    /// Faces kept exactly as drawn (Keep undrafted).
+    pub kept: Vec<String>,
+    /// Walls tilted by the angle.
+    pub drafted: Vec<String>,
+    /// Faces that already had the angle's draft, kept as they were: tapered planes, cones
+    /// drafted before, domes, and rounds riding drafted planes.
+    pub kept_taper: Vec<String>,
+    /// Rounds cut through their axis by the parting plane, which have natural draft.
+    pub natural_draft: Vec<String>,
+    /// Planes across the pull (tops, bottoms, faces in the parting plane), left as they were.
+    pub left_alone: Vec<String>,
+}
+
+/// The faces kept with their taper in `done` (faces of `mb`), for naming in a refusal: a few
+/// short names and the features that made them ("F4:side:l2 from LongWalls").
+fn kept_names(doc: &Document, mb: &ModelBody, done: &BTreeMap<usize, Done>) -> String {
+    let names = crate::naming::face_names(mb);
+    let kept: Vec<&String> = done.iter().filter(|(_, d)| **d == Done::KeptTaper).filter_map(|(&k, _)| names.get(k)).collect();
+    let shown: Vec<String> = kept.iter().take(3).map(|n| short_name(n)).collect();
+    let mut features: Vec<String> = Vec::new();
+    for n in &kept {
+        let id: Option<u64> = n.strip_prefix('F').and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse().ok());
+        if let Some(f) = id.and_then(|id| doc.features.iter().find(|f| f.id == id))
+            && !features.contains(&f.name)
+        {
+            features.push(f.name.clone());
+        }
+    }
+    let more = if kept.len() > 3 { ", …" } else { "" };
+    if shown.is_empty() {
+        String::new()
+    } else if features.is_empty() {
+        format!("{}{more}", shown.join(", "))
+    } else {
+        format!("{}{more} from {}", shown.join(", "), features.join(", "))
+    }
+}
+
+/// The report for faces `done` of `mb` (faces of the body before the feature).
+fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
+    let names = crate::naming::face_names(mb);
+    let mut r = PartingDraftReport::default();
+    for (&k, &d) in done {
+        let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+        match d {
+            Done::Kept => r.kept.push(name),
+            Done::Drafted => r.drafted.push(name),
+            Done::KeptTaper => r.kept_taper.push(name),
+            Done::NaturalDraft => r.natural_draft.push(name),
+            Done::LeftAlone => r.left_alone.push(name),
+        }
+    }
+    r
+}
+
+/// The faces of `b` with role `want`, by number.
+fn faces_with(b: &kernel::Body, n: Vec3, plane: &Plane, on_plane: f64, want: Role) -> Vec<usize> {
+    (0..b.face_count()).filter(|&k| face_role(b, k, n, plane, on_plane) == want).collect()
+}
+
+/// Face `k`'s role, by its exact surface against the parting plane `plane` (unit normal `n`):
+/// solidcore's Parting Draft sorting.
+fn face_role(b: &kernel::Body, k: usize, n: Vec3, plane: &Plane, on_plane: f64) -> Role {
+    kernel::parting_draft::parting_role(kernel::face_surface(b, k), plane.origin, n, on_plane)
+}
+
+/// The lowest and highest height of `b` above `plane`, from its exact bounds' corners.
+fn heights(b: &kernel::Body, plane: &Plane) -> Result<(f64, f64)> {
+    let bb = b.exact_bounds()?;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { bb.min.x } else { bb.max.x },
+            if i & 2 == 0 { bb.min.y } else { bb.max.y },
+            if i & 4 == 0 { bb.min.z } else { bb.max.z },
+        );
+        let h = plane.height(c);
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    Ok((lo, hi))
+}
+
+/// Whether `plane` only touches `b`, on one side of it (a flat-back pattern): it neither crosses
+/// the body nor misses it.
+pub fn lies_on_a_face(b: &kernel::Body, plane: &Plane) -> bool {
+    let on_plane = (b.size() * 1e-9).max(1e-9);
+    let Ok((lo, hi)) = heights(b, plane) else { return false };
+    let reaches = lo <= on_plane && hi >= -on_plane;
+    let crosses = lo < -on_plane && hi > on_plane;
+    reaches && !crosses
+}
+
+/// `plane` turned to face `side` (+1 its own way, −1 the other).
+fn facing(plane: &Plane, side: f64) -> Plane {
+    if side > 0.0 { *plane } else { Plane { y: plane.y * -1.0, ..*plane } }
+}
+
+/// A free body name: `want`, or with `'` added until no body has it.
+fn free_name(st: &ModelState, want: String) -> String {
+    let mut name = want;
+    while st.body(&name).is_some() {
+        name.push('\'');
+    }
+    name
+}
+
+/// The face of operand `operand` that face `face` of a result came from, when it came from that
+/// one face alone (a face kept, trimmed, tilted or offset).
+fn from_face(h: Option<&History>, face: usize, operand: usize) -> Option<usize> {
+    let prov = h?.faces.get(face)?;
+    let mut src = prov.origins.iter().filter_map(|o| match *o {
+        FaceOrigin::Face { operand: op, face } | FaceOrigin::Offset { operand: op, face } if op == operand => Some(face),
+        _ => None,
+    });
+    let first = src.next()?;
+    src.all(|f| f == first).then_some(first)
+}
+
+/// The operands faces of a result came from, for face `face`.
+fn operands_of(h: Option<&History>, face: usize) -> BTreeSet<usize> {
+    h.and_then(|h| h.faces.get(face))
+        .map(|prov| {
+            prov.origins
+                .iter()
+                .filter_map(|o| match *o {
+                    FaceOrigin::Face { operand, .. } | FaceOrigin::Offset { operand, .. } | FaceOrigin::Edge { operand, .. } => Some(operand),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One side of the parting plane: the cut, and the cut with its walls drafted.
+struct Side {
+    cut: Traced,
+    drafted: Traced,
+    /// Whether `drafted` is a draft of `cut` (false: it had no walls, and is `cut` itself).
+    did_draft: bool,
+}
+
+impl Side {
+    /// The face of the body before the feature that face `face` of `drafted` came from.
+    fn input_face(&self, face: usize) -> Option<usize> {
+        let in_cut = if self.did_draft { from_face(self.drafted.body.history(), face, 0)? } else { face };
+        from_face(self.cut.body.history(), in_cut, 0)
+    }
+
+    /// The faces of the body before the feature that this side has a piece of.
+    fn input_faces(&self) -> BTreeSet<usize> {
+        (0..self.cut.body.face_count()).filter_map(|k| from_face(self.cut.body.history(), k, 0)).collect()
+    }
+
+    /// The side tag of each face of `drafted`: `role` for a piece of a face the parting plane
+    /// cuts (one in `crossing`), `None` for any other face.
+    fn pieces(&self, crossing: &BTreeSet<usize>, role: &str) -> Vec<Option<String>> {
+        (0..self.drafted.body.face_count()).map(|k| self.input_face(k).filter(|j| crossing.contains(j)).map(|_| role.to_string())).collect()
+    }
+}
+
+/// The part of `input` on one side of `plane` (`None` when nothing is there), with its history:
+/// the face the cut leaves in the plane is named `F<feature>:parting`.
+fn half(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>> {
+    let (part, tool) = kernel::half_space(&input.body, plane, positive)?;
+    let Some(part) = part else { return Ok(None) };
+    // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
+    let parting = Some("parting".to_string());
+    let caps = if positive { [parting, None] } else { [None, parting] };
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
+    Ok(Some(Traced::step(part, &[input, &tool])))
+}
+
+/// The kernel's refusal to draft `which`, in the user's words where we know the cause: with
+/// Shrink, a wall that closes to nothing is an angle too steep for the body; a result that fails
+/// its check is that or the kernel's draft about the parting plane failing, so both are named.
+fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str) -> DocError {
+    // Only the symptom of a wall narrowed to nothing: the result fails a check its input passed.
+    // Any other refusal is the kernel's own, passed on as it is.
+    let why = e.to_string();
+    // Any of the kernel's refusals with Shrink (the error's kind has changed between kernel
+    // versions; the words are what tell the cause).
+    let shrink_refused = method == PartingMethod::Shrink;
+    if shrink_refused && why.contains("closes to nothing") {
+        return DocError::Invalid(format!(
+            "can't draft {which} at this angle with Shrink: a wall narrows to nothing before its far end. Use a smaller angle, or Enlarge"
+        ));
+    }
+    // A result that fails its check has two causes the kernel's words don't tell apart: a wall
+    // that narrowed to nothing (a steep angle on a tall body), or the draft about a neutral plane
+    // at the parting line failing (Model A at Boss: Enlarge's neutral plane at the far end builds
+    // the same walls). Name both, with what to try for each.
+    if shrink_refused && why.contains("fails its check") {
+        return DocError::Invalid(format!(
+            "can't draft {which} with Shrink: either a wall narrows to nothing before its far end (use a smaller angle), or the kernel can't draft these walls about the parting plane (Enlarge drafts them about the far end and may build)"
+        ));
+    }
+    // Enlarge grows every wall to the outline at the taller side's far end, so a short feature's
+    // walls grow by the whole body's height × tan(angle): beside a taller wall, the two can run
+    // into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
+    // Enlarge moves every wall; where the kernel can't close the moved walls' loops (A1 on YZ,
+    // an arc kept with its taper beside walls Enlarge grows), Shrink, which moves them less near
+    // the parting line, has built: say so rather than pass the trace on.
+    // A drafted face Enlarge grows past a face kept where it is (a wall tapered in its sketch,
+    // flush with a drafted edge below it) would need a new ledge the kernel doesn't make
+    //; Shrink, which doesn't grow the parting line, builds.
+    // (the kernel's words: "the edge would vanish", later "an edge of its offset closes to nothing")
+    if method == PartingMethod::Enlarge && (why.contains("the edge would vanish") || (why.contains("closes to nothing") && !kept.is_empty())) {
+        let beside =
+            if kept.is_empty() { "a face kept as it is beside it".to_string() } else { format!("a face kept with its taper beside it ({kept})") };
+        return DocError::Invalid(format!(
+            "can't draft {which} with Enlarge: a drafted face would grow past {beside}, which needs a ledge the draft doesn't make. Try Shrink, or set the tapered wall back from the edge"
+        ));
+    }
+    if method == PartingMethod::Enlarge
+        && (why.contains("gap in its offset's loops") || why.contains("is not a manifold solid") || why.contains("closes to nothing"))
+    {
+        return DocError::Invalid(format!(
+            "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
+        ));
+    }
+    if method == PartingMethod::Enlarge && (why.contains("loops cross") || why.contains("crossing_loops")) {
+        return DocError::Invalid(format!(
+            "can't draft {which} with Enlarge: grown walls run into each other. Enlarge grows every wall by the taller side's height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
+        ));
+    }
+    DocError::Kernel(e)
+}
+
+/// Rebuilds a Parting Draft feature `f` in `st`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &mut ModelState,
+    f: &Feature,
+    plane: &PlaneRef,
+    angle: &str,
+    method: PartingMethod,
+    split: bool,
+    normal: Vec3,
+    body: &Option<BodyName>,
+    exclude: &[Vec3],
+) -> Result<()> {
+    let a = crate::eval::val(vals, angle, Kind::Angle)?;
+    if !(a > 0.0 && a < 45f64.to_radians()) {
+        return Err(DocError::Invalid("the draft angle must be more than 0 deg and less than 45 deg".into()));
+    }
+    let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
+    // The sides are named after the normal recorded when the feature was made.
+    let pl = crate::eval::square_to_axes(&facing(&pl, if kernel::parting_draft::same_side(pl.normal(), normal) { 1.0 } else { -1.0 }));
+    let n = pl.normal();
+    let i = match body {
+        Some(name) => st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?,
+        None => match st.bodies.len() {
+            1 => 0,
+            0 => return Err(DocError::Invalid("there is no body to draft".into())),
+            _ => return Err(DocError::Invalid("there are several bodies: name the one to draft".into())),
+        },
+    };
+    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    let on_plane = (mb.body.size() * 1e-9).max(1e-9);
+    // Keep undrafted: the faces picked, as faces of the body before the feature.
+    let pick_tol = (mb.body.size() * 1e-4).max(1e-4);
+    let mut kept_input: BTreeSet<usize> = BTreeSet::new();
+    for &at in exclude {
+        let k = mb
+            .body
+            .face_at(at, pick_tol)
+            .ok_or_else(|| DocError::Invalid(format!("Keep undrafted: no face of the body at [{:.3}, {:.3}, {:.3}]", at.x, at.y, at.z)))?;
+        kept_input.insert(k);
+    }
+    // The kept faces of a side cut from it (faces from a kept face of the body).
+    let kept_on = |piece: &Traced| -> BTreeSet<usize> {
+        (0..piece.body.face_count()).filter(|&k| from_face(piece.body.history(), k, 0).is_some_and(|f| kept_input.contains(&f))).collect()
+    };
+
+    // Faces are refused side by side, after the cut ([`refused_on_side`]): a face's draft
+    // depends on the side it is on.
+    if faces_with(&mb.body, n, &pl, on_plane, Role::Wall).is_empty() {
+        // A body drafted before has no planes left along the normal: say so rather than that
+        // it has nothing that could be drafted.
+        let leaning = !faces_with(&mb.body, n, &pl, on_plane, Role::Refuse).is_empty();
+        return Err(DocError::Invalid(if leaning {
+            "the body has no walls left to draft: its sides already lean away from the parting plane (drafted before?), and no planes along its normal or cylinders or cones around it remain".into()
+        } else {
+            "the body has no walls to draft: no planes along the parting plane's normal, and no cylinders or cones around it".into()
+        }));
+    }
+
+    let (lo, hi) = heights(&mb.body, &pl)?;
+    if lo > on_plane || hi < -on_plane {
+        return Err(DocError::Invalid("the parting plane doesn't reach the body: pick a plane through it, or on one of its faces".into()));
+    }
+    let taller = hi.max(-lo);
+    // Each side's neutral plane, facing away from the parting plane on that side.
+    let neutral = |side: f64| {
+        let d = match method {
+            PartingMethod::Shrink => 0.0,
+            PartingMethod::Enlarge => taller,
+        };
+        facing(&Plane { origin: pl.origin + n * (side * d), ..pl }, side)
+    };
+    // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
+    // `kept` its faces kept as drawn.
+    let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<PartingSide> {
+        let kept: Vec<usize> = kept.iter().copied().collect();
+        Ok(body.parting_draft_side(pl.origin, n, on_plane, Pull { side, angle: a, size: body.size() }, &kept)?)
+    };
+    // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
+    // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
+    let draft_side = |cut: Traced, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
+        let walls: Vec<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::Drafted).map(|(k, _)| k).collect();
+        if walls.is_empty() {
+            return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
+        }
+        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept))?;
+        Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
+    };
+    let input = mb.traced();
+
+    // A flat-back pattern: the plane lies on a face; the whole body is drafted away from it.
+    if lo >= -on_plane || hi <= on_plane {
+        let side = if hi > on_plane { 1.0 } else { -1.0 };
+        let sorted = side_of(&input.body, side, &kept_input)?;
+        if !sorted.refused.is_empty() {
+            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, f.id)));
+        }
+        let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
+        let faces = report(&mb, &done);
+        // Nothing is cut, so every wall keeps its name.
+        let kept = kept_names(doc, &mb, &done);
+        let made = draft_side(input, side, "the walls", &kept, &sorted.done)?;
+        st.parting_drafts.insert(f.id, faces);
+        if let Some(slot) = st.bodies.get_mut(i) {
+            *slot = mb.remade(made.drafted);
+        }
+        return Ok(());
+    }
+
+    let cut = |positive: bool| -> Result<Traced> {
+        half(&input, &pl, positive)?.ok_or_else(|| DocError::Invalid("the parting plane left nothing on one side".into()))
+    };
+    // The two cuts are independent too: made at the same time.
+    let mut cuts = kernel::map_on_threads(&[true, false], 2, |positive| cut(*positive)).into_iter();
+    let mut next_cut = || cuts.next().flatten().unwrap_or_else(|| Err(DocError::Invalid("cutting the body at the parting plane failed".into())));
+    let (pos_cut, neg_cut) = (next_cut()?, next_cut()?);
+    // Each side's refusals, as faces of the body before the feature (a face the plane cuts is
+    // named once, the worse of its two sides).
+    let (pos_sorted, neg_sorted) = (side_of(&pos_cut.body, 1.0, &kept_on(&pos_cut))?, side_of(&neg_cut.body, -1.0, &kept_on(&neg_cut))?);
+    let mut refused: BTreeMap<usize, Why> = BTreeMap::new();
+    for (piece, sorted) in [(&pos_cut, &pos_sorted), (&neg_cut, &neg_sorted)] {
+        for &(k, why) in &sorted.refused {
+            let face = from_face(piece.body.history(), k, 0).unwrap_or(k);
+            let worst = refused.get(&face).map_or(why, |&w| w.min(why));
+            refused.insert(face, worst);
+        }
+    }
+    if !refused.is_empty() {
+        let refused: Vec<(usize, Why)> = refused.into_iter().collect();
+        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, f.id)));
+    }
+    // What is done with each face, as faces of the body before the feature (the faces the cut
+    // made, in the parting plane, are left out: they are no face of that body).
+    let mut done: BTreeMap<usize, Done> = BTreeMap::new();
+    for (piece, sorted) in [(&pos_cut, &pos_sorted), (&neg_cut, &neg_sorted)] {
+        for (k, &d) in sorted.done.iter().enumerate() {
+            if let Some(face) = from_face(piece.body.history(), k, 0) {
+                let first = done.get(&face).map_or(d, |&e| e.min(d));
+                done.insert(face, first);
+            }
+        }
+    }
+    st.parting_drafts.insert(f.id, report(&mb, &done));
+    let kept = kept_names(doc, &mb, &done);
+    // The two sides are independent: drafted at the same time (one after the other in the
+    // browser build), as the kernel's draft is most of the feature's time.
+    let jobs = [(pos_cut, 1.0, "the walls on the pos side", pos_sorted.done), (neg_cut, -1.0, "the walls on the neg side", neg_sorted.done)];
+    let mut sides = kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| draft_side(cut.clone(), *side, which, &kept, done)).into_iter();
+    let mut next_side = || sides.next().flatten().unwrap_or_else(|| Err(DocError::Invalid("drafting one side of the parting plane failed".into())));
+    let pos = next_side()?;
+    let neg = next_side()?;
+    // The faces the plane cuts: those with a piece on each side. Only their pieces get side tags
+    // (`#[F<n>:split:pos]`); a wall on one side is only tilted and keeps its name.
+    let crossing: BTreeSet<usize> = pos.input_faces().intersection(&neg.input_faces()).copied().collect();
+
+    if split {
+        let named = |k: usize, fallback: String| -> String { f.body_names.get(k).filter(|n| !n.trim().is_empty()).cloned().unwrap_or(fallback) };
+        // The same tags as when joined, so turning Split on or off renames no face.
+        let pos_pieces = pos.pieces(&crossing, "pos");
+        let neg_pieces = neg.pieces(&crossing, "neg");
+        // Both sides are bodies this feature makes, the normal's side first: the names each
+        // build leaves on the feature (`body_names`, one per body it made, in order) then
+        // read back side by side on the next build.
+        let names = [named(0, format!("{} (pos)", mb.name)), named(1, format!("{} (neg)", mb.name))];
+        // In the body's place in the list, so the Browser keeps its order.
+        st.bodies.remove(i);
+        for (k, (want, made)) in names.into_iter().zip([pos.drafted.with_pieces(pos_pieces), neg.drafted.with_pieces(neg_pieces)]).enumerate() {
+            let mut side = ModelBody::traced_new(free_name(st, want), made, f.id);
+            side.component = mb.component;
+            side.transferred = true;
+            side.source_transform = mb.source_transform.clone();
+            st.bodies.insert((i + k).min(st.bodies.len()), side);
+        }
+        return Ok(());
+    }
+
+    let joined = kernel::boolean(&pos.drafted.body, &neg.drafted.body, kernel::BoolOp::Union)?
+        .ok_or_else(|| DocError::Invalid("joining the two sides left nothing".into()))?;
+    // Each face of the join from one side alone: that side's tag if the plane cut its face. A
+    // face made from both sides (an untouched round across the plane, rejoined) keeps its name.
+    let (pos_pieces, neg_pieces) = (pos.pieces(&crossing, "pos"), neg.pieces(&crossing, "neg"));
+    let pieces: Vec<Option<String>> = (0..joined.face_count())
+        .map(|k| {
+            let from: Vec<usize> = operands_of(joined.history(), k).into_iter().collect();
+            match from.as_slice() {
+                [0] => from_face(joined.history(), k, 0).and_then(|m| pos_pieces.get(m).cloned().flatten()),
+                [1] => from_face(joined.history(), k, 1).and_then(|m| neg_pieces.get(m).cloned().flatten()),
+                _ => None,
+            }
+        })
+        .collect();
+    let joined = Traced::step(joined, &[&pos.drafted, &neg.drafted]).with_pieces(pieces);
+    // The sides must meet on one outline: a new face in the parting plane is a step.
+    if kernel::parting_draft::parting_faces_in(&joined.body, pl.origin, n, on_plane)
+        > kernel::parting_draft::parting_faces_in(&mb.body, pl.origin, n, on_plane)
+    {
+        // Faces left alone at the parting line (natural draft) don't move, while the walls they
+        // meet on the other side do: name them, and what to try.
+        let names = crate::naming::face_names(&mb);
+        let still: Vec<String> = done
+            .iter()
+            .filter(|(_, d)| **d == Done::NaturalDraft)
+            .map(|(&k, _)| short_name(&names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))))
+            .collect();
+        let at = if still.is_empty() {
+            String::new()
+        } else {
+            format!(", where {} (left alone: axis in the parting plane) meets a wall drafted on the other side", still.join(", "))
+        };
+        let try_this = match method {
+            PartingMethod::Enlarge => "Try Shrink, which keeps the walls' size at the parting line, or move the parting plane",
+            PartingMethod::Shrink => "Move the parting plane",
+        };
+        return Err(DocError::Invalid(format!(
+            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}. {try_this}"
+        )));
+    }
+    if let Some(slot) = st.bodies.get_mut(i) {
+        *slot = mb.remade(joined);
+    }
+    Ok(())
+}

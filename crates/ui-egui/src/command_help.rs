@@ -349,6 +349,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.mirror",
     "solid.move",
     "solid.offset_face",
+    "solid.parting_draft",
     "solid.pattern.circular",
     "solid.pattern.path",
     "solid.pattern.rectangular",

@@ -291,6 +291,7 @@ pub mod motion_warm;
 mod named_selection;
 mod notes;
 pub(crate) mod open_saved_model;
+mod parting_draft;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -869,6 +870,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
+    v.extend(parting_draft::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));

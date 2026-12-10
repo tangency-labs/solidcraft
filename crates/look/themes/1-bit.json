@@ -184,6 +184,7 @@
     "sel_edge": "#ffffff",
     "sel_edge_rim": "#ffffff",
     "sel_face": "#000000",
+    "sel_face_kept": "#000000",
     "sel_profile": "#000000",
     "sel_profile_edge": "#ffffff",
     "sel_vertex": "#000000",

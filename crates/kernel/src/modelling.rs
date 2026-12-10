@@ -575,6 +575,17 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }
 }
 
+/// [`draft`] of the faces given by their numbers in `b`'s face order, as a feature that sorts
+/// the faces itself has them (Parting Draft). Each face's point is the one [`draft`] works out
+/// for the faces under the points it is given, so the faces drafted are exactly these.
+///
+/// # Errors
+/// A face number past the body's faces; the kernel's refusal (a face it cannot tilt).
+pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    let points = solidcraft_kernel_solidcore::face_inner_points("draft", b, faces)?;
+    draft(b, &points, neutral, pull, angle)
+}
+
 /// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
 /// holds the body, and adopted by `adopt` (`M`: what the kernel gives back). `None` when no kernel
 /// is asked, it does not hold the body (counted), or it does not take the operation: solidcore
