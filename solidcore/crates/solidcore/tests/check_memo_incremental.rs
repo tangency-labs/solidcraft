@@ -206,6 +206,44 @@ fn a_boolean_result_after_its_input_checks_the_same() {
     assert_eq!(on(&mut k, &holed_block), full(&holed_block));
 }
 
+#[test]
+fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
+    let mut builder = Kernel::default();
+    let first = primitives::create_sphere(&mut builder, Point3::ZERO, 5.0).unwrap();
+    let second = primitives::create_sphere(&mut builder, Point3::new(6.0, 0.0, 0.0), 5.0).unwrap();
+    let joined = solidcore::boolean::api_brep::boolean_union(&mut builder, first, second).unwrap();
+    let make = || joined.clone_standing_for_self().unwrap();
+
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    // Measure the real gap on every use. Normally only one use per vertex and
+    // face keeps its gap, since the surface parameters can jump across a seam.
+    let with_gaps = || {
+        use solidcore::topology::vertexuse::{calc_vertex_face_gap, has_vertex_face_gap};
+
+        let mut b = make();
+        for v in b.vertex_list().to_vec() {
+            for vu in b.vertex(v).unwrap().vertexuses.clone() {
+                if has_vertex_face_gap(&b, vu).unwrap() {
+                    let gap = calc_vertex_face_gap(&builder, &mut b, vu, true, false)
+                        .unwrap()
+                        .unwrap();
+                    b.vertexuse_mut(vu).unwrap().vertex_face_gap = gap;
+                }
+            }
+        }
+        b
+    };
+    let want = full(&with_gaps);
+    assert!(want.is_empty(), "the joined spheres are valid: {want:?}");
+    assert_eq!(on(&mut k, &with_gaps), want);
+    assert_eq!(
+        k.check_memo.borrow().last_clean()[0],
+        joined.face_list().len()
+    );
+}
+
 /// Moves vertex `v` of `b` by `dx` along x as a modelling step does (`SetPoint`), which
 /// resets the gaps its uses cached; writing the point alone would leave the check reading
 /// the gaps measured before the move.
