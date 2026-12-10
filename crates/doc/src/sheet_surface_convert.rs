@@ -3753,12 +3753,16 @@ pub(crate) fn face_region(b: &Body, q: &Query, plane: &Plane, out: Vec3, f: usiz
 /// round it (unwrapped on one turn). `None` for a face that is not a cylinder or whose loops
 /// cannot be read. For the Midsurface pairing of round walls.
 pub(crate) fn cylinder_chart(b: &Body, q: &Query, f: usize, tol: f64) -> Option<Region2> {
+    cylinder_chart_with_side(b, q, f, tol).map(|(r, _)| r)
+}
+
+/// Face `f` of `b`, a cylinder, as a region in its own chart together with whether its material
+/// lies inward (a shaft: `true`) or outward (a bore: `false`).
+pub(crate) fn cylinder_chart_with_side(b: &Body, q: &Query, f: usize, tol: f64) -> Option<(Region2, bool)> {
     let shape = Shape::of(b, q, f, false, tol).ok()?;
-    if !matches!(shape, Shape::Cylinder { .. }) {
-        return None;
-    }
+    let Shape::Cylinder { inward, .. } = shape else { return None };
     let sag = (b.size() * 1e-4).max(1e-4);
-    face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
+    face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| (r, inward))
 }
 
 /// Face `f` of `b`, a cylinder, as a region in the chart of cylinder face `host` (the same axis,
