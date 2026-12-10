@@ -790,6 +790,103 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// #29763: Sketch Intersect of a whole turned body through its axis must place the lines on the
+/// exact cylindrical and planar faces rather than display-mesh chords, even when the plane falls
+/// between mesh meridians, and still fall back to the mesh for faces without an exact axial
+/// section.
+#[test]
+fn intersect_whole_turned_body_uses_exact_face_sections() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [9, 0], [9, 20], [4, 20], [4, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "body_name": "Ring"}));
+    let deg7 = 7.0_f64.to_radians();
+    let (s7, c7) = (cad_geom::det::sin(deg7), cad_geom::det::cos(deg7));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": [0, 0, 0],
+                "x_dir": [0, 0, 1],
+                "y_dir": [c7, s7, 0],
+            },
+            "name": "Section",
+        }),
+    );
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Ring"}]}));
+    let si = inspect(&mut s);
+    let curves = si["curves"].as_array().unwrap();
+    assert_eq!(curves.len(), 8, "{curves:?}");
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 2, "{si}");
+
+    let mut axial_radii: Vec<f64> = Vec::new();
+    let mut end_xs: Vec<f64> = Vec::new();
+    for c in curves {
+        assert_eq!(c["type"], "line", "{c}");
+        let a = [c["start_at"][0].as_f64().unwrap(), c["start_at"][1].as_f64().unwrap()];
+        let b = [c["end_at"][0].as_f64().unwrap(), c["end_at"][1].as_f64().unwrap()];
+        if (a[1] - b[1]).abs() < 1e-9 {
+            // Cylindrical wall: XZ plane has y_dir = -Z, so axial span is [-20, 0] at exact radius ±4 or ±9.
+            let x_lo = a[0].min(b[0]);
+            let x_hi = a[0].max(b[0]);
+            assert!((x_lo + 20.0).abs() < 1e-12 && x_hi.abs() < 1e-12, "axial line ends off [-20, 0]: {a:?}..{b:?}");
+            axial_radii.push(a[1]);
+        } else {
+            // Planar end cap at x = -20 or x = 0 spanning radial [4, 9] or [-9, -4].
+            assert!((a[0] - b[0]).abs() < 1e-12, "end line not vertical: {a:?}..{b:?}");
+            let r_lo = a[1].abs().min(b[1].abs());
+            let r_hi = a[1].abs().max(b[1].abs());
+            assert!((r_lo - 4.0).abs() < 1e-12 && (r_hi - 9.0).abs() < 1e-12, "end cap radial span off [4, 9]: {a:?}..{b:?}");
+            end_xs.push(a[0]);
+        }
+    }
+    axial_radii.sort_by(f64::total_cmp);
+    end_xs.sort_by(f64::total_cmp);
+    assert_eq!(axial_radii.len(), 4, "{axial_radii:?}");
+    for (got, want) in axial_radii.iter().zip([-9.0, -4.0, 4.0, 9.0]) {
+        assert!((got - want).abs() < 1e-12, "radius {got} differs from exact {want} by {:.3e}", (got - want).abs());
+    }
+    assert_eq!(end_xs.len(), 4, "{end_xs:?}");
+    for (got, want) in end_xs.iter().zip([-20.0, -20.0, 0.0, 0.0]) {
+        assert!((got - want).abs() < 1e-12, "end x {got} differs from exact {want}");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Mixed body: add a tilted off-axis boss on the ring's z = 0 cap so some faces lack an exact
+    // axial section. The revolved ring walls still sit at exact radius, and the non-axial faces
+    // still intersect cleanly via the mesh fallback.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BossSk"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -2], [8, 1], [6, 3], [3, 0], [5, -2]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "BossSk", "distance": 5, "operation": "join", "targets": ["Ring"]}));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": [0, 0, 0],
+                "x_dir": [0, 0, 1],
+                "y_dir": [c7, s7, 0],
+            },
+            "name": "MixedSection",
+        }),
+    );
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Ring"}]}));
+    let mixed = inspect(&mut s);
+    let mixed_curves = mixed["curves"].as_array().unwrap();
+    // Outer cylindrical line (y = 9) remains exact, and the tilted boss above z = 0 also
+    // contributes curves via the mesh fallback.
+    let has_exact_outer = mixed_curves.iter().any(|c| {
+        c["type"] == "line" && (c["start_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12 && (c["end_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12
+    });
+    let has_boss_curve =
+        mixed_curves.iter().any(|c| c["start_at"][0].as_f64().is_some_and(|x| x > 0.5) || c["end_at"][0].as_f64().is_some_and(|x| x > 0.5));
+    assert!(has_exact_outer, "expected exact outer cylinder line at r=9: {mixed_curves:?}");
+    assert!(has_boss_curve, "expected mesh-fallback curves for tilted boss above z=0: {mixed_curves:?}");
+}
+
 /// The linked points of an Intersect with edge `at` of `body` on the plane through `origin`
 /// spanned by `x` and `y`, in that plane's coordinates.
 fn intersected_edge(s: &mut Session, body: &str, at: [f64; 3], (origin, x, y): ([f64; 3], [f64; 3], [f64; 3])) -> Vec<[f64; 2]> {
