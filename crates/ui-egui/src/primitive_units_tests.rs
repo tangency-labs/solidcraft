@@ -4,6 +4,7 @@
 //! places the box by its corner or centre, the Cylinder and Cone dialogs by their base and the
 //! Sphere and Torus dialogs by their centre, typed or picked.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
@@ -305,7 +306,7 @@ fn a_saved_design_that_keeps_a_radius_opens_and_edits_it_as_made() {
     h.frames(2);
     let before = volume(&mut h.app.session);
     let pi = std::f64::consts::PI;
-    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.powi(3);
+    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.det_powi(3);
     assert!((before - (pi * 25.0 * 10.0 + ball_volume)).abs() < 1e-3 * before, "{before}");
     let [pin, ball] = [0, 1].map(|i| h.app.session.doc.features[i].id);
     for (id, want, kept) in
@@ -404,7 +405,7 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
 fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     // #3862: Edit Feature on a coil opens the Coil dialog with every setting it was made with,
     // not the command line; OK changes what was edited and keeps the rest.
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{CoilSection, FeatureKind};
     use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
@@ -459,7 +460,7 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
         .run("solid.coil", json!({"axis":{"origin":["axis_x",0,0],"dir":[0,0,1]},"diameter":20,"section_size":1,"revolutions":1,"pitch":8}))
         .unwrap();
     let id = made["feature"].as_u64().unwrap();
-    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }];
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
@@ -477,7 +478,9 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
 #[test]
 fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     let mut h = design("mm");
-    h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap();
+    let spin = h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
     h.app.run("parameters.add", json!({"name":"offset","expression":"40 mm"})).unwrap();
     let reply = h
         .app
@@ -492,15 +495,15 @@ fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into() }]);
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) }]);
     assert_eq!(d.extra["reversed"], true);
-    assert_eq!(d.extra["axis"], "Spin");
+    assert_eq!(d.extra["axis"], spin.to_string());
     type_into(&mut h, "pitch", "10");
     ok(&mut h);
     match &h.app.session.doc.feature(id).unwrap().kind {
         solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
             assert_eq!(base[0].as_str(), "offset");
-            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { name }) if name.as_ref() == "Spin"));
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -530,7 +533,7 @@ fn editing_a_coil_keeps_its_explicit_world_axis_and_saved_base() {
     assert_eq!(command(&d)["base"], json!(["offset", 0.0, 0.0]));
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None });
     assert_eq!(command(&d)["axis"], json!({"type":"world","axis":"Y"}));
     assert_eq!(command(&d)["base"], json!([0.0, 0.0, 0.0]));
 }
@@ -554,7 +557,7 @@ fn editing_a_coil_keeps_a_saved_sketch_coordinate_axis() {
         h.app.edit_feature(id);
         h.frames(3);
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into() }]);
+        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into(), feature: None }]);
         let commands = apply_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["params"]["axis"], json!({"type":"sketch_axis","axis":axis}));
         type_into(&mut h, "pitch", "10");
@@ -623,7 +626,7 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], saved_axis);
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None });
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], json!({"type":"world","axis":"Z"}));
     h.app.dialog = Some(d);
     h.frames(2);
@@ -643,7 +646,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "10", "3"]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),
@@ -667,7 +670,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
         ("plastic.lip", &["1.5", "2", ""]),
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
-        ("plastic.rest", &["10", "15", "2", ""]),
+        // Round diameter and rectangular width retain separate drafts across shape changes.
+        ("plastic.rest", &["10", "10", "15", "2", ""]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),
@@ -910,6 +914,103 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     assert_eq!(params["operation"], json!("cut"));
 }
 
+/// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
+/// wedge by default, builds the exact wedge, edits it in place into a general prismatoid, picks a
+/// corner point, and sends the chosen operation.
+#[test]
+fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let sizes: &[(&str, &str)] =
+        &[("length", "20"), ("width", "20"), ("height", "20"), ("top_x_min", "0"), ("top_x_max", "20"), ("top_z_min", "0"), ("top_z_max", "0")];
+    let mut h = design("mm");
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let shown = fields(&h);
+    let want: Vec<(&str, String)> = sizes.iter().map(|(k, v)| (*k, format!("{v} mm"))).collect();
+    assert_eq!(shown, want);
+    assert_shown(&h, &shown);
+    ok(&mut h);
+    let made = volume(&mut h.app.session);
+    let before = bare_volume("mm", "solid.wedge", sizes);
+    assert!((made - before).abs() < 1e-6 * before, "{made} mm³, the bare numbers made {before} mm³");
+    assert!((made - 4000.0).abs() < 1e-6, "default wedge volume: {made}");
+    let got = size(&mut h.app.session);
+    assert!(got.iter().all(|g| (g - 20.0).abs() < 1e-6), "{got:?}");
+
+    // Edit refills all seven fields and updates the wedge in place into a 6-face prismatoid.
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let refilled = fields(&h);
+    assert_eq!(refilled, want);
+    assert_shown(&h, &refilled);
+    type_into(&mut h, "top_x_min", "5");
+    type_into(&mut h, "top_x_max", "15");
+    type_into(&mut h, "top_z_max", "10");
+    h.frames(2);
+    ok(&mut h);
+    // Prismatoid volume: dy / 6 * (A0 + 4*Am + A1) = 20 / 6 * (20*20 + (20+10)*(20+10) + 10*10)
+    let expected = 20.0 / 6.0 * (400.0 + 900.0 + 100.0);
+    let got = volume(&mut h.app.session);
+    assert!((got - expected).abs() < 1e-6 * expected, "{got} vs {expected}");
+    assert_eq!(h.app.session.doc.features.len(), 1, "the edit changed the wedge in place");
+
+    // Picking a vertex fills Corner X/Y/Z and sends `corner`; operation choice reaches the command.
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(10.0, 20.0, 30.0) });
+    if let Kind::Primitive { operation, .. } = &mut d.kind {
+        *operation = 2;
+    }
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "10 mm".into()), ("Y", "20 mm".into()), ("Z", "30 mm".into())]);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(params["corner"], json!(["10 mm", "20 mm", "30 mm"]));
+    assert_eq!(params["operation"], json!("cut"));
+}
+
+/// A Wedge started in an inch design shows and submits inches, and a pre-selected planar face
+/// places its `corner` on that face (never `center`).
+#[test]
+fn wedge_dialog_follows_design_units_and_preselected_face() {
+    use cad_values::Vec3;
+    let mut h = design("in");
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let shown = fields(&h);
+    assert_eq!(
+        shown,
+        vec![
+            ("length", "20 in".into()),
+            ("width", "20 in".into()),
+            ("height", "20 in".into()),
+            ("top_x_min", "0 in".into()),
+            ("top_x_max", "20 in".into()),
+            ("top_z_min", "0 in".into()),
+            ("top_z_max", "0 in".into()),
+        ]
+    );
+    ok(&mut h);
+    let expected_mm3 = 4000.0 * 25.4_f64.det_powi(3);
+    let got = volume(&mut h.app.session);
+    assert!((got - expected_mm3).abs() < 1e-6 * expected_mm3, "{got} vs {expected_mm3}");
+
+    // Pre-selected top face of a 40x40x10 mm box places the wedge standing on z = 10.
+    let mut h = design("mm");
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
+    h.frames(2);
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 20.0, 10.0)).expect("top face");
+    h.app.session.selection = vec![face];
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert!(params.get("center").is_none(), "wedge takes corner, never center: {params}");
+    assert_eq!(params["corner"], json!([10.0, 10.0, 10.0]));
+}
+
 /// The bounding boxes of the design's bodies, in order: (min, max) in mm.
 fn bounds(s: &mut Session) -> Vec<([f64; 3], [f64; 3])> {
     let r = s.execute("inspect.measure", &json!({})).unwrap();
@@ -955,6 +1056,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);
@@ -1069,7 +1178,7 @@ fn the_cylinder_dialog_takes_its_base_point() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     // The box made here overlaps Base, which the window would join or cut (#6901): this test is
@@ -1109,7 +1218,7 @@ fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_reads_in_the_design_unit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("in");
     h.app.preferences.auto_operation = false;
@@ -1237,7 +1346,7 @@ fn editing_a_sphere_torus_or_cone_shows_its_placement_and_keeps_it() {
 
 #[test]
 fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
@@ -1308,6 +1417,32 @@ fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_e
 }
 
 #[test]
+fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
+    // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
+    // the selected sketch point is kept to place the started primitive.
+    use solidcraft_engine::Sel;
+    for (cmd, key, want) in [
+        ("solid.sphere", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.torus", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.box", "corner", json!([2.0, -3.0, 10.0])),
+        ("solid.wedge", "corner", json!([2.0, -3.0, 10.0])),
+    ] {
+        let mut h = design("mm");
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point": [12, 7], "id": "m"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
+        h.app.edit_sketch(sketch);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.session.selection = vec![Sel::SketchPoint { id: "m".into() }];
+        h.app.start(cmd);
+        h.frames(3);
+        assert!(h.app.session.active_sketch.is_none(), "{cmd} ends the reopened sketch");
+        assert_eq!(sent(&h)[key], want, "{cmd}");
+    }
+}
+
+#[test]
 fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
     // #11230: the Point input wakes snap points (a hole's centre, an edge's middle, a face's
     // centre), and a snapped point fills the placement fields.
@@ -1316,7 +1451,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         h.app.start(cmd);
         h.frames(3);
         assert!(crate::snap_wake::wanted(&h.app), "{cmd}");
-        let point = solidcore_record::Vec3::new(5.0, 7.5, 0.0);
+        let point = cad_values::Vec3::new(5.0, 7.5, 0.0);
         let hit = crate::viewport::Hit::Vertex { body: String::new(), point };
         let sel = h.app.dialog.as_ref().and_then(|d| d.active_input()).and_then(|i| i.accepts(&hit, None, |_, _| false));
         let Some(sel) = sel else { panic!("{cmd}: the snap point is not taken") };

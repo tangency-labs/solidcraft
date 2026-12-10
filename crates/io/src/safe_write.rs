@@ -311,30 +311,85 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
-    #[cfg(unix)]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
+}
+
+#[cfg(unix)]
+fn document_portal_subpath<'a>(path: &'a Path, runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    if let Some(runtime_dir) = runtime_dir
+        && let Ok(relative) = path.strip_prefix(runtime_dir.join("doc"))
     {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let doc_portal = Path::new(&runtime_dir).join("doc");
-            if path.starts_with(&doc_portal) {
-                return true;
-            }
-        }
-        if let Ok(rest) = path.strip_prefix("/run/user") {
-            let mut c = rest.components();
-            if c.next().and_then(|u| u.as_os_str().to_str()).is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
-                && c.next().is_some_and(|d| d.as_os_str() == "doc")
-            {
-                return true;
-            }
-        }
-        // Inside the Flatpak sandbox the portal shows up here.
-        if path.starts_with("/run/flatpak/doc") {
-            return true;
+        return Some(relative);
+    }
+    if let Ok(relative) = path.strip_prefix("/run/flatpak/doc") {
+        return Some(relative);
+    }
+    let mut components = path.strip_prefix("/run/user").ok()?.components();
+    let uid = components.next()?.as_os_str().to_str()?;
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    components.as_path().strip_prefix("doc").ok()
+}
+
+#[cfg(not(unix))]
+fn document_portal_subpath<'a>(_path: &'a Path, _runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    None
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    static TEST_PORTAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Use `runtime_dir` for grant-parent checks on this thread while `test` runs.
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_test_document_portal_runtime_dir<T>(runtime_dir: &Path, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PORTAL_RUNTIME_DIR.set(self.0.take());
         }
     }
+
+    let _restore = Restore(TEST_PORTAL_RUNTIME_DIR.replace(Some(runtime_dir.to_path_buf())));
+    test()
+}
+
+/// Whether this is a Document Portal grant's synthetic parent (doc/<id>). A directory
+/// grant exposes the real directory one level below that parent. Files created directly
+/// in the synthetic parent can appear under temporary names on the host.
+pub fn is_document_portal_grant_parent(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(is_grant) =
+            TEST_PORTAL_RUNTIME_DIR.with(|runtime| runtime.borrow().as_deref().map(|dir| document_portal_grant_parent(path, Some(dir))))
+        {
+            return is_grant;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        document_portal_grant_parent(path, runtime.as_deref().map(Path::new))
+    }
     #[cfg(not(unix))]
-    let _ = path;
-    false
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let is_grant = |path: &Path| {
+        document_portal_subpath(path, runtime_dir).is_some_and(|relative| {
+            let mut components = relative.components();
+            matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+        })
+    };
+    is_grant(path) || path.canonicalize().is_ok_and(|resolved| is_grant(&resolved))
 }
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
@@ -353,6 +408,11 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    // Windows never replaces a read-only file (Unix does). Refused before anything is written, so
+    // the backup is not refreshed (or made read-only) by a save that can't go through.
+    if cfg!(windows) && permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(explain_refusal(std::io::Error::from_raw_os_error(5), true, true));
+    }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
         write_synced(&tmp, bytes, true, permissions.as_ref()).map(|file| written(&file)).and_then(|_| keep_permissions(&permissions, &tmp))
@@ -1785,6 +1845,46 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn document_portal_grants_use_a_synthetic_parent() {
+        for mount in ["/run/user/1000/doc", "/run/flatpak/doc"] {
+            let mount = Path::new(mount);
+            let grant = mount.join("abc123");
+            assert!(is_document_portal_grant_parent(&grant));
+            assert!(!is_document_portal_grant_parent(mount));
+            assert!(!is_document_portal_grant_parent(&grant.join("selected-folder")));
+        }
+        assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
+        assert!(!is_document_portal_grant_parent(Path::new("/home/user/doc/abc123")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_relative_destinations() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let runtime = temp.path().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let relative = grant.strip_prefix(&cwd).unwrap();
+        assert!(document_portal_grant_parent(relative, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&relative.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_symlinked_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().canonicalize().unwrap().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&grant, &alias).unwrap();
+        assert!(document_portal_grant_parent(&alias, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&alias.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
     fn document_portal_save_writes_in_place_and_preserves_content() {
         let directory = fresh_dir("portal");
         fs::create_dir_all(&directory).unwrap();
@@ -1977,6 +2077,38 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save Windows refuses because the design is read-only leaves its backup as it was: still
+    /// the version before, linked or copied, and not made read-only, so the save after the file is
+    /// made writable again goes through.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_save_of_a_read_only_design_keeps_its_backup() {
+        for refused in [false, true] {
+            super::tests::LINKS_REFUSED.with(|r| r.set(refused));
+            let d = std::env::temp_dir().join(format!("solidcraft-read-only-bak-{refused}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir(&d).unwrap();
+            let p = d.join("plate.sc");
+            write_atomic(&p, b"one", true).unwrap();
+            write_atomic(&p, b"two", true).unwrap();
+            let writable = fs::metadata(&p).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(&p, read_only).unwrap();
+            let error = write_atomic(&p, b"three", true).unwrap_err();
+            assert!(error.to_string().contains("the file is read-only"), "refused {refused}: {error}");
+            assert_eq!(fs::read(&p).unwrap(), b"two", "refused {refused}");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one", "refused {refused}: the backup is the version before");
+            assert!(stale_temps(&p).is_empty(), "refused {refused}");
+            fs::set_permissions(&p, writable).unwrap();
+            let again = write_atomic(&p, b"four", true);
+            assert!(again.is_ok(), "refused {refused}: {again:?}");
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"four".to_vec(), b"two".to_vec()), "refused {refused}");
+            fs::remove_dir_all(d).unwrap();
+        }
+        super::tests::LINKS_REFUSED.with(|r| r.set(false));
     }
 
     #[cfg(windows)]

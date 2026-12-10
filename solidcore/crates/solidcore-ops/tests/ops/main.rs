@@ -15,6 +15,8 @@
 
 #[path = "../analytic_cv_edit.rs"]
 mod analytic_cv_edit;
+#[path = "../bead.rs"]
+mod bead;
 #[path = "../birail.rs"]
 mod birail;
 #[path = "../blend.rs"]
@@ -95,6 +97,8 @@ mod heal;
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]
 mod issue_22820_dome_boolean_regression;
+#[path = "../issue_27832_round_past_touching_ridge.rs"]
+mod issue_27832_round_past_touching_ridge;
 #[path = "../issue_2843_round_on_tangent_line.rs"]
 mod issue_2843_round_on_tangent_line;
 #[path = "../issue_2844_loft_rim.rs"]
@@ -157,6 +161,8 @@ mod stretch_cvs;
 mod sweep;
 #[path = "../sweep_upright.rs"]
 mod sweep_upright;
+#[path = "../swept_volume.rs"]
+mod swept_volume;
 #[path = "../tangent_chain.rs"]
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
@@ -165,10 +171,14 @@ mod tangent_rollover;
 mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../wedge.rs"]
+mod wedge;
 
 /// Every `tests/*.rs` file is a module above or a test target of its own in `Cargo.toml`, and so
 /// is every `tests/<dir>/main.rs`. With `autotests = false` cargo builds no file it is not told

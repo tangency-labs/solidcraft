@@ -469,7 +469,7 @@ fn stop(app: &mut SolveApp, plugin: &str, clear: bool) {
 /// but on it, or the window going to the background takes them back and pauses it. Pausing only
 /// pauses: the plugin keeps its state, and a click on the screen (or *title* on Face) goes on
 /// from there. A screen whose plugin failed stops and says why.
-pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context, fresh_input: bool) {
     if app.plugin_screens.ctx.is_none() {
         app.plugin_screens.ctx = Some(ctx.clone());
     }
@@ -487,6 +487,14 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     // had the focus (a test, a remote session) keeps playing.
     let window_focused = ctx.input(|i| i.focused);
     let blurred = std::mem::replace(&mut app.plugin_screens.window_focused, window_focused) && !window_focused;
+    if !fresh_input {
+        if blurred && let Some(run) = app.plugin_screens.runs.iter_mut().find(|run| run.focused) {
+            set_focus(run, false);
+            let title = run.title.clone();
+            app.set_status(say("ui.screen_paused_resume", &title), false);
+        }
+        return;
+    }
     if std::mem::take(&mut app.plugin_screens.deselect) && matches!(app.session.selection.as_slice(), [Sel::Face { .. }]) {
         app.session.selection.clear();
     }
@@ -671,7 +679,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                 });
                 if let [(corners, _)] = placement.tiles.as_slice() {
                     let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, *corners);
-                    images.push(GpuImage { id: image_id(&plugin), version, size, rgba, corners, opacity: 1.0 });
+                    images.push(GpuImage { id: image_id(&plugin), version, size, rgba, corners, opacity: 1.0, region: None });
                     continue;
                 }
                 if run.tiles.as_ref().is_none_or(|(version, cut)| *version != frame.version || cut.len() != placement.tiles.len()) {
@@ -681,7 +689,15 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                 if let Some((_, cut)) = &run.tiles {
                     for (k, ((corners, _), (size, rgba))) in placement.tiles.iter().zip(cut).enumerate() {
                         let id = image_id(&plugin) ^ (k as u64 + 1);
-                        images.push(GpuImage { id, version: frame.version, size: *size, rgba: rgba.clone(), corners: *corners, opacity: 1.0 });
+                        images.push(GpuImage {
+                            id,
+                            version: frame.version,
+                            size: *size,
+                            rgba: rgba.clone(),
+                            corners: *corners,
+                            opacity: 1.0,
+                            region: None,
+                        });
                     }
                 }
             }
@@ -891,6 +907,7 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn app() -> crate::SolveApp {
@@ -926,7 +943,7 @@ mod tests {
         assert_eq!(placement.tiles.len(), super::CURVED_TILES[0] * super::CURVED_TILES[1]);
         for (corners, _) in &placement.tiles {
             for [x, y, _] in corners {
-                let r = x.hypot(*y);
+                let r = x.det_hypot(*y);
                 assert!((50.0..50.5).contains(&r), "a corner {r} mm from the axis, not on the side");
             }
         }

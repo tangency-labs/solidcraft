@@ -308,6 +308,7 @@ fn linked_cosmetic_threads_refuse_invalid_saved_records_without_partial_state() 
 /// A design's canvases and decals come with it through Insert Design: in the linked component,
 /// where the design shows them on its bodies, so they move with its placement. One that follows
 /// sketch points comes in where they put it, and a name the assembly already uses is told apart.
+/// A photo stored on its side (EXIF orientation 6) comes in with the shape it shows.
 #[test]
 fn linked_designs_bring_their_canvases_and_decals() {
     let png = |w: u32, h: u32| {
@@ -326,28 +327,85 @@ fn linked_designs_bring_their_canvases_and_decals() {
         .as_u64()
         .unwrap();
     run(&mut source, "canvas.frame_sketch", json!({"canvas": tag}));
+    let photo =
+        run(&mut source, "canvas.insert", json!({"path": png(20, 10), "plane": "XY", "center": [10,30], "width": 8, "name": "Photo"}))["canvas"]
+            .as_u64()
+            .unwrap();
+    source.doc_mut().canvases.iter_mut().find(|c| c.name == "Photo").unwrap().orientation = 6;
+    run(&mut source, "canvas.frame_sketch", json!({"canvas": photo}));
     run(&mut source, "file.save", json!({"path": file}));
     let corners = |s: &Session, name: &str| {
         let (vals, _) = s.doc.param_values();
         let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
         s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
     };
-    let expected = [corners(&source, "Logo"), corners(&source, "Tag")];
+    let expected = [corners(&source, "Logo"), corners(&source, "Tag"), corners(&source, "Photo")];
     let mut s = Session::default();
     run(&mut s, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 5, "name": "Logo"}));
     let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    // Each image keeps the shape its picture shows, the Photo turned by its EXIF orientation: none is stretched.
+    assert!(!inserted["warnings"].to_string().contains("stretched"), "{inserted}");
     let component = inserted["component"].as_u64().unwrap();
     let carried: Vec<_> = s.doc.canvases.iter().filter(|c| c.component == component).cloned().collect();
-    assert_eq!(carried.len(), 2, "both images come with the design");
+    assert_eq!(carried.len(), 3, "every image comes with the design");
     let logo = carried.iter().find(|c| c.name.starts_with("Logo (")).map(|c| c.name.clone()).expect("the taken name is told apart");
     assert!(carried.iter().all(|c| c.anchor.is_none()), "the copies follow no sketch of this design");
     assert_eq!(carried.iter().find(|c| c.name == logo).unwrap().bytes(), source.doc.canvases.iter().find(|c| c.name == "Logo").unwrap().bytes());
-    for (name, want) in [(logo.as_str(), expected[0]), ("Tag", expected[1])] {
+    for (name, want) in [(logo.as_str(), expected[0]), ("Tag", expected[1]), ("Photo", expected[2])] {
         let got = corners(&s, name);
         for (g, e) in got.iter().zip(want) {
             assert!((g.x - e.x - 100.0).abs() < 1e-6 && (g.y - e.y).abs() < 1e-6 && (g.z - e.z).abs() < 1e-6, "{name}: {got:?} vs {want:?}");
         }
     }
+}
+
+/// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
+/// them: one the design no longer has leaves the assembly with it, one the design gained arrives,
+/// and a canvas added to the linked component by hand stays, since the link never brought it. A
+/// change that is only in the design's images is reported as an update, not as nothing.
+#[test]
+fn update_links_follows_the_canvases_a_linked_design_brings() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-update");
+    let file = dir.join("part.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Plate"}));
+    let top =
+        run(&mut source, "canvas.insert", json!({"path": png(20, 10), "plane": "XY", "width": 10, "name": "Top print"}))["canvas"].as_u64().unwrap();
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file}));
+    let component = inserted["component"].as_u64().unwrap();
+    // A canvas of this design's own, in the linked component.
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 5, "name": "Hand print"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let names = |s: &Session| -> Vec<String> { s.doc.canvases.iter().filter(|c| c.component == component).map(|c| c.name.clone()).collect() };
+    let before = names(&s);
+    assert!(before.iter().any(|n| n == "Top print") && before.iter().any(|n| n == "Hand print"), "{before:?}");
+
+    // The design is saved again without "Top print" and with a new canvas; its bodies are the same.
+    run(&mut source, "canvas.delete", json!({"canvas": top}));
+    run(&mut source, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 8, "name": "New print"}));
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let updated = run(&mut s, "component.update_links", json!({"component": component}));
+    let now = names(&s);
+    assert!(!now.iter().any(|n| n == "Top print"), "the canvas the design dropped goes with it: {now:?}");
+    assert!(now.iter().any(|n| n == "New print"), "the design's new canvas arrives: {now:?}");
+    assert!(now.iter().any(|n| n == "Hand print"), "a canvas added by hand stays: {now:?}");
+    assert!(
+        updated["updated"].as_array().is_some_and(|u| u.len() == 1) && updated["unchanged"].as_array().is_some_and(|u| u.is_empty()),
+        "a change in the design's images is an update: {updated}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn volume(s: &mut Session) -> f64 {
@@ -946,7 +1004,7 @@ fn linked_design_properties_update_density_without_geometry_and_keep_edited_card
 
 #[test]
 fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-optics");
     let file = dir.join("source.solidcraft");
@@ -989,7 +1047,7 @@ fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
 
 #[test]
 fn linked_face_overrides_update_independently_and_preserve_local_edits_and_removals() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-faces");
     let file = dir.join("source.solidcraft");
@@ -1084,7 +1142,7 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
     part.doc_mut().appearances.bodies.clear();
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1105,6 +1163,116 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
 }
 
 #[test]
+fn linked_split_face_strips_keep_distinct_colours_through_link_reopen_update_and_local_edits() {
+    use solidcraft_doc::appearance::Look;
+    use solidcraft_kernel::api::record::Vec3;
+
+    let dir = folder("split-face-strip-colours");
+    let part_path = dir.join("cp.sc");
+    let asm_path = dir.join("ca.sc");
+    let legacy_path = dir.join("ca-legacy.sc");
+
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 30, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(&mut part, "solid.split_face", json!({"faces": [[15, 5, 10]], "body": "Bar", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "solid.split_face", json!({"faces": [[20, 5, 10]], "body": "Bar", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut part, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Bar", "color": "#ff0000"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[15, 5, 10]], "body": "Bar", "color": "#00ff00"}));
+    run(&mut part, "appearance.assign", json!({"faces": [[25, 5, 10]], "body": "Bar", "color": "#0000ff"}));
+    run(&mut part, "file.save", json!({"path": part_path}));
+
+    let chain_color = |s: &mut Session, pt: [f64; 3]| -> Option<String> {
+        let idx = {
+            let state = s.model.state();
+            let b = state.body("Bar")?;
+            solidcraft_doc::appearance::face_index_at(b, Vec3::new(pt[0], pt[1], pt[2]))?
+        };
+        let out = run(s, "appearance.chain", json!({"target": {"body": "Bar", "face": idx}}));
+        out["steps"][0]["look"]["color"].as_str().map(String::from)
+    };
+    let rgb = |s: &Session, pt: [f64; 3]| -> Option<[u8; 3]> {
+        let state = s.model.state();
+        let b = state.body("Bar")?;
+        let p = Vec3::new(pt[0], pt[1], pt[2]);
+        let idx = solidcraft_doc::appearance::face_index_at(b, p)?;
+        s.doc.face_colors(b).into_iter().find(|(i, _)| *i == idx).map(|(_, l)| l.color)
+    };
+
+    assert_eq!(chain_color(&mut part, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut part, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut part, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Linking the part into an assembly must keep each strip's own colour (#26115).
+    let mut asm = Session::default();
+    let comp = run(&mut asm, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    assert_eq!(chain_color(&mut asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+    assert!(
+        asm.doc.appearances.faces.iter().all(|f| f.name.as_deref().is_some_and(solidcraft_doc::naming::names_split_piece)),
+        "linked split strip face overrides should carry piece-role qualifiers: {:?}",
+        asm.doc.appearances.faces
+    );
+
+    // Save and reopen preserves all three strip colours.
+    run(&mut asm, "file.save", json!({"path": asm_path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut reopened, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut reopened, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut reopened, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Nested link (subassembly linked into a top-level assembly) keeps all three strip colours.
+    let mut top_asm = Session::default();
+    run(&mut top_asm, "component.insert_design", json!({"path": asm_path}));
+    assert_eq!(chain_color(&mut top_asm, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut top_asm, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut top_asm, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Legacy saved assembly (plain `F<fid>:link:…` qualifiers without `split:`) shows distinct
+    // strip colours immediately upon reopening without rewriting the file.
+    for face in &mut reopened.doc_mut().appearances.faces {
+        if let Some(name) = &mut face.name {
+            *name = name.replace(":split:link:", ":link:");
+        }
+    }
+    if let Some(link) = reopened.doc_mut().links.get_mut(&comp) {
+        for snap in &mut link.inherited {
+            if let Some(faces) = &mut snap.faces {
+                for face in faces {
+                    if let Some(name) = &mut face.name {
+                        *name = name.replace(":split:link:", ":link:");
+                    }
+                }
+            }
+        }
+    }
+    run(&mut reopened, "file.save", json!({"path": legacy_path}));
+    let mut from_legacy = Session::default();
+    run(&mut from_legacy, "doc.open", json!({"path": legacy_path}));
+    assert_eq!(chain_color(&mut from_legacy, [5.0, 5.0, 10.0]).as_deref(), Some("#ff0000"));
+    assert_eq!(chain_color(&mut from_legacy, [15.0, 5.0, 10.0]).as_deref(), Some("#00ff00"));
+    assert_eq!(chain_color(&mut from_legacy, [25.0, 5.0, 10.0]).as_deref(), Some("#0000ff"));
+
+    // Locally removing one strip's inherited colour must NOT block sibling strips on Update Links.
+    let red_pos = asm.doc.appearances.faces.iter().position(|f| f.look.color == [255, 0, 0]).unwrap();
+    asm.doc_mut().appearances.faces.remove(red_pos);
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None);
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([0, 255, 0]));
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]));
+
+    let green_pos = part.doc.appearances.faces.iter().position(|f| f.look.color == [0, 255, 0]).unwrap();
+    part.doc_mut().appearances.faces[green_pos].look = Look::custom([255, 255, 0], 1.0);
+    run(&mut part, "file.save", json!({}));
+    run(&mut asm, "component.update_links", json!({}));
+    assert_eq!(rgb(&asm, [5.0, 5.0, 10.0]), None, "locally removed strip must stay removed");
+    assert_eq!(rgb(&asm, [15.0, 5.0, 10.0]), Some([255, 255, 0]), "sibling strip must still update from source");
+    assert_eq!(rgb(&asm, [25.0, 5.0, 10.0]), Some([0, 0, 255]), "untouched sibling strip must keep its colour");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates() {
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-face-cache");
@@ -1112,7 +1280,7 @@ fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates(
     let mut part = properties_part(&file, "Steel", None, [12, 34, 56]);
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1273,6 +1441,34 @@ fn linked_part_properties_of_old_links_fill_gaps_without_overwriting_and_follow_
 }
 
 #[test]
+fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() {
+    let dir = folder("part-properties-large-floats");
+    let part_path = dir.join("part.sc");
+    let expected = json!({"figure": 3.1e11, "negative": -2_147_483_647.0});
+    numbered_part(&part_path, json!({"com.example.test": expected}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    // Also set a large float directly on a local component via component.metadata.set.
+    let local = run(&mut s, "component.create", json!({"name": "Local"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": local, "values": {"com.example.local": {"resistivity": 1.0e12}}}));
+
+    // Save both packed (.sc) and text (.json) assemblies and reopen each.
+    for file in ["assembly.sc", "assembly.json"] {
+        let path = dir.join(file);
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut cold = Session::default();
+        run(&mut cold, "doc.open", json!({"path": path}));
+        let linked = cold.doc.components.iter().find(|comp| comp.id == c).unwrap();
+        assert_eq!(linked.metadata.get("com.example.test"), Some(&expected), "{file}");
+        assert_eq!(cold.doc.links[&c].inherited_metadata.get("com.example.test"), Some(&expected), "{file}");
+        let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
+        assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn relink_repairs_a_moved_source_for_every_instance_in_one_undo_step() {
     let dir = folder("moved");
     let old = dir.join("old.solidcraft");
@@ -1406,8 +1602,7 @@ fn relink_keeps_joint_definitions_and_reports_solver_diagnostics() {
     // A deliberately lost named face exercises the ordinary solver diagnostics, without
     // requiring relink to guess which face of a different design was intended.
     let joint = s.doc_mut().assembly.joints.first_mut().unwrap();
-    joint.b.snap =
-        solidcraft_doc::joints::Snap::FaceCenter { pick: solidcore_record::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
+    joint.b.snap = solidcraft_doc::joints::Snap::FaceCenter { pick: cad_values::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
     s.refresh();
     let result = run(&mut s, "component.relink", json!({"component": component, "path": replacement}));
     assert!(result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat"));
@@ -1789,6 +1984,15 @@ fn relink_names_when_the_body_count_changes() {
     assert_eq!(linked_names(&s, component), ["Body_B", "Extra"]);
 }
 
+/// A session on `source`'s design with its id counter set back to `next`, as in a file another
+/// program wrote. SolidCraft itself never gives an id twice (#28014), not even after an undo, so
+/// this is how a test makes a row id that names another row.
+fn with_counter_at(source: &Session, next: u64) -> Session {
+    let mut design = (*source.doc).clone();
+    design.next_id = next;
+    Session::new(design)
+}
+
 fn configured_part(path: &Path) -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "25 mm"}));
@@ -1912,6 +2116,73 @@ fn linked_configurations_reject_invalid_or_deleted_rows_without_retargeting() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A configured part written again by the same steps keeps its links (#24267): the rows get the
+/// identities they had, so Update Links follows the rebuilt file and its changed values.
+#[test]
+fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
+    let dir = folder("configuration-rebuilt");
+    let file = dir.join("family.sc");
+    let (source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "Long"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert_eq!(identity, source.doc.configs.row_identity(long));
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // The same steps again, in a new session, over the same file.
+    let (mut rebuilt, _, long_again) = configured_part(&file);
+    assert_eq!(long_again, long);
+    assert_eq!(rebuilt.doc.configs.row_identity(long), identity);
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 30.0);
+
+    // And the link follows a value the rebuilt design changes afterwards.
+    run(&mut rebuilt, "config.row", json!({"name": "Long", "values": {"L": "42 mm"}}));
+    run(&mut rebuilt, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({"component": component}));
+    assert_variant_length(&mut s, occurrence, 42.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design never gives an id twice (#28014): a row undone and made again under the same name
+/// takes a new id. Update Links treats the undone row as deleted: it refuses the update, and the
+/// link keeps its row and values. (A design built again by the same steps in a new session still
+/// gives its rows the same ids and identities, #24267.)
+#[test]
+fn linked_configurations_do_not_follow_a_row_made_again_after_undo() {
+    let dir = folder("configuration-undo-same-name");
+    let file = dir.join("family.sc");
+    let (mut source, _, _) = configured_part(&file);
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "35 mm"}}));
+    let row = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let identity = s.doc.links[&component].configuration_identity;
+    assert!(identity.is_some());
+    assert_variant_length(&mut s, occurrence, 35.0);
+
+    run(&mut source, "edit.undo", json!({}));
+    assert!(source.doc.configs.rows.iter().all(|r| r.name != "Extra"));
+    run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "40 mm"}}));
+    let again = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
+    assert_ne!(again, row, "a row made again after an undo takes a new id");
+    assert_eq!(source.doc.configs.row_identity(row), None);
+    run(&mut source, "file.save", json!({"path": file}));
+    let before = s.doc.clone();
+    assert!(s.execute("component.update_links", &json!({"component": component})).is_err());
+    assert_eq!(s.doc, before, "the link keeps its row and values");
+    assert_variant_length(&mut s, occurrence, 35.0);
+    assert_eq!(s.doc.links[&component].configuration_identity, identity);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
@@ -1922,7 +2193,7 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
         let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
         }
         run(&mut source, "file.save", json!({"path": file}));
         let mut s = Session::default();
@@ -1938,11 +2209,12 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         s = reopened;
 
         run(&mut source, "edit.undo", json!({}));
+        source = with_counter_at(&source, row);
         // The replacement deliberately has identical geometry: another link can warm the
         // shared read cache, but neither that cache nor reuse may bypass the identity check.
         run(&mut source, "config.row", json!({"name": "Replacement", "values": {"L": "35 mm"}}));
         let replacement = source.doc.configs.rows.iter().find(|r| r.name == "Replacement").unwrap().id;
-        assert_eq!(replacement, row, "the source counter rewound with undo");
+        assert_eq!(replacement, row, "the counter set back gives the row id again");
         assert_ne!(source.doc.configs.row_identity(row), identity);
         run(&mut source, "file.save", json!({"path": file}));
         let fresh = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "reuse": true}));
@@ -1950,9 +2222,11 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         assert_ne!(fresh_component, component, "a replacement row must not reuse the stale definition");
         let before = s.doc.clone();
         let undo = s.undo.len();
-        for (command, params) in
-            [("component.update_links", json!({"component": component})), ("component.relink", json!({"component": component, "path": file}))]
-        {
+        for (command, params) in [
+            ("component.update_links", json!({"component": component})),
+            ("component.relink", json!({"component": component, "path": file})),
+            ("component.relink", json!({"component": component, "path": file, "parameters": {"L": "35 mm"}})),
+        ] {
             let error = s.execute(command, &params).unwrap_err().to_string();
             assert!(error.contains("replaced"), "{error}");
             assert_eq!(s.doc, before);
@@ -1969,6 +2243,97 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         run(&mut source, "file.save", json!({"path": file}));
         run(&mut s, "component.update_links", json!({"component": component}));
         assert_variant_length(&mut s, occurrence, 80.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn insert_configuration_identity_accepts_the_same_row_after_a_rename() {
+    for legacy in [false, true] {
+        let dir = folder(if legacy { "insert-identity-rename-legacy" } else { "insert-identity-rename" });
+        let file = dir.join("family.sc");
+        let (mut source, _, row) = configured_part(&file);
+        if legacy {
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
+            run(&mut source, "file.save", json!({"path": file}));
+        }
+        let identity = source.doc.configs.row_identity(row);
+        assert_eq!(identity.is_none(), legacy);
+        let mut s = Session::default();
+        let first = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "configuration_identity": identity}));
+        let component = first["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].configuration_identity, identity);
+        assert_variant_length(&mut s, first["occurrence"].as_u64().unwrap(), 30.0);
+
+        run(&mut source, "config.row", json!({"name": row, "rename": "Renamed", "values": {"L": "32 mm"}}));
+        assert_eq!(source.doc.configs.row_identity(row), identity);
+        run(&mut source, "file.save", json!({"path": file}));
+        let renamed = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "configuration_identity": identity}));
+        assert_variant_length(&mut s, renamed["occurrence"].as_u64().unwrap(), 32.0);
+        assert_eq!(s.doc.links[&renamed["component"].as_u64().unwrap()].configuration_identity, identity);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn insert_configuration_identity_refuses_a_recycled_row_before_new_or_reused_insert() {
+    for legacy in [false, true] {
+        let dir = folder(if legacy { "insert-identity-recycled-legacy" } else { "insert-identity-recycled" });
+        let file = dir.join("family.sc");
+        let (mut source, _, _) = configured_part(&file);
+        run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
+        let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
+        if legacy {
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
+        }
+        let identity = source.doc.configs.row_identity(row);
+        run(&mut source, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let original =
+            run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "configuration_identity": identity, "reuse": true}));
+
+        run(&mut source, "edit.undo", json!({}));
+        source = with_counter_at(&source, row);
+        run(&mut source, "config.row", json!({"name": "Replacement", "values": {"L": "35 mm"}}));
+        assert_eq!(source.doc.configs.rows.iter().find(|r| r.name == "Replacement").unwrap().id, row);
+        assert_ne!(source.doc.configs.row_identity(row), identity);
+        run(&mut source, "file.save", json!({"path": file}));
+        // An unchecked caller may intentionally select the replacement and warm both the
+        // source read cache and the reusable definition. Neither bypasses the next check.
+        run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "reuse": true}));
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        for reuse in [false, true] {
+            for from_memory in [false, true] {
+                let mut params = json!({"configuration": row, "configuration_identity": identity, "reuse": reuse});
+                if from_memory {
+                    params["document"] = json!(source.doc.to_json());
+                } else {
+                    params["path"] = json!(file);
+                }
+                let error = s.execute("component.insert_design", &params).unwrap_err();
+                assert!(matches!(&error, crate::EngineError::BadParams { .. }), "{error}");
+                assert!(error.to_string().contains("was replaced"), "{error}");
+                assert_eq!(s.doc, before);
+                assert_eq!(s.undo.len(), undo);
+                assert_variant_length(&mut s, original["occurrence"].as_u64().unwrap(), 35.0);
+            }
+        }
+        let error = s
+            .execute(
+                "component.relink",
+                &json!({
+                    "component": original["component"],
+                    "occurrence": original["occurrence"],
+                    "path": file,
+                    "configuration": row,
+                    "configuration_identity": identity
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("was replaced"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -3035,7 +3400,7 @@ fn a_save_without_linked_bodies_keeps_a_mesh_inserted_in_a_linked_component() {
 fn step_board(path: &Path, second: f64) {
     use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
-    let pin = box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let pin = box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
         ExportProduct { name: "Board".into(), bodies: Vec::new(), children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())] },
         ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
@@ -3444,7 +3809,7 @@ fn between_faces_midplane_origin_survives_component_relink() {
 
     let pin_mid = |s: &Session| {
         let t = solidcraft_doc::joints::occurrence_world(&s.doc, pin_occ);
-        solidcraft_doc::apply_point(&t, solidcore_record::Vec3::new(0.0, 0.0, 8.0))
+        solidcraft_doc::apply_point(&t, cad_values::Vec3::new(0.0, 0.0, 8.0))
     };
     let before = pin_mid(&asm);
     assert!((before.x - 16.0).abs() < 1e-6 && (before.y - 20.0).abs() < 1e-6 && (before.z - 15.0).abs() < 1e-6, "{before:?}");
@@ -4059,5 +4424,264 @@ fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
     assert!(!original.exists());
     assert!(run(&mut fresh, "doc.open", json!({"path": destination}))["link_warning"].is_null());
     assert!((volume(&mut fresh) - 2000.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn save_as_says_when_the_link_check_stops_at_its_limit_as_opening_the_copy_does() {
+    let dir = folder("save-as-link-check-limit");
+    let source = dir.join("assembly.sc");
+    let mut assembly = solidcraft_doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": source}));
+
+    for (command, filename) in [("file.save_as", "copy.sc"), ("file.save", "other.sc")] {
+        let copy = dir.join(filename);
+        let saved = run(&mut s, command, json!({"path": copy}));
+        let warning = saved["link_warning"].as_str().unwrap_or_else(|| panic!("{command}: {saved}"));
+        assert_eq!(
+            warning,
+            format!("The link check for {filename} reached its limit. No cycle was found in the links checked. You can continue using the design.")
+        );
+        assert_eq!(saved["warnings"].as_array().and_then(|w| w.last()), Some(&saved["link_warning"]), "{saved}");
+        let reopened = run(&mut Session::default(), "doc.open", json!({"path": copy}));
+        assert_eq!(reopened["link_warning"], saved["link_warning"], "{reopened}");
+    }
+    // The file it is already on was checked when it was opened or saved there.
+    let again = run(&mut s, "file.save", json!({}));
+    assert!(again.get("link_warning").is_none() && again.get("warnings").is_none(), "{again}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #28246: relinking all instances of a linked `.sc` design to a renamed file must not rename a
+/// generic-named body (such as `Body3`) to the new filename or unhide hidden bodies across any of
+/// the component's placements.
+#[test]
+fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
+    let dir = folder("relink-hidden-generic-body");
+    let old_part = dir.join("Battery.sc");
+    let new_part = dir.join("Battery PAP 20 B3.sc");
+
+    // Source design: visible Housing, hidden solid Body3, hidden surface Surface Partition.
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Housing"}));
+    run(&mut part, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [40, 0, 0], "body_name": "Body3"}));
+    run(&mut part, "sketch.create", json!({"plane": "XY"}));
+    run(&mut part, "sketch.line", json!({"points": [[0, 30], [20, 30]]}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "surface.extrude", json!({"curves": ["l1"], "distance": 10, "body_name": "Surface Partition"}));
+    run(&mut part, "browser.visibility", json!({"items": ["Body3", "Surface Partition"], "visible": false}));
+    run(&mut part, "file.save", json!({"path": old_part}));
+    std::fs::copy(&old_part, &new_part).unwrap();
+
+    // 1. Assembly with two placements (Battery:1 and Battery:2).
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": old_part}));
+    let comp = inserted["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 80, 0]}));
+
+    let world_visibility = |s: &Session| -> std::collections::BTreeMap<String, bool> {
+        s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), s.body_visible(&b.name))).collect()
+    };
+    let names_before = linked_names(&s, comp);
+    let before = world_visibility(&s);
+    assert_eq!(before.get("Housing"), Some(&true));
+    assert_eq!(before.get("Housing (Battery:2)"), Some(&true));
+    assert_eq!(before.get("Battery"), Some(&false));
+    assert_eq!(before.get("Battery (Battery:2)"), Some(&false));
+    assert_eq!(before.get("Surface Partition"), Some(&false));
+    assert_eq!(before.get("Surface Partition (Battery:2)"), Some(&false));
+
+    // Relink all instances to the renamed file: must keep the body's existing name instead of
+    // renaming it to the new filename (`Battery PAP 20 B3`) and keep it hidden across all instances.
+    run(&mut s, "component.relink", json!({"component": comp, "path": new_part}));
+    assert_eq!(
+        linked_names(&s, comp),
+        names_before,
+        "relink (names: keep) must keep the body's existing name instead of renaming it to the linked filename"
+    );
+    assert_eq!(world_visibility(&s), before, "all instances must keep the exact same visibility after relink");
+
+    // 2. Assembly where the hidden solid body was named `Body3` (matching its source body name),
+    //    relinked to the renamed file `Battery PAP 20 B3.sc`: keeps `Body3` and stays hidden in
+    //    both Battery:1 and Battery:2.
+    run(&mut s, "body.rename", json!({"body": "Battery", "name": "Body3"}));
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.path = old_part.to_string_lossy().into_owned();
+        link.source_names = vec!["Housing".into(), "Battery".into(), "Surface Partition".into()];
+    }
+    let before_body3 = world_visibility(&s);
+    assert_eq!(before_body3.get("Body3"), Some(&false));
+    assert_eq!(before_body3.get("Body3 (Battery:2)"), Some(&false));
+    run(&mut s, "component.relink", json!({"component": comp, "path": new_part}));
+    assert_eq!(linked_names(&s, comp), ["Housing", "Body3", "Surface Partition"]);
+    assert_eq!(world_visibility(&s), before_body3, "Body3 must stay hidden in every placement after relink");
+
+    // 3. Relink to a revision that adds a new hidden body (`Helper`) while the user explicitly
+    //    unhid `Body3` in Battery:1: surviving visibility stays intact, and the newly added hidden
+    //    body starts hidden across every placement.
+    run(&mut s, "browser.visibility", json!({"items": ["Body3"], "visible": true}));
+    let v2_part = dir.join("Battery PAP 20 B3 v2.sc");
+    run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Helper"}));
+    run(&mut part, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+    run(&mut part, "file.save", json!({"path": v2_part}));
+    run(&mut s, "component.relink", json!({"component": comp, "path": v2_part}));
+    let added = world_visibility(&s);
+    assert_eq!(added.get("Body3"), Some(&true), "explicitly unhidden surviving body stays visible");
+    assert_eq!(added.get("Body3 (Battery:2)"), Some(&false), "still-hidden placement stays hidden");
+    assert_eq!(added.get("Helper"), Some(&false), "newly added hidden body is hidden in Battery:1");
+    assert_eq!(added.get("Helper (Battery:2)"), Some(&false), "newly added hidden body is hidden in Battery:2");
+
+    // 4. Relinking a deleted locally renamed body when the new source introduces a different body
+    //    bearing that local assembly name must not falsely match the deleted body via `old_names`
+    //    when valid old records exist (the replacement gets a disambiguated name and fresh visibility).
+    let replace_v1 = dir.join("replace_v1.sc");
+    let replace_v2 = dir.join("replace_v2.sc");
+    let mut r1 = Session::default();
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PartA"}));
+    run(&mut r1, "file.save", json!({"path": replace_v1}));
+    let mut r2 = Session::default();
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "PartA_New"}));
+    run(&mut r2, "file.save", json!({"path": replace_v2}));
+    let mut rs = Session::default();
+    let rcomp = run(&mut rs, "component.insert_design", json!({"path": replace_v1}))["component"].as_u64().unwrap();
+    run(&mut rs, "body.rename", json!({"body": "PartA", "name": "PartA_New"}));
+    run(&mut rs, "browser.visibility", json!({"items": ["PartA_New"], "visible": false}));
+    run(&mut rs, "component.relink", json!({"component": rcomp, "path": replace_v2}));
+    assert_eq!(linked_names(&rs, rcomp), ["Keep", "PartA_New (2)"]);
+    assert!(rs.body_visible("PartA_New (2)"), "new replacement body starts visible rather than inheriting deleted body's hidden state");
+    assert!(
+        !rs.visibility.hidden_bodies.iter().any(|n| n == "PartA_New"),
+        "deleted body's hidden entry is pruned: {:?}",
+        rs.visibility.hidden_bodies
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #29003: multi-body `component.relink` (`names: "sync"`) batches renames in a single pass,
+/// preserves materials, appearances, and downstream feature references, and reports live/Remove
+/// collisions without stalling on partial failures.
+#[test]
+fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
+    let dir = folder("relink-sync-batch");
+    let v1 = dir.join("v1.sc");
+    let v2 = dir.join("v2.sc");
+    named_parts(&v1, &["Alpha", "Beta", "Gamma", "Delta"]);
+    // All four source names differ from v1 (so realign keeps old slots and sync_names renames
+    // by position): SyncA / SyncB succeed, ClashBody collides with a local body, KeptRemoved
+    // is refused by a local Remove feature.
+    named_parts(&v2, &["SyncA", "SyncB", "ClashBody", "KeptRemoved"]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [180, 0, 0], "body_name": "ClashBody"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "body_name": "KeptRemoved"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["KeptRemoved"]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool"}));
+
+    let component = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Aluminum"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    let comb_id = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let out = run(&mut s, "component.relink", json!({"component": component, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, component), ["SyncA", "SyncB", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("SyncA"), "Steel");
+    assert_eq!(s.doc.body_material("SyncB"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncB"));
+    assert!(!s.doc.appearances.bodies.contains_key("Beta"));
+    let comb = s.doc.feature(comb_id).unwrap();
+    assert!(
+        matches!(&comb.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "downstream combine target should follow batched rename: {:?}",
+        comb.kind
+    );
+    assert!(s.model.result(comb_id).is_some_and(|r| r.error.is_none()), "downstream combine should remain valid");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Gamma keeps its name instead of ClashBody") && w.contains("another body is called `ClashBody`"))),
+        "expected live collision warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Delta keeps its name instead of KeptRemoved") && w.contains("still used by Remove feature"))),
+        "expected Remove feature collision warning: {warnings:?}"
+    );
+
+    // Also verify chained batch renames (SyncA -> AlphaRenamed freeing "SyncA", then SyncB -> SyncA),
+    // verifying a Combine targeting the second body ("SyncB") lands on "SyncA" rather than
+    // double-renaming to "AlphaRenamed", plus sequential collision rejection (Gamma -> Delta).
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [32, 2, 6], "body_name": "CutToolB"}));
+    let comb_b_id = run(&mut s, "solid.combine", json!({"target": "SyncB", "tools": ["CutToolB"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let link_feat = s.doc.links.get(&component).unwrap().feature;
+    let mut chain_warnings = Vec::new();
+    super::sync_names(
+        &mut s,
+        component,
+        link_feat,
+        "v2",
+        &["AlphaRenamed".into(), "SyncA".into(), "Delta".into(), "KeptRemoved".into()],
+        &mut chain_warnings,
+    );
+    assert_eq!(linked_names(&s, component), ["AlphaRenamed", "SyncA", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("AlphaRenamed"), "Steel");
+    assert_eq!(s.doc.body_material("SyncA"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncA"));
+    let comb_b = s.doc.feature(comb_b_id).unwrap();
+    assert!(
+        matches!(&comb_b.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "chained batch must not double-rename second body target to AlphaRenamed: {:?}",
+        comb_b.kind
+    );
+    assert!(s.model.result(comb_b_id).is_some_and(|r| r.error.is_none()), "chained Combine on second body should stay valid");
+    assert!(
+        chain_warnings.iter().any(|w| w.contains("body Gamma keeps its name instead of Delta")),
+        "expected chained collision warning: {chain_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #29003: batch `names: "sync"` computes placed-body `Combine` tool renames against the post-batch
+/// body set so freeing a colliding placement label (`X (K:2) -> Freed`, `B -> X`) resolves to
+/// `"X (K:2)"` instead of a stale `@occ[...]` fallback key.
+#[test]
+fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
+    let dir = folder("relink-sync-placed-combine");
+    let v1 = dir.join("K.sc");
+    let v2 = dir.join("K_v2.sc");
+    named_parts(&v1, &["X (K:2)", "B"]);
+    named_parts(&v2, &["Freed", "X"]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]}));
+
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [35, 50, 0], "body_name": "HostBox"}));
+    let comb = run(&mut s, "solid.combine", json!({"target": "HostBox", "tools": ["B (K:2)"], "operation": "cut", "keep_tools": true}))["feature"]
+        .as_u64()
+        .unwrap();
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, comp), ["Freed", "X"]);
+
+    let comb_feat = s.doc.feature(comb).unwrap();
+    let tools: Vec<&str> = match &comb_feat.kind {
+        solidcraft_doc::FeatureKind::Combine { tools, .. } => tools.iter().map(|t| t.0.as_str()).collect(),
+        other => panic!("expected Combine feature, got {other:?}"),
+    };
+    assert_eq!(tools, ["X (K:2)"], "placed Combine tool should follow post-batch world name `X (K:2)`");
+    let res = s.model.result(comb).unwrap();
+    assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
+
     let _ = std::fs::remove_dir_all(dir);
 }

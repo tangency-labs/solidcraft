@@ -583,7 +583,9 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire or link ids.
+    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
+    /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EntityIds")]
     pub entities: Option<EntityIds>,
@@ -1210,6 +1212,38 @@ pub enum OptionsReply {
 }
 
 // ---------------------------------------------------------------------------------------------
+// sketch.set_color
+
+/// Give a sketch a colour of its own, or take it away (#18115). While the sketch is not being
+/// edited, its finished curves take the colour in the view and its icon in the Timeline and
+/// Browser is drawn in it; projected, lost, construction, centreline and locked curves, and every
+/// curve while the sketch is edited, keep the theme's colours. The colour is saved with the
+/// design and nothing is evaluated again. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetColorParams {
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, takes the sketch's
+    /// own colour away: it is drawn in the theme's colours again.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
+/// What `sketch.set_color` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The sketch, by feature id.
+    pub sketch: u64,
+    /// Its own colour now, as red, green and blue; null when it has none.
+    pub color: Option<[u8; 3]>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // sketch.chain, sketch.solve
 
 fn curve_required(schema: &mut Schema) {
@@ -1277,7 +1311,8 @@ pub struct SolveResult {
     pub status: SolveOutcome,
     /// The degrees of freedom left (0: fully constrained).
     pub dof: usize,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// The constraints still violated after a failed solve, by id.
     pub failing: Vec<String>,

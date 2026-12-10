@@ -1,19 +1,47 @@
 //! Motion Trace: the path a picked point of a component takes while a joint is driven between
-//! two values or a motion study plays. The path is computed on a scratch copy (`motion.trace`)
-//! and drawn in the viewport; OK keeps it as a 3D sketch spline (`motion.trace.keep`).
+//! two values or a motion study plays. The path is computed on a scratch copy (`motion.trace`),
+//! off the window thread where there are threads, else in the frame, and drawn in the viewport; OK
+//! keeps it as a 3D sketch spline (`motion.trace.keep`).
 
-use crate::ui_kit::{choice_row, expr_row, text_row};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
+use cad_values::Vec3;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::{Sel, Session};
-use solidcraft_kernel::api::record::Vec3;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use super::{Hover, body_of, capital, movable, num, pt, sel_items, snap_of};
-use crate::dialogs::{combo, form_row};
 use crate::selection::SelInput;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
+
+/// How long until a frame looks again for a trace under way.
+const POLL: Duration = Duration::from_millis(30);
+
+#[cfg(test)]
+thread_local! {
+    /// Traces started on this thread.
+    pub(super) static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A trace started: the key it is for and its answer once in. Dropped (the dialog closed), it
+/// stops at its next sample.
+#[derive(Debug)]
+pub(super) struct Tracing {
+    key: String,
+    answer: Arc<OnceLock<Result<Value, String>>>,
+    pub(super) stop: solidcraft_engine::kernel::Stop,
+}
+
+impl Drop for Tracing {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TraceForm {
@@ -24,21 +52,55 @@ pub struct TraceForm {
     pub index: usize,
     pub from: String,
     pub to: String,
+    /// Keep a separate range draft for each joint and degree of freedom.
+    ranges: BTreeMap<(u64, usize), (String, String)>,
     pub study: usize,
     /// Empty: the command's default.
     pub samples: String,
     pub hover: Hover,
     /// The trace shown: what it was computed for, and `motion.trace`'s answer (or why none).
     pub shown: Option<(String, Result<Value, String>)>,
+    /// The last trace started: it replaces `shown` once it is in.
+    pub(super) tracing: Option<Arc<Tracing>>,
     /// The picked part's frame as shown and the inverse of its placement: the traced path (where
     /// the parts are placed) is drawn moved with the part, through the picked point.
     pub view: Option<(Mat, Mat)>,
+    /// The view revision and the trace `view` was read for.
+    viewed: Option<(u64, String)>,
 }
 
+impl TraceForm {
+    pub(crate) fn length_fields(&mut self, doc: &solidcraft_engine::doc::Document) -> Vec<&mut String> {
+        let mut fields = Vec::new();
+        if doc.assembly.joints.get(self.joint).is_some_and(|j| !j.kind.is_angle(self.index)) {
+            fields.extend([&mut self.from, &mut self.to]);
+        }
+        for ((id, index), (from, to)) in &mut self.ranges {
+            if doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| !j.kind.is_angle(*index)) {
+                fields.extend([from, to]);
+            }
+        }
+        fields
+    }
+}
 /// The dialog on a joint (an index into the design's joints), from its value now over a turn.
 pub fn form(s: &Session, joint: usize) -> TraceForm {
     let (from, to) = range(s, joint, 0);
-    TraceForm { by_study: false, joint, index: 0, from, to, study: 0, samples: String::new(), hover: None, shown: None, view: None }
+    TraceForm {
+        by_study: false,
+        joint,
+        index: 0,
+        from,
+        to,
+        ranges: BTreeMap::new(),
+        study: 0,
+        samples: String::new(),
+        hover: None,
+        shown: None,
+        tracing: None,
+        view: None,
+        viewed: None,
+    }
 }
 
 /// From a joint's value now over a turn (an angle) or 20 mm (a distance).
@@ -150,69 +212,150 @@ pub(crate) fn stop_text(v: &Value) -> Option<String> {
     Some(tr!("trace.stopped_by_contact", sample = &at, a = &name(c, "a"), b = &name(c, "b")))
 }
 
+/// `motion.trace` with `p` on a copy of the session.
+fn trace_now(mut scratch: Session, p: &Value) -> Result<Value, String> {
+    scratch.execute("motion.trace", p).map_err(|e| e.to_string())
+}
+
+/// Start the trace `p`, off the window thread where the app computes there, else at once.
+fn start(app: &crate::SolveApp, p: &Value, key: &str) -> Tracing {
+    #[cfg(test)]
+    STARTED.with(|n| n.set(n.get() + 1));
+    let tracing = Tracing { key: key.to_string(), answer: Default::default(), stop: Default::default() };
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.apply_off_thread.is_some() {
+        let (scratch, p, answer) = (app.session.scratch_until(tracing.stop.clone()), p.clone(), tracing.answer.clone());
+        #[cfg(test)]
+        let gate = app.apply_gate.clone();
+        let spawned = solidcraft_engine::kernel::kernel_thread("motion trace").spawn(move || {
+            let trace = || {
+                // Tests hold the trace until let go (`apply_gate`).
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.lock().unwrap().recv();
+                }
+                trace_now(scratch, &p)
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(trace));
+            let _ = answer.set(r.unwrap_or_else(|_| Err("the motion trace failed".into())));
+        });
+        if spawned.is_ok() {
+            return tracing;
+        }
+    }
+    let _ = tracing.answer.set(trace_now(app.session.scratch(), p));
+    tracing
+}
+
+/// Show the trace `p` (the one `key` names) once it is in. One runs at a time: one no longer
+/// wanted is stopped, and the last one wanted starts when it has ended.
+fn update(app: &crate::SolveApp, f: &mut TraceForm, p: Result<Value, String>, key: &str) {
+    if let Some(t) = f.tracing.as_ref().filter(|t| t.key != key) {
+        t.stop.stop();
+    }
+    if f.shown.as_ref().is_some_and(|(k, _)| k == key) {
+        return;
+    }
+    let r = match p {
+        Ok(p) => {
+            f.tracing.take_if(|t| t.stop.is_stopped() && t.answer.get().is_some());
+            let t = f.tracing.get_or_insert_with(|| Arc::new(start(app, &preview_params(p), key)));
+            let r = t.answer.get().filter(|_| !t.stop.is_stopped()).cloned();
+            if r.is_none() {
+                // Why the values before had no trace is not why there is none yet.
+                f.shown.take_if(|(_, shown)| shown.is_err());
+            }
+            r
+        }
+        Err(e) => Some(Err(e)),
+    };
+    if let Some(r) = r {
+        f.shown = Some((key.to_string(), r));
+    }
+}
+
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
     let s = &app.session;
     let mut enter = false;
     let studies: Vec<&str> = s.doc.assembly.studies.iter().map(|m| m.name.as_str()).collect();
     f.by_study &= !studies.is_empty();
     if !studies.is_empty() {
-        form_row(ui, "Motion", |ui| {
-            let mut by = usize::from(f.by_study);
-            combo(ui, "tr_by", &["Joint", "Motion Study"], &mut by);
-            f.by_study = by == 1;
-        });
+        let mut by = usize::from(f.by_study);
+        host.show([Field::choice("trace_source", "Motion", &mut by, &["Joint", "Motion Study"])]);
+        f.by_study = by == 1;
     }
     if f.by_study {
-        choice_row(ui, "Study", "tr_study", &mut f.study, &studies);
+        host.show([Field::choice("tr_study", "Study", &mut f.study, &studies)]);
     } else {
         let list = movable(s);
         if list.is_empty() {
-            crate::ui_kit::status_line(ui, "no joint that moves yet", crate::ui_kit::StatusTone::Dim);
+            f.shown = None;
+            if let Some(t) = &f.tracing {
+                t.stop.stop();
+            }
+            host.show([Field::hint("trace_no_joint", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
             return false;
         }
         let labels: Vec<&str> = list.iter().filter_map(|i| s.doc.assembly.joints.get(*i)).map(|j| j.name.as_str()).collect();
         let mut pos = list.iter().position(|i| *i == f.joint).unwrap_or(0);
-        choice_row(ui, "Joint", "tr_joint", &mut pos, &labels);
+        host.show([Field::choice("tr_joint", "Joint", &mut pos, &labels)]);
         let joint = list.get(pos).copied().unwrap_or(0);
         let dofs = s.doc.assembly.joints.get(joint).map(|j| j.kind.dofs()).unwrap_or(&[]);
         let mut index = if joint == f.joint { f.index.min(dofs.len().saturating_sub(1)) } else { 0 };
         if dofs.len() > 1 {
-            form_row(ui, "  Of", |ui| {
-                let caps: Vec<String> = dofs.iter().map(|d| capital(d)).collect();
-                let refs: Vec<&str> = caps.iter().map(String::as_str).collect();
-                combo(ui, "tr_index", &refs, &mut index);
-            });
+            let caps: Vec<_> = dofs.iter().map(|d| capital(d)).collect();
+            let refs: Vec<_> = caps.iter().map(String::as_str).collect();
+            host.show([Field::choice("tr_index", "  Of", &mut index, &refs)]);
         }
         if joint != f.joint || index != f.index {
+            if let Some(old) = s.doc.assembly.joints.get(f.joint) {
+                f.ranges.insert((old.id, f.index), (std::mem::take(&mut f.from), std::mem::take(&mut f.to)));
+            }
             (f.joint, f.index) = (joint, index);
-            (f.from, f.to) = range(s, joint, index);
+            (f.from, f.to) = s.doc.assembly.joints.get(joint).and_then(|j| f.ranges.remove(&(j.id, index))).unwrap_or_else(|| range(s, joint, index));
         }
-        enter |= expr_row(ui, "From", &mut f.from);
-        enter |= expr_row(ui, "To", &mut f.to);
+        let role = s.doc.assembly.joints.get(joint).map_or(0, |j| j.id);
+        enter |= host.show([
+            Field::expr(&format!("trace_from_{role}_{index}"), "From", &mut f.from, ""),
+            Field::expr(&format!("trace_to_{role}_{index}"), "To", &mut f.to, ""),
+        ]);
     }
     let default = match s.doc.assembly.studies.get(f.study).filter(|_| f.by_study) {
         Some(m) => (u64::from(m.steps) + 1).clamp(2, 500),
         None => 100,
     };
-    enter |= text_row(ui, "Samples", &mut f.samples, &default.to_string()).0;
+    enter |= host.show([Field::expr("samples", "Samples", &mut f.samples, &default.to_string())]);
     // The preview, traced again when what it traces (or the design) changes.
     let p = params(s, f, inputs);
-    let key = format!("{}:{p:?}", s.revision);
-    if f.shown.as_ref().is_none_or(|(k, _)| *k != key) {
-        let r = p.and_then(|p| s.scratch().execute("motion.trace", &preview_params(p)).map_err(|e| e.to_string()));
-        f.shown = Some((key, r));
+    // Not `revision`: selecting or hiding an item moves it too.
+    let design = format!("{:?}:{}:", s.design_token(), s.model_revision());
+    let key = format!("{design}{p:?}");
+    // The design changed: the trace shown is not its.
+    f.shown.take_if(|(k, _)| !k.starts_with(&design));
+    update(app, f, p, &key);
+    let viewed = Some((s.revision, key));
+    if f.shown.as_ref().map(|(k, _)| k) != viewed.as_ref().map(|(_, k)| k) {
+        host.request_frame_after(POLL);
+    } else if f.viewed != viewed {
+        // New, or the part may show elsewhere now: the viewport draws it in the next frame.
         f.view = placement(s, inputs).and_then(|(_, _, shown, placed)| Some((shown, mat_inverse(&placed)?)));
+        f.viewed = viewed;
+        host.request_repaint();
     }
     if let Some((_, r)) = &f.shown {
-        let (text, tone) = match r {
-            Ok(v) => match stop_text(v) {
-                Some(why) => (why, crate::ui_kit::StatusTone::Warning),
-                None => (tr!("trace.points", count = &v["samples"].to_string()), crate::ui_kit::StatusTone::Dim),
-            },
-            Err(e) => (solidcraft_ui_text::tr_label(e).to_string(), crate::ui_kit::StatusTone::Dim),
-        };
-        crate::ui_kit::status_line(ui, &text, tone);
+        match r {
+            Ok(v) => {
+                if let Some(why) = stop_text(v) {
+                    host.show([Field::hint("trace_stop", &why)]);
+                } else {
+                    host.show([Field::hint("trace_result", &tr!("trace.points", count = &v["samples"].to_string()))]);
+                }
+            }
+            Err(error) => {
+                host.show([Field::error_status("trace_error", solidcraft_ui_text::tr_label(error))]);
+            }
+        }
     }
     enter
 }

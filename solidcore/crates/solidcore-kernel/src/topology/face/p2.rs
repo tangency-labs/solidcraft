@@ -1641,8 +1641,9 @@ fn interior_line_points<B: QueryBrep>(
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
-            // tangency-labs/smlib 6997962)
-            B::classify_uv_line(
+            // tangency-labs/smlib 6997962, except for a line whose image is one point, such
+            // as a sphere's pole row: dropping the face's vertices on it fails (#19189))
+            if let Err(e) = B::classify_uv_line(
                 k,
                 f,
                 &mut uv_objects,
@@ -1650,7 +1651,14 @@ fn interior_line_points<B: QueryBrep>(
                 end,
                 src_zone_tol_3d,
                 &mut classification,
-            )?;
+            ) {
+                if e.is_unported_or_cancelled()
+                    || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
+                {
+                    return Err(e);
+                }
+                continue;
+            }
 
             // when intervals were found in the face
             for ivl in classification.intervals() {
@@ -1694,6 +1702,37 @@ fn interior_line_points<B: QueryBrep>(
 
     // arrive here when no curve classify to face: none
     Ok(points)
+}
+
+/// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
+/// within `tol`, at least `base_is_degenerate_point`'s rounding floor; `false` when the
+/// surface or an evaluation is missing.
+fn uv_line_collapses(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    use crate::geom::tol::ScaledZero;
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    let Ok(p0) = surf.evaluate_point(k, start) else {
+        return false;
+    };
+    let tol = tol
+        .max(1000.0 * EFF_ZERO)
+        .max(p0.max_dimension().scaled_zero());
+    [1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().all(|t| {
+        let uv = Point2::new(
+            start.x + t * (end.x - start.x),
+            start.y + t * (end.y - start.y),
+        );
+        surf.evaluate_point(k, uv)
+            .is_ok_and(|p| p.distance(p0) <= tol)
+    })
 }
 
 /// The result of [`points_in_face`].
@@ -3195,9 +3234,14 @@ const END_MOVE_REACH: f64 = 20.0;
 /// the gap in (u, v), so every bound above holds as stated, the legs before the stop
 /// turning by less. The farther stop is taken only where no control point it moves ends
 /// farther past the surface's domain than it was (one on the domain stays on it): past it the
-/// trim could leave its face, so the stop in (u, v) stands. Where the surface does not ask for a farther stop (a surface whose parameters do
-/// not stretch the gap) or its stop is not taken, the edit is the one without the surface,
-/// bit for bit.
+/// trim could leave its face, so the stop in (u, v) stands. Where the surface does not ask
+/// for a farther stop and spreading to the `(u, v)` stop moves no interior control point
+/// farther on the surface than the 3D endpoint gap, the edit is the one without the surface,
+/// bit for bit. Near a singular pole, where the surface speed grows away from the moved end,
+/// a small 3D gap can be a large `(u, v)` step whose spread would move interior control
+/// points farther in 3D than the endpoint gap itself; when `surface_stop` asks for a closer
+/// stop `q < stop` and spreading to `stop` would amplify any interior control point past the
+/// 3D endpoint gap, `q` is taken instead.
 ///
 /// # Errors
 ///
@@ -3260,34 +3304,56 @@ fn spread_end_move(
     // was: one on the domain stays on it, and one already off it (a trim's control points
     // need not lie on its surface's domain, only its curve) is not moved farther off. Each
     // direction is compared alone, so a coordinate the move leaves as it is compares equal.
-    let farther = match on {
-        Some((k, s)) => surface_stop(k, s, &poles, target, last)?
-            .filter(|&q| q > stop)
-            .map(|q| (k, s, q)),
-        None => None,
-    };
-    let (stop, length) = match farther {
-        Some((k, s, q)) => {
-            let length_q = reach.get(q).copied().unwrap_or(length);
-            let domain = s.natural_uv_domain_with_nurb(k)?;
-            let (lo, hi) = (domain.min(), domain.max());
-            let past = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
-            let stays = poles
-                .iter()
-                .zip(&reach)
-                .take(q)
-                .skip(1)
-                .all(|(&(p, ..), &d)| {
-                    let moved = p + delta * (1.0 - d / length_q);
-                    past(moved.x, lo.x, hi.x) <= past(p.x, lo.x, hi.x)
-                        && past(moved.y, lo.y, hi.y) <= past(p.y, lo.y, hi.y)
-                });
-            if stays {
-                (q, length_q)
-            } else {
-                (stop, length)
+    let (stop, length) = match on {
+        Some((k, s)) => match surface_stop(k, s, &poles, target, last)? {
+            Some(q) if q > stop => {
+                let length_q = reach.get(q).copied().unwrap_or(length);
+                let domain = s.natural_uv_domain_with_nurb(k)?;
+                let (lo, hi) = (domain.min(), domain.max());
+                let past = |x: f64, a: f64, b: f64| (a - x).max(x - b).max(0.0);
+                let stays = poles
+                    .iter()
+                    .zip(&reach)
+                    .take(q)
+                    .skip(1)
+                    .all(|(&(p, ..), &d)| {
+                        let moved = p + delta * (1.0 - d / length_q);
+                        past(moved.x, lo.x, hi.x) <= past(p.x, lo.x, hi.x)
+                            && past(moved.y, lo.y, hi.y) <= past(p.y, lo.y, hi.y)
+                    });
+                if stays {
+                    (q, length_q)
+                } else {
+                    (stop, length)
+                }
             }
-        }
+            Some(q) if q < stop && length > 0.0 => {
+                // Near a singular pole, a small 3D gap can be a large UV step that
+                // spreading along the control polygon amplifies on faster interior
+                // speed. Keep the 3D stop when spreading to `stop` moves an interior
+                // control point farther on the surface than the 3D endpoint gap.
+                let domain = s.natural_uv_domain_with_nurb(k)?;
+                let at = |p: Point3| s.evaluate_point(k, domain.clamp_point(Point2::new(p.x, p.y)));
+                let end_gap_3d = at(target)?.distance(at(end)?);
+                let mut amplifies = false;
+                if end_gap_3d.is_finite() {
+                    for (&(p, ..), &d) in poles.iter().zip(&reach).take(stop).skip(1) {
+                        let moved = p + delta * (1.0 - d / length);
+                        let move_3d = at(moved)?.distance(at(p)?);
+                        if move_3d.is_finite() && move_3d > end_gap_3d {
+                            amplifies = true;
+                            break;
+                        }
+                    }
+                }
+                if amplifies {
+                    (q, reach.get(q).copied().unwrap_or(length))
+                } else {
+                    (stop, length)
+                }
+            }
+            _ => (stop, length),
+        },
         None => (stop, length),
     };
     if gap <= 0.0 || length <= 0.0 {
@@ -3719,6 +3785,18 @@ fn keep_trim_covered(
         && format!("{:?}", held_curve(b, holder)?.kind()) == format!("{:?}", before.trim.kind())
     {
         return Ok(());
+    }
+    // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
+    // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
+    // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
+    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
+    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    if k.uncertified() {
+        let seen =
+            crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
+        if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
+            return Ok(());
+        }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
     let bound = {
@@ -4625,6 +4703,88 @@ mod tests {
         (before, after, same, at_vertex)
     }
 
+    /// With "Certify geometry" off, a trim's sampled distance from its edge is what the trim
+    /// shows: none for a box's own trims, which lie on their edges.
+    #[test]
+    fn a_sampled_trim_gap_sees_what_the_trim_shows() {
+        let k = &Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut Kernel::default(),
+            Point3::ZERO,
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let mut seen_any = false;
+        for eu in b.edgeuses().ids() {
+            let Ok((Some(trim), _)) = eu1::uv_trim_curve(&b, eu) else {
+                continue;
+            };
+            let seen = crate::topology::edgeuse::p3::sampled_trim_gap(k, &b, eu, trim)
+                .unwrap()
+                .unwrap();
+            assert!(seen < 1e-9, "a box's own trim is on its edge: {seen:e}");
+            seen_any = true;
+        }
+        assert!(seen_any);
+    }
+
+    /// With "Certify geometry" off, `fix_uv_trim_curves` closing a trim's overshoot past its
+    /// vertex (1e-3, far past the 1e-5 tolerance, and 1e-6, within it) leaves the edge tolerance
+    /// the certified fix leaves, bit for bit.
+    #[test]
+    fn an_uncertified_trim_fix_keeps_the_tolerance_the_proof_keeps() {
+        use crate::nurbs::math::CPoint;
+        let fix = |certify: bool, gap: f64| {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let eu = b
+                .edgeuses()
+                .ids()
+                .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+                .unwrap();
+            let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+            let f = eu1::face(&b, eu).unwrap().unwrap();
+            let dom = uv_domain(&b, f).unwrap();
+            let ivl = held_curve(&b, eu).unwrap().natural_interval();
+            let (t0, t1) = (ivl.min(), ivl.max());
+            let same = eu1::orientation(&b, eu).unwrap() == OrientType::Same;
+            let (tv, tf) = if same { (t0, t1) } else { (t1, t0) };
+            let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+            let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+            let dir = (at_vertex - far) * (1.0 / at_vertex.distance(far));
+            let overshoot = at_vertex + dir * gap;
+            let (start, end) = if same {
+                (overshoot, far)
+            } else {
+                (far, overshoot)
+            };
+            let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+                .iter()
+                .map(|&s| {
+                    let p = start + (end - start) * s;
+                    CPoint::new(p.x, p.y, 0.0, 1.0)
+                })
+                .collect();
+            let dt = t1 - t0;
+            let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+            *held_curve_mut(&mut b, eu).unwrap() =
+                Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+            assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, gap, &dom).unwrap());
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            b.edge(e).unwrap().tolerance.to_bits()
+        };
+        for gap in [1e-3, 1e-6] {
+            assert_eq!(fix(false, gap), fix(true, gap), "gap {gap:e}");
+        }
+    }
+
     /// #959/#570 (WR-255): closing a corner's UV gap moves only the trim's end control
     /// point: same knots, interior control points untouched. Upstream cut the trim at the
     /// vertex's drop point and stretched it back over its interval, so its interior knots
@@ -5203,6 +5363,64 @@ mod tests {
         .unwrap();
     }
 
+    /// #27976: near a sphere pole, a small 3D endpoint gap along `u` is a much larger UV
+    /// step because `|∂S/∂u|` shrinks toward the pole. Spreading that UV step onto interior
+    /// control points at larger `|∂S/∂u|` amplifies the 3D move well past the endpoint gap;
+    /// `spread_end_move` takes the closer 3D stop when spreading would amplify in 3D.
+    #[test]
+    fn end_move_near_sphere_pole_does_not_amplify_interior_in_3d() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let sphere_brep = create_sphere(&mut k, Point3::ZERO, 6.0).unwrap();
+        let f = sphere_brep.face_list()[0];
+        let sphere = sphere_brep.face(f).unwrap().surface.as_ref().unwrap();
+        let domain = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |p: Point3| {
+            sphere
+                .evaluate_point(&k, domain.clamp_point(Point2::new(p.x, p.y)))
+                .unwrap()
+        };
+        // A cubic UV trim starting just off the south pole (v = 6e-5, u = 1.77e-4) and
+        // running up to v = 5.8e-3 along u = 0, matching the near-pole seam geometry.
+        let pts = [
+            Point3::new(1.77e-4, 6e-5, 0.0),
+            Point3::new(1.2e-4, 1.9e-3, 0.0),
+            Point3::new(6e-5, 3.8e-3, 0.0),
+            Point3::new(0.0, 5.8e-3, 0.0),
+        ];
+        let pw: Vec<CPoint> = pts
+            .iter()
+            .map(|p| CPoint::new(p.x, p.y, 0.0, NOW))
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let before = Curve::from(BSplineCurve::from_data(2, 3, 7, 3, &pw, &u).unwrap());
+        let target = Point3::new(0.0, 6e-5, 0.0);
+        let end_gap_3d = at(target).distance(at(pts[0]));
+
+        // Without the surface, UV spreading moves interior control points so far in 3D that
+        // their 3D displacement exceeds the 3D endpoint gap by more than an order of magnitude.
+        let mut uv_only = before.clone();
+        edit_end_point(&mut uv_only, target, true, None, None).unwrap();
+        let uv_max_interior_3d = polygon(&uv_only)
+            .iter()
+            .zip(&pts)
+            .skip(1)
+            .map(|(&after, &before)| at(after).distance(at(before)))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            uv_max_interior_3d > 5.0 * end_gap_3d,
+            "UV spread should amplify near pole: {uv_max_interior_3d:e} vs {end_gap_3d:e}"
+        );
+
+        // With the surface, the closer 3D stop prevents interior amplification.
+        let mut on_sphere = before.clone();
+        edit_end_point(&mut on_sphere, target, true, None, Some((&k, sphere))).unwrap();
+        let moved = polygon(&on_sphere);
+        assert_eq!(moved[1..], pts[1..]);
+        assert!(at(moved[0]).distance(at(target)) < 1e-12);
+    }
+
     /// #14257: a trim of degree 1 has a corner at every control point. An end move within
     /// a 20th of its end leg moves the end alone, as upstream (the end leg turns at its
     /// corner); a larger one is spread to
@@ -5234,5 +5452,151 @@ mod tests {
         let k = Kernel::default();
         let mut cc: CurveClassification<H> = CurveClassification::new(&k);
         assert!(review_start_and_stop_on_seam_crv_classifies(&k, &NoGeometry, &mut cc).is_err());
+    }
+
+    /// The ball face of a block joined to a ball (#19189): its internal point and samples
+    /// lie on the ball outside the block, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_ball_face_with_a_vertex_lies_on_the_ball() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let ball = create_sphere(&mut k, centre, 15.0).unwrap();
+        let mut b = boolean_union(&mut k, block, ball).unwrap();
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                b.face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+            })
+            .unwrap();
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6 && p.x > 50.0;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
+
+    /// A face whose edges carry a larger tolerance than their vertices, as a shell's
+    /// working body leaves a face it offset (solidcore#3505): the internal point's first
+    /// constant-V line runs along the face's `v_min` edge and meets the two edges across it
+    /// at their ends, where `sm_InsertSolutions` raises each end vertex to its edge's
+    /// tolerance (`SmVertex::SetTolerance`). The raise is made on the face's B-rep, through
+    /// the boundary pass of the line's classification, rather than refused there as an
+    /// edit the pass could not make. Here the face's trimmed cache is up to date, so the
+    /// pass takes its cached branch.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(false);
+    }
+
+    /// As [`an_internal_point_raises_a_vertex_below_its_edges_tolerance`], with the face's
+    /// kept trimmed cache marked modified while its B-rep is edited: the cache is reused
+    /// as it is, and the boundary pass takes its branch over every vertex use and edge use.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance_without_the_cache() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(true);
+    }
+
+    fn internal_point_raises_the_vertices_below_their_edges_tolerance(face_modified: bool) {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        // the top face, z = 50
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - 50.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let face_vertices = crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+        let vertex_tol = b.vertex(face_vertices[0]).unwrap().tolerance;
+        assert!(face_vertices
+            .iter()
+            .all(|&v| b.vertex(v).unwrap().tolerance == vertex_tol));
+        // four times the vertices' tolerance on every edge of the face, its vertices
+        // left as they are
+        let edge_tol = 4.0 * vertex_tol;
+        let edges = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        for &e in &edges {
+            b.edge_mut(e).unwrap().tolerance = edge_tol;
+        }
+        if face_modified {
+            // keep the face's trimmed cache, mark it modified, and edit the B-rep, so
+            // the lookup reuses it as it is
+            crate::query::face::p2::face_surface_cache(&k, &mut b, f)
+                .unwrap()
+                .release();
+            b.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .mark_trim_cache_face_modified();
+            b.set_editing_enabled(true);
+        }
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        b.set_editing_enabled(false);
+        assert!(
+            (p.z - 50.0).abs() < 1e-9 && p.x > 0.0 && p.x < 50.0 && p.y > 0.0 && p.y < 50.0,
+            "{p:?}"
+        );
+        // the two vertices on the first line are raised to their edges' tolerance, the
+        // other two are not met at an edge's end
+        let mut tols: Vec<f64> = face_vertices
+            .iter()
+            .map(|&v| b.vertex(v).unwrap().tolerance)
+            .collect();
+        tols.sort_by(f64::total_cmp);
+        assert_eq!(tols, [vertex_tol, vertex_tol, edge_tol, edge_tol]);
+        // the raised two are the ends of one edge, the one the line runs along
+        let raised: Vec<_> = face_vertices
+            .iter()
+            .copied()
+            .filter(|&v| b.vertex(v).unwrap().tolerance == edge_tol)
+            .collect();
+        assert!(edges.iter().any(|&e| {
+            let ends = crate::topology::edge::vertices(&b, e, None).unwrap();
+            ends.len() == 2 && raised.iter().all(|&v| ends.contains(&Some(v)))
+        }));
+    }
+
+    /// A whole ball's first constant-V line is its pole row, one point, on which the
+    /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
+    /// come from the later lines, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_whole_ball_passes_over_the_pole_row() {
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let mut b = create_sphere(&mut k, centre, 15.0).unwrap();
+        let f = b.face_list()[0];
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
     }
 }

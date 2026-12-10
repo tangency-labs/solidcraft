@@ -1153,6 +1153,24 @@ pub fn is_nsrf_degenerate(sur: &Surface, tol3d: f64) -> Result<bool> {
 /// Not upstream.
 #[must_use]
 pub fn srf_piece_box(sur: &Surface, u: (f64, f64), v: (f64, f64)) -> Option<Extent3d> {
+    let (rows, slack) = srf_piece_points(sur, u, v)?;
+    let mut bounds = points_box(rows.into_iter().flatten())?;
+    bounds.expand_absolute(slack);
+    Some(bounds)
+}
+
+/// The Euclidean control points of the piece of `sur` over `[u.0, u.1] x [v.0, v.1]`, row by
+/// row (one row per u index, along v), and the error bound of each of their coordinates, as [`srf_piece_box`] makes them: every point of
+/// the piece lies in the convex hull of the exact points, each within that bound of the one
+/// returned in every coordinate. `None` where [`srf_piece_box`] has none.
+///
+/// Not upstream.
+#[must_use]
+pub fn srf_piece_points(
+    sur: &Surface,
+    u: (f64, f64),
+    v: (f64, f64),
+) -> Option<(Vec<Vec<Vec3>>, f64)> {
     let (p, q) = sur.degrees();
     let (u_knots, v_knots) = (sur.u_knots(), sur.v_knots());
     nonempty_spans(u_knots, p, sur.n())?;
@@ -1191,15 +1209,15 @@ pub fn srf_piece_box(sur: &Surface, u: (f64, f64), v: (f64, f64)) -> Option<Exte
     if !is_clamped(piece.u_knots(), p) || !is_clamped(piece.v_knots(), q) {
         return None;
     }
-    let mut bounds = points_box(
-        piece
-            .rows()
-            .flatten()
-            .map(|&c| hull_point(c))
-            .collect::<Option<Vec<_>>>()?,
-    )?;
-    bounds.expand_absolute(slack);
-    Some(bounds)
+    let rows = piece
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|&c| hull_point(c))
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((rows, slack))
 }
 
 #[cfg(test)]

@@ -80,6 +80,9 @@ enum Kind {
 const MESH_FORMATS: &[&str] = &["stl", "3mf", "3mf-tagged"];
 /// `MeshExportQuality`: how closely an exported mesh follows curved faces.
 const MESH_QUALITIES: &[&str] = &["standard", "fine", "finest"];
+/// `SavedModelCompression`: how hard a save compresses the saved model (the ids of
+/// [`crate::prefs::SavedModelCompression`]).
+const SAVED_MODEL_COMPRESSIONS: &[&str] = &["fastest", "balanced", "smallest"];
 /// `DxfOrigin`: the zero point of Export Current View as DXF.
 const DXF_ORIGINS: &[&str] = &["target", "origin"];
 /// `Layout`: the workspace layouts (Preferences › Interface › Panel style).
@@ -131,6 +134,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "MeshExportQuality", pref: "save_mesh_quality", kind: Kind::Choice(MESH_QUALITIES) },
     Lock { policy: "ReopenDesigns", pref: "reopen_designs", kind: Kind::Switch },
     Lock { policy: "RibbonLabels", pref: "ribbon_labels", kind: Kind::Switch },
+    Lock { policy: "SavedModelCompression", pref: "saved_model_compression", kind: Kind::Choice(SAVED_MODEL_COMPRESSIONS) },
     Lock { policy: "ShowDiscordButton", pref: "show_discord_button", kind: Kind::Switch },
     Lock { policy: "ShowDonateButton", pref: "show_donate_button", kind: Kind::Switch },
     Lock { policy: "Slicer", pref: "send_slicer", kind: Kind::Choice(SLICERS) },
@@ -143,9 +147,12 @@ pub const LOCKS: &[Lock] = &[
 /// change to the file shows within a second. Locks `theme_follow` and the theme picker.
 pub const THEME_FILE: &str = "ThemeFile";
 
-/// Features that send data outside the organization and that its policy can turn off: the
-/// policy's value name (`REG_DWORD`, 0 turns the feature off, 1 leaves it on) and the feature.
-pub const ALLOWS: &[(&str, &str)] = &[("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
+/// Features that send data outside the organization, or keep a copy of a design on the
+/// computer, and that its policy can turn off: the policy's value name (`REG_DWORD`, 0 turns the
+/// feature off, 1 leaves it on) and the feature. The host reads `crash_reports` before it installs
+/// crash capture (`solidcraft_engine::crash`).
+pub const ALLOWS: &[(&str, &str)] =
+    &[("AllowCrashReports", "crash_reports"), ("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
 
 /// A preference's value, as a policy sets it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -169,6 +176,15 @@ pub const MAX_FEED_URL: usize = 2048;
 
 /// The longest organization name shown, in characters; a longer one is cut.
 pub const MAX_NAME: usize = 64;
+
+/// The folder SolidCraft writes its log in (`crate::log_file`), in place of
+/// `<data folder>/logs`: a `REG_SZ` or `REG_EXPAND_SZ` full path, in which each `%NAME%` is
+/// the environment variable `NAME` of the person running SolidCraft (`%LOCALAPPDATA%`,
+/// `%USERNAME%`). Mandatory only; it locks nothing.
+pub const LOG_FOLDER: &str = "LogFolder";
+
+/// The longest [`LOG_FOLDER`] read, in bytes; a longer one is not set.
+pub const MAX_LOG_FOLDER: usize = 4096;
 
 /// The macOS preference domain of the managed values: the app's bundle identifier.
 pub const MACOS_DOMAIN: &str = "io.tangencylabs.solidcraft";
@@ -211,6 +227,9 @@ pub struct Layer {
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
+    /// [`LOG_FOLDER`] with its variables filled in: a full path on one line, at most
+    /// [`MAX_LOG_FOLDER`] bytes.
+    pub log_folder: Option<std::path::PathBuf>,
     /// [`SETTINGS_PROFILE`] paths, highest priority first (a lower layer's follows the higher
     /// one's, so [`apply_settings_profile`] can fall back when a file is unusable): each one
     /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
@@ -267,6 +286,13 @@ impl Layer {
                 on
             }
         };
+        let log_folder = get(LOG_FOLDER).and_then(|value| {
+            let folder = log_folder(&value);
+            if folder.is_none() {
+                log::warn!("policy: {LOG_FOLDER} is {value:?}, not a full path on one line with only variables that are set; ignored");
+            }
+            folder
+        });
         let update_check_hours = match get(UPDATE_CHECK_INTERVAL) {
             None => None,
             Some(Value::Number(hours)) if (MIN_CHECK_HOURS..=MAX_CHECK_HOURS).contains(&hours) => Some(hours),
@@ -300,7 +326,16 @@ impl Layer {
             }
             None => None,
         };
-        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), update_feed_url, settings_profiles }
+        Layer {
+            settings,
+            allowed,
+            usage_statistics,
+            update_check_hours,
+            organization: text(ORGANIZATION_NAME),
+            log_folder,
+            update_feed_url,
+            settings_profiles,
+        }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -325,6 +360,7 @@ impl Layer {
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
             || self.update_feed_url.is_some()
+            || self.log_folder.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -347,6 +383,7 @@ impl Layer {
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
             update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
+            log_folder: self.log_folder.or(under.log_folder),
             settings_profiles,
             update_feed_url: self.update_feed_url.or(under.update_feed_url),
         }
@@ -416,6 +453,38 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
     }
 }
 
+/// `value` as a [`LOG_FOLDER`], its variables taken from this process's environment.
+fn log_folder(value: &Value) -> Option<std::path::PathBuf> {
+    log_folder_in(value, &|name| std::env::var(name).ok())
+}
+
+/// `value` as a [`LOG_FOLDER`]: trimmed, each `%NAME%` replaced by `var(NAME)`, then a full
+/// path (a relative one would depend on where SolidCraft was started) without control
+/// characters, at most [`MAX_LOG_FOLDER`] bytes; None for anything else. A variable that is
+/// not set or is empty, a lone `%`, or a name with a separator in it is None, not a folder
+/// with `%` in its name: two people would share it.
+fn log_folder_in(value: &Value, var: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let Value::Text(text) = value else { return None };
+    let text = text.trim();
+    if text.len() > MAX_LOG_FOLDER {
+        return None;
+    }
+    let mut parts = text.split('%');
+    let mut folder = parts.next().map(str::to_owned)?;
+    while let Some(name) = parts.next() {
+        // A name needs its closing `%`: the part after it is the text that follows.
+        let after = parts.next()?;
+        if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+            return None;
+        }
+        let set = var(name).filter(|value| !value.trim().is_empty())?;
+        folder.push_str(&set);
+        folder.push_str(after);
+    }
+    let path = std::path::Path::new(&folder);
+    (folder.len() <= MAX_LOG_FOLDER && !folder.chars().any(char::is_control) && path.is_absolute()).then(|| path.to_path_buf())
+}
+
 /// The preference `pref` of `p` (None: not one of [`LOCKS`]).
 fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
     Some(match pref {
@@ -433,6 +502,7 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
         "save_mesh_quality" => Setting::Text(p.save_mesh_quality.clone()),
+        "saved_model_compression" => Setting::Text(p.saved_model_compression.id().into()),
         "send_slicer" => Setting::Text(p.send_slicer.clone()),
         "show_discord_button" => Setting::Switch(p.show_discord_button),
         "show_donate_button" => Setting::Switch(p.show_donate_button),
@@ -470,6 +540,11 @@ fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
         ("ribbon_labels", Setting::Switch(on)) => p.ribbon_labels = *on,
         ("save_mesh_format", Setting::Text(text)) => p.save_mesh_format.clone_from(text),
         ("save_mesh_quality", Setting::Text(text)) => p.save_mesh_quality.clone_from(text),
+        ("saved_model_compression", Setting::Text(id)) => {
+            if let Some(choice) = crate::prefs::SavedModelCompression::ALL.into_iter().find(|c| c.id() == id) {
+                p.saved_model_compression = choice;
+            }
+        }
         ("send_slicer", Setting::Text(text)) => p.send_slicer.clone_from(text),
         ("show_discord_button", Setting::Switch(on)) => p.show_discord_button = *on,
         ("show_donate_button", Setting::Switch(on)) => p.show_donate_button = *on,
@@ -528,6 +603,11 @@ impl Policy {
     /// The administrator set a mandatory value: SolidCraft says it is managed.
     pub fn managed(&self) -> bool {
         self.mandatory.any()
+    }
+
+    /// The folder the administrator gave for SolidCraft's log, if any.
+    pub fn log_folder(&self) -> Option<&std::path::Path> {
+        self.mandatory.log_folder.as_deref()
     }
 
     /// The organization's name, when the administrator gave one.
@@ -1116,6 +1196,69 @@ mod tests {
     }
 
     #[test]
+    fn the_log_folder_is_a_full_path_on_one_line_and_anything_else_is_not_set() {
+        let folder = |v: Value| layer(&[(LOG_FOLDER, v)]).log_folder;
+        let full = if cfg!(windows) { r"C:\ProgramData\ACME\SolidCraft logs" } else { "/var/log/acme/solidcraft" };
+        assert_eq!(folder(Value::Text(format!("  {full} "))).as_deref(), Some(std::path::Path::new(full)));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("  ".into()),
+            Value::Text("logs".into()),
+            Value::Text("../logs".into()),
+            Value::Text(format!("{full}\nother")),
+            Value::Text(format!("{full}\u{0}")),
+            Value::Text(format!("{full}{}", "x".repeat(MAX_LOG_FOLDER))),
+            Value::Number(1),
+        ] {
+            assert_eq!(folder(hostile.clone()), None, "{hostile:?}");
+        }
+        let json = serde_json::json!({ LOG_FOLDER: full }).to_string();
+        let set = Policy::from_json(&json);
+        assert_eq!(set.log_folder(), Some(std::path::Path::new(full)));
+        assert!(set.managed(), "a log folder alone makes the computer managed");
+        assert_eq!(set.locked(), Vec::<&str>::new(), "it locks no preference");
+        let recommended = serde_json::json!({ RECOMMENDED: { LOG_FOLDER: full } }).to_string();
+        assert_eq!(Policy::from_json(&recommended).log_folder(), None, "only a mandatory value moves the log");
+        let under = Policy::from_json(&json);
+        assert_eq!(Policy::default().or(under).log_folder(), Some(std::path::Path::new(full)), "the user's value when the machine sets none");
+    }
+
+    #[test]
+    fn a_log_folder_fills_in_each_variable_and_one_not_set_leaves_it_unset() {
+        let (local, data) =
+            if cfg!(windows) { (r"C:\Users\alice\AppData\Local", r"C:\ProgramData") } else { ("/home/alice/.local/share", "/var/lib") };
+        let var = |name: &str| match name {
+            "LOCALAPPDATA" => Some(local.to_owned()),
+            "PROGRAMDATA" => Some(data.to_owned()),
+            "USERNAME" => Some("alice".to_owned()),
+            "BLANK" => Some("  ".to_owned()),
+            _ => None,
+        };
+        let folder = |text: &str| log_folder_in(&Value::Text(text.into()), &var);
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(folder(&format!("%LOCALAPPDATA%{sep}ACME{sep}logs")), Some(std::path::PathBuf::from(format!("{local}{sep}ACME{sep}logs"))));
+        assert_eq!(folder(&format!(" %PROGRAMDATA%{sep}logs{sep}%USERNAME% ")), Some(std::path::PathBuf::from(format!("{data}{sep}logs{sep}alice"))));
+        for refused in [
+            "%NOT_SET%/logs".to_owned(),
+            format!("{data}{sep}%BLANK%"),
+            format!("{data}{sep}100%"),
+            format!("{data}{sep}%%"),
+            format!("{data}{sep}%USERNAME%{sep}%"),
+            format!("{data}{sep}a%b{sep}c%"),
+            "%USERNAME%/logs".to_owned(),
+            format!("%PROGRAMDATA%{sep}{}", "x".repeat(MAX_LOG_FOLDER)),
+            "%".repeat(MAX_LOG_FOLDER),
+        ] {
+            assert_eq!(folder(&refused), None, "{refused}");
+        }
+        let long = format!("{data}{sep}%USERNAME%");
+        let huge = |_: &str| Some("x".repeat(MAX_LOG_FOLDER));
+        assert_eq!(log_folder_in(&Value::Text(long), &huge), None, "the filled-in path is held to the same length");
+        let newline = |_: &str| Some("a\nb".to_owned());
+        assert_eq!(log_folder_in(&Value::Text(format!("{data}{sep}%USERNAME%")), &newline), None, "a variable can't add a second line");
+    }
+
+    #[test]
     fn the_update_feed_is_one_https_url_without_credentials_and_anything_else_is_not_set() {
         let url = |v: Value| layer(&[(UPDATE_FEED_URL, v)]).update_feed_url;
         let good = "https://updates.example.org/solidcraft/latest.json";
@@ -1543,6 +1686,32 @@ mod tests {
         assert!(policy.locked().is_empty() && !policy.managed(), "{:?}", policy.locked());
     }
 
+    /// #19988: `SavedModelCompression` sets "Saved model compression" and locks it: the row says
+    /// who set it, `ui.prefs` cannot change it, and the person's own choice stays saved.
+    #[test]
+    fn saved_model_compression_is_set_by_the_policy_and_keeps_the_persons_choice() {
+        use crate::prefs::SavedModelCompression as Compression;
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.saved_model_compression = Compression::Fastest;
+        h.app.policy = Policy::from_json(r#"{"SavedModelCompression": " Smallest "}"#);
+        h.frame();
+        assert!(h.app.policy.locks("saved_model_compression"));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(saved(&h.app)["saved_model_compression"], json!("fastest"), "saved as the person chose it");
+        let refused = h.call("ui.prefs", json!({"saved_model_compression": "balanced"}));
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        assert!(h.widget("Set by your organization").is_some(), "the row says who set it");
+        // A word that is none of the three is no policy: nothing is locked.
+        let policy = Policy::from_json(r#"{"SavedModelCompression": "9"}"#);
+        assert!(policy.locked().is_empty() && !policy.managed(), "{:?}", policy.locked());
+    }
+
     #[test]
     fn the_dxf_tolerance_is_set_by_the_policy_and_a_value_out_of_range_is_no_policy() {
         use serde_json::json;
@@ -1630,7 +1799,7 @@ mod tests {
         crate::i18n::install();
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.preferences.send_slicer = "prusa".into();
         h.app.policy = Policy::from_json(r#"{"Slicer": " Orca "}"#);
         h.frame();
@@ -1639,7 +1808,9 @@ mod tests {
         let refused = h.call("ui.prefs", json!({"send_slicer": "cura"}));
         assert_eq!(refused["ok"], json!(false), "{refused}");
         // Send to Slicer and Open in EasyPrint both start on the organization's slicer, greyed out and
-        // noted; it stays when it is not installed, and sending keeps the person's own choice.
+        // noted; it stays when it is not installed, and sending keeps the person's own choice. On a
+        // machine with installs of it, the dialog starts on one of them (`orca#<install>`).
+        let installed: Vec<String> = solidcraft_engine::slicers::detect().into_iter().filter(|s| s.base_id() == "orca").map(|s| s.id).collect();
         let _language = solidcraft_ui_text::scope("en");
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         for id in ["file.send_to_slicer", "file.open_in_easyprint"] {
@@ -1647,7 +1818,11 @@ mod tests {
             h.app.start(id);
             h.frames(3);
             let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{id}: no dialog") };
-            assert_eq!(k.slicer, "orca", "{id}");
+            if installed.is_empty() {
+                assert_eq!(k.slicer, "orca", "{id}");
+            } else {
+                assert!(installed.contains(&k.slicer), "{id}: {} is not one of {installed:?}", k.slicer);
+            }
             assert!(h.widget("Set by your organization").is_some(), "{id}: the dialog says who set the slicer");
         }
         assert_eq!(saved(&h.app)["send_slicer"], json!("prusa"));
@@ -1819,6 +1994,7 @@ mod tests {
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
         for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
+            LOG_FOLDER,
             ORGANIZATION_NAME,
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,

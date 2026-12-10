@@ -146,6 +146,12 @@ impl AppPanelRuntime {
             .map(|_| ())
     }
 
+    /// The design `document_id` closed: its panel content is released (#25366).
+    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
+        let document = DocumentId::new(document_id.to_string())?;
+        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
+    }
+
     pub fn last_error(&self) -> Option<&PanelError> {
         self.sync_error.as_ref().or(self.last_error.as_ref())
     }
@@ -1773,6 +1779,7 @@ impl crate::SolveApp {
         let force_opaque = self.services.reduce_transparency.as_ref().and_then(|read| read(true)) == Some(true);
         let direction = crate::i18n::panel_direction(&self.preferences.language);
         let shortcuts = crate::keymap::panel_shortcuts(self);
+        let axis_home = crate::viewport::axis_home(self, ui.ctx(), render_domain, &chrome);
         if visible {
             self.shell.cards = cards;
             self.shell.status_bar = status_bar;
@@ -1790,6 +1797,7 @@ impl crate::SolveApp {
                     if let Some(host) = &mut integration.host {
                         host.note_egui_context(ui.ctx(), force_opaque);
                         host.set_gap(gap)?;
+                        host.set_keep_clear(axis_home.map(|home| home.0), axis_home.map(|home| home.1));
                     }
                     integration.prepare_host_in_domain(&self.session, logical_rect(render_domain), logical_rect(placement), &chrome)
                 })();
@@ -1849,6 +1857,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
@@ -1908,6 +1917,7 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
+        crate::drawing_workspace::detail_card(self, ui.ctx());
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
@@ -1933,7 +1943,7 @@ impl AppPanelRuntime {
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
                 let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
-                placed.push((crate::plugin_workspaces::zone(*dock), instance));
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
             }
         }
         if registered {
@@ -1957,14 +1967,17 @@ impl AppPanelRuntime {
         }
         layout.sections.retain(|section| !section.tabs.is_empty());
         layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
-        for (zone, instance) in placed {
+        for (zone, instance, shown, declared_height) in placed {
             let kind = PanelKind::new(&instance.0)?;
             let spec = registry.get(&kind)?;
             let size = spec.default_size;
+            // A side column shares its height out evenly; a panel that declares its height asks for it.
+            let preferred_extent = (zone.side() && declared_height).then_some(size.height);
             let section = SectionId::new(&instance.0)?;
             let location = SectionLocation::Dock { zone };
             let dock_key = format!("{}.{zone:?}", workspace.spec.id);
-            let column = zone.side().then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
+            // A panel declared hidden is remembered at its place, closed, until the plugin shows it.
+            let column = (shown && zone.side()).then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
             if let Some(column) = &column
                 && !layout.columns.iter().any(|existing| existing.id == *column)
             {
@@ -1979,7 +1992,7 @@ impl AppPanelRuntime {
             layout.instances.push(PanelInstance {
                 id: instance.clone(),
                 kind,
-                requested_open: true,
+                requested_open: shown,
                 memory: PlacementMemory {
                     section: section.clone(),
                     location: location.clone(),
@@ -1991,10 +2004,15 @@ impl AppPanelRuntime {
                     column_index,
                     column_width: column.as_ref().map(|_| size.width),
                     weight: 1.0,
-                    preferred_extent: None,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
             });
+            if !shown {
+                continue;
+            }
             layout.sections.push(Section {
                 id: section,
                 location,
@@ -2004,7 +2022,7 @@ impl AppPanelRuntime {
                 collapsed: false,
                 column,
                 weight: 1.0,
-                preferred_extent: None,
+                preferred_extent,
                 extent_priority: 0,
             });
         }

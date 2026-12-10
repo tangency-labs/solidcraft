@@ -18,7 +18,7 @@ const ACCUM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// How much of what is behind still shows (1: all of it).
 const REVEAL: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
-const COMPOSITE: &str = r#"
+pub(super) const COMPOSITE: &str = r#"
 @group(0) @binding(0) var accum_t: texture_2d<f32>;
 @group(0) @binding(1) var reveal_t: texture_2d<f32>;
 @vertex

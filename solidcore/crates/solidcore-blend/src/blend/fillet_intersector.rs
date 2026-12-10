@@ -100,7 +100,8 @@
 //!   iso-curve against the solved middle section's envelope steer, and a span they pass
 //!   is kept only on a proved bound over its whole rectangle of the skin against the
 //!   interpolated ball family `R` through the solved sections about it (`skin_bound`,
-//!   Bernstein enclosures with their rounding), not against the round's true balls; a span
+//!   Bernstein enclosures with their rounding; with "Certify geometry" off the samples alone
+//!   keep it), not against the round's true balls; a span
 //!   over the tolerance, or not proved, takes its middle section as a station, and the
 //!   skin is built again. That `R` is the round's true family between its solved sections
 //!   is argued, not bounded, and the kept span is not marked certified: a peak or kink of
@@ -113,11 +114,13 @@
 //! - **Loops.** `FlushCurve`'s span equalisation stops once the knot count exceeds
 //!   three times its start, as upstream; each pass at most doubles it. The skin's
 //!   stations are added in at most `SKIN_ROUNDS` rounds and to at most
-//!   `SKIN_STATION_FACTOR` times the stations the curve starts with; past either the
-//!   round is refused. No recursion.
+//!   `SKIN_STATION_FACTOR` times the stations the curve starts with; past either, or at a
+//!   round after the first that leaves some span unmeasured, the round is refused. No
+//!   recursion.
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
 mod skin_bound;
+pub(crate) use skin_bound::round_within_radius;
 
 use crate::blend::fillet_custom_solver::{offset_evaluate_1st, ConstantRadiusAssistedFs};
 use crate::blend::fillet_geom::p1::{set_rail_curve, FilletBrep, FilletGeomId};
@@ -156,11 +159,12 @@ use crate::math::{max2, max4, min2, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::Binomials;
+use crate::query::distance_bound::BezierPatches;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, EdgeId};
-use skin_bound::{Ball, BallFamily};
+use skin_bound::{Ball, BallFamily, SpanProofs};
 
 const OP_VALUES: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values";
 const OP_DELTA: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values_delta";
@@ -186,7 +190,10 @@ const SRFS: [SrfIndex; 2] = [SrfIndex::First, SrfIndex::Second];
 /// circles is farther than the tolerance from them (#15256). Between stations the skin
 /// is a cubic interpolant, whose distance from the balls falls about sixteenfold each
 /// time a span is halved: the farthest measured, 10.2 times the tolerance, needs one
-/// round, and six reach a skin `16^6` times the tolerance off.
+/// round, and six reach a skin `16^6` times the tolerance off. A round after the first
+/// whose worst distance is infinite (some span's section not placed on the skin) ends the
+/// refinement before that (#27335): the stations added did not place it, and the next
+/// rounds only add more of them.
 const SKIN_ROUNDS: usize = 6;
 
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
@@ -197,6 +204,28 @@ const SKIN_STATION_FACTOR: usize = 64;
 /// A span the skin check splits (#15256): its index, the parameter of its new station and
 /// the solver's section there.
 type SkinSplit = (usize, f64, TsectPnt);
+
+/// The middle sections the skin check solved on one curve (#15482), by their spans' two
+/// stations ([`mid_key`]): a span kept in one round is measured again against the next
+/// round's skin, from the same section.
+type MidSections = std::collections::HashMap<[u64; 8], TsectPnt>;
+
+/// A span's key in [`MidSections`]: its stations' parameters and 3D points, by their bits.
+/// Stations are never edited once placed (the rounds and the span equalisation only insert),
+/// so the key names the span, and the section the solver found from them.
+fn mid_key(a: &TsectPnt, b: &TsectPnt) -> [u64; 8] {
+    let (pa, pb) = (a.crv_pos(), b.crv_pos());
+    [
+        a.curve_parameter.to_bits(),
+        pa.x.to_bits(),
+        pa.y.to_bits(),
+        pa.z.to_bits(),
+        b.curve_parameter.to_bits(),
+        pb.x.to_bits(),
+        pb.y.to_bits(),
+        pb.z.to_bits(),
+    ]
+}
 
 /// What the skin check finds (#15256): the spans it splits, the largest distance it
 /// measured (infinite where a span's section could not be placed on the skin), and where it
@@ -542,6 +571,11 @@ pub trait FilletSolverOps {
     /// `GetRadiusParameter(crTsectPnt, rdParam)` (virtual, the fork's 6eecf04): the point's
     /// edge parameter, `None` where the solver has no radius corners (the default).
     fn radius_parameter(&mut self, _point: &TsectPnt) -> Option<f64> {
+        None
+    }
+
+    /// The unextended contact surface, when the solver owns one.
+    fn rail_base_surface(&self, _rail: usize) -> Option<&Surface> {
         None
     }
 
@@ -903,6 +937,12 @@ impl FilletSolverOps for ConstantRadiusAssistedFs {
         Ok(false)
     }
 
+    fn rail_base_surface(&self, rail: usize) -> Option<&Surface> {
+        self.surface(rail)
+            .ok()
+            .map(crate::blend::fillet_custom_solver::OffsetSurface::base_surface)
+    }
+
     fn rail_surface_evaluate_1st_derivatives(
         &mut self,
         k: &Kernel,
@@ -1125,6 +1165,37 @@ pub fn flush_crv(
     // set output
     curves.push(new_bsp);
     Ok(())
+}
+
+/// A rail ending on an open support boundary must approach it from the
+/// retained side if its next station is inside. An outward-facing Hermite
+/// handle at that endpoint gives the cubic an excursion through the boundary,
+/// regardless of the span length. Suppress its normal component in both UV
+/// and the lifted three-dimensional rail. A genuinely extended station, or
+/// a seam across a closed parameter direction, may lie on the other side.
+fn inward_rail_tangent(
+    k: &Kernel,
+    base: &Surface,
+    end: Point2,
+    next: Point2,
+    tangent: Vec2,
+) -> Result<Vec2> {
+    use crate::nurbs::b_spline_surface::SurfParamType::{U, V};
+    let SurfaceKind::BSpline(net) = base.kind() else {
+        return Ok(tangent);
+    };
+    let dom = net.natural_uv_domain();
+    let clamp = |t: f64, x: f64, other: f64, lo: f64, hi: f64, dir| -> Result<f64> {
+        let crosses = (x == lo && other >= lo && t < 0.0) || (x == hi && other <= hi && t > 0.0);
+        if crosses && !base.is_closed(k, &dom, dir, None, false)?.0 {
+            return Ok(0.0);
+        }
+        Ok(t)
+    };
+    Ok(Vec2::new(
+        clamp(tangent.x, end.x, next.x, dom.min().x, dom.max().x, U)?,
+        clamp(tangent.y, end.y, next.y, dom.min().y, dom.max().y, V)?,
+    ))
 }
 
 /// `sm_FindGuessMidTsectPnt`: prorates `curr` and `next` at fraction `f0` into
@@ -2117,11 +2188,16 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         //     5b to 10 build the curves and the skin, then each span's middle section is
         //     solved and the skin measured against it (`skin_splits`); a span whose skin
         //     is farther than the tolerance takes that section as a station, the spans are
-        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times.
+        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times
+        //     and only while every round after the first measures every span.
         let skin_held = Self::holds_skin(solver)?;
         let station_cap = pnts.len().saturating_mul(SKIN_STATION_FACTOR);
         let (deviations, curve_types) = (out.deviations.len(), out.curve_types.len());
         let mut round = 0;
+        // (#15482) each span's middle section, kept across the rounds
+        let mut mid_sections = MidSections::new();
+        // and each span's proved bound, for a span the next round builds the same
+        let mut proved = SpanProofs::new();
         let built = loop {
             k.check_cancelled(OP_FLUSH)?;
             out.deviations.truncate(deviations);
@@ -2155,7 +2231,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 splits,
                 worst,
                 not_finite_at,
-            } = self.skin_splits(solver, k, &pnts, &skins)?;
+            } = self.skin_splits(solver, k, &pnts, &skins, &mut mid_sections, &mut proved)?;
             if splits.is_empty() {
                 break built;
             }
@@ -2174,7 +2250,20 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 };
                 SolidError::blend(OP_FLUSH, failure)
             };
-            if round == SKIN_ROUNDS || measured.saturating_add(splits.len()) > station_cap {
+            // (#27335) a round after the first that again leaves some span unmeasured (its
+            // worst distance infinite) is refused at once: the stations the round before added
+            // did not place that span's section on the skin, whether that round measured every
+            // span (finite, then infinite) or not (infinite twice). More stations only crowd
+            // the spans where no section is found, and each further round costs a full build of
+            // the skin (seconds on a variable round run past its edge's end into a corner
+            // round). A finite worst distance goes on to the cap even where a round does not
+            // bring it down: a variable round's skin can stall for a round and then come
+            // within the tolerance.
+            let unmeasured_again = round > 0 && !worst.is_finite();
+            if round == SKIN_ROUNDS
+                || unmeasured_again
+                || measured.saturating_add(splits.len()) > station_cap
+            {
                 return Err(past_cap());
             }
             let Some((more, more_knots)) =
@@ -2284,7 +2373,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// [`EnvelopeCone`], the envelope of the section's ball family to first order, by its
     /// closed-form distance.
     ///
-    /// The samples only steer (they split a span, never keep one). A span they pass is
+    /// With "Certify geometry" off ([`Kernel::uncertified`]) the samples decide: a span they
+    /// pass is kept, as a round's nets are refined by sampling their definition then
+    /// (`docs/definitions-and-certificates.md` §4.7), and the bound below is not proved.
+    ///
+    /// With it on, the samples only steer (they split a span, never keep one). A span they pass is
     /// kept only where [`skin_bound::span_bound`] proves the skin over the span's whole
     /// rectangle within the tolerance of the interpolated ball family `R` through the solved
     /// balls about it (its stations, its middle and, past a station where the round goes on
@@ -2315,6 +2408,18 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// station: the span needs stations either way, so the check is total and the case
     /// converges or reaches the cap.
     ///
+    /// `mid_sections` (#15482) holds the middle sections solved in earlier rounds of the same
+    /// curve: a span's section is solved once, from its two stations, and kept there for the
+    /// rounds after; every span is still measured against this round's skin. A re-solve of the
+    /// same span lands within rounding of the first (the solver carries state between
+    /// solves), so the kept section is the first solve's.
+    ///
+    /// `proved` holds the bounds [`skin_bound::span_bound`] proved in earlier rounds of the
+    /// same curve, by everything a bound is a function of (the family through the span's
+    /// balls, the skin's pieces over the span and the tolerance, by their bits): a span the
+    /// next round builds with the same skin and the same balls takes its bound from there, the
+    /// same bound to the bit, and only the spans the new stations changed are proved again.
+    ///
     /// # Errors
     ///
     /// [`BlendFailure::StationDidNotConverge`] where the middle section's one solve, from
@@ -2330,6 +2435,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         k: &Kernel,
         pnts: &[TsectPnt],
         skins: &[&Surface],
+        mid_sections: &mut MidSections,
+        proved: &mut SpanProofs,
     ) -> Result<SkinCheck> {
         let tol = self.base.base.this_approx_tol_3d;
         let (Some(first), Some(last)) = (pnts.first(), pnts.last()) else {
@@ -2413,6 +2520,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             // proved inside the solve's basin; a solve that fails from it is refused, not
             // retried from another start (#15034 rule 5: a solve that does not converge is a
             // defect, never "no section"; a cancellation or a port failure is passed on)
+            let key = mid_key(pj, pj1);
+            if let Some(kept) = mid_sections.get(&key) {
+                mids.push((j, knot, net, kept.clone()));
+                continue;
+            }
             let mid = match self.try_solve_mid_point(solver, k, pj, pj1, frac) {
                 Ok(Some(found)) => found,
                 Err(e)
@@ -2444,6 +2556,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     .into_error());
                 }
             };
+            mid_sections.insert(key, mid.clone());
             mids.push((j, knot, net, mid));
         }
 
@@ -2542,10 +2655,16 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             if let Some(slot) = mid_balls.get_mut(j) {
                 *slot = Some(section_ball(mid.crv_pos(), rails, at));
             }
+            // ("Certify geometry" off, the samples decide: a span they pass is kept, as the
+            // nets of a round are refined by sampling their definition then, §4.7 of
+            // docs/definitions-and-certificates.md; the proof below runs only with it on)
+            if held && k.uncertified() {
+                continue;
+            }
             if held {
                 let mut mid = mid;
                 mid.curve_parameter = at;
-                pending.push((j, at, mid, skin, domain));
+                pending.push((j, at, mid, net, domain));
                 continue;
             }
             if !held {
@@ -2557,7 +2676,10 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // each span the samples pass, against the closed-form family of balls through the
         // solved ones about it (`skin_bound`): its stations, its middle and, past a station
         // where the round goes on smoothly, the next span's middle
-        for (j, at, mid, skin, domain) in pending {
+        // (each skin decomposed into its Bézier patches once for all its spans, when its first
+        // span is bounded: a skin without them bounds no span)
+        let mut patches: Vec<Option<Option<BezierPatches>>> = vec![None; nets.len()];
+        for (j, at, mid, net, domain) in pending {
             k.check_cancelled(OP_FLUSH)?;
             let ball = |i: usize| station_balls.get(i).copied().flatten();
             let mut nodes = Vec::new();
@@ -2575,15 +2697,38 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 pnts.get(j + 1).map_or(f64::NAN, |p| p.curve_parameter),
             );
             let bound = match BallFamily::through(&nodes, at, [lo, hi]) {
-                Some(family) => skin_bound::span_bound(
-                    k,
-                    skin,
-                    &family,
-                    [lo, hi],
-                    [domain.min().y, domain.max().y],
-                    tol,
-                    &binomials,
-                )?,
+                Some(family) => {
+                    let (Some(slot), Some(&(skin, _))) = (patches.get_mut(net), nets.get(net))
+                    else {
+                        return Err(SolidError::port_invariant(
+                            OP_FLUSH,
+                            "no skin runs over a span's middle",
+                        ));
+                    };
+                    let skin = match slot {
+                        Some(made) => made.as_ref(),
+                        None => slot
+                            .insert(match BezierPatches::of(k, skin) {
+                                Ok(made) => Some(made),
+                                Err(SolidError::Unsupported { .. }) => None,
+                                Err(e) => return Err(e),
+                            })
+                            .as_ref(),
+                    };
+                    match skin {
+                        Some(skin) => skin_bound::span_bound(
+                            k,
+                            skin,
+                            &family,
+                            [lo, hi],
+                            [domain.min().y, domain.max().y],
+                            tol,
+                            &binomials,
+                            proved,
+                        )?,
+                        None => f64::INFINITY,
+                    }
+                }
                 None => f64::INFINITY,
             };
             worst = worst.max(bound);
@@ -2884,8 +3029,16 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             for (rail, s) in SRFS.into_iter().enumerate() {
                 let uv1 = tsp_last.uv_pos(s);
                 let uv4 = tsp_curr.uv_pos(s);
-                let der1 = tsp_last.uv_deriv(s) * scale;
-                let der2 = tsp_end.uv_deriv(s) * scale;
+                let mut der1 = tsp_last.uv_deriv(s) * scale;
+                let mut der2 = tsp_end.uv_deriv(s) * scale;
+                if let Some(base) = solver.rail_base_surface(rail) {
+                    if i == 0 {
+                        der1 = inward_rail_tangent(k, base, uv1, uv4, der1)?;
+                    }
+                    if i + 2 == count {
+                        der2 = -inward_rail_tangent(k, base, uv4, uv1, -der2)?;
+                    }
+                }
 
                 // Convert from Hermite to Bezier.
                 let uv2 = uv1 + der1 / 3.0;
@@ -4366,7 +4519,7 @@ mod tests {
         let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let fi: FilletIntersector<'_, '_, NoSurfaceHandle, ()> =
             FilletIntersector::new(k, &a, &d, &b, &d, None).unwrap();
-        fi.skin_splits(mock, k, &skin_stations(ts), &[skin])
+        skin_splits_fresh(&fi, mock, k, &skin_stations(ts), &[skin])
     }
 
     /// `FlushCurve` over three stations on the mock's balls, whose skin is the mock's.
@@ -4376,6 +4529,11 @@ mod tests {
 
     /// `FlushCurve` over stations at `ts` on the mock's balls, whose skin is the mock's.
     fn flush_over(mut mock: SkinMock, ts: &[f64]) -> Result<()> {
+        flush_over_with(&mut mock, ts)
+    }
+
+    /// [`flush_over`] with the caller's mock, whose record it keeps.
+    fn flush_over_with(mock: &mut SkinMock, ts: &[f64]) -> Result<()> {
         let k = &Kernel::default();
         let (a, b) = surfaces();
         let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
@@ -4386,7 +4544,7 @@ mod tests {
             fi.base.base.add_point_to_curve(id).unwrap();
         }
         let mut out = TsectCurves::default();
-        fi.flush_curve(&mut mock, k, &mut FilletBrep::new(), &mut out)
+        fi.flush_curve(mock, k, &mut FilletBrep::new(), &mut out)
     }
 
     /// A caller's solver whose smoothing hands back fewer curves than it took is the
@@ -4590,7 +4748,10 @@ mod tests {
     }
 
     /// A skin that stays off its balls whatever the stations (the mock builds the same flat
-    /// chord every round) reaches the cap and is refused with the numbers.
+    /// chord every round) reaches the cap and is refused with the numbers. Its worst
+    /// distance is the same every round, but finite: the check goes on to the cap, as a
+    /// variable round whose worst distance stalls for a round and then drops is kept
+    /// (#27335).
     #[test]
     fn a_skin_still_off_its_balls_at_the_cap_is_refused_with_its_numbers() {
         let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 0.0)))).unwrap_err();
@@ -4620,6 +4781,28 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+    }
+
+    /// A skin whose spans' sections stay off it (the mock's chord runs 5 past the balls, as
+    /// in `a_section_off_its_skin_splits_the_span_at_its_knot`) measures no span in round 0
+    /// nor in round 1: its worst distance is infinite twice, so it is refused after round 1
+    /// with the numbers, not after `SKIN_ROUNDS` rounds of stations (#27335).
+    #[test]
+    fn a_skin_whose_sections_stay_off_it_is_refused_after_round_1() {
+        let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 5.0)))).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap {
+                asked,
+                reached,
+                rounds,
+                ..
+            }) => {
+                assert_eq!(asked, mock_tol());
+                assert!(reached.is_infinite(), "{reached}");
+                assert_eq!(rounds, 1, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The tolerance of the mock's intersector.
@@ -4695,6 +4878,60 @@ mod tests {
         }
     }
 
+    /// [`FilletIntersector::skin_splits`] of one round, with no sections kept from before.
+    fn skin_splits_fresh(
+        fi: &FilletIntersector<'_, '_, NoSurfaceHandle, ()>,
+        mock: &mut SkinMock,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        skins: &[&Surface],
+    ) -> Result<SkinCheck> {
+        fi.skin_splits(
+            mock,
+            k,
+            pnts,
+            skins,
+            &mut MidSections::new(),
+            &mut SpanProofs::new(),
+        )
+    }
+
+    /// A span whose skin was kept is not solved again in the next round (#15482): its
+    /// middle section depends only on its two stations, which stay, so it is kept with them.
+    /// The mock's tube of radius 1 is off its balls (radius `1 + 2 tol t`) by `2 tol t`: the
+    /// spans near `t = 0` are kept every round and those past the middle split every round,
+    /// to the cap. Each solve starts from its span's stations' middle (the mock records it):
+    /// a span the check or the equaliser splits is gone, so a start seen twice is a kept
+    /// span solved again.
+    #[test]
+    fn a_kept_span_is_not_solved_again_in_the_next_skin_round() {
+        let tol = mock_tol();
+        let skin = skin_bound::tests::bulged_tube(1.0, 0.0);
+        let mut mock = SkinMock::new(1.0, 2.0 * tol, Some(skin));
+        let e = flush_over_with(&mut mock, &[0.0, 0.25, 0.5, 0.75, 1.0]).unwrap_err();
+        match e.blend_failure() {
+            Some(&BlendFailure::SkinPastStationCap { rounds, .. }) => {
+                assert!(rounds >= 2, "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            mock.starts.iter().any(|[a, _]| a.x < 0.25),
+            "a span near the start is solved: {:?}",
+            mock.starts
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let again: Vec<[Point2; 2]> = mock
+            .starts
+            .iter()
+            .copied()
+            .filter(|[a, b]| {
+                !seen.insert([a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()])
+            })
+            .collect();
+        assert!(again.is_empty(), "kept spans solved again: {again:?}");
+    }
+
     /// A cancellation reaches the skin check's rounds.
     #[test]
     fn the_skin_check_polls_cancellation() {
@@ -4709,8 +4946,7 @@ mod tests {
         let fi: FilletIntersector<'_, '_, NoSurfaceHandle, ()> =
             FilletIntersector::new(k, &a, &d, &b, &d, None).unwrap();
         let mut mock = SkinMock::new(1.0, 0.0, None);
-        let e = fi
-            .skin_splits(&mut mock, k, &skin_stations(&[0.0, 1.0]), &[&skin])
+        let e = skin_splits_fresh(&fi, &mut mock, k, &skin_stations(&[0.0, 1.0]), &[&skin])
             .unwrap_err();
         assert!(matches!(e, SolidError::Cancelled { .. }), "{e:?}");
     }

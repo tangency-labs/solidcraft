@@ -778,3 +778,48 @@ fn a_turn_about_an_edge_of_a_body_in_a_turned_component_is_taken() {
         assert!(after.max.z > 11.0 || after.min.z < -1.0, "{with_root_box}: {after:?}");
     }
 }
+
+#[test]
+fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
+    // Regression for #29322: a small extruded closed fit-point spline with a closed-form
+    // plane-and-wall round moved >= 9000 mm (with or without rotation) must still recertify
+    // and measure identically to the unmoved body.
+    let cases = [
+        json!({"bodies": ["Part"], "translate": [9000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [-10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [0.0, 10000.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, -5000.0, 3000.0], "axis": [1, 2, 3], "angle": "37 deg"}),
+    ];
+    let mut base_vol = None;
+    let mut base_area = None;
+    for move_params in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[2.0, 0.0], [1.51, 1.14], [0.0, 1.35], [-1.51, 1.14], [-2.0, 0.0], [-1.31, -0.986], [0.0, -1.65], [1.31, -0.986]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 2.0, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0.0, -1.65, 2.0]], "radius": 0.17}));
+        if base_vol.is_none() {
+            let m = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+            assert_eq!((m.faces, m.edges), (4, 5));
+            base_vol = Some(m.volume);
+            base_area = Some(m.area);
+        }
+        run(&mut s, "solid.move", move_params.clone());
+        let moved = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body)
+            .unwrap_or_else(|e| panic!("moved body should measure for {move_params}: {e}"));
+        assert_eq!((moved.faces, moved.edges), (4, 5), "{move_params}");
+        let bv = base_vol.unwrap();
+        let ba = base_area.unwrap();
+        assert!((moved.volume - bv).abs() < 1e-5, "{move_params}: volume {} != {bv}", moved.volume);
+        assert!((moved.area - ba).abs() < 1e-5, "{move_params}: area {} != {ba}", moved.area);
+    }
+}
