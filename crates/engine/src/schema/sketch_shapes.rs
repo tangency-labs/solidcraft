@@ -8,6 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_sketch::PolygonMode;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
@@ -643,6 +644,9 @@ pub struct Created {
     /// The ids of 3D curves, when the command made any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wires: Vec<String>,
+    /// Editable polygon ids, when the command drew any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polygons: Vec<String>,
 }
 
 /// What a drawing command returns for a line, a circle, an arc or a slot.
@@ -1033,6 +1037,54 @@ pub struct PolygonEdgeParams {
     pub connect: Option<bool>,
 }
 
+/// How the support circle relates to the polygon's outline.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PolygonEditMode {
+    Inscribed,
+    Circumscribed,
+    Edge,
+}
+
+impl From<PolygonEditMode> for PolygonMode {
+    fn from(mode: PolygonEditMode) -> Self {
+        match mode {
+            PolygonEditMode::Inscribed => Self::Inscribed,
+            PolygonEditMode::Circumscribed => Self::Circumscribed,
+            PolygonEditMode::Edge => Self::Edge,
+        }
+    }
+}
+
+fn omit_null_default(schema: &mut Schema) {
+    schema.remove("default");
+}
+
+/// Edit a regular polygon, retaining its support circle and centre. Omit any setting to keep it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolygonEditParams {
+    /// The sketch by feature id or name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The editable polygon's sketch-local id, listed in `created.polygons` when it was drawn.
+    pub polygon: String,
+    /// Number of sides, a whole number between 3 and 200.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64", range(min = 3, max = 200), transform = omit_null_default)]
+    pub sides: Option<f64>,
+    /// Inscribed or edge polygons have vertices on the support circle. A circumscribed polygon
+    /// has the midpoint of each side on the support circle.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "PolygonEditMode", transform = omit_null_default)]
+    pub mode: Option<PolygonEditMode>,
+    /// Rotation in radians counter-clockwise from the sketch x axis to a vertex ray (inscribed
+    /// and edge modes) or side midpoint ray (circumscribed mode).
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64", transform = omit_null_default)]
+    pub rotation: Option<f64>,
+}
+
 /// An axis-aligned rectangle's sides by place, as line ids.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct RectSides {
@@ -1176,10 +1228,42 @@ pub struct PolygonResult {
     /// The id of the construction circle that holds the polygon to its centre: through the
     /// corners of an inscribed or edge polygon, touching the sides of a circumscribed one.
     pub support_circle: String,
-    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    /// Geometry and constraints added to the sketch. A new polygon id is listed in `created.polygons`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// `sketch.polygon.edit` only, when it took something out of the sketch: the sides a smaller
+    /// count no longer has, with the relations and dimensions on them. Sides and corners the
+    /// polygon keeps keep their ids, relations and dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<PolygonRemoved>,
+    /// `sketch.polygon.edit` only: corner points the polygon no longer has that stay in the
+    /// sketch where they were, because other curves end on them. Those curves are no longer
+    /// joined to the polygon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What a polygon edit took out of the sketch.
+#[derive(Debug, Default, PartialEq, Serialize, JsonSchema)]
+pub struct PolygonRemoved {
+    /// The side lines the new side count has no place for (a side whose two corners both stay
+    /// keeps its id), and the construction circle through the corners when the new mode has none.
+    pub curves: Vec<String>,
+    /// Points that went with them: corners no other curve ends on.
+    pub points: Vec<String>,
+    /// Relations that named something removed.
+    pub constraints: Vec<String>,
+    /// Dimensions that named something removed.
+    pub dimensions: Vec<String>,
+    /// Design parameters that only a removed dimension used.
+    pub parameters: Vec<String>,
+}
+
+impl PolygonRemoved {
+    pub fn is_empty(&self) -> bool {
+        self.curves.is_empty() && self.points.is_empty() && self.constraints.is_empty() && self.dimensions.is_empty() && self.parameters.is_empty()
+    }
 }

@@ -202,6 +202,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ModelGdt(_)
         | Kind::Text { .. }
         | Kind::TextMove { .. }
+        | Kind::SketchPolygon(_)
         | Kind::SketchModify { .. }
         | Kind::SketchIntersect { .. }
         | Kind::SketchProject { .. } => return None,

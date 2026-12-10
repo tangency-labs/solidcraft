@@ -698,7 +698,6 @@ crates/engine/src/cmd/sketch.rs:edge_direction normalized=2
 crates/engine/src/cmd/sketch.rs:ellipse_half_axis cross=2,dot=1
 crates/engine/src/cmd/sketch.rs:infer_at_start dot=2,normalized=3
 crates/engine/src/cmd/sketch.rs:mirror_pairing_is_crossed components=6
-crates/engine/src/cmd/sketch.rs:polygon_edge normalized=1
 crates/engine/src/cmd/sketch.rs:rect_center components=6
 crates/engine/src/cmd/sketch.rs:rect_edge_center dot=2
 crates/engine/src/cmd/sketch.rs:rect_rounded components=2

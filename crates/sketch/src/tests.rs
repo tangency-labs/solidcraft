@@ -5413,6 +5413,48 @@ fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
     assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
 }
 
+/// A polygon placed with a typed rotation keeps the pointer's size and turns as typed; an edge
+/// polygon's first side then runs so that the polygon drawn from it has that rotation (the
+/// inverse of `SketchPolygon::from_edge`). Without a rotation it follows the pointer.
+#[test]
+fn polygon_placement_turns_as_typed_and_keeps_the_pointer_size() {
+    let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+    // A hexagon by a side from the origin, its first corner straight above its centre: the side
+    // runs at 90 + 90 + 30 = 210 degrees, as long as the pointer is far (10).
+    let edge = SketchPolygon::placement(PolygonMode::Edge, v(0.0, 0.0), v(6.0, 8.0), 6, Some(FRAC_PI_2));
+    let PolygonPlacement::Edge { start, end } = edge else { panic!("{edge:?}") };
+    assert!(near(start, v(0.0, 0.0)) && near(end, v(-8.660254037844386, -5.0)), "{edge:?}");
+    let (centre, radius, rotation) = SketchPolygon::from_edge(start, end, 6).unwrap();
+    assert!((rotation - FRAC_PI_2).abs() < 1e-12 && (radius - 10.0).abs() < 1e-12, "{centre:?} {radius} {rotation}");
+    // A square by a side along +x: its first corner is 225 degrees round from its centre (10, 10).
+    let square = SketchPolygon::placement(PolygonMode::Edge, v(0.0, 0.0), v(0.0, 20.0), 4, Some(1.25 * PI));
+    assert!(near(square.end(), v(20.0, 0.0)), "{square:?}");
+    // Round a centre: the radius from the pointer, the typed rotation (three half turns are one).
+    let around = SketchPolygon::placement(PolygonMode::Inscribed, v(1.0, 2.0), v(4.0, 6.0), 6, Some(3.0 * PI));
+    let PolygonPlacement::Around { center, radius, rotation } = around else { panic!("{around:?}") };
+    assert!(near(center, v(1.0, 2.0)) && radius == 5.0 && (rotation - PI).abs() < 1e-12, "{around:?}");
+    assert!(near(around.end(), v(-4.0, 2.0)), "{around:?}");
+    // Without a typed rotation the pointer is where it goes.
+    let free = SketchPolygon::placement(PolygonMode::Circumscribed, v(1.0, 2.0), v(4.0, 6.0), 6, None);
+    assert!(near(free.end(), v(4.0, 6.0)), "{free:?}");
+    let free = SketchPolygon::placement(PolygonMode::Edge, v(1.0, 2.0), v(4.0, 6.0), 6, None);
+    assert_eq!(free, PolygonPlacement::Edge { start: v(1.0, 2.0), end: v(4.0, 6.0) });
+}
+
+/// Every corner of a polygon of many turns keeps its place: the corners of a rotation of 2^60
+/// whole turns are those of none.
+#[test]
+fn polygon_corners_reduce_a_rotation_of_many_turns() {
+    let turns = 2f64.det_powi(60) * std::f64::consts::TAU;
+    let corners = SketchPolygon::corners(v(0.0, 0.0), 10.0, 4, PolygonMode::Inscribed, turns);
+    for (c, e) in corners.iter().zip([v(10.0, 0.0), v(0.0, 10.0), v(-10.0, 0.0), v(0.0, -10.0)]) {
+        assert!(c.dist(e) < 1e-9, "{corners:?}");
+    }
+    assert_eq!(SketchPolygon::wrapped_rotation(-0.2), -0.2, "less than a turn stays as typed");
+    assert_eq!(SketchPolygon::wrapped_rotation(turns), 0.0);
+    assert_eq!(SketchPolygon::wrapped_rotation_degrees(720.0 + 90.0), 90f64.to_radians());
+}
+
 // Every editor spline representation must keep the loader's handle invariant, including
 // deleting the third of six tangent lines from the reported layout (#24089).
 #[test]
@@ -5462,6 +5504,78 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
             assert!(deleted.curve_index("s1").is_none());
         }
     }
+}
+
+/// A drawing's closed loops are its outlines of whole curves: a square alone is one loop, two
+/// squares sharing a corner (joined by a coincident relation) are two, and a triangle on the
+/// first square's corner whose sides cross that square is a third, of its own three sides.
+/// Curves not joined to the points asked about are left out.
+#[test]
+fn closed_loops_are_the_outlines_of_whole_curves() {
+    let mut sk = Sketch::new();
+    let square = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    let CurveKind::Line { a: first, .. } = sk.curves[square[0]].kind else { panic!("a line") };
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 1, "{loops:?}");
+    assert_eq!(loops[0].curves.len(), 4);
+    let other = rect(&mut sk, [v(10.0, 10.0), v(20.0, 10.0), v(20.0, 20.0), v(10.0, 20.0)]);
+    let CurveKind::Line { a: corner, .. } = sk.curves[other[0]].kind else { panic!("a line") };
+    let CurveKind::Line { b: shared, .. } = sk.curves[square[1]].kind else { panic!("a line") };
+    sk.add_constraint(ConstraintKind::Coincident { p: corner, q: shared }, None).unwrap();
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 2, "{loops:?}");
+    assert!(loops.iter().all(|l| l.curves.len() == 4), "{loops:?}");
+    let (b, c) = (sk.add_point(v(15.0, 5.0), None).unwrap(), sk.add_point(v(-5.0, 15.0), None).unwrap());
+    let triangle = [sk.add_line_pts(first, b, None).unwrap(), sk.add_line_pts(b, c, None).unwrap(), sk.add_line_pts(c, first, None).unwrap()];
+    let ids: Vec<String> = triangle.iter().map(|&l| sk.curves[l].id.clone()).collect();
+    let loops = sk.closed_loops(&[first]);
+    assert_eq!(loops.len(), 3, "{loops:?}");
+    assert!(
+        loops.iter().any(|l| {
+            let mut mine = l.curves.clone();
+            mine.sort();
+            let mut want = ids.clone();
+            want.sort();
+            mine == want
+        }),
+        "{loops:?}"
+    );
+    let apart = rect(&mut sk, [v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0), v(50.0, 10.0)]);
+    assert_eq!(sk.closed_loops(&[first]).len(), 3);
+    let CurveKind::Line { a: far, .. } = sk.curves[apart[0]].kind else { panic!("a line") };
+    assert_eq!(sk.closed_loops(&[far]).len(), 1);
+}
+
+/// Two squares sharing a side, each drawn with its own copy of it (joined by coincident
+/// relations): a loop through either copy runs round the corners of the square whose far sides
+/// it takes, so a message about it names that square. Every loop traced runs round exactly one
+/// of them, the loops through the second square's far sides run round it whichever copy of the
+/// shared side they take, and a loop does not run round an outline of another count.
+#[test]
+fn a_loop_through_a_shared_side_runs_round_the_square_it_bounds() {
+    let mut sk = Sketch::new();
+    let left = rect(&mut sk, [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+    let right = rect(&mut sk, [v(10.0, 10.0), v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0)]);
+    let ends = |sk: &Sketch, l: usize| {
+        let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!("a line") };
+        (a, b)
+    };
+    // The left square's side from (10, 0) to (10, 10), the right one's from (10, 10) to (10, 0).
+    let ((p, q), (r, t)) = (ends(&sk, left[1]), ends(&sk, right[0]));
+    sk.add_constraint(ConstraintKind::Coincident { p, q: t }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: q, q: r }, None).unwrap();
+    let ids = |sk: &Sketch, ls: &[usize]| -> Vec<String> { ls.iter().map(|&l| sk.curves[l].id.clone()).collect() };
+    let (left, right) = (ids(&sk, &left), ids(&sk, &right));
+    let loops = sk.closed_loops(&[p]);
+    assert!(!loops.is_empty());
+    for l in &loops {
+        let (round_left, round_right) = (l.runs_round(&sk, &left), l.runs_round(&sk, &right));
+        assert!(round_left != round_right, "{l:?}");
+        let far_right = right[1..].iter().all(|c| l.curves.contains(c));
+        assert_eq!(round_right, far_right, "{l:?}");
+        assert!(!l.runs_round(&sk, &left[..3]), "{l:?}");
+    }
+    assert!(loops.iter().any(|l| l.runs_round(&sk, &right)), "{loops:?}");
 }
 
 /// Curvature continuity (G2) between two cubic control point splines that share an end solves,

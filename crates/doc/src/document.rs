@@ -6662,6 +6662,10 @@ pub struct Document {
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
     pub newer_file: Option<std::sync::Arc<crate::newer_file::NewerFile>>,
+    /// What reading the file set right so the design opens, to tell the user: a sketch polygon
+    /// whose lines an older SolidCraft edited is now plain lines and relations. Not saved.
+    #[serde(skip)]
+    pub read_notes: Vec<String>,
     /// Self-declared generator metadata from container.json, kept on container saves.
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
@@ -7215,6 +7219,7 @@ impl Document {
         Document {
             load_warnings: Vec::new(),
             newer_file: None,
+            read_notes: Vec::new(),
             container_generator: None,
             render: Default::default(),
             format: default_format(),

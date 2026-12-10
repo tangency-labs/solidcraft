@@ -667,6 +667,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
         None => selected_types,
     };
+    let mut polygon_settings =
+        app.tool.as_ref().filter(|tool| crate::sketch_polygon_ui::is_placement(tool.cmd)).map(|tool| tool.polygon_settings.clone());
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -720,6 +722,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     .collect();
                 let section = ui.vertical(|ui| crate::ui_kit::tool_choices(ui, app.tr_label(family.label), current, &choices));
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
+                if let Some(settings) = polygon_settings.as_mut() {
+                    settings.rows(ui, &app.session.doc, true);
+                }
                 if current == "sketch.arc.three_point" {
                     arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
                 }
@@ -1003,6 +1008,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = start {
         app.start(id);
+    }
+    if let Some(settings) = polygon_settings
+        && let Some(tool) = app.tool.as_mut().filter(|tool| crate::sketch_polygon_ui::is_placement(tool.cmd))
+    {
+        tool.polygon_settings = settings;
     }
     if tie && let Err(error) = app.run("sketch.loose_ends.tie", json!({})) {
         app.set_status(error, true);

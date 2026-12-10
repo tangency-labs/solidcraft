@@ -4937,6 +4937,7 @@ fn solve_inner(
         };
     }
     sk.prune_patterns();
+    sk.prune_polygons();
     sk.prune_groups();
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);

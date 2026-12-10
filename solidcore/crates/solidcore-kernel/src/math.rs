@@ -1782,6 +1782,104 @@ pub fn shorter_piece_middle_2d(
     Some(along_2d(c, u, k))
 }
 
+/// Not upstream: twice the signed area the segment from `p` to `q` sweeps about the origin, its
+/// term of a closed loop's shoelace sum (positive counter-clockwise).
+#[must_use]
+pub fn line_twice_area_2d([px, py]: [f64; 2], [qx, qy]: [f64; 2]) -> f64 {
+    px * qy - py * qx
+}
+
+/// Not upstream: twice the signed area the arc about `centre` from `start` counter-clockwise to
+/// `end` sweeps about the origin, its term of a closed loop's area sum: the chord's term plus the
+/// circular segment's, the sweep taken in `[0, 2 pi)` and the radius as the mean of the two ends'.
+/// The arc run from `end` back to `start` is its negation.
+#[must_use]
+pub fn arc_twice_area_2d(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    let (s, e) = (sub_2d(start, centre), sub_2d(end, centre));
+    let sweep = (det::atan2(e[1], e[0]) - det::atan2(s[1], s[0])).rem_euclid(TWO_PI);
+    let r2 = length_2d(s) * length_2d(e);
+    line_twice_area_2d(centre, sub_2d(end, start)) + r2 * sweep
+}
+
+/// Not upstream: whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an
+/// end of one lies within `tol` of the other. A segment no longer than `tol` counts as a point
+/// on the other's line.
+#[must_use]
+pub fn segments_meet_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    // The signed distance of `r` from the line through `p` and `q`.
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        let pq = sub_2d(q, p);
+        let len = length_2d(pq);
+        if len <= tol {
+            0.0
+        } else {
+            line_twice_area_2d(pq, sub_2d(r, p)) / len
+        }
+    };
+    let sign = |x: f64| {
+        if x > tol {
+            1
+        } else if x < -tol {
+            -1
+        } else {
+            0
+        }
+    };
+    let (d1, d2, d3, d4) = (
+        sign(side(a, b, c)),
+        sign(side(a, b, d)),
+        sign(side(c, d, a)),
+        sign(side(c, d, b)),
+    );
+    if d1 * d2 < 0 && d3 * d4 < 0 {
+        return true;
+    }
+    // Whether `r`, on the line through `p` and `q`, lies between them within `tol`.
+    let within = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        let pq = sub_2d(q, p);
+        let t = dot_2d(sub_2d(r, p), pq);
+        t >= -tol * length_2d(pq) && t <= dot_2d(pq, pq) + tol * length_2d(pq)
+    };
+    (d1 == 0 && within(a, b, c))
+        || (d2 == 0 && within(a, b, d))
+        || (d3 == 0 && within(c, d, a))
+        || (d4 == 0 && within(c, d, b))
+}
+
+/// Not upstream: the regular polygon of `sides` sides with the edge from `a` to `b`, on the edge's
+/// left: its centre, the radius of its corners' circle and the angle of `a` from the centre.
+/// `None` where the ends are within `1e-9`.
+#[must_use]
+pub fn regular_polygon_on_edge_2d(
+    a: [f64; 2],
+    b: [f64; 2],
+    sides: usize,
+) -> Option<([f64; 2], f64, f64)> {
+    let length = length_2d(sub_2d(a, b));
+    if length < 1e-9 {
+        return None;
+    }
+    let dir = unit_2d(sub_2d(b, a))?;
+    let half = PI / sides as f64;
+    let radius = length / (2.0 * det::sin(half));
+    let center = along_2d(midpoint_2d(a, b), left_2d(dir), radius * det::cos(half));
+    let [x, y] = sub_2d(a, center);
+    Some((center, radius, det::atan2(y, x)))
+}
+
+/// Not upstream: whether the unit direction from `centre` to `p` is within `tolerance` of the unit
+/// direction `dir`. `None` where `p` is within `1e-9` of `centre`.
+#[must_use]
+pub fn faces_direction_2d(
+    centre: [f64; 2],
+    p: [f64; 2],
+    dir: [f64; 2],
+    tolerance: f64,
+) -> Option<bool> {
+    let toward = unit_2d(sub_2d(p, centre))?;
+    Some(length_2d(sub_2d(toward, dir)) <= tolerance)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4208,5 +4306,135 @@ mod cad_geom_pins {
     #[test]
     fn a_refusal_reads_invalid_argument() {
         assert_eq!(cad_geom::Refused.to_string(), "invalid argument");
+    }
+
+    /// The unit square's edges sum to twice its area, and a half disc of radius 1 about the
+    /// origin, its diameter and its arc, to pi; run backwards, each negates.
+    #[test]
+    fn loop_pieces_sum_to_twice_the_area() {
+        let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let twice: f64 = (0..4)
+            .map(|i| line_twice_area_2d(square[i], square[(i + 1) % 4]))
+            .sum();
+        assert_eq!(twice, 2.0);
+        let arc = arc_twice_area_2d([0.0, 0.0], [1.0, 0.0], [-1.0, 0.0]);
+        let half_disc = line_twice_area_2d([-1.0, 0.0], [1.0, 0.0]) + arc;
+        assert!((half_disc - PI).abs() < 1e-12);
+        // The arc about (2, 3) shifts by its chord's term about the origin, not its area.
+        let moved = line_twice_area_2d([1.0, 3.0], [3.0, 3.0])
+            + arc_twice_area_2d([2.0, 3.0], [3.0, 3.0], [1.0, 3.0]);
+        assert!((moved - PI).abs() < 1e-12);
+        assert_eq!(
+            line_twice_area_2d([1.0, 0.0], [0.0, 1.0]),
+            -line_twice_area_2d([0.0, 1.0], [1.0, 0.0])
+        );
+    }
+
+    /// Crossing segments meet, as do one touching another's end or lying along it within the
+    /// tolerance; parallel, collinear apart, or short of each other by more than it, they do not.
+    #[test]
+    fn segments_meet_where_they_cross_or_touch_within_the_tolerance() {
+        let tol = 1e-6;
+        assert!(segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [2.0, 0.0],
+            tol
+        ));
+        assert!(segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            tol
+        ));
+        assert!(segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0 + 5e-7, 0.0],
+            [3.0, 0.0],
+            tol
+        ));
+        assert!(segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 5e-7],
+            [1.0, 1.0],
+            tol
+        ));
+        assert!(!segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 1.0],
+            tol
+        ));
+        assert!(!segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [4.0, 0.0],
+            tol
+        ));
+        assert!(!segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 1e-3],
+            [1.0, 1.0],
+            tol
+        ));
+        // A segment shorter than the tolerance is a point on the other's line.
+        assert!(segments_meet_2d(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            tol
+        ));
+    }
+
+    /// A square on the edge (0, 0)-(2, 0) has its centre at (1, 1), its corners sqrt(2) from it
+    /// and the first end at -3 pi / 4; a hexagon's corners are as far from its centre as its edge
+    /// is long. Ends that coincide give none.
+    #[test]
+    fn a_regular_polygon_on_an_edge_lies_on_its_left() {
+        let (centre, radius, angle) =
+            regular_polygon_on_edge_2d([0.0, 0.0], [2.0, 0.0], 4).unwrap();
+        assert!((centre[0] - 1.0).abs() < 1e-12 && (centre[1] - 1.0).abs() < 1e-12);
+        assert!((radius - core::f64::consts::SQRT_2).abs() < 1e-12);
+        assert!((angle + 0.75 * PI).abs() < 1e-12);
+        let (centre, radius, _) = regular_polygon_on_edge_2d([0.0, 3.0], [0.0, 0.0], 6).unwrap();
+        assert!((radius - 3.0).abs() < 1e-12);
+        assert!(
+            (centre[0] - 1.5 * 3.0_f64.sqrt()).abs() < 1e-12 && (centre[1] - 1.5).abs() < 1e-12
+        );
+        assert_eq!(regular_polygon_on_edge_2d([1.0, 1.0], [1.0, 1.0], 5), None);
+    }
+
+    /// A point faces the direction it lies in from the centre, within the tolerance of the two
+    /// unit directions' gap; a point on the centre has no direction.
+    #[test]
+    fn a_point_faces_the_direction_it_lies_in_from_the_centre() {
+        assert_eq!(
+            faces_direction_2d([1.0, 1.0], [1.0, 5.0], [0.0, 1.0], 1e-9),
+            Some(true)
+        );
+        assert_eq!(
+            faces_direction_2d([1.0, 1.0], [1.0, -5.0], [0.0, 1.0], 1e-9),
+            Some(false)
+        );
+        assert_eq!(
+            faces_direction_2d([0.0, 0.0], [1.0, 0.01], [1.0, 0.0], 0.011),
+            Some(true)
+        );
+        assert_eq!(
+            faces_direction_2d([0.0, 0.0], [1.0, 0.01], [1.0, 0.0], 0.009),
+            Some(false)
+        );
+        assert_eq!(
+            faces_direction_2d([1.0, 1.0], [1.0, 1.0], [0.0, 1.0], 1.0),
+            None
+        );
     }
 }

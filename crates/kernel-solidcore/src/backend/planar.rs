@@ -64,6 +64,26 @@ impl Planar for Solidcore {
         sketch_arc::shorter_piece_middle(c, r, toward, x)
     }
 
+    fn line_twice_area(&self, p: [f64; 2], q: [f64; 2]) -> f64 {
+        sketch_arc::line_twice_area(p, q)
+    }
+
+    fn arc_twice_area(&self, centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+        sketch_arc::arc_twice_area(centre, start, end)
+    }
+
+    fn segments_meet(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+        sketch_arc::segments_meet(a, b, c, d, tol)
+    }
+
+    fn regular_polygon_on_edge(&self, a: [f64; 2], b: [f64; 2], sides: usize) -> Option<([f64; 2], f64, f64)> {
+        sketch_arc::regular_polygon_on_edge(a, b, sides)
+    }
+
+    fn faces_direction(&self, centre: [f64; 2], p: [f64; 2], dir: [f64; 2], tolerance: f64) -> Option<bool> {
+        sketch_arc::faces_direction(centre, p, dir, tolerance)
+    }
+
     fn joint_turn(&self, before: [f64; 2], after: [f64; 2]) -> Result<f64, PlanarRefused> {
         joint_turn::joint_turn(before, after).map_err(|e| PlanarRefused(e.to_string()))
     }

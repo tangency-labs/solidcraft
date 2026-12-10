@@ -1,7 +1,8 @@
 //! Planar helpers ([`Planar`]): the arcs a sketch tool draws from its picks, the circle a curve
 //! drawn as short lines lies on, the side of a sketch curve a region lies on, the turn between two path directions, a frame section's corners, paper
 //! strokes and the runs a round-joined line is stroked in, where a board's drilled hole reaches,
-//! whether a path runs through a profile's inside, and a sketch plane's normal and points as a sketch solver holds them. Plain numbers and the
+//! whether a path runs through a profile's inside, a sketch loop's area terms, whether two segments meet, a regular polygon on
+//! an edge, and a sketch plane's normal and points as a sketch solver holds them. Plain numbers and the
 //! record's values in, plain numbers out.
 
 use cad_values::{Loop2, Plane, Vec2, Vec3};
@@ -64,6 +65,22 @@ pub trait Planar: Backend {
     /// cross, the piece of one inside the other faces the other's centre. `None` where `toward` is on
     /// `c`.
     fn shorter_piece_middle(&self, c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]>;
+    /// Twice the signed area the segment from `p` to `q` sweeps about the origin: its term of a
+    /// closed loop's area sum (positive counter-clockwise).
+    fn line_twice_area(&self, p: [f64; 2], q: [f64; 2]) -> f64;
+    /// Twice the signed area the arc about `centre` from `start` counter-clockwise to `end` sweeps
+    /// about the origin: its term of a closed loop's area sum. Run from `end` to `start` it negates.
+    fn arc_twice_area(&self, centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64;
+    /// Whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an end of one
+    /// lies within `tol` of the other.
+    fn segments_meet(&self, a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool;
+    /// The regular polygon of `sides` sides with the edge from `a` to `b`, on the edge's left: its
+    /// centre, the radius of its corners' circle and the angle of `a` from the centre; `None` where
+    /// the ends coincide.
+    fn regular_polygon_on_edge(&self, a: [f64; 2], b: [f64; 2], sides: usize) -> Option<([f64; 2], f64, f64)>;
+    /// Whether the unit direction from `centre` to `p` is within `tolerance` of the unit direction
+    /// `dir`; `None` where `p` is on `centre`.
+    fn faces_direction(&self, centre: [f64; 2], p: [f64; 2], dir: [f64; 2], tolerance: f64) -> Option<bool>;
     /// The angle in radians, in `[0, PI]`, between the planar directions `before` (the first
     /// curve's end tangent) and `after` (the next curve's start tangent): 0 where the path runs
     /// straight on, `PI` where it doubles back. The directions need not be unit.

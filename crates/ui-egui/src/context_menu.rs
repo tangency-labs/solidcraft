@@ -1321,6 +1321,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if let Some(sketch) = sketch.filter(|_| !solid) {
+        v.extend(polygon_item(app, sketch));
         v.extend(sketch_items(app, sketch, true));
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
@@ -2424,6 +2425,25 @@ fn alignment_items(selection: &[Sel]) -> Vec<Item> {
     ]
 }
 
+fn polygon_item(app: &SolveApp, sketch: u64) -> Option<Item> {
+    let sk = app.session.doc.sketch(sketch).ok()?;
+    let mut polygons = sk.polygons.iter().filter(|polygon| {
+        app.session.selection.iter().any(|sel| {
+            let id = match sel {
+                Sel::SketchCurve { id, .. } | Sel::SketchMidpoint { id } if app.session.active_sketch == Some(sketch) => id,
+                Sel::ExternalSketchCurve { sketch: owner, id, .. } if *owner == sketch => id,
+                _ => return false,
+            };
+            polygon.curves.contains(id)
+        })
+    });
+    let polygon = polygons.next()?;
+    if polygons.next().is_some() {
+        return None;
+    }
+    Some(act("ui.editPolygon", crate::sketch_polygon_ui::LABEL, "polygon").with(json!({"sketch": sketch, "polygon": polygon.id})))
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
@@ -2435,7 +2455,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         // A midpoint with a point or curve can also be made coincident with it (#10311).
         let coincident = crate::selection::coincident_operands(&app.session.selection)
             .map(|operands| cmd(app, "sketch.constraint.coincident", "Coincident").with(operands));
-        return coincident.into_iter().chain(alignment_items(&app.session.selection)).collect();
+        return polygon_item(app, sid).into_iter().chain(coincident).chain(alignment_items(&app.session.selection)).collect();
     }
     let mut lines = Vec::new();
     let mut rounds = Vec::new();
@@ -2535,6 +2555,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         );
         return v;
     }
+    v.extend(polygon_item(app, sid));
     let ents: Vec<String> = curves.iter().chain(points.iter()).cloned().collect();
     for pattern in &ss.sketch.patterns {
         if ents.iter().any(|id| pattern.contains(id))
@@ -2995,6 +3016,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.editEquationCurve" => {
             if let Some(id) = p.get("curve").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_equation(app, id);
+            }
+        }
+        "ui.editPolygon" => {
+            if let (Some(sketch), Some(polygon)) = (id_of(&p, "sketch"), p.get("polygon").and_then(Value::as_str)) {
+                crate::sketch_polygon_ui::edit_in(app, sketch, polygon, None);
             }
         }
         "ui.editSketchPattern" => {

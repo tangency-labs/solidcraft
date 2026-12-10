@@ -38,6 +38,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
+        Kind::SketchPolygon(_) => Some(crate::sketch_polygon_ui::EDIT),
         Kind::Text(_) => Some("sketch.edit_text"),
         Kind::TextMove(_) => Some("sketch.move"),
         Kind::EditParam { .. } => Some("parameters.change"),
@@ -979,6 +980,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
             enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
         }
+        Kind::SketchPolygon(editor) => enter |= editor.rows(host, &app.session.doc),
         Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
         Kind::EditParam { name, expr } => {
