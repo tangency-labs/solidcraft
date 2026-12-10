@@ -480,6 +480,7 @@ impl StepNames {
 fn generic_name(n: &str) -> bool {
     let n = n.trim();
     n.is_empty()
+        || translator_name(n)
         || n.starts_with('(')
         || n.eq_ignore_ascii_case("import")
         || n.eq_ignore_ascii_case("unnamed")
@@ -488,6 +489,14 @@ fn generic_name(n: &str) -> bool {
                 && n.get(prefix.len()..)
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
         })
+}
+
+/// A name an exporting program makes up for something it has no name for: Open CASCADE's
+/// `Open CASCADE STEP translator 7.8 1`, or a label of its own tree (`=>[0:1:1:2]`).
+pub fn translator_name(n: &str) -> bool {
+    let n = n.trim();
+    let lower = n.to_ascii_lowercase();
+    lower.contains("step translator") || lower.contains("step processor") || n.starts_with("=>[")
 }
 
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
@@ -520,11 +529,7 @@ pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: Ste
 /// translator 7.5 2.1.1` for each sub-shape), or a bare number (a library model's id).
 fn placeholder_name(n: &str) -> bool {
     let n = n.trim();
-    let lower = n.to_ascii_lowercase();
-    generic_name(n)
-        || lower.contains("step translator")
-        || lower.contains("step processor")
-        || n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
+    generic_name(n) || n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
 /// The names of a STEP file's bodies brought in flat (`file.insert_step`'s `flatten`), where no
@@ -789,7 +794,15 @@ pub fn step_import_feature_selection(
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    // Automatic names never keep a translator's: with no named product, the file's name.
+    let body_names: Vec<String> = imp
+        .bodies
+        .iter()
+        .map(|b| {
+            let n = body_name(b, names);
+            if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
+        })
+        .collect();
     // A FreeCAD body's hidden intermediate shapes are not built (unless nothing else is).
     let hidden = native_cad::hidden_items(file, bytes, &text);
     let skip: Vec<u64> = imp.bodies.iter().zip(0u64..).filter(|(b, _)| hidden.contains(&b.source_item)).map(|(_, i)| i).collect();
