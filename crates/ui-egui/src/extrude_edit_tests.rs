@@ -228,19 +228,28 @@ fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
         let path = h.dir.join("another-build.sc");
         std::fs::write(&path, &file).unwrap();
         h.app.open_path_async(&path.to_string_lossy());
-        h.settle();
-        assert!(h.app.session.rechecking(), "opened as that build saved it, rebuilt beside the window");
+        // A pointer moving over the window keeps it from being idle until the editor opens, so
+        // the rebuild cannot start before, however long the open takes.
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(641.0, 400.0))]);
+        assert!(h.app.session.recheck_waiting(), "opened as that build saved it, rebuilt beside the window once idle");
         open(&mut h);
+        assert!(h.app.session.recheck_waiting(), "the rebuild has not started before the editor opened");
         assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
         // The rebuild ends while the editor is open, and the window stays idle for longer than
-        // the rebuild waits.
+        // the rebuild waits: 4 s on the harness clock, past the 1.5 s the last pointer move counts
+        // as input and the 1.5 s of idle after it.
         let (ended, end) = std::sync::mpsc::channel();
         h.app.session.on_recheck_end(std::sync::Arc::new(move || {
             let _ = ended.send(());
         }));
         h.app.session.begin_recheck();
         end.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
-        h.frames(120);
+        h.frames(240);
         if ok {
             h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
             h.step(&json!({"key":"A","cmd":true})).unwrap();
