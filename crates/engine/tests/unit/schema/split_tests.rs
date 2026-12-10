@@ -484,8 +484,19 @@ fn split_body_cuts_with_a_surface_body_where_its_placement_puts_it() {
     run("component.activate", json!({"component": "root"}));
     run("occurrence.copy", json!({"component": "Part", "translate": [6, 0, 0]}));
     let p = json!({"body": "Cube", "tool": {"body": "AtX3", "point": [3, 2, 10]}, "tool_sheet": "body", "tool_bodies": ["Slice (Part:2)"]});
-    run("solid.split_body", p.clone());
+    let id = run("solid.split_body", p.clone())["feature"].as_u64().unwrap();
     assert!(near(&cube_parts(&s), &[300.0, 300.0, 400.0]), "{p}: {:?}", cube_parts(&s));
+    // The tool keeps the placement's name, which a rename of the component or of the body
+    // changes (`Slice (Panel:2)`, then `Blade (Panel:2)`): the split follows it, and a reopened
+    // design cuts the same slabs, as a combine's tool and a sketch's projection do.
+    for (cmd, p) in [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Slice", "name": "Blade"}))]
+    {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let error = reopened.model.result(id).and_then(|r| r.error.clone());
+        assert!(error.is_none(), "{cmd} {p}: {error:?}");
+        assert!(near(&cube_parts(&reopened), &[300.0, 300.0, 400.0]), "{cmd} {p}: {:?}", cube_parts(&reopened));
+    }
 }
 
 /// #22525: Split Body splits a surface body along whole surface bodies into its regions, each a

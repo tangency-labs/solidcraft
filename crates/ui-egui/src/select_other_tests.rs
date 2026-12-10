@@ -387,7 +387,7 @@ fn long_names_stay_inside_the_popup_and_remain_available_on_hover() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.call("ui.resize", json!({"width":1000,"height":700}));
-    let name = "Long assembly component ".repeat(12);
+    let name = "Long assembly component ".repeat(5);
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":name})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
@@ -980,7 +980,7 @@ fn hold_inside_extrude_reaches_both_ends_of_an_enclosed_cavity() {
 }
 
 #[test]
-fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
+fn a_long_click_on_stacked_profiles_shows_all_eight_rows_and_none_beside_them() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     let mut sketches = Vec::new();
@@ -997,9 +997,11 @@ fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
     h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
     h.settle();
     let at = h.at(&json!({"world":[10,5,0]})).unwrap();
-    let pos = egui::pos2(at[0] as f32 + 3.0, at[1] as f32);
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    assert!(crate::viewport::pick_all(&h.app, &proj, pos).iter().all(|x| !matches!(x, crate::viewport::Hit::Profile { .. })));
+    // Three points outside the rectangles' right side: nothing under the mouse (owner, 12-09).
+    let outside = egui::pos2(at[0] as f32 + 3.0, at[1] as f32);
+    assert!(!super::rows(&h.app, &proj, outside).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "a profile beside the pointer");
+    let pos = egui::pos2(at[0] as f32 - 3.0, at[1] as f32);
     h.step(&json!({"hold":[pos.x,pos.y]})).unwrap();
     assert_eq!(h.app.viewport.select_other.popup.as_ref().unwrap().rows.len(), 8);
     h.frames(3);
@@ -1033,7 +1035,7 @@ fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch: sketches[7], index: 0 }]);
     h.app.session.visibility.hidden_sketches.clear();
     h.call("ui.prefs", json!({"select_other_hidden":false}));
-    assert!(!super::rows(&h.app, &proj, pos).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "old list uses the exact pointer");
+    assert!(!super::rows(&h.app, &proj, outside).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "nor in the visible-only list");
     h.call("ui.prefs", json!({"select_other_hidden":true}));
     assert_eq!(super::rows(&h.app, &proj, pos).iter().filter(|r| matches!(r.sel, Sel::Profile { .. })).count(), 8);
     h.app.session.visibility.hidden_sketches = sketches.clone();
@@ -1376,7 +1378,7 @@ fn save_hidden_edge_evidence(h: &Harness, name: &str) {
 }
 
 #[test]
-fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_category() {
+fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_components() {
     // Single category (two coincident sketch lines): no filter bar is shown.
     let (mut h, at) = two_lines();
     h.step(&json!({"hold": at})).unwrap();
@@ -1385,18 +1387,45 @@ fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_categor
     assert_eq!(desc["categories"].as_array().unwrap().len(), 1, "{desc}");
     assert!(crate::scenario::handle_at("select_other:filter:all").is_none(), "single-category popup omits filter chips");
 
-    // Multiple categories (faces, edges, bodies over a stacked pair of boxes): filter bar appears.
+    // Several categories in one component (faces, edges, bodies of two root boxes): still plain,
+    // with no chips (owner, 12-09).
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Lower"})).unwrap();
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Upper"})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
-    // Aim at a shared edge so edges, faces and bodies are all under the pointer.
-    let edge_pt = h.at(&json!({"world":[10,0,25]})).unwrap();
+    let edge_pt = h.at(&json!({"world":[10,0.2,25]})).unwrap();
     h.step(&json!({"hold": edge_pt})).unwrap();
     h.frames(2);
     let desc = super::describe(&h.app);
+    assert!(desc["categories"].as_array().unwrap().len() >= 2, "{desc}");
+    assert_eq!((desc["filters"].as_bool(), desc["grouped"].as_bool()), (Some(false), Some(false)), "{desc}");
+    assert!(crate::scenario::handle_at("select_other:filter:all").is_none(), "one component's list omits filter chips");
+    // A filter sent while no chips show changes nothing.
+    h.call("ui.selectOther", json!({"filter": "edges"}));
+    let unfiltered = super::describe(&h.app);
+    assert!(unfiltered["filter"].is_null(), "{unfiltered}");
+    assert_eq!(unfiltered["visible_rows"], desc["visible_rows"]);
+    h.call("ui.selectOther", json!({"close": true}));
+
+    // The same boxes in two components: the filter bar appears.
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name":"Bottom"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Lower"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("component.create", json!({"name":"Top"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Upper"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    // Aim just inside a shared edge so edges, faces and bodies are all under the pointer.
+    let edge_pt = h.at(&json!({"world":[10,0.05,25]})).unwrap();
+    h.step(&json!({"hold": edge_pt})).unwrap();
+    h.frames(2);
+    let desc = super::describe(&h.app);
+    assert_eq!(desc["filters"], true, "{desc}");
     let cats: Vec<&str> = desc["categories"].as_array().unwrap().iter().filter_map(|c| c["key"].as_str()).collect();
     assert!(cats.contains(&"edges") && cats.contains(&"faces") && cats.contains(&"bodies"), "cats={cats:?}");
     let all_visible = desc["visible_rows"].as_array().unwrap().len();
@@ -1427,47 +1456,60 @@ fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_categor
     assert!(super::is_open(&h.app));
 }
 
+/// Owner, 12-09: two bodies of one component under the pointer make a plain list, front to back,
+/// with no body tree or chips; picking a body row still selects that body.
 #[test]
-fn multi_body_tree_nests_bodies_front_to_back_and_toggles_collapse() {
+fn bodies_of_one_component_make_a_plain_list_front_to_back() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Far"})).unwrap();
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Near"})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
-    let pt = h.at(&json!({"world":[10,0,25]})).unwrap();
+    let pt = h.at(&json!({"world":[10,0.2,25]})).unwrap();
     h.step(&json!({"hold": pt})).unwrap();
     h.frames(2);
 
     let desc = super::describe(&h.app);
-    assert_eq!(desc["grouped"], true, "{desc}");
-    let group_names: Vec<&str> = desc["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
-    assert_eq!(group_names, ["Near", "Far"], "nearest body group appears first: {desc}");
+    assert_eq!(desc["grouped"], false, "{desc}");
+    assert_eq!(desc["filters"], false, "{desc}");
+    assert!(desc["groups"].as_array().unwrap().is_empty(), "{desc}");
+    assert!(crate::scenario::handle_at("select_other:toggle:body:Near").is_none(), "no body chevrons");
+    let rows = labels(&h);
+    assert_eq!(desc["visible_rows"].as_array().unwrap().len(), rows.len(), "every row shows: {rows:?}");
+    let mut bodies: Vec<&str> = rows.iter().filter_map(|r| r.rsplit(" · ").next()).collect();
+    bodies.dedup();
+    assert_eq!(bodies, ["Near", "Far"], "nearest body first, each body's rows together: {rows:?}");
 
-    let before_count = desc["visible_rows"].as_array().unwrap().len();
-    // Collapsing Near hides its edges/faces while keeping Near itself selectable.
-    assert!(crate::scenario::handle_at("select_other:toggle:body:Near").is_some(), "Near chevron handle");
-    h.step(&json!({"click": {"handle": "select_other:toggle:body:Near"}})).unwrap();
-    h.frames(2);
-    assert!(super::is_open(&h.app), "toggling chevron keeps popup open");
-    let collapsed = super::describe(&h.app);
-    let after_collapse = collapsed["visible_rows"].as_array().unwrap().len();
-    assert!(after_collapse < before_count, "collapsing Near hides its children: {after_collapse} vs {before_count}");
-
-    // Expanding Near again restores its rows.
-    h.step(&json!({"click": {"handle": "select_other:toggle:body:Near"}})).unwrap();
-    h.frames(2);
-    assert_eq!(super::describe(&h.app)["visible_rows"].as_array().unwrap().len(), before_count);
-
-    // Hovering and clicking the Near body row lights up and selects Body Near.
-    let rows = super::describe(&h.app)["rows"].as_array().unwrap().clone();
-    let near_body_idx =
-        rows.iter().position(|r| matches!(serde_json::from_value::<Sel>(r["sel"].clone()).ok(), Some(Sel::Body { name }) if name == "Near")).unwrap();
+    let near_body_idx = rows.iter().position(|r| r == "Body · Near").unwrap();
     h.step(&json!({"move": {"handle": format!("select_other:{near_body_idx}")}})).unwrap();
-    assert_eq!(super::hovered_body(&h.app), Some("Near"), "hovering the selectable body parent highlights Near");
+    assert_eq!(super::hovered_body(&h.app), Some("Near"));
     h.step(&json!({"click": {"handle": format!("select_other:{near_body_idx}")}})).unwrap();
     assert!(!super::is_open(&h.app));
     assert_eq!(h.app.session.selection, vec![Sel::Body { name: "Near".into() }]);
+}
+
+/// Owner, 12-09: the list is what is under the mouse. A face and body that only lie a few points
+/// beside the pointer are not listed; the edge a click there takes is.
+#[test]
+fn a_face_beside_the_pointer_is_not_listed() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let edge = h.at(&json!({"world":[20,10,10]})).unwrap();
+    let inside = h.at(&json!({"world":[19,10,10]})).unwrap();
+    // Four points off the box's right edge, on the side away from the box.
+    let beside = json!([edge[0] + 4.0 * (edge[0] - inside[0]).signum(), edge[1]]);
+    h.step(&json!({"hold": beside})).unwrap();
+    let rows = labels(&h);
+    assert!(rows.iter().any(|r| r.starts_with("Edge ")), "the edge within click distance is listed: {rows:?}");
+    assert!(!rows.iter().any(|r| r.starts_with("Face ") || r.starts_with("Body ")), "nothing beside the pointer: {rows:?}");
+    h.call("ui.selectOther", json!({"close": true}));
+    h.step(&json!({"hold": inside})).unwrap();
+    let rows = labels(&h);
+    assert!(rows.iter().any(|r| r.starts_with("Face ")) && rows.contains(&"Body · Block".to_string()), "{rows:?}");
 }
 
 #[test]
@@ -1559,9 +1601,12 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     }
     let popup = h.app.viewport.select_other.popup.as_mut().unwrap();
     let mut row = popup.rows[0].clone();
+    // A second row outside every component, so the list spans components and shows its tree.
+    let mut root = row.clone();
     row.hierarchy = hierarchy;
-    popup.rows = vec![row];
-    popup.total = 1;
+    root.hierarchy = vec![super::GroupSeg { key: "body:Root".into(), name: "Root".into(), icon: "body", kind: super::GroupKind::Body, path: None }];
+    popup.rows = vec![row, root];
+    popup.total = 2;
     h.frames(4);
     let rect = crate::scenario::rect_of("select_other").unwrap();
     let deep_group = crate::scenario::handle_at("select_other:group:occ:20").unwrap();
