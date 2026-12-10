@@ -37,7 +37,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, SolutionTarget, Start, Vec3, component_bodies, placement_moved, resolve_on_part,
+    Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, SolutionTarget, Start, Vec3, component_bodies, mismatch, placement_moved,
+    resolve_on_part,
 };
 use crate::{
     Document, IDENTITY, LinkTree, MAX_PLACEMENT_DEPTH, Mat, ModelState, Occurrence, apply_point, apply_vector, is_placement, mat_inverse, mat_mul,
@@ -373,7 +374,11 @@ impl Document {
         let Some(poses) = Poses::of(self) else { return false };
         (1..path.len().min(MAX_PLACEMENT_DEPTH + 1)).any(|at| {
             let Some(o) = path.get(at).and_then(|id| self.occurrences.iter().find(|o| o.id == *id)) else { return false };
-            placement_moved(&poses.local(path.get(..=at).unwrap_or_default(), o), &o.transform)
+            // A pick must see the placement the viewport shows, not the solver's write-back
+            // tolerance: a saved pose 2e-7 rad from the design still draws there, and the design
+            // frame this pick would use does not match the face under the pointer (#29937).
+            let (dt, da) = mismatch(&poses.local(path.get(..=at).unwrap_or_default(), o), &o.transform);
+            dt > 1e-9 || da > 1e-10
         })
     }
 
