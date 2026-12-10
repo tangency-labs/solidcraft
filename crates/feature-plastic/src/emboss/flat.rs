@@ -5,8 +5,8 @@
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::Curve;
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_math::prelude::*;

@@ -446,6 +446,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-develop",
  "solidcore-forms",
+ "solidcore-hlr",
  "solidcore-kernel",
  "solidcore-local",
  "solidcore-meshfit",
@@ -510,7 +511,17 @@ name = "solidcore-forms"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "solidcore-kernel",
+ "thiserror",
 ]
 
 [[package]]

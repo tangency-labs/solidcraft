@@ -36,8 +36,7 @@ not (
         | test(=cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes)
     ))
     | (package(solidcraft-ui-egui) & (
-        (binary(icon_audit) & test(=requested_menu_icons_have_artwork_and_match_manifest))
-        | test(=file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws)
+        test(=file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws)
         | test(=prefs::tests::smed_is_a_driver_choice_where_it_runs)
     ))
     | (package(solidcraft-kernel-solidcore) & test(=tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole))
@@ -141,6 +140,11 @@ filter = "binary(action_matrix) & test(=action_matrix_sample)"
 threads-required = 12
 priority = 100
 
+# The UI icon audit runs its parts on up to 12 threads (THREADS in crates/ui-egui/tests/icon_audit.rs).
+[[profile.ci.overrides]]
+filter = "package(solidcraft-ui-egui) & binary(icon_audit) & test(=requested_menu_icons_have_artwork_and_match_manifest)"
+threads-required = 12
+
 # The slowest tests start first, so a shard does not end with one of them running alone on a
 # core while the others sit idle. Medians from the CI test timings (the junit artifacts), slowest
 # first; a test over ~100 s belongs here (the medians of 24 full runs added the last ones, #14362).
@@ -182,7 +186,6 @@ filter = """
     | test(=preselect_tests::variable_fillet_round_trip)
     | test(=dialogs::dense::tests::a_saved_smooth_patch_reopens_with_its_setback)
     | test(=dialogs::dense::tests::no_reachable_fillet_option_state_is_refused_for_its_options)
-    | binary(icon_audit)
 ))
 """
 priority = 99

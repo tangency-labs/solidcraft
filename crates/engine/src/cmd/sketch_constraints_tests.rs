@@ -2519,6 +2519,24 @@ fn slot_caps_dimension_is_the_centre_to_centre_distance() {
     assert!((d["measured"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{d}");
 }
 
+/// #26202: a slot's two caps, both measured to their outer edges (`far`, the side of each cap
+/// the Dimension tool's click was on), give the slot's overall length; one cap to its outer edge
+/// measures from that edge to the other cap's inner edge.
+#[test]
+fn slot_caps_to_their_outer_edges_dimension_the_overall_length() {
+    let mut s = new_sketch();
+    // Caps of radius 5 centred at ±20: overall 40 + 5 + 5 = 50.
+    let sl = run(&mut s, "sketch.slot.center_point", json!({"center": [0, 0], "end": [20, 0], "width": 10}));
+    let curves = ids(&sl["curves"]);
+    let (right, left) = (curves[1].clone(), curves[3].clone());
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right, left], "driven": true}));
+    assert!((d["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{d}");
+    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::SlotOverallLength { .. })));
+    // The right cap's outer edge (x = 25) to the left cap's inner edge (x = −15): 40.
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right], "driven": true}));
+    assert!((d["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{d}");
+}
+
 /// Two arcs joined by two lines but bulging inward are not a slot's caps: their distance stays
 /// the gap between the edges, not a centre-to-centre distance.
 #[test]
@@ -2537,6 +2555,39 @@ fn inward_bulging_arc_pairs_keep_the_gap_dimension() {
         "{:?}",
         sk.constraints.iter().map(|c| &c.kind).collect::<Vec<_>>()
     );
+}
+
+/// A two-point fit spline between projected endpoints has no independent end directions until
+/// the user adds tangent handles. The failed constraint should point to that command (#29299).
+#[test]
+fn tangent_on_a_two_point_spline_between_projections_explains_how_to_bend_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reference"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [10, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Reference", "curve": "l1"}, {"sketch": "Reference", "curve": "l2"}]}));
+    let fit = run(&mut s, "sketch.spline.fit_point", json!({"points": ["l1.end", "l2.start"]}));
+    let spline = fit["curves"][0].as_str().unwrap();
+
+    let before = s.doc.to_json();
+    for (a, b) in [(spline, "l1"), ("l2", spline)] {
+        let err = s.execute("sketch.constraint.tangent", &json!({"a": a, "b": b})).unwrap_err().to_string();
+        assert!(err.contains("sketch.spline.handles") && err.contains(&format!("`{spline}`")), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    // Fixing the whole spline also fixes its direction. The ordinary refusal still applies.
+    run(&mut s, "sketch.constraint.fix", json!({"entity": spline}));
+    let err = s.execute("sketch.constraint.tangent", &json!({"a": spline, "b": "l1"})).unwrap_err().to_string();
+    assert!(err.contains("fixed") && !err.contains("sketch.spline.handles"), "{err}");
+    run(&mut s, "sketch.constraint.fix", json!({"entity": spline}));
+
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    for (a, b) in [(spline, "l1"), ("l2", spline)] {
+        let result = run(&mut s, "sketch.constraint.tangent", json!({"a": a, "b": b}));
+        assert_eq!(result["sketch"]["solved"], true);
+    }
 }
 
 /// #9735: the over-constrain conflict list named the refused dimension's own id — the trial
