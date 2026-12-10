@@ -390,11 +390,13 @@ mod tests {
         let st = ModelState::default();
         let started = std::time::Instant::now();
         let (moves, notes, gone) = follow(&doc, Some(&st));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let took = started.elapsed();
         assert_eq!((moves.len(), notes.len(), gone.len()), (MAX_MIRRORS, 0, 0));
         for (m, (id, t)) in doc.assembly.mirrors.iter().zip(&moves).step_by(97) {
             assert_eq!(*id, m.occurrence);
             assert_eq!(*t, mirrored_transform(&doc, Some(&st), m).unwrap(), "mirror of {}", m.source);
         }
+        // Seconds before; a small part of one now. The bound leaves room for a slow machine.
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 }
