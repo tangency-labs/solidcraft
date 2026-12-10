@@ -85,7 +85,9 @@ drag on a free part turns it about one steady axis: the world axis that points m
 the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
 face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
 angle, which sticks to multiples of 5°. The right button keeps the camera and the context menu. A
-camera preset that already uses Alt + left drag (Maya, HFSS, or Shift + Alt in Alias) keeps it.
+camera preset that already uses Alt + left drag (Maya, HFSS, or Shift + Alt in Alias) keeps it. On
+Linux, some window managers (Xfce, older GNOME, some KDE setups) take Alt + drag to move the
+window; set their window-move key to Super, or the drag never reaches SolidCraft.
 
 **Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
 drag: the part follows the pointer, the point you grabbed moving in the plane through it that

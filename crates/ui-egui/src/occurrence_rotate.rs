@@ -4,8 +4,9 @@
 //! - Alt alone: the world axis that points most at the viewer, through the centre of the part's
 //!   box, so from a standard view the part turns in the screen's plane.
 //! - Shift + Alt: the grabbed face's own axis, from its exact shape (`solidcraft_engine::snap`): a
-//!   flat face's normal through its centre, a round face's axis through its end's centre. A face
-//!   with neither turns about the part's axis as with Alt alone.
+//!   flat face's normal through the centre of its exact outline (`FlatOutline::centre`, the middle
+//!   of the box its edges and round edges cover), a round face's axis through its end's centre. A
+//!   face with neither turns about the part's axis as with Alt alone.
 //!
 //! The pointer drives the turn ring of the placement gizmo (`place_gizmo::turn_cue`): the angle is
 //! the pointer's way round the ring, and it sticks to multiples of 5° within a degree of them
@@ -93,15 +94,19 @@ fn centre_of(app: &SolveApp, path: &[u64]) -> Option<Vec3> {
     (!bb.is_empty() && c.is_finite()).then_some(c)
 }
 
-/// The grabbed face's own axis from its exact shape: a flat face's normal through its centre, or
-/// a round face's axis through the centre of one of its ends.
+/// The grabbed face's own axis from its exact shape: a flat face's normal through the centre of
+/// its exact outline, or a round face's axis through the centre of one of its ends.
 fn face_axis(app: &SolveApp, body: &str, index: usize, point: Vec3) -> Option<(Vec3, Vec3)> {
     let face = Sel::Face { body: body.to_string(), index, point };
-    solidcraft_engine::snap::snap_points_from(&app.session, &face)
-        .into_iter()
-        .filter(|(p, _)| matches!(p.kind, SnapKind::FaceCentre | SnapKind::Centre))
-        .find_map(|(p, from)| from.normal.and_then(Vec3::normalized).map(|n| (p.at, n)))
-        .filter(|(at, n)| at.is_finite() && n.is_finite())
+    let found = solidcraft_engine::snap::snap_points_from(&app.session, &face);
+    let picked = match crate::assemble_snap::flat_outline(&found) {
+        Some(flat) => flat.centre().zip(flat.normal.normalized()),
+        None => found
+            .into_iter()
+            .filter(|(p, _)| p.kind == SnapKind::Centre)
+            .find_map(|(p, from)| from.normal.and_then(Vec3::normalized).map(|n| (p.at, n))),
+    };
+    picked.filter(|(at, n)| at.is_finite() && n.is_finite())
 }
 
 /// The world axis nearest the view direction at `at`.

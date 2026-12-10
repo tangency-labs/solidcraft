@@ -21,7 +21,8 @@ use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Mat, apply_point, mat_inverse};
 use solidcraft_engine::snap::{SnapKind, snap_points_from};
-use solidcraft_viewport::point_snap::{SnapFace, SnapPoint, snap_faces, snap_points};
+use cad_geom::plane_geom::{FlatOutline, FlushTarget};
+use solidcraft_viewport::point_snap::{SnapPoint, snap_faces, snap_points};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -80,23 +81,18 @@ pub struct Point {
     pub axis: Option<Vec3>,
 }
 
-/// A flat face a drag snaps with: which face it is (its body and index), and its normal and
-/// outline points.
-#[derive(Clone, Debug)]
-pub struct Flat {
-    pub body: String,
-    pub face: usize,
-    pub shape: SnapFace,
-}
-
 /// What a drag snaps with: the dragged part's points and flat faces in its placement's own
-/// coordinates, and the other parts' in the world.
+/// coordinates, and the other parts' in the world, read once when the drag starts.
 #[derive(Clone, Debug, Default)]
 pub struct Points {
     pub own: Vec<Point>,
     pub targets: Vec<Point>,
-    pub own_faces: Vec<Flat>,
-    pub target_faces: Vec<Flat>,
+    /// The dragged part's flat faces, and which face each is (body, index).
+    pub own_faces: Vec<FlatOutline>,
+    pub own_names: Vec<(String, usize)>,
+    /// The other parts' flat faces, made ready once to be met flush, and which face each is.
+    pub target_faces: Vec<FlushTarget>,
+    pub target_names: Vec<(String, usize)>,
 }
 
 /// A face snap found for one frame: the move that puts the dragged part's face flush on the other
@@ -117,20 +113,33 @@ pub struct Snapped {
     pub kind: SnapKind,
 }
 
+/// A flat face's exact outline from the snap points its exact edges give it (`snap_points_from` on
+/// the face): its outward normal, its corners and edge middles, and each round edge as its centre
+/// and a point on its rim. `None` for a face that is not flat (it has no face centre). The
+/// face centre itself, found from the face's triangles, is left out.
+pub(crate) fn flat_outline(found: &[(solidcraft_engine::snap::SnapPoint, solidcraft_engine::snap::SnapSource)]) -> Option<FlatOutline> {
+    let normal = found.iter().find(|(p, _)| p.kind == SnapKind::FaceCentre).and_then(|(_, from)| from.normal)?;
+    let mut outline = FlatOutline { normal, ..Default::default() };
+    for (p, from) in found.iter().filter(|(_, from)| from.normal.is_some()) {
+        match (p.kind, from.edge) {
+            (SnapKind::FaceCentre, _) => {}
+            (SnapKind::Centre, Some(rim)) => outline.circles.push((p.at, rim)),
+            (SnapKind::Centre, None) => {}
+            _ => outline.points.push(p.at),
+        }
+    }
+    (!outline.points.is_empty() || !outline.circles.is_empty()).then_some(outline)
+}
+
 /// The points of the face `index` of `body` (world coordinates), with a centre's axis, and the
-/// face itself when it is flat: its outward normal and its exact outline's points.
-fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> (Vec<Point>, Option<Flat>) {
+/// face's exact outline when it is flat ([`flat_outline`]).
+fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> (Vec<Point>, Option<FlatOutline>) {
     let face = Sel::Face { body: body.to_string(), index, point: on };
     let found = snap_points_from(&app.session, &face);
-    // A flat face's points carry its normal; its centre comes from its triangles, so only the
-    // outline's points place it.
-    let flat = found.iter().find(|(p, _)| p.kind == SnapKind::FaceCentre).and_then(|(_, from)| from.normal).map(|normal| {
-        let outline = found.iter().filter(|(p, from)| p.kind != SnapKind::FaceCentre && from.normal.is_some()).map(|(p, _)| p.at).collect();
-        Flat { body: body.to_string(), face: index, shape: SnapFace { normal, outline } }
-    });
+    let flat = flat_outline(&found);
     let points =
         found.into_iter().map(|(p, from)| Point { at: p.at, kind: p.kind, axis: from.normal.filter(|_| p.kind == SnapKind::Centre) }).collect();
-    (points, flat.filter(|f| !f.shape.outline.is_empty()))
+    (points, flat)
 }
 
 /// The points a drag of the placement `path` snaps with: those of every face of its bodies, the
@@ -145,8 +154,8 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
         app.session.doc.body_frames(&app.session.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
     let placed = |name: &str| paths.get(name);
     let (mut own, grabbed) = face_points(app, body, face, at);
-    let mut own_faces: Vec<Flat> = grabbed.into_iter().collect();
-    let (mut targets, mut target_faces) = (Vec::new(), Vec::new());
+    let mut own_faces: Vec<(String, usize, FlatOutline)> = grabbed.into_iter().map(|f| (body.to_string(), face, f)).collect();
+    let (mut targets, mut target_faces, mut target_names) = (Vec::new(), Vec::new(), Vec::new());
     let (mut own_left, mut left) = (MAX_OWN_FACES, MAX_FACES);
     for b in &world.bodies {
         let place = placed(&b.name);
@@ -168,23 +177,22 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
             let (points, flat) = face_points(app, &b.name, f, Vec3::ZERO);
             if mine {
                 own.extend(points);
-                own_faces.extend(flat);
+                own_faces.extend(flat.map(|flat| (b.name.clone(), f, flat)));
             } else {
                 targets.extend(points);
-                target_faces.extend(flat);
+                // A target's plane and extent are worked out here, once, not on every frame.
+                if let Some(target) = flat.as_ref().and_then(FlatOutline::flush_target) {
+                    target_faces.push(target);
+                    target_names.push((b.name.clone(), f));
+                }
             }
         }
     }
     let local = |p: Vec3| apply_point(&inv, p);
     let own = own.into_iter().map(|p| Point { at: local(p.at), kind: p.kind, axis: p.axis.map(|a| local(a) - local(Vec3::ZERO)) }).collect();
-    let own_faces = own_faces
-        .into_iter()
-        .map(|f| Flat {
-            shape: SnapFace { normal: local(f.shape.normal) - local(Vec3::ZERO), outline: f.shape.outline.into_iter().map(local).collect() },
-            ..f
-        })
-        .collect();
-    Points { own, targets, own_faces, target_faces }
+    let own_names = own_faces.iter().map(|(name, f, _)| (name.clone(), *f)).collect();
+    let own_faces = own_faces.into_iter().map(|(_, _, flat)| placed_outline(&flat, &local)).collect();
+    Points { own, targets, own_faces, own_names, target_faces, target_names }
 }
 
 /// The face snap for a frame that would move the dragged placement (now at `world`) by `delta`,
@@ -194,19 +202,20 @@ pub fn flush(points: &Points, kinds: Kinds, proj: &Proj, view: Vec3, world: &Mat
     if !kinds.faces || points.own_faces.is_empty() {
         return None;
     }
-    let origin = apply_point(world, Vec3::ZERO);
-    let moving: Vec<SnapFace> = points
-        .own_faces
-        .iter()
-        .map(|f| SnapFace {
-            normal: apply_point(world, f.shape.normal) - origin,
-            outline: f.shape.outline.iter().map(|p| apply_point(world, *p)).collect(),
-        })
-        .collect();
-    let fixed: Vec<SnapFace> = points.target_faces.iter().map(|f| f.shape.clone()).collect();
-    let found = snap_faces(&moving, &fixed, delta, view, REACH, |p| proj.to_screen(p).map(|s| (s.x, s.y)))?;
-    let (own, target) = (points.own_faces.get(found.from)?, points.target_faces.get(found.to)?);
-    Some(Flush { delta: found.delta, own: (own.body.clone(), own.face), target: (target.body.clone(), target.face) })
+    let moving: Vec<FlatOutline> = points.own_faces.iter().map(|f| placed_outline(f, |p| apply_point(world, p))).collect();
+    let found = snap_faces(&moving, &points.target_faces, delta, view, REACH, |p| proj.to_screen(p).map(|s| (s.x, s.y)))?;
+    let (own, target) = (points.own_names.get(found.from)?, points.target_names.get(found.to)?);
+    Some(Flush { delta: found.delta, own: own.clone(), target: target.clone() })
+}
+
+/// `flat` placed by the point map `place` (a placement's matrix or its inverse): its points, its
+/// circles' centres and rims, and its normal as the difference of two placed points.
+fn placed_outline(flat: &FlatOutline, place: impl Fn(Vec3) -> Vec3) -> FlatOutline {
+    FlatOutline {
+        normal: place(flat.normal) - place(Vec3::ZERO),
+        points: flat.points.iter().map(|p| place(*p)).collect(),
+        circles: flat.circles.iter().map(|(c, rim)| (place(*c), place(*rim))).collect(),
+    }
 }
 
 /// The snap for a frame that would move the dragged placement (now at `world`) by `delta`, seen

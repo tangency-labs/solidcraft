@@ -10,7 +10,7 @@
 //! normal: the drag's move then goes on along that normal by the gap. Whether two faces face and
 //! overlap, and the gap, are `cad_geom::plane_geom::flush_gap`'s; this picks the pair on screen.
 
-use cad_geom::plane_geom::flush_gap;
+use cad_geom::plane_geom::{FlatOutline, FlushTarget, flush_gap};
 use cad_geom::vector::{distance_along, dot, length, unit, unit_ortho_vectors};
 use cad_values::Vec3;
 
@@ -91,15 +91,6 @@ pub fn snap_points(
     best.map(|(_, found)| found)
 }
 
-/// A flat face taking part in a snap, in world coordinates: its outward normal, and points of its
-/// exact outline (corners, the middles of straight edges, the centres of round edges), which lie
-/// in it and say how far it reaches.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SnapFace {
-    pub normal: Vec3,
-    pub outline: Vec<Vec3>,
-}
-
 /// A face snap found: the move that puts the moving face `from` flush on the fixed face `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceFound {
@@ -120,8 +111,8 @@ const FACING: f64 = 2e-4;
 /// from above does not pull the part down from any height. The move found is `delta` and then
 /// along the fixed face's normal by the gap: the faces end up in one plane, facing.
 pub fn snap_faces(
-    moving: &[SnapFace],
-    fixed: &[SnapFace],
+    moving: &[FlatOutline],
+    fixed: &[FlushTarget],
     delta: Vec3,
     view: Vec3,
     reach: f32,
@@ -133,9 +124,8 @@ pub fn snap_faces(
     let mut best: Option<(f32, FaceFound)> = None;
     for (j, f) in fixed.iter().enumerate() {
         for (i, m) in moving.iter().enumerate() {
-            let moved: Vec<Vec3> = m.outline.iter().map(|p| *p + delta).collect();
-            let Some((gap, n)) = flush_gap(m.normal, &moved, f.normal, &f.outline, FACING) else { continue };
-            let Some(at) = moved.first().copied() else { continue };
+            let Some((gap, n)) = flush_gap(m, delta, f, FACING) else { continue };
+            let Some(at) = m.anchor().map(|p| p + delta) else { continue };
             let (Some(screen), Some(step)) = (to_screen(at), to_screen(at + side)) else { continue };
             let d = (gap.abs() as f32) * dist(screen, step);
             if d.is_finite() && d <= reach && best.as_ref().is_none_or(|(b, _)| d < *b) {
@@ -183,10 +173,14 @@ mod tests {
         assert_eq!(found.map(|f| f.to), Some(1));
     }
 
-    /// The square face 0..10 at `z` looking along `normal` (+z or -z), by its four corners.
-    fn square(z: f64, up: bool) -> SnapFace {
-        let outline = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec3::new(x, y, z)).to_vec();
-        SnapFace { normal: Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }), outline }
+    /// The square 0..10 at `z` facing up or down, by its four corners.
+    fn square(z: f64, up: bool) -> FlatOutline {
+        let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec3::new(x, y, z)).to_vec();
+        FlatOutline { normal: Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }), points, circles: Vec::new() }
+    }
+
+    fn target(f: &FlatOutline) -> FlushTarget {
+        f.flush_target().expect("a target")
     }
 
     /// Seen from the side, one screen unit per model unit: x across, z up.
@@ -199,25 +193,25 @@ mod tests {
     /// sideways part of the drag is kept.
     #[test]
     fn a_face_within_reach_lands_flush_on_the_face_it_faces() {
-        let bottom = square(12.0, false);
-        let top = square(10.0, true);
+        let bottom = [square(12.0, false)];
+        let top = [target(&square(10.0, true))];
         let view = Vec3::new(0.0, -1.0, 0.0);
-        let found =
-            snap_faces(std::slice::from_ref(&bottom), std::slice::from_ref(&top), Vec3::new(3.0, 0.0, -0.5), view, 3.0, side_on).expect("in reach");
+        let found = snap_faces(&bottom, &top, Vec3::new(3.0, 0.0, -0.5), view, 3.0, side_on).expect("in reach");
         assert_eq!(found.delta, Vec3::new(3.0, 0.0, -2.0));
         // Out of reach, facing the same way, or beside it with no overlap: nothing.
-        assert!(snap_faces(std::slice::from_ref(&bottom), std::slice::from_ref(&top), Vec3::new(0.0, 0.0, 5.0), view, 3.0, side_on).is_none());
-        assert!(snap_faces(&[square(12.0, true)], std::slice::from_ref(&top), Vec3::ZERO, view, 3.0, side_on).is_none());
-        assert!(snap_faces(&[bottom], &[top], Vec3::new(20.0, 0.0, -1.0), view, 3.0, side_on).is_none());
+        assert!(snap_faces(&bottom, &top, Vec3::new(0.0, 0.0, 5.0), view, 3.0, side_on).is_none());
+        assert!(snap_faces(&[square(12.0, true)], &top, Vec3::ZERO, view, 3.0, side_on).is_none());
+        assert!(snap_faces(&bottom, &top, Vec3::new(20.0, 0.0, -1.0), view, 3.0, side_on).is_none());
     }
 
-    /// Seen straight down the normal, the gap still counts by its own length: a face far below
+    /// Seen straight down the normal, the gap still counts by its length: a face far below
     /// does not pull the part down.
     #[test]
     fn a_gap_along_the_view_counts_by_its_length() {
-        let found = snap_faces(&[square(40.0, false)], &[square(10.0, true)], Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 3.0, top);
-        assert!(found.is_none());
-        let found = snap_faces(&[square(11.0, false)], &[square(10.0, true)], Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 3.0, top);
+        let top_face = [target(&square(10.0, true))];
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        assert!(snap_faces(&[square(40.0, false)], &top_face, Vec3::ZERO, down, 3.0, top).is_none());
+        let found = snap_faces(&[square(11.0, false)], &top_face, Vec3::ZERO, down, 3.0, top);
         assert_eq!(found.map(|f| f.delta), Some(Vec3::new(0.0, 0.0, -1.0)));
     }
 
