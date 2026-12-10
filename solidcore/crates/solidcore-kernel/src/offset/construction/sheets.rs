@@ -2402,7 +2402,10 @@ fn prove_patches(
 /// # Errors
 ///
 /// Those of `judge`.
-fn judge_patches<T>(jobs: &[ProofJob<'_>], judge: impl Fn(&ProofJob<'_>) -> Result<T>) -> Result<Vec<T>> {
+fn judge_patches<T>(
+    jobs: &[ProofJob<'_>],
+    judge: impl Fn(&ProofJob<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
     jobs.iter().map(judge).collect()
 }
 
