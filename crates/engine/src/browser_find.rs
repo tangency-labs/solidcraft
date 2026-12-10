@@ -251,11 +251,12 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
 /// What a construction feature (a plane, axis or point: `FeatureKind::is_construction`) selects.
 /// The browser's Construction rows and the search both use it, so a found item selects as its row does.
 pub fn construction_sel(f: &Feature) -> Sel {
-    let name = f.name.clone();
+    // With its id: another feature can share its name (#28984).
+    let (name, feature) = (f.name.clone(), Some(f.id));
     match f.kind {
-        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name },
-        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name },
-        _ => Sel::Plane { name },
+        FeatureKind::ConstructionPoint { .. } => Sel::ConstructionPoint { name, feature },
+        FeatureKind::ConstructionAxis { .. } => Sel::Axis { name, feature },
+        _ => Sel::Plane { name, feature },
     }
 }
 

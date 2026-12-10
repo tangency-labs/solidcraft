@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{ignored, Result, SolidError};
+use crate::error::{ignored, native_failure, Result, SolidError};
 use crate::geom::assert_array::AssertArray;
 use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
@@ -953,16 +953,102 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
-/// Remove the importer's margins only from widths the check refuses. The edge's
+/// Re-enclose a copied boundary whose old width exceeds the result's limit.
+/// Build missing trims on the copy before proving the widths it will keep.
+pub(crate) fn tighten_copied_edge_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    copied: &BTreeSet<EdgeId>,
+) -> Result<()> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    for &e in copied {
+        k.check_cancelled(OP)?;
+        if !b
+            .edges()
+            .get(e)
+            .is_some_and(|edge| edge.tolerance.is_finite() && edge.tolerance >= limit)
+        {
+            continue;
+        }
+        // A failed tightening leaves the boundary as the merge produced it.
+        let _ = native_failure(b.with_rollback(
+            |b| {
+                if !prepare_copied_edge_trims(k, b, e)? {
+                    return Ok(false);
+                }
+                Ok(tighten_wide_tolerances(k, b, [e])?.0 != 0)
+            },
+            |r| matches!(r, Ok(true)),
+        ))?;
+    }
+    Ok(())
+}
+
+/// Give the edge and its ends the trims the tolerance proof will check.
+fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Result<bool> {
+    let mut edges = BTreeSet::from([candidate]);
+    for v in edge::vertices(b, candidate, None)?.into_iter().flatten() {
+        edges.extend(vertex::edges(b, v, None)?);
+    }
+    for e in edges {
+        k.check_cancelled(OP)?;
+        for f in edge::faces(b, e, None)? {
+            // These gap bounds can read a surface on its net. A separate definition
+            // needs its own bound before this pass can tighten the copied edge.
+            if b.face(f)?
+                .surface
+                .as_ref()
+                .and_then(Surface::procedural_definition)
+                .is_some_and(|definition| definition.bound() != 0.0)
+            {
+                return Ok(false);
+            }
+        }
+        let edge = b.edge(e)?;
+        let (interval, width) = (edge.interval, edge.tolerance);
+        let mut built_trim = false;
+        for eu in b.edge(e)?.edgeuses.clone() {
+            if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                let fetch = k.with_held_trim_raise_ref(|k| {
+                    eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)
+                })?;
+                fetch.status?;
+                built_trim = true;
+            }
+        }
+        if b.edge(e)?.interval != interval {
+            return Ok(false);
+        }
+        // The candidate's trims enter the tightening proof below. A neighbour
+        // keeps its width, so prove that its new trims would raise nothing.
+        if e != candidate
+            && built_trim
+            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width / 2.0)?.is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Remove excess width only from edge tolerances at or past the body's limit. The edge's
 /// tube covers both the distance to each surface and the distance to every trim;
 /// at each end, the vertex bounds the two incident curve ends' separation by
 /// twice its largest gap. All curves, trims, surfaces and points stay in place.
-pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+/// The candidate list may include edges that cleanup removed from the body.
+pub(super) fn tighten_wide_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    candidates: impl IntoIterator<Item = EdgeId>,
+) -> Result<(usize, usize)> {
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
-    for e in b.edge_list().to_vec() {
-        let width = b.edge(e)?.tolerance;
+    for e in candidates {
+        let Some(edge) = b.edges().get(e) else {
+            continue;
+        };
+        let width = edge.tolerance;
         if !width.is_finite() || width < limit {
             continue;
         }
@@ -1012,6 +1098,7 @@ pub(super) fn tighten_wide_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<(u
     }
     let mut tightened_vertices = 0;
     for (v, gap) in ends {
+        k.check_cancelled(OP)?;
         let width = b.vertex(v)?.tolerance;
         if !width.is_finite() || width < limit {
             continue;
@@ -1040,18 +1127,14 @@ type OtherNeeds = (f64, Vec<(VertexId, f64)>);
 
 /// The width edge `e` needs for [`tighten_wide_tolerances`] but for its edge/face gap, and the
 /// bounds at its vertices that prove it, or `None` where the edge is not tightened whatever
-/// that gap is: an edge use without its trim, a trim whose gap is not enclosed, a vertex whose
-/// bound is not, or a width of `limit` or more.
+/// that gap is: a required trim is missing, a stored trim's gap is not enclosed, a vertex's
+/// bound is not enclosed, or the required width reaches `limit`.
 fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
     // A mated pair can store its common trim on either use.
-    let mut all_trimmed = true;
     for &eu in &b.edge(e)?.edgeuses {
         if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
-            all_trimmed = false;
+            return Ok(None);
         }
-    }
-    if !all_trimmed {
-        return Ok(None);
     }
     let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
         return Ok(None);
