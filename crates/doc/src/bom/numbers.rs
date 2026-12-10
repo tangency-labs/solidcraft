@@ -95,14 +95,19 @@ pub(super) fn saved(doc: &Document, source: u64, view: View) -> Option<&ItemNumb
     doc.assembly.item_numbers.iter().find(|n| n.source == source && n.view == view)
 }
 
-/// The views whose saved numbers differ from `before` to `after`, each numbered in both: those a
-/// step renumbered, which its undo puts back ([`put_back`]). A view numbered for the first time is
-/// not one: it saved the numbers it showed, and they stay when the step is undone.
-pub fn renumbered_views(before: &Document, after: &Document) -> Vec<(u64, View)> {
+/// The views whose saved numbers differ from `before` to `after`: those a step renumbered, which its
+/// undo puts back ([`put_back`]). A view numbered in both counts when its numbers changed. A view
+/// numbered for the first time counts when it is one of `numbered`, the views a command numbered on
+/// purpose (a renumber, an item set): undone, it is unnumbered again. Otherwise it saved the numbers
+/// it showed (a parts list placed, a new row), and they stay when the step is undone.
+pub fn renumbered_views(before: &Document, after: &Document, numbered: &[(u64, View)]) -> Vec<(u64, View)> {
     let mut views = Vec::new();
     for now in &after.assembly.item_numbers {
         let view = (now.source, now.view);
-        let changed = saved(before, now.source, now.view).is_some_and(|then| saved(after, now.source, now.view) != Some(then));
+        let changed = match saved(before, now.source, now.view) {
+            Some(then) => saved(after, now.source, now.view) != Some(then),
+            None => numbered.contains(&view),
+        };
         if changed && !views.contains(&view) {
             views.push(view);
         }

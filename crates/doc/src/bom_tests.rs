@@ -683,21 +683,24 @@ fn a_view_numbered_twice_keeps_its_first_numbering() {
 }
 
 /// The views a step renumbered (#3874) are those numbered before and after it with other numbers:
-/// a view numbered for the first time isn't one, nor a view left as it was.
+/// a view numbered for the first time isn't one unless a command numbered it on purpose, nor a view
+/// left as it was.
 #[test]
 fn renumbered_views_are_those_numbered_before_and_after_that_changed() {
     let (mut doc, _) = three_parts();
     let top = Request { view: View::FirstLevel, ..Request::default() };
     let unnumbered = doc.clone();
     assert!(numbered(&mut doc, Request::default(), RENUMBER));
-    assert_eq!(renumbered_views(&unnumbered, &doc), [], "numbered for the first time");
+    assert_eq!(renumbered_views(&unnumbered, &doc, &[]), [], "numbered for the first time");
+    let on_purpose = [(0, View::PartsOnly)];
+    assert_eq!(renumbered_views(&unnumbered, &doc, &on_purpose), on_purpose, "numbered for the first time on purpose");
     let flat = doc.clone();
     assert!(numbered(&mut doc, top, RENUMBER));
-    assert_eq!(renumbered_views(&flat, &doc), [], "flat as it was, top new");
+    assert_eq!(renumbered_views(&flat, &doc, &[]), [], "flat as it was, top new");
     let both = doc.clone();
     assert!(numbered(&mut doc, Request::default(), Numbering::Renumber { start: 10, step: 1, order: Order::List }));
-    assert_eq!(renumbered_views(&both, &doc), [(0, View::PartsOnly)]);
-    assert_eq!(renumbered_views(&doc, &doc), []);
+    assert_eq!(renumbered_views(&both, &doc, &[]), [(0, View::PartsOnly)]);
+    assert_eq!(renumbered_views(&doc, &doc, &on_purpose), [], "named but left as it was");
 }
 
 /// Putting back the views a step renumbered gives each the numbers the step's document has, or

@@ -686,6 +686,33 @@ fn a_parts_list_renumber_is_one_undo_step_of_the_drawing() {
     assert_eq!(s.undo.len(), steps, "nothing changed, no step");
 }
 
+/// A list whose view has no saved numbers (Design's undo took back the step before it was placed:
+/// the list stays, the numbers go) renumbered from 10: Ctrl+Z in Drawing puts back the numbers it
+/// showed, the view unnumbered again, and redo puts 10 back (CodeRabbit on #22861).
+#[test]
+fn a_first_renumber_of_an_unnumbered_view_is_undone_to_the_numbers_it_showed() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.model_focus = true;
+    s.execute("component.metadata.set", &json!({"component": "Bolt", "description": "Bolt M6"})).unwrap();
+    s.model_focus = false;
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    s.model_focus = true;
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.model_focus = false;
+    assert!(s.doc.assembly.item_numbers.is_empty(), "Design's undo took the saved numbers");
+    let before = shown(&s, list);
+    assert_eq!(before, [item("1", "B-200"), item("2", "P-100")]);
+    renumber(&mut s, json!({"start": 10}));
+    let renumbered = [item("10", "B-200"), item("11", "P-100")];
+    assert_eq!(shown(&s, list), renumbered);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), before, "Ctrl+Z in Drawing puts back the numbers it showed");
+    assert!(s.doc.assembly.item_numbers.is_empty(), "and the view is unnumbered again");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), renumbered, "redo renumbers again");
+}
+
 /// A renumber inside a batch that is coalesced into one undo step (as Move/Copy does) keeps the
 /// views it renumbered: one Ctrl+Z in Drawing puts the numbers back with the batch's other change.
 #[test]

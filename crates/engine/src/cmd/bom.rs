@@ -608,6 +608,8 @@ pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, 
     let numbers = bom::number(&mut Tree::new(&s.doc, &state), &request, how).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(numbers) = numbers {
         save_numbers(s, numbers);
+        // Numbered on purpose: a drawing step's undo puts it back, even to no numbers at all.
+        s.numbered_views.push((request.source, request.view));
     }
     let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
