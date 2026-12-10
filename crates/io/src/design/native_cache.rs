@@ -252,7 +252,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
     // Fewer states. The bodies are encoded already: a state costs the slices it adds.
-    let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
+    let size = |s: &usize| encoded.slices.get(*s).map_or(0, |bytes| bytes.len());
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
         .iter()
@@ -353,7 +353,7 @@ fn partial_note(failures: &[String], left_out: usize) -> String {
 /// every placed copy shows.
 struct Encoded {
     /// Each stored body's encoding (kept apart: only what a cache keeps is copied into its payload).
-    slices: Vec<Vec<u8>>,
+    slices: Vec<Arc<Vec<u8>>>,
     /// Each model body's slice, with the part (its index in `parts`) and the matrix of a placed copy.
     bodies: Vec<(usize, Option<(usize, [[f64; 4]; 4])>)>,
     /// Each placed part's slice.
@@ -543,6 +543,210 @@ impl<'a> BodyEncodeKey<'a> {
     }
 }
 
+/// Most verified body encodings kept across saves in [`BODY_ENCODING_CACHE`].
+const MAX_CACHED_ENCODINGS: usize = 256;
+/// Byte budget for verified encoded body slices in [`BODY_ENCODING_CACHE`].
+const MAX_CACHED_ENCODING_BYTES: usize = 128 << 20;
+
+static BODY_ENCODING_CACHE: std::sync::LazyLock<std::sync::Mutex<BodyEncodingCache>> = std::sync::LazyLock::new(Default::default);
+
+struct CachedEncodingNode {
+    hash: u64,
+    key: solidcraft_kernel::WeakEncodeIdentity,
+    bytes: Arc<Vec<u8>>,
+    digest: [u8; 32],
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded LRU cache of verified body encodings (native B-rep or mesh) keyed by weak
+/// [`solidcraft_kernel::WeakEncodeIdentity`] so unchanged bodies are not re-encoded across saves,
+/// dead bodies are not pinned in memory, and dropped allocations cannot suffer pointer reuse (ABA).
+struct BodyEncodingCache {
+    buckets: std::collections::HashMap<u64, Vec<usize>>,
+    nodes: Vec<Option<CachedEncodingNode>>,
+    free: Vec<usize>,
+    live: usize,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl Default for BodyEncodingCache {
+    fn default() -> Self {
+        Self::with_limits(MAX_CACHED_ENCODINGS, MAX_CACHED_ENCODING_BYTES)
+    }
+}
+
+impl BodyEncodingCache {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            buckets: std::collections::HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            live: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn find(&self, hash: u64, body: &solidcraft_kernel::Body) -> Option<usize> {
+        self.buckets.get(&hash)?.iter().copied().find(|&idx| self.nodes.get(idx).and_then(Option::as_ref).is_some_and(|node| node.key.matches(body)))
+    }
+
+    fn attach_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head
+            && let Some(head_node) = self.nodes.get_mut(h).and_then(Option::as_mut)
+        {
+            head_node.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes.get(idx).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        match prev {
+            Some(p) => {
+                if let Some(prev_node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                    prev_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(next_node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+                    next_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.attach_front(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) {
+        self.detach(idx);
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) else {
+            return;
+        };
+        self.live = self.live.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(node.bytes.len());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.buckets.entry(node.hash) {
+            entry.get_mut().retain(|&slot| slot != idx);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        self.free.push(idx);
+    }
+
+    fn prune_dead_in_bucket(&mut self, hash: u64) {
+        let Some(slots) = self.buckets.get(&hash) else {
+            return;
+        };
+        let dead: Vec<usize> =
+            slots.iter().copied().filter(|&idx| self.nodes.get(idx).and_then(Option::as_ref).is_some_and(|node| !node.key.is_alive())).collect();
+        for idx in dead {
+            self.remove_slot(idx);
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        let dead: Vec<usize> =
+            self.nodes.iter().enumerate().filter_map(|(idx, slot)| slot.as_ref().is_some_and(|node| !node.key.is_alive()).then_some(idx)).collect();
+        for idx in dead {
+            self.remove_slot(idx);
+        }
+    }
+
+    fn get(&mut self, body: &solidcraft_kernel::Body) -> Option<(Arc<Vec<u8>>, [u8; 32])> {
+        let hash = solidcraft_kernel::WeakEncodeIdentity::hash_body(body);
+        let Some(idx) = self.find(hash, body) else {
+            self.prune_dead_in_bucket(hash);
+            return None;
+        };
+        self.move_to_front(idx);
+        self.nodes.get(idx).and_then(Option::as_ref).map(|node| (Arc::clone(&node.bytes), node.digest))
+    }
+
+    fn insert(&mut self, body: &solidcraft_kernel::Body, bytes: Arc<Vec<u8>>, digest: [u8; 32]) {
+        let entry_bytes = bytes.len();
+        if self.max_entries == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+        let hash = solidcraft_kernel::WeakEncodeIdentity::hash_body(body);
+        if let Some(idx) = self.find(hash, body) {
+            if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+                self.bytes = self.bytes.saturating_sub(node.bytes.len()).saturating_add(entry_bytes);
+                node.bytes = bytes;
+                node.digest = digest;
+            }
+            self.move_to_front(idx);
+            if self.bytes > self.max_bytes {
+                self.prune_dead();
+                while self.bytes > self.max_bytes {
+                    let Some(victim) = self.tail else { break };
+                    if victim == idx {
+                        break;
+                    }
+                    self.remove_slot(victim);
+                }
+            }
+            return;
+        }
+        if self.live >= self.max_entries || self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            self.prune_dead();
+            while self.live >= self.max_entries || self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+                let Some(victim) = self.tail else { break };
+                self.remove_slot(victim);
+            }
+        }
+        let key = body.weak_encode_identity();
+        let node = CachedEncodingNode { hash, key, bytes, digest, prev: None, next: None };
+        let idx = if let Some(slot) = self.free.pop() {
+            if let Some(entry) = self.nodes.get_mut(slot) {
+                *entry = Some(node);
+            }
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.live = self.live.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        self.attach_front(idx);
+        self.buckets.entry(hash).or_default().push(idx);
+    }
+}
+
 impl Encoded {
     fn of(model: &SavedModel, document: &[u8]) -> Result<Self> {
         // What to encode: every body, and the part every placed copy shows.
@@ -583,47 +787,86 @@ impl Encoded {
                 body_to_unique.push(u);
             }
         }
+        let mut results: Vec<Option<std::result::Result<(Arc<Vec<u8>>, [u8; 32]), String>>> = vec![None; unique_bodies.len()];
+        let mut misses: Vec<(usize, &solidcraft_kernel::Body)> = Vec::new();
+        {
+            let mut cache = BODY_ENCODING_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (u, &b) in unique_bodies.iter().enumerate() {
+                if let Some((bytes, sha)) = cache.get(b) {
+                    if let Some(slot) = results.get_mut(u) {
+                        *slot = Some(Ok((bytes, sha)));
+                    }
+                } else {
+                    misses.push((u, b));
+                }
+            }
+        }
         #[cfg(test)]
-        ENCODED_UNIQUE.with(|n| n.set(n.get() + unique_bodies.len()));
+        ENCODED_UNIQUE.with(|n| n.set(n.get() + misses.len()));
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
         // another body. Then no state that holds it is kept (a state lists all of its bodies, so
         // it cannot be kept without one), and opening the design evaluates those again; when
         // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
-        let encoded = solidcraft_kernel::map_on_threads(&unique_bodies, 16, |b| {
-            if b.is_mesh() {
-                let Some(bytes) = encode_mesh_body(b) else {
-                    return Err("mesh body could not be encoded".into());
-                };
-                let Some(back) = decode_mesh_body(&bytes) else {
-                    return Err("mesh body could not be decoded back".into());
-                };
-                if !same_mesh(b, &back) {
-                    return Err("mesh body differed on round-trip".into());
+        if !misses.is_empty() {
+            let miss_bodies: Vec<&solidcraft_kernel::Body> = misses.iter().map(|&(_, b)| b).collect();
+            let encoded = solidcraft_kernel::map_on_threads(&miss_bodies, 16, |b| {
+                if b.is_mesh() {
+                    let Some(bytes) = encode_mesh_body(b) else {
+                        return Err("mesh body could not be encoded".into());
+                    };
+                    let Some(back) = decode_mesh_body(&bytes) else {
+                        return Err("mesh body could not be decoded back".into());
+                    };
+                    if !same_mesh(b, &back) {
+                        return Err("mesh body differed on round-trip".into());
+                    }
+                    return Ok(bytes);
                 }
-                return Ok(bytes);
+                let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
+                let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
+                let (fa, ea, va, sa) = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
+                let (fb, eb, vb, sb) = (back.face_count(), back.edge_count(), back.vertex_count(), back.shell_count());
+                if (fa, ea, va, sa) != (fb, eb, vb, sb) {
+                    return Err(format!(
+                        "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
+                    ));
+                }
+                Ok(bytes)
+            });
+            let mut to_cache: Vec<(&solidcraft_kernel::Body, Arc<Vec<u8>>, [u8; 32])> = Vec::new();
+            for ((u, b), res) in misses.into_iter().zip(encoded) {
+                let outcome = match res {
+                    Some(Ok(bytes)) => {
+                        let sha: [u8; 32] = Sha256::digest(&bytes).into();
+                        let arc = Arc::new(bytes);
+                        to_cache.push((b, Arc::clone(&arc), sha));
+                        Ok((arc, sha))
+                    }
+                    Some(Err(d)) => Err(d),
+                    None => Err("body encoding worker failed".to_string()),
+                };
+                if let Some(slot) = results.get_mut(u) {
+                    *slot = Some(outcome);
+                }
             }
-            let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
-            let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
-            let (fa, ea, va, sa) = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
-            let (fb, eb, vb, sb) = (back.face_count(), back.edge_count(), back.vertex_count(), back.shell_count());
-            if (fa, ea, va, sa) != (fb, eb, vb, sb) {
-                return Err(format!(
-                    "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
-                ));
+            if !to_cache.is_empty() {
+                let mut cache = BODY_ENCODING_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (b, arc, sha) in to_cache {
+                    cache.insert(b, arc, sha);
+                }
             }
-            Ok(bytes)
-        });
+        }
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
-        let mut unique_slices = Vec::with_capacity(encoded.len());
-        let mut failed_unique = vec![false; encoded.len()];
+        let mut unique_slices = Vec::with_capacity(results.len());
+        let mut failed_unique = vec![false; results.len()];
         let mut failures = Vec::new();
-        for (u, res) in encoded.into_iter().enumerate() {
+        for (u, res) in results.into_iter().enumerate() {
             let detail = match res {
-                Some(Ok(bytes)) => {
+                Some(Ok((bytes, sha))) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(sha).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -1025,3 +1268,150 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
 }
 
 pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec3;
+    use solidcraft_kernel::{FacePaint, Paint};
+
+    fn test_saved_model(bodies: Vec<solidcraft_kernel::Body>) -> SavedModel {
+        let records: Vec<Value> = (0..bodies.len())
+            .map(|i| json!({"name": format!("Body{i}"), "feature": 1, "component": 0, "key": "0000000000000001", "names": 0, "body": i}))
+            .collect();
+        let state = json!({
+            "bodies": [[0, bodies.len()]], "sketches": [], "body_counter": 7, "sheets": [], "construct": [], "threads": [],
+            "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": [],
+        });
+        SavedModel {
+            records: json!({
+                "features": [{"id": 1, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": 0}],
+                "states": [state], "model_bodies": records, "names": [{"faces": [], "info": []}], "sketches": [], "sheets": [],
+                "threads": [], "rounds": [], "sketch_key_sets": [{"set": [], "drop": []}], "named_faces": [],
+            }),
+            bodies,
+        }
+    }
+
+    fn test_mesh_body() -> Result<solidcraft_kernel::Body> {
+        let p = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
+        let t = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        solidcraft_kernel::mesh_body(&p, &t).map_err(|e| invalid(e.to_string()))
+    }
+
+    fn encoded_delta<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let out = f();
+        let delta = ENCODED_UNIQUE.with(std::cell::Cell::get) - before;
+        (out, delta)
+    }
+
+    #[test]
+    fn consecutive_saves_of_unchanged_native_and_mesh_design_encode_once() -> Result<()> {
+        let doc = Document::new("Unchanged");
+        let native = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).map_err(|e| invalid(e.to_string()))?;
+        let mesh = test_mesh_body()?.with_color(Some([0.25, 0.5, 0.75]));
+        let model = test_saved_model(vec![native, mesh]);
+
+        let (first, first_encoded) = encoded_delta(|| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)));
+        let first = first?;
+        assert_eq!(first_encoded, 2, "first save must encode both the native and mesh bodies");
+
+        let (second, second_encoded) = encoded_delta(|| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)));
+        let second = second?;
+        assert_eq!(second_encoded, 0, "second save of unchanged bodies must hit the encoding cache");
+        assert_eq!(first, second, "cached save must produce byte-for-byte identical container bytes");
+
+        let restored = DesignContainerReader::new(Cursor::new(&second))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        assert_eq!(restored.bodies.len(), 2);
+        assert!(!restored.bodies[0].is_mesh());
+        assert!(restored.bodies[1].is_mesh());
+        assert_eq!(restored.bodies[1].color(), Some([0.25, 0.5, 0.75]));
+        Ok(())
+    }
+
+    #[test]
+    fn modifying_or_adding_body_reencodes_only_changed_body() -> Result<()> {
+        let doc = Document::new("Modified");
+        let native = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).map_err(|e| invalid(e.to_string()))?;
+        let mesh = test_mesh_body()?;
+        let initial = test_saved_model(vec![native.clone(), mesh.clone()]);
+
+        let (bytes_v1, enc_v1) = encoded_delta(|| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&initial)));
+        let bytes_v1 = bytes_v1?;
+        assert_eq!(enc_v1, 2);
+
+        // Modify only the native body's paint (same B-rep record, different metadata); mesh stays unchanged.
+        let painted_native = native.clone().with_paint(Some(Paint {
+            opacity: 0.6,
+            faces: vec![FacePaint { face: 0, color: [0.9, 0.1, 0.1], opacity: 0.8, name: None }],
+            name: None,
+            layer: None,
+        }));
+        let modified = test_saved_model(vec![painted_native, mesh.clone()]);
+        let (bytes_v2, enc_v2) = encoded_delta(|| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&modified)));
+        let bytes_v2 = bytes_v2?;
+        assert_eq!(enc_v2, 1, "only the modified native body must re-encode");
+        assert_ne!(bytes_v1, bytes_v2);
+
+        let restored_v2 = DesignContainerReader::new(Cursor::new(&bytes_v2))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        assert_eq!(restored_v2.bodies.len(), 2);
+        assert_eq!(restored_v2.bodies[0].paint().map(|p| p.faces.len()), Some(1));
+        assert!(restored_v2.bodies[1].is_mesh());
+
+        // Add a third body while keeping the modified native and mesh bodies unchanged.
+        let extra = solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).map_err(|e| invalid(e.to_string()))?;
+        let added = test_saved_model(vec![modified.bodies[0].clone(), mesh, extra]);
+        let (bytes_v3, enc_v3) = encoded_delta(|| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&added)));
+        let bytes_v3 = bytes_v3?;
+        assert_eq!(enc_v3, 1, "only the newly added body must encode");
+
+        let restored_v3 = DesignContainerReader::new(Cursor::new(&bytes_v3))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        assert_eq!(restored_v3.bodies.len(), 3);
+        assert_eq!(restored_v3.bodies[0].paint().map(|p| p.faces.len()), Some(1));
+        assert!(restored_v3.bodies[1].is_mesh());
+        assert!(!restored_v3.bodies[2].is_mesh());
+        Ok(())
+    }
+
+    #[test]
+    fn body_encoding_cache_eviction_stays_bounded() -> Result<()> {
+        let mut cache = BodyEncodingCache::with_limits(2, 10);
+        let b1 = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).map_err(|e| invalid(e.to_string()))?;
+        let b2 = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)).map_err(|e| invalid(e.to_string()))?;
+        let b3 = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).map_err(|e| invalid(e.to_string()))?;
+
+        // Oversized entry exceeding max_bytes is never stored.
+        cache.insert(&b1, Arc::new(vec![0u8; 11]), [0u8; 32]);
+        assert_eq!(cache.live, 0);
+        assert_eq!(cache.bytes, 0);
+
+        cache.insert(&b1, Arc::new(vec![1u8; 4]), [1u8; 32]);
+        cache.insert(&b2, Arc::new(vec![2u8; 4]), [2u8; 32]);
+        assert_eq!(cache.live, 2);
+        assert_eq!(cache.bytes, 8);
+
+        // Touch b1 so b2 becomes LRU, then insert b3 (4 bytes): b2 must be evicted to stay within max_entries=2.
+        assert!(cache.get(&b1).is_some());
+        cache.insert(&b3, Arc::new(vec![3u8; 4]), [3u8; 32]);
+        assert_eq!(cache.live, 2);
+        assert_eq!(cache.bytes, 8);
+        assert!(cache.get(&b1).is_some(), "MRU entry must stay cached");
+        assert!(cache.get(&b2).is_none(), "LRU entry must be evicted");
+        assert!(cache.get(&b3).is_some());
+
+        // Inserting a larger entry (8 bytes) enforces the byte cap (10 bytes), evicting LRU entries.
+        let b4 = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).map_err(|e| invalid(e.to_string()))?;
+        cache.insert(&b4, Arc::new(vec![4u8; 8]), [4u8; 32]);
+        assert!(cache.live <= 2);
+        assert!(cache.bytes <= 10);
+        assert!(cache.get(&b4).is_some());
+
+        // Dropping a body lets pruning reclaim dead entries cleanly.
+        drop(b4);
+        cache.prune_dead();
+        assert_eq!(cache.live, 0);
+        assert_eq!(cache.bytes, 0);
+        Ok(())
+    }
+}

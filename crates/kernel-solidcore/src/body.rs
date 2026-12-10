@@ -478,6 +478,69 @@ impl WeakBodyIdentity {
     }
 }
 
+/// A weak identity for encoding caches ([`Body::weak_encode_identity`]): matches the same body
+/// as [`Body::same`], plus its raw `size`, exact float bits of `color`, `paint`, and `splits`,
+/// and operation `history` (all read by native/mesh body encoding), without keeping its B-rep
+/// record, display mesh, history, or kernel forms alive, while preventing pointer reuse (ABA) as
+/// long as this key lives.
+#[derive(Clone, Debug)]
+pub struct WeakEncodeIdentity {
+    body: WeakBodyIdentity,
+    size_bits: u64,
+    color_bits: Option<[u32; 3]>,
+    history: Option<std::sync::Weak<crate::history::History>>,
+}
+
+impl WeakEncodeIdentity {
+    /// Hash key consistent with [`WeakEncodeIdentity::matches`]: any two bodies with the same
+    /// record variant and matching identity produce the same hash.
+    pub fn hash_body(body: &Body) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.is_mesh().hash(&mut h);
+        match &body.mesh {
+            Some(m) => (std::sync::Arc::as_ptr(m) as usize).hash(&mut h),
+            None => match &body.record {
+                RecordCell::Ready(r) => {
+                    0u8.hash(&mut h);
+                    (std::sync::Arc::as_ptr(r) as usize).hash(&mut h);
+                }
+                RecordCell::Moved(_) => {
+                    1u8.hash(&mut h);
+                    body.record.shape_keys().1.hash(&mut h);
+                }
+                RecordCell::Held(held) => {
+                    2u8.hash(&mut h);
+                    (std::sync::Arc::as_ptr(held) as usize).hash(&mut h);
+                }
+            },
+        }
+        body.size.to_bits().hash(&mut h);
+        body.color.map(|c| c.map(f32::to_bits)).hash(&mut h);
+        body.regularization_protected.hash(&mut h);
+        body.paint.is_some().hash(&mut h);
+        body.splits.is_some().hash(&mut h);
+        body.face_sources.is_some().hash(&mut h);
+        body.history.is_some().hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether the referenced body's geometry and encoded history are still alive anywhere.
+    pub fn is_alive(&self) -> bool {
+        self.body.is_alive() && self.history.as_ref().is_none_or(|h| h.strong_count() > 0)
+    }
+
+    /// Whether `body` produces the exact same native/mesh encoding as the one this identity came from.
+    pub fn matches(&self, body: &Body) -> bool {
+        self.size_bits == body.size.to_bits()
+            && self.color_bits == body.color.map(|c| c.map(f32::to_bits))
+            && self.body.matches(body)
+            && same_weak_paint_bits(&self.body.paint, &body.paint)
+            && same_weak_splits_bits(&self.body.splits, &body.splits)
+            && same_weak_shared(&self.history, &body.history)
+    }
+}
+
 /// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
 pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
     match curve {
@@ -828,6 +891,46 @@ fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync
 fn same_weak_shared<T: PartialEq>(a: &Option<std::sync::Weak<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)) || a.upgrade().is_some_and(|a| &a == b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Bit-exact counterpart to [`same_weak_shared`] for [`Paint`] (guards `-0.0` vs `+0.0` in JSON).
+fn same_weak_paint_bits(a: &Option<std::sync::Weak<Paint>>, b: &Option<std::sync::Arc<Paint>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)) => true,
+        (Some(a), Some(b)) => a.upgrade().is_some_and(|a| {
+            a.opacity.to_bits() == b.opacity.to_bits()
+                && a.name == b.name
+                && a.layer == b.layer
+                && a.faces.len() == b.faces.len()
+                && a.faces.iter().zip(&b.faces).all(|(fa, fb)| {
+                    fa.face == fb.face
+                        && fa.color.map(f32::to_bits) == fb.color.map(f32::to_bits)
+                        && fa.opacity.to_bits() == fb.opacity.to_bits()
+                        && fa.name == fb.name
+                })
+        }),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Bit-exact counterpart to [`same_weak_shared`] for split lines (`-0.0` vs `+0.0`).
+fn same_weak_splits_bits(a: &Option<std::sync::Weak<Vec<Vec<Vec3>>>>, b: &Option<std::sync::Arc<Vec<Vec<Vec3>>>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)) => true,
+        (Some(a), Some(b)) => a.upgrade().is_some_and(|a| {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(la, lb)| {
+                    la.len() == lb.len()
+                        && la
+                            .iter()
+                            .zip(lb.iter())
+                            .all(|(pa, pb)| [pa.x.to_bits(), pa.y.to_bits(), pa.z.to_bits()] == [pb.x.to_bits(), pb.y.to_bits(), pb.z.to_bits()])
+                })
+        }),
         (None, None) => true,
         _ => false,
     }
@@ -1910,6 +2013,17 @@ impl Body {
             splits: self.splits.as_ref().map(std::sync::Arc::downgrade),
             face_sources: self.face_sources.as_ref().map(std::sync::Arc::downgrade),
             regularization_protected: self.regularization_protected,
+        }
+    }
+
+    /// A weak identity for encoding caches ([`WeakEncodeIdentity`]) that matches everything read
+    /// by native/mesh body encoding without retaining the body's geometry, history, or kernel forms.
+    pub fn weak_encode_identity(&self) -> WeakEncodeIdentity {
+        WeakEncodeIdentity {
+            body: self.weak_identity(),
+            size_bits: self.size.to_bits(),
+            color_bits: self.color.map(|c| c.map(f32::to_bits)),
+            history: self.history.as_ref().map(std::sync::Arc::downgrade),
         }
     }
 
