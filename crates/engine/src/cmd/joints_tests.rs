@@ -4428,6 +4428,43 @@ fn center_rule_names_both_faces_on_the_second_placement() {
     assert!(near(place(&s, "Probe", Vec3::ZERO), Vec3::new(0.0, 25.0, 0.0)));
 }
 
+/// A design file may turn a placement by a rotation written to five decimals (0.79864 and
+/// 0.60182 for 37 degrees); the design takes each within `ROTATION_TOLERANCE`. Header is turned
+/// so inside Board, which is turned so too: its world placement carries the rounding of both. A
+/// joint to it was refused as "it would place occurrence … outside a rigid placement within
+/// 1e9 mm", and the free Probe stayed where it was. It is placed on Header now, and the design
+/// it leaves opens again.
+#[test]
+fn a_joint_to_a_part_nested_under_two_rounded_rotations_places_the_free_part() {
+    let (c, n) = (0.79864, 0.60182);
+    let turned = |t: [f64; 3]| [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t[0], t[1], t[2], 1.0]];
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Board", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Header", "parent": "Board"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Probe", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (board, header) = (occ(&s, "Board"), occ(&s, "Header"));
+    let mut doc = (*s.doc).clone();
+    doc.occurrences.iter_mut().find(|o| o.id == board).unwrap().transform = turned([50.0, 0.0, 0.0]);
+    doc.occurrences.iter_mut().find(|o| o.id == header).unwrap().transform = turned([0.0, 20.0, 0.0]);
+    let mut s = Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap());
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": header, "path": [board, header], "plane": "XY"}, "b": {"occurrence": "Probe", "plane": "XY"}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    // Probe's frame is Header's: its origin and x axis are where Header's are.
+    for p in [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)] {
+        let want = place(&s, "Header", p);
+        assert!(place(&s, "Probe", p).dist(want) < 1e-3, "{:?} {want:?}", place(&s, "Probe", p));
+    }
+    assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
+}
+
 /// The Probe's centre in the world.
 fn probe_centre(s: &Session) -> Vec3 {
     place(s, "Probe", Vec3::new(1.0, 1.0, 1.0))
@@ -5531,6 +5568,70 @@ fn joint_origin_on_sketch_circle_follows_parameter_change() {
         "{:?}",
         s.doc.assembly.joints[0].a.snap
     );
+}
+
+/// A sketch's name belongs to the component that holds it (#11258). Post and Beam each hold a
+/// sketch `Hole`: a joint origin on `Hole` with no occurrence is refused with both ids, instead of
+/// taking Post's, the first; with an occurrence each part's own sketch is taken.
+#[test]
+fn a_joint_origin_on_a_sketch_name_two_parts_share_is_refused() {
+    let mut s = Session::default();
+    let mut holes = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        holes.push(run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}))["sketch"].as_u64().unwrap());
+        run(&mut s, "sketch.circle.center", json!({"center": [x + 10.0, 10], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("joint.origin", &json!({"name": "HoleCenter", "sketch": "Hole", "curve": "c1"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{}, {}", holes[0], holes[1])), "{why}");
+    for (name, part) in [("PostHole", "Post:1"), ("BeamHole", "Beam:1")] {
+        run(&mut s, "joint.origin", json!({"name": name, "occurrence": part, "sketch": "Hole", "curve": "c1"}));
+    }
+}
+
+/// Post and Beam each hold a construction plane `Mid` and an axis `Pin`, Post's made first. A
+/// joint origin on `Mid` or `Pin` on Beam takes Beam's own, not Post's; with no occurrence, or as
+/// a bare side name, from the design root that holds neither, the name is refused with both ids.
+#[test]
+fn a_joint_origin_on_a_plane_or_axis_name_two_parts_share_takes_its_parts_own() {
+    let mut s = Session::default();
+    let mut made = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+        run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Pin"}));
+        let id = |name: &str| s.doc.features.iter().rfind(|f| f.name == name).unwrap().id;
+        made.push((id("Mid"), id("Pin")));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let feature_of = |s: &Session, name: &str| match &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin.snap {
+        solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_ref() {
+            solidcraft_doc::PlaneRef::Construction { feature, .. } => feature.0,
+            other => panic!("{other:?}"),
+        },
+        solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_ref() {
+            solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Construction { feature }) => feature.0,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "joint.origin", json!({"name": "OnMid", "occurrence": "Beam:1", "plane": "Mid"}));
+    assert_eq!(feature_of(&s, "OnMid"), made[1].0, "Beam's own Mid");
+    run(&mut s, "joint.origin", json!({"name": "OnPin", "occurrence": "Beam:1", "axis": "Pin"}));
+    assert_eq!(feature_of(&s, "OnPin"), made[1].1, "Beam's own Pin");
+    for p in [json!({"name": "Any", "plane": "Mid"}), json!({"name": "Any", "axis": "Pin"})] {
+        let why = s.execute("joint.origin", &p).unwrap_err().to_string();
+        assert!(why.contains("several planes or axes"), "{p}: {why}");
+    }
+    let why = s
+        .execute("joint.create", &json!({"type": "rigid", "a": "Mid", "b": {"occurrence": "Beam:1", "face": [50, 10, 20]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains(&format!("features {}, {}", made[0].0, made[1].0)), "{why}");
 }
 
 #[test]

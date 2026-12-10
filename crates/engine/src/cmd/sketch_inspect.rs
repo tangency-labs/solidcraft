@@ -140,7 +140,9 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
             Ok(vec![(curve.clone(), teeth)])
         }
         CombPick::Edge { at } => {
-            let teeth = edge_teeth(&s.model.state(), *at, density)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            // The edge as it is shown: a placed component's where its occurrence puts it.
+            let world = s.world_state()?;
+            let teeth = edge_teeth(&world, *at, density)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             Ok(vec![(format!("edge@{},{},{}", at.x, at.y, at.z), teeth)])
         }
         CombPick::Face { at, count } => {
@@ -343,6 +345,9 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
     let st = s.model.state();
+    // Edges and faces are picked, and every face listed, on the bodies as they are shown: a placed
+    // component's where its occurrence puts it, each placement once.
+    let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
@@ -359,7 +364,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
-            let teeth = edge_teeth(&st, at, 400)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, at, 400)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
         }
     }
@@ -368,13 +373,13 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&st, *at).ok_or_else(|| bad(cmd, "no face there"))?;
-        let m = st.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
+        let (bi, f) = face_at(&world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
+        let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
         items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body, each body's faces in one pass over its mesh.
-        for b in &st.bodies {
+        for b in &world.bodies {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
             for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
@@ -681,6 +686,43 @@ mod tests {
         assert!(major.iter().all(|k| (k - a / (b * b)).abs() < 1e-9), "{major:?}");
         assert!(minor.iter().all(|k| (k - b / (a * a)).abs() < 1e-12), "{minor:?}");
         assert!((r["combs"][0]["max_curvature"].as_f64().unwrap() - a / (b * b)).abs() < 1e-9, "{r}");
+    }
+
+    /// The inspection analyses find a moved component's edges and faces where they are shown.
+    /// A picked point was mapped into the component's own frame before these commands ran, but
+    /// isocurves and face combs look for the face in the placed model, so they found no face; an
+    /// edge comb and Minimum Radius Analysis looked in the component's frame and replied (and drew)
+    /// the comb and the smallest radius there, at its origin. The R5 × 10 cylinder, moved 100
+    /// along X, has its top rim on the circle about (100, 0, 10).
+    #[test]
+    fn a_moved_components_edges_and_faces_are_inspected_where_they_are_shown() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        let iso = s.execute("inspect.isocurve", &json!({"faces": [[105, 0, 5]], "count": 2})).unwrap();
+        assert!(!iso["curves"].as_array().unwrap().is_empty(), "{iso}");
+        for point in iso["curves"].as_array().unwrap().iter().flat_map(|c| c.as_array().unwrap()) {
+            let x = point[0].as_f64().unwrap();
+            assert!((95.0 - 1e-6..=105.0 + 1e-6).contains(&x), "on the moved side face: {point}");
+        }
+        let face = s.execute("inspect.curvature_comb", &json!({"faces": [[105, 0, 5]], "count": 2, "density": 8})).unwrap();
+        assert!(!face["combs"].as_array().unwrap().is_empty(), "{face}");
+        let r = s.execute("inspect.curvature_comb", &json!({"edges": [[105, 0, 10]], "density": 8})).unwrap();
+        let teeth = tooth_curvatures(&r, 0);
+        assert_eq!(teeth.len(), 8, "{r}");
+        for (foot, k) in &teeth {
+            assert!(((foot[0] - 100.0).det_hypot(foot[1]) - 5.0).abs() < 1e-9 && (foot[2] - 10.0).abs() < 1e-9, "on the moved rim: {foot:?}");
+            assert!((k - 0.2).abs() < 1e-9, "{k}");
+        }
+        let picked = s.execute("inspect.minimum_radius", &json!({"edges": [[105, 0, 10]], "faces": [[105, 0, 5]]})).unwrap();
+        let listed = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        for r in [&picked, &listed] {
+            let at: Vec<f64> = r["items"].as_array().unwrap().iter().filter_map(|i| i["at"][0].as_f64()).collect();
+            assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
+            assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
+        }
     }
 
     /// A face comb follows the surface: on a cylinder's side the iso curves round it read 1/R at

@@ -1,0 +1,1 @@
+make: scale surface-of-revolution pole collapse check by the generator's maximum radius so large spheres and revolved shapes with a pole at the origin build cleanly (#30032)
