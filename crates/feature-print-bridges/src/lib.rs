@@ -27,6 +27,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel::api::record::brep::{Brep, Curve2, Face, Frame, Loop, Shell, Surface};
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::query::Query;
@@ -395,7 +396,7 @@ fn roof(index: usize, face: &Face, frame: &Frame, radius: f64, d: V) -> Option<F
     if dot(axis, d).abs() > SQUARE {
         return None;
     }
-    let top = dot(d, frame.y_axis).atan2(dot(d, frame.x_axis));
+    let top = dot(d, frame.y_axis).det_atan2(dot(d, frame.x_axis));
     let [u0, u1] = face.domain[0];
     if !(u0.is_finite() && u1.is_finite() && u0 < u1) {
         return None;

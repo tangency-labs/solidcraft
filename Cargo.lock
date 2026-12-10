@@ -6759,6 +6759,7 @@ dependencies = [
 name = "solidcraft-feature-print-bridges"
 version = "0.60.1"
 dependencies = [
+ "cad-geom",
  "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
