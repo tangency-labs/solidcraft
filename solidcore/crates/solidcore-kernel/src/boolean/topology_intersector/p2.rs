@@ -172,6 +172,7 @@ use super::coincident_strip::{
 };
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::drop_duplicate_edge_runs;
+use super::edge_along_face::merge_runs_beside_edges;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1947,6 +1948,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         #[cfg(test)]
         super::curved_strip::probe(k, &*brep, &intersections)?;
         drop_strip_crossings(k, &*brep, &mut intersections, approx_tol)?;
+
+        // Not upstream (#29376): an edge that lies along a face of the other operand within
+        // the error of its own construction takes the curves that face cuts beside it
+        // (module docs of `edge_along_face`).
+        merge_runs_beside_edges(k, brep, &mut intersections)?;
 
         // Not upstream (WR-647): a curve's run along part of an edge that another curve of
         // the same pair is from end to end is a second copy of that edge, no event

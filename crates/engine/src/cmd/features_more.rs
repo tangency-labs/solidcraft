@@ -150,8 +150,11 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => p,
     };
-    let turns = expr(p, "revolutions").or_else(|| expr(p, "turns"));
-    let (height, pitch) = (expr(p, "height"), expr(p, "pitch"));
+    let turns = match coil_expr(p, "revolutions", cmd)? {
+        Some(n) => Some(n),
+        None => coil_expr(p, "turns", cmd)?,
+    };
+    let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -188,7 +191,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some("outside") => 1,
         Some(o) => return Err(bad(cmd, format!("unknown section position `{o}` (inside, center or outside)"))),
     };
-    let start_angle = expr(p, "start_angle");
+    let start_angle = coil_expr(p, "start_angle", cmd)?;
     if let Some(a) = &start_angle {
         check_expr(s, a, Kind::Angle, cmd, "start_angle")?;
     }
@@ -224,6 +227,16 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// A Coil's optional expression `k`: left out, null or blank text is none; any other value that is
+/// not a number in range or an expression is refused, naming `k`, rather than taken as left out.
+fn coil_expr(p: &Value, k: &str, cmd: &str) -> Result<Option<Expr>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, k).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` {}", expr_problem(given)))),
+    }
+}
+
 fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     let c = string_list(cmd, p, "curves")?;
     if c.is_empty() || c.len() > 1000 {
@@ -244,7 +257,12 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    let depth = expr(p, "depth");
+    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
+    let depth = match p.get("depth") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "depth").ok_or_else(|| bad(cmd, format!("`depth` {}", expr_problem(given))))?),
+    };
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
     }
@@ -822,7 +840,12 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, from_normal) = pick(s, "from", "from_face", held(&from_plane, &from_frame))?;
     let (to, to_normal) = pick(s, "to", "to_face", held(&to_plane, &to_frame))?;
     // A turn about the target's direction after the move.
-    let angle = expr(p, "angle");
+    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
+    let angle = match p.get("angle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "angle").ok_or_else(|| bad(cmd, format!("`angle` {}", expr_problem(given))))?),
+    };
     if let Some(a) = &angle {
         check_expr(s, a, Kind::Angle, cmd, "angle")?;
         if to_normal.is_none() && !held(&to_plane, &to_frame) {
@@ -1131,9 +1154,13 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
         Some("outside") => "1",
         _ => "0",
     };
+    // How far the section reaches across the diameter, as the Coil builds it: a square's or a
+    // circle's size, a triangle's height (its point toward the axis).
+    let triangle = str_(p, "section").is_some_and(|k| k.eq_ignore_ascii_case("triangle") || k.eq_ignore_ascii_case("triangular"));
+    let depth = if triangle { " * sqrt(3) / 2" } else { "" };
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
-    // The section's centre runs round a circle of diameter `diameter + position * size`.
-    Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}))))^2)").into()))
+    // The section's centre runs round a circle of diameter `diameter + position * depth`.
+    Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end

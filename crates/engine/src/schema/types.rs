@@ -262,8 +262,8 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to`, `from` and `to2`: a [`Point3`], or a construction plane or point the extent
-/// follows (#8527), as `object_param` reads them. Kept as given, for the handler.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
 /// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
@@ -337,10 +337,12 @@ object_target!(
     "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
 );
 
-target_point!(
-    /// Revolve's `to`: a [`Point3`], with the handler's message.
+object_target!(
+    /// Revolve's `to`: a point, a plane or a construction point, with the handler's message.
     RevolveToPoint,
-    "must be a point [x, y, z] to turn to"
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves."
 );
 
 target_point!(

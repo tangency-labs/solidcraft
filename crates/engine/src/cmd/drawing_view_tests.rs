@@ -4926,6 +4926,7 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
             at: [40.0, 40.0],
             parts_list: None,
             along: None,
+            tip: None,
         })]);
         Ok(())
     })
@@ -6657,6 +6658,8 @@ fn a_turned_views_notes_and_balloons_turn_with_it() {
     let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
     let balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    let manual_balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": ids::encode(manual_balloon), "set": {"tip": [10, 5]}}));
     let note = json!({"anchor": {"edge": {"view": on_view, "edge": edge}}, "at": [40, 25], "content": "Deburr"});
     let note = id(run(&mut s, "drawing.note.add", note), "note");
     let on_sheet = id(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [100, 100], "content": "Sheet"})), "note");
@@ -6664,9 +6667,14 @@ fn a_turned_views_notes_and_balloons_turn_with_it() {
         let d = s.drawing("test").unwrap();
         [d.balloons.by_id(balloon).unwrap().at, d.notes.by_id(note).unwrap().at, d.notes.by_id(on_sheet).unwrap().at]
     };
-    for (rotation, want) in [(90, [-25.0, 40.0]), (450, [-25.0, 40.0]), (0, [40.0, 25.0])] {
+    let tips = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        (d.balloons.by_id(balloon).unwrap().tip, d.balloons.by_id(manual_balloon).unwrap().tip)
+    };
+    for (rotation, want, want_tip) in [(90, [-25.0, 40.0], [-5.0, 10.0]), (450, [-25.0, 40.0], [-5.0, 10.0]), (0, [40.0, 25.0], [10.0, 5.0])] {
         edit_view(&mut s, view, json!({"rotation": rotation}));
         assert_eq!(places(&s), [want, want, [100.0, 100.0]], "{rotation}");
+        assert_eq!(tips(&s), (None, Some(want_tip)), "{rotation}");
     }
 }
 
