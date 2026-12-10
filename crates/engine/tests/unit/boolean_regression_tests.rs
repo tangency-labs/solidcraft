@@ -3481,8 +3481,8 @@ fn crossed_hollow_twisted_vanes_join() {
         ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
         ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "3 mm", "symmetric": true, "body_name": "Vane"})),
         ("solid.move", json!({"bodies": ["Vane"], "angle": "90 deg", "origin": [0, 0, 25], "copy": true})),
-        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F4:inner(F3:side:l1)#1@F5.1", "F4:inner(F3:side:l1)#2@F5.1"], "thickness": "3 mm"})),
-        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)#2", "F4:inner(F3:side:l1)#1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F3:side:l1@F5.1", "F4:inner(F3:side:l1)@F5.1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)", "F3:side:l1"], "thickness": "3 mm"})),
     ] {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }

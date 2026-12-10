@@ -201,7 +201,7 @@ fn the_mode_through_commands_ui_set_and_saved_preferences() {
 }
 
 /// The navigation bar's selection-mode slot (#6585): a menu row runs `select.mode`, and the slot
-/// shows the mode's icon and name. The menu lists the five modes that pick from the model, then
+/// shows the mode's icon, a small button like its neighbours (owner, 12-09). The menu lists the five modes that pick from the model, then
 /// sketch geometry.
 #[test]
 fn the_bar_slot_switches_the_mode_and_shows_it() {
@@ -223,7 +223,8 @@ fn the_bar_slot_switches_the_mode_and_shows_it() {
         assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "{mode:?}: select.mode was not run");
         let icon = crate::navigation_slots::selection_mode_icons().find(|(m, _)| *m == mode).unwrap().1;
         assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), icon);
-        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(crate::selection_mode::label_id(mode)));
+        // Icon only by default: the button's text is the slot's name, which its tooltip shows with the mode's.
+        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(slot.label));
     }
     // Render picks through its own filter, and an open sketch its own geometry: the slot leaves
     // the bar in both.
