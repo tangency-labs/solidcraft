@@ -4178,6 +4178,17 @@ mod tests {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
         }
         assert_eq!(s.doc.features.len(), before);
+        // A distance past a kilometre is refused for its size, in every mode; one that is not
+        // positive is refused as such. Before, 10 km said "the extension distance must be positive".
+        for mode in ["natural", "tangent", "curvature", "law"] {
+            let far = json!({"body": "Strip", "edges": [top], "distance": "10000000 mm", "mode": mode});
+            let e = s.execute("surface.extend", &far).expect_err(mode).to_string();
+            assert!(e.contains("the extension distance must be at most 1000000 mm"), "{mode}: {e}");
+            let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
+            let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
+            assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
     }
 
     fn bbox(s: &Session, name: &str) -> solidcraft_geom::Aabb3 {
