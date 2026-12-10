@@ -1351,6 +1351,16 @@ pub fn mass_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassPropert
     Ok(Mesh { positions, triangles, ..Mesh::default() }.mass_properties())
 }
 
+fn stl_facet_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
+    let cross = (b - a).cross(c - a);
+    let scale = cross.x.abs().max(cross.y.abs()).max(cross.z.abs());
+    if !cross.is_finite() || scale == 0.0 {
+        return Vec3::ZERO;
+    }
+    let scaled = cross / scale;
+    scaled / scaled.len()
+}
+
 /// Binary STL of several meshes (one solid).
 pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
     let n: usize = meshes.iter().map(|m| m.triangles.len()).sum();
@@ -1362,7 +1372,7 @@ pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
     for m in meshes {
         for t in &m.triangles {
             let Some([a, b, c]) = m.tri(t) else { continue };
-            let nrm = (b - a).cross(c - a).normalized().unwrap_or_default();
+            let nrm = stl_facet_normal([a, b, c]);
             for v in [nrm, a, b, c] {
                 for x in v.to_f32() {
                     out.extend_from_slice(&x.to_le_bytes());
@@ -1393,7 +1403,7 @@ pub fn stl_ascii(meshes: &[Mesh], name: &str) -> String {
 /// bytes, without a string made and dropped per line.
 fn push_facet(s: &mut String, [a, b, c]: [Vec3; 3]) {
     use std::fmt::Write as _;
-    let n = (b - a).cross(c - a).normalized().unwrap_or_default();
+    let n = stl_facet_normal([a, b, c]);
     let _ = write!(s, "  facet normal {:e} {:e} {:e}\n    outer loop\n", n.x, n.y, n.z);
     for v in [a, b, c] {
         let _ = writeln!(s, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z);

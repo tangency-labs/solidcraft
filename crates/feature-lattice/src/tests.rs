@@ -144,7 +144,7 @@ fn quarter_turn_sines_and_cosines_enclose_their_closed_forms() {
 #[test]
 fn a_cubic_cell_encloses_its_closed_form_volume_and_is_closed() {
     let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
-    let mesh = build_with_cancel(&spec, &Limits::default(), || false).unwrap();
+    let mesh = build_with_cancel(&spec, || false).unwrap();
     check_proofs(&spec, &mesh);
     let exact = cubic_cell_volume(4.0, 0.5);
     assert!(mesh.volume[0] <= exact && exact <= mesh.volume[1], "{exact} outside {:?}", mesh.volume);
@@ -152,8 +152,8 @@ fn a_cubic_cell_encloses_its_closed_form_volume_and_is_closed() {
 
 #[test]
 fn a_finer_tolerance_narrows_the_volume() {
-    let coarse = build_with_cancel(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.5), &Limits::default(), || false).unwrap();
-    let fine = build_with_cancel(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25), &Limits::default(), || false).unwrap();
+    let coarse = build_with_cancel(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.5), || false).unwrap();
+    let fine = build_with_cancel(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25), || false).unwrap();
     let exact = cubic_cell_volume(4.0, 0.5);
     assert!(fine.volume[0] <= exact && exact <= fine.volume[1]);
     assert!(fine.volume[1] - fine.volume[0] < coarse.volume[1] - coarse.volume[0]);
@@ -178,7 +178,7 @@ fn points_on_the_surface_are_decided_exactly() {
 fn every_cell_kind_meshes_closed() {
     for &cell in CellKind::ALL {
         let spec = struts(cell, 4.0, 0.4, 4.0, 0.5);
-        let mesh = build_with_cancel(&spec, &Limits::default(), || false).unwrap_or_else(|e| panic!("{cell:?}: {e}"));
+        let mesh = build_with_cancel(&spec, || false).unwrap_or_else(|e| panic!("{cell:?}: {e}"));
         check_proofs(&spec, &mesh);
     }
 }
@@ -194,7 +194,7 @@ fn a_gyroid_period_at_level_zero_encloses_half_the_cube() {
         max: v(4.0, 4.0, 4.0),
         tolerance: 0.25,
     };
-    let mesh = build_with_cancel(&spec, &Limits::default(), || false).unwrap();
+    let mesh = build_with_cancel(&spec, || false).unwrap();
     check_proofs(&spec, &mesh);
     assert!(mesh.volume[0] <= 32.0 && 32.0 <= mesh.volume[1], "{:?}", mesh.volume);
 }
@@ -229,7 +229,7 @@ fn a_graded_radius_lies_between_its_ends() {
         max: v(4.0, 4.0, 4.0),
         tolerance: 0.25,
     };
-    let mesh = build_with_cancel(&spec, &Limits::default(), || false).unwrap();
+    let mesh = build_with_cancel(&spec, || false).unwrap();
     check_proofs(&spec, &mesh);
     assert!(mesh.volume[0] <= cubic_cell_volume(4.0, r1));
     assert!(cubic_cell_volume(4.0, r0) <= mesh.volume[1]);
@@ -284,7 +284,7 @@ fn graded_gyroid_classifies_equal_field_values_at_different_levels() {
 #[test]
 fn hostile_parameters_are_refused_with_their_cause() {
     let good = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.5);
-    let refused = |spec: LatticeSpec| match build_with_cancel(&spec, &Limits::default(), || false) {
+    let refused = |spec: LatticeSpec| match build_with_cancel(&spec, || false) {
         Err(LatticeError::Parameter(why)) => why,
         other => panic!("{spec:?} gave {other:?}"),
     };
@@ -325,12 +325,12 @@ fn hostile_parameters_are_refused_with_their_cause() {
 #[test]
 fn a_build_past_its_limits_is_refused_not_returned() {
     let spec = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.05);
-    match build_with_cancel(&spec, &Limits { max_cells: 10_000, max_vertices: 1_000_000 }, || false) {
+    match build_with_limits(&spec, &Limits { max_cells: 10_000, ..Limits::default() }, || false) {
         Err(LatticeError::CellBudget { max: 10_000, .. }) => {}
         other => panic!("{other:?}"),
     }
     let spec = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.5);
-    match build_with_cancel(&spec, &Limits { max_cells: 100_000_000, max_vertices: 100 }, || false) {
+    match build_with_limits(&spec, &Limits { max_vertices: 100, ..Limits::default() }, || false) {
         Err(LatticeError::VertexBudget { max: 100, .. }) => {}
         other => panic!("{other:?}"),
     }
@@ -347,7 +347,7 @@ fn a_box_with_no_material_is_refused_as_empty() {
         max: v(1.2, 1.2, 1.2),
         tolerance: 0.05,
     };
-    assert_eq!(build_with_cancel(&spec, &Limits::default(), || false), Err(LatticeError::Empty));
+    assert_eq!(build_with_cancel(&spec, || false), Err(LatticeError::Empty));
 }
 
 #[test]
@@ -376,7 +376,7 @@ fn cancellation_stops_an_in_progress_certificate() {
         polls.set(polls.get() + 1);
         polls.get() >= 12
     };
-    assert_eq!(build_with_cancel(&spec, &Limits::default(), cancelled), Err(LatticeError::Cancelled));
+    assert_eq!(build_with_cancel(&spec, cancelled), Err(LatticeError::Cancelled));
 }
 
 #[test]

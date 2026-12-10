@@ -21,7 +21,7 @@
 //! Both are anchored at the box's lower corner, so a box a whole number of cells wide holds whole
 //! cells. The method is in [`mesh`]; the two fields and their bounds in [`field`].
 //!
-//! Inputs are hostile: every number is checked, and the work is capped by [`Limits`]. A grid that
+//! Inputs are hostile: every number is checked, and each build has a fixed work budget. A grid that
 //! would need more is refused, never returned without its proof.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -95,11 +95,11 @@ pub struct LatticeSpec {
 
 /// Caps on the work of one build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
+struct Limits {
     /// The most grid boxes classified, over every pass.
-    pub max_cells: usize,
+    max_cells: usize,
     /// The most mesh vertices.
-    pub max_vertices: usize,
+    max_vertices: usize,
 }
 
 impl Default for Limits {
@@ -214,14 +214,15 @@ impl LatticeSpec {
 ///
 /// # Errors
 ///
-/// A refused parameter, a build past `limits`, a region too far out for the grid, a gyroid grid
-/// point that cannot be decided, a box that holds no material, or caller cancellation.
-pub fn build_with_cancel(spec: &LatticeSpec, limits: &Limits, cancelled: impl Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
+/// A refused parameter, a build past its work budget, a region too far out for the grid, a gyroid
+/// grid point that cannot be decided, a box that holds no material, or caller cancellation.
+pub fn build_with_cancel(spec: &LatticeSpec, cancelled: impl Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
+    build_with_limits(spec, &Limits::default(), cancelled)
+}
+
+fn build_with_limits(spec: &LatticeSpec, limits: &Limits, cancelled: impl Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
     check_cancel(&cancelled)?;
     spec.validate()?;
-    if limits.max_cells == 0 || limits.max_vertices < 4 {
-        return Err(LatticeError::Parameter("the limits must allow at least one cell and four vertices".into()));
-    }
     mesh::mesh(&spec.solid(), spec.tolerance, limits, &cancelled)
 }
 

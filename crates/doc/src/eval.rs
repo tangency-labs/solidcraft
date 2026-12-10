@@ -27749,8 +27749,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Lattice { spec } => {
-            let mesh =
-                solidcraft_feature_lattice::build_with_cancel(spec, &solidcraft_feature_lattice::Limits::default(), crate::progress::cancelled)?;
+            let mesh = solidcraft_feature_lattice::build_with_cancel(spec, crate::progress::cancelled)?;
             let body = kernel::mesh_body(&mesh.points(), mesh.indices())?;
             let name = BodyNames::new(st).import_copy(&f.body_names, 0, "Lattice");
             let mut body = ModelBody::new(name, body, f.id);

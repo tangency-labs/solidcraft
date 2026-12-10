@@ -2,6 +2,8 @@ use std::f64::consts::{PI, SQRT_2};
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::Vec3Geom;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
 
@@ -51,13 +53,24 @@ fn small_cell_clip() -> Value {
     json!({"fill": "cubic", "size": 0.01, "radius": 0.004, "min": [1, 0, 0], "max": [1.0001, 0.0001, 0.0001], "tolerance": 0.0001})
 }
 
-fn ascii_stl_coordinates(bytes: &[u8]) -> Vec<f64> {
+fn ascii_stl_coordinates(bytes: &[u8], prefix: &str) -> Vec<f64> {
     std::str::from_utf8(bytes)
         .unwrap()
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("vertex "))
+        .filter_map(|line| line.trim().strip_prefix(prefix))
         .flat_map(|vertex| vertex.split_whitespace().map(|coordinate| coordinate.parse::<f64>().unwrap()))
         .collect()
+}
+
+fn assert_stl_normals(triangles: &[[[f32; 3]; 3]], normals: &[f64]) {
+    assert_eq!(normals.len(), 3 * triangles.len());
+    for (facet, (triangle, normal)) in triangles.iter().zip(normals.chunks_exact(3)).enumerate() {
+        let [a, b, c] = triangle.map(|point| Vec3::from(point.map(f64::from)));
+        let normal = Vec3::new(normal[0], normal[1], normal[2]);
+        let winding = (b - a).cross(c - a);
+        assert!((normal.len() - 1.0).abs() < 1e-6, "facet {facet} must have a unit normal");
+        assert!(normal.dot(winding) > (1.0 - 1e-6) * winding.len(), "facet {facet} normal must follow the winding");
+    }
 }
 
 #[test]
@@ -75,11 +88,17 @@ fn stl_keeps_every_certified_facet_in_all_three_encodings() {
         let expected_coordinates: Vec<_> = expected.iter().flatten().flatten().copied().map(f64::from).collect();
         let check_ascii = |bytes: &[u8]| {
             assert_eq!(solidcraft_io::read_stl(bytes).unwrap(), expected);
-            assert_eq!(ascii_stl_coordinates(bytes), expected_coordinates);
+            assert_eq!(ascii_stl_coordinates(bytes, "vertex "), expected_coordinates);
+            assert_stl_normals(&expected, &ascii_stl_coordinates(bytes, "facet normal "));
         };
 
         let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Cell").unwrap();
         assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
+        let normals: Vec<_> = bytes[84..]
+            .chunks_exact(50)
+            .flat_map(|facet| facet[..12].chunks_exact(4).map(|word| f64::from(f32::from_le_bytes(word.try_into().unwrap()))))
+            .collect();
+        assert_stl_normals(&expected, &normals);
         let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlAscii, "Cell").unwrap();
         check_ascii(&bytes);
         let (bytes, _) = solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap();

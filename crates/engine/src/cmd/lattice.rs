@@ -29,7 +29,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.lattice", "Latti
 
 fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.lattice";
-    let params: LatticeParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: LatticeParams = crate::schema::read(cmd, p)?;
     let grade = |given: f64| match params.grade {
         None => Grade::Constant { value: given },
         Some(g) => Grade::Linear { from: point(g.from), to: point(g.to), start: given, end: g.end },
@@ -43,14 +43,14 @@ fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fill = match cell {
         Some(cell) => {
-            if p.get("level").is_some() {
+            if params.level.is_some() {
                 return Err(bad(cmd, "`level` is for a gyroid; struts take `radius`"));
             }
             let radius = params.radius.ok_or_else(|| bad(cmd, "struts need a `radius`"))?;
             Fill::Struts { cell, size: params.size, radius: grade(radius) }
         }
         None => {
-            if p.get("radius").is_some() {
+            if params.radius.is_some() {
                 return Err(bad(cmd, "`radius` is for struts; a gyroid takes `level`"));
             }
             Fill::Gyroid { period: params.size, level: grade(params.level.unwrap_or(0.0)) }

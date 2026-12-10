@@ -16,6 +16,9 @@ fn the_input_schema_takes_what_the_command_takes() {
     let schema = schema.as_value();
     for (p, takes) in [
         (json!({"fill": "octet", "size": 5, "radius": 0.5, "min": [0, 0, 0], "max": [20, 20, 20]}), true),
+        (json!({"fill": "body_centred", "size": 5, "radius": 0.5, "min": [0, 0, 0], "max": [1, 1, 1]}), true),
+        (json!({"fill": "face_centred", "size": 5, "radius": 0.5, "min": [0, 0, 0], "max": [1, 1, 1]}), true),
+        (json!({"fill": "body_centered", "size": 5, "radius": 0.5, "min": [0, 0, 0], "max": [1, 1, 1]}), false),
         (json!({"fill": "gyroid", "size": 8, "level": 0.3, "min": [0, 0, 0], "max": [16, 16, 16], "tolerance": 0.25, "name": "Core"}), true),
         (
             json!({"fill": "cubic", "size": 5, "radius": 0.4, "grade": {"from": [0, 0, 0], "to": [0, 0, 20], "end": 0.8}, "min": [0, 0, 0], "max": [20, 20, 20]}),
@@ -60,7 +63,7 @@ fn params() -> serde_json::Value {
 }
 
 #[test]
-fn every_parameter_mode_rejects_extra_keys() {
+fn every_parameter_mode_rejects_extra_keys_and_nulls() {
     let schema = input_schema_for::<LatticeParams>();
     let schema = schema.as_value();
     for mode in ParamCheck::ALL {
@@ -74,13 +77,24 @@ fn every_parameter_mode_rejects_extra_keys() {
             let error = s.execute("solid.lattice", &p).unwrap_err().to_string();
             assert!(error.contains(key), "{error}");
         }
-        for (fill, inactive) in [("cubic", "level"), ("gyroid", "radius")] {
+        for (fill, key) in [
+            ("cubic", "level"),
+            ("cubic", "radius"),
+            ("gyroid", "radius"),
+            ("gyroid", "level"),
+            ("cubic", "grade"),
+            ("cubic", "tolerance"),
+            ("cubic", "name"),
+        ] {
             let mut p = params();
             p["fill"] = json!(fill);
-            p[inactive] = serde_json::Value::Null;
+            if fill == "gyroid" {
+                p.as_object_mut().unwrap().remove("radius");
+            }
+            p[key] = serde_json::Value::Null;
             assert!(!conforms(schema, schema, &p), "{p}");
             let error = s.execute("solid.lattice", &p).unwrap_err().to_string();
-            assert!(error.contains(inactive), "{error}");
+            assert!(error.contains(key), "{error}");
         }
         let mut p = params();
         p["grade"] = json!({"from": [0, 0, 0], "to": [0, 0, 4], "start": 0.7, "end": 0.6});

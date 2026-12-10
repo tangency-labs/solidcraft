@@ -4,6 +4,8 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use solidcraft_derive::json;
 
+use super::types::present;
+
 /// What fills the box.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -38,10 +40,7 @@ fn lattice_modes(schema: &mut Schema) {
         "anyOf".into(),
         json!([
             {"properties": {"fill": {"enum": ["gyroid"]}}, "not": {"required": ["radius"]}},
-            {"required": ["radius"], "properties": {
-                "fill": {"enum": ["cubic", "body_centred", "face_centred", "octet"]},
-                "radius": {"type": "number"}
-            }, "not": {"required": ["level"]}}
+            {"required": ["radius"], "properties": {"fill": {"not": {"enum": ["gyroid"]}}}, "not": {"required": ["level"]}}
         ]),
     );
 }
@@ -57,13 +56,16 @@ pub struct LatticeParams {
     /// The cell's edge, or the gyroid's period, in millimetres.
     pub size: f64,
     /// The strut radius in millimetres, less than half of `size`. Struts only.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64")]
     pub radius: Option<f64>,
     /// The gyroid level, strictly between -1.5 and 1.5 (default 0). Gyroid only.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64")]
     pub level: Option<f64>,
     /// Makes the radius or level change linearly between two points.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "LatticeGradeParam")]
     pub grade: Option<LatticeGradeParam>,
     /// The box's lower corner, in millimetres. The lattice is anchored here.
     pub min: [f64; 3],
@@ -71,10 +73,12 @@ pub struct LatticeParams {
     pub max: [f64; 3],
     /// The largest distance allowed between the mesh and the exact surface, in millimetres (default
     /// 0.2).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "f64")]
     pub tolerance: Option<f64>,
     /// Timeline feature name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
     pub name: Option<String>,
 }
 
