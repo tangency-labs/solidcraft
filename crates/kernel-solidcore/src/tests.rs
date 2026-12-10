@@ -5116,7 +5116,7 @@ fn offset_a_spline_revolved_from_a_smooth_pole() {
             // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
             // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
             // much)
-            let radial = |q: &Vec3| q.y.hypot(q.z);
+            let radial = |q: &Vec3| cad_geom::det::hypot(q.y, q.z);
             let nose: Vec<Vec3> = off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
             assert!(nose.iter().any(|q| radial(q) < 1e-6), "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}");
             let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
