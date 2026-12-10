@@ -204,10 +204,12 @@ impl FileView {
         }
         // The mark is a little narrower than it is high.
         let mark_width = height * 0.86;
-        let left = rect.center().x - (mark_width + gap * scale + galley.size().x) / 2.0;
+        let both = Rect::from_center_size(rect.center(), vec2(mark_width + gap * scale + galley.size().x, rect.height()));
+        let (mark_area, _) = both.split_left_right_at_x(both.left() + mark_width);
+        let name_area = egui::Align2::RIGHT_CENTER.align_size_within_rect(galley.size(), both);
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-        mark(&painter, pos2(left + mark_width / 2.0, rect.center().y), height, t.file_background.blend(glow));
-        painter.galley(pos2(left + mark_width + gap * scale, rect.center().y - galley.size().y / 2.0), galley, t.form_ink);
+        mark(&painter, mark_area.center(), height, t.file_background.blend(glow));
+        painter.galley(name_area.min, galley, t.form_ink);
     }
 
     pub fn title(ui: &mut Ui, title: &str) {
