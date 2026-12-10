@@ -18649,10 +18649,7 @@ fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft 
     };
     let Some(body) = doc.anchored_body(st, &anchor.target) else { return LoftEndDraft::Angle(0.0) };
     let faces = match doc.anchored_face_indices(st, body, &anchor.target) {
-        Ok((faces, _)) if !faces.is_empty() => faces,
-        Ok(_) => {
-            return LoftEndDraft::MissingFace(format!("{} on `{}` no longer exists", doc.describe_face_target(&anchor.target), anchor.target.body));
-        }
+        Ok((faces, _)) => faces,
         Err(err) => {
             let reason = err.to_string();
             if reason.contains("no longer exists") {
