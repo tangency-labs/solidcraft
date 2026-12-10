@@ -65,9 +65,6 @@ pub(crate) mod polynomial_pieces;
 /// A direction's pieces of a box, its overshoot, and the part past a knot line taken as an
 /// overshoot with the span the surface truly has there (`NetSurface::partials`).
 type KnotSamples = (Vec<(f64, f64, usize)>, f64, Option<(f64, f64, usize)>);
-/// A side of a control net: whether it runs across u, whether at the max, and its points'
-/// indices.
-type Edge = (bool, bool, Vec<(usize, usize)>);
 
 const OP: &str = "query::curve_surface_gap";
 
@@ -651,77 +648,72 @@ impl NetSurface {
         )
     }
 
-    /// The net's sides collapsed to a point: those whose row of control points (homogeneous
-    /// coordinates, weight included) is one point exactly, so the surface is that point all
-    /// along the side. Each is `(across_u, at_max, point)`: `across_u` for a side at
-    /// constant u (the first or last column), `at_max` for the last row or column, and the
-    /// point (`None` from a net with a zero weight there). Only an end whose knots are
-    /// clamped (the first or last `degree + 1` equal) is a side: the surface's edge there
-    /// is that row; an unclamped end's row is not on the surface, and gives no side. None for
-    /// an offset: its normal is not defined at its net's collapsed side.
-    pub(crate) fn collapsed_sides(&self) -> Vec<(bool, bool, V3<f64>)> {
+    /// The net's sides collapsed to a point: those whose clamped row/column of control
+    /// points represents one 3D point identically in real arithmetic (coordinate equality on
+    /// equal weights, exact projective proportionality `x_i * w_0 == x_0 * w_i` across
+    /// varying weights via [`crate::nurbs::srf_basic::clamped_collapsed_side_cpoint`] with
+    /// [`crate::nurbs::srf_basic::CollapseBound::ExactReal`]), so `S(s, t_e) == A` and
+    /// `S_s(s, t_e) == 0` identically all along the side. Each is `(across_u, at_max,
+    /// apex)`: `across_u` for a side at constant u (the first or last column), `at_max`
+    /// for the last row or column, and the outward-rounded interval enclosure of `A`. Only
+    /// an end whose knots are clamped (the first or last `degree + 1` equal) is a side.
+    /// None for an offset: its normal is not defined at its net's collapsed side.
+    pub(crate) fn collapsed_sides(&self) -> Vec<(bool, bool, V3<Ivl>)> {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::{clamped_collapsed_side_cpoint, CollapseBound};
+
         if self.offset.is_some() {
             return Vec::new();
         }
         let n = &self.net;
-        // the end of a knot vector (degree `p`, `count` control points) is clamped
-        let clamped = |kn: &[f64], p: usize, count: usize, at_max: bool| -> bool {
-            if at_max {
-                let end = knot(kn, count as isize);
-                (1..=p).all(|i| knot(kn, (count + i) as isize) == end)
-            } else {
-                let end = knot(kn, p as isize);
-                (0..p).all(|i| knot(kn, i as isize) == end)
-            }
+        let (Some(lu), Some(lv)) = (n.nu.checked_sub(1), n.nv.checked_sub(1)) else {
+            return Vec::new();
         };
-        let at = |i: usize, j: usize| -> Option<[f64; 4]> {
+        let at = |i: usize, j: usize| -> Option<CPoint> {
             let k = (i.checked_mul(n.nv)?.checked_add(j)?).checked_mul(4)?;
             let s = n.pw.get(k..k.checked_add(4)?)?;
-            Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
+            Some(CPoint::new(*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?))
         };
         let mut out = Vec::new();
-        let (Some(lu), Some(lv)) = (n.nu.checked_sub(1), n.nv.checked_sub(1)) else {
-            return out;
-        };
-        // (across u, at the max, the side's control points)
-        let sides: [Edge; 4] = [
-            (true, false, (0..n.nv).map(|j| (0, j)).collect()),
-            (true, true, (0..n.nv).map(|j| (lu, j)).collect()),
-            (false, false, (0..n.nu).map(|i| (i, 0)).collect()),
-            (false, true, (0..n.nu).map(|i| (i, lv)).collect()),
+        let sides: [(bool, bool, &[f64], usize, usize); 4] = [
+            (true, false, &n.u, n.p, n.nv),
+            (true, true, &n.u, n.p, n.nv),
+            (false, false, &n.v, n.q, n.nu),
+            (false, true, &n.v, n.q, n.nu),
         ];
-        for (across_u, at_max, row) in sides {
-            let ends_clamped = if across_u {
-                clamped(&n.u, n.p, n.nu, at_max)
-            } else {
-                clamped(&n.v, n.q, n.nv, at_max)
-            };
-            if !ends_clamped {
-                continue;
-            }
-            let pts: Option<Vec<[f64; 4]>> = row.iter().map(|&(i, j)| at(i, j)).collect();
-            let Some(pts) = pts else {
-                continue;
-            };
-            let Some(first) = pts.first().copied() else {
-                continue;
-            };
-            if pts.len() < 2 || pts.iter().any(|q| *q != first) {
-                continue;
-            }
-            let [x, y, z, w] = first;
-            if !(w.is_finite() && w > 0.0 && x.is_finite() && y.is_finite() && z.is_finite()) {
-                continue;
-            }
-            out.push((
-                across_u,
+        for (across_u, at_max, knots, deg, count) in sides {
+            let Some(first) = clamped_collapsed_side_cpoint(
+                knots,
+                deg,
                 at_max,
-                V3 {
-                    x: x / w,
-                    y: y / w,
-                    z: z / w,
+                None,
+                count,
+                |idx| match (across_u, at_max) {
+                    (true, false) => at(0, idx),
+                    (true, true) => at(lu, idx),
+                    (false, false) => at(idx, 0),
+                    (false, true) => at(idx, lv),
                 },
-            ));
+                true,
+                CollapseBound::ExactReal,
+            ) else {
+                continue;
+            };
+            let w = Ivl::from(first.w);
+            let apex = V3 {
+                x: Ivl::from(first.x) / w,
+                y: Ivl::from(first.y) / w,
+                z: Ivl::from(first.z) / w,
+            };
+            if apex.x.lo.is_finite()
+                && apex.x.hi.is_finite()
+                && apex.y.lo.is_finite()
+                && apex.y.hi.is_finite()
+                && apex.z.lo.is_finite()
+                && apex.z.hi.is_finite()
+            {
+                out.push((across_u, at_max, apex));
+            }
         }
         out
     }

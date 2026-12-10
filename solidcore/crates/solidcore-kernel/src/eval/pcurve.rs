@@ -665,28 +665,19 @@ pub fn boundary_covers(
 
 /// Which of a clamped patch's four natural sides (in [`boundary_of`]'s order: the u-curve at
 /// the start of v, at its end, the v-curve at the start of u, at its end) is a single point,
-/// every control point of it at one position within 10⁻⁹ (1 + the patch's size) of the first.
-/// `None` for a patch that is not clamped.
+/// via [`NlSurface::clamped_collapsed_sides`] at 10⁻⁹ mm (plus the rational rounding bound on
+/// rational patches; zero coordinate-scale allowance on non-rational patches). `None` for a
+/// patch that is not clamped.
 fn collapsed_sides(n: &Nurbs) -> Option<[bool; 4]> {
     let nl = n.nl_surface()?;
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
-    let sides = [
-        (Direction::U, v0),
-        (Direction::U, v1),
-        (Direction::V, u0),
-        (Direction::V, u1),
-    ];
-    let mut out = [false; 4];
-    for (flat, (dir, at)) in out.iter_mut().zip(sides) {
-        let iso = extract_iso_crv(nl, at, dir).ok()?;
-        let pts: Vec<Vec3> = iso.cpts().iter().map(point_of).collect::<Option<_>>()?;
-        let first = *pts.first()?;
-        let size = pts.iter().fold(0.0_f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        });
-        *flat = pts.iter().all(|p| p.dist(first) <= 1e-9 * (1.0 + size));
-    }
-    Some(out)
+    let _ = patch_box(nl)?;
+    let [u_min, v_min, u_max, v_max] = nl.clamped_collapsed_sides(1e-9);
+    Some([
+        v_min.is_some(),
+        v_max.is_some(),
+        u_min.is_some(),
+        u_max.is_some(),
+    ])
 }
 
 /// How far outside a parameter range of a box a parameter is still inside it, as
