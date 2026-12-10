@@ -8156,6 +8156,42 @@ fn hole_to_a_construction_point_ends_level_with_it() {
     assert!(rel(v0 - volume(&mut s), PI * 4.0 * 7.0) < 1e-6, "{}", v0 - volume(&mut s));
 }
 
+/// Hole To Object on a point of another sketch ends level with it where its part puts it, and
+/// follows the part (#29553). A 4 mm hole from the box's top at z = 20 removes 4 pi mm³ per mm.
+/// The point is 14 mm up in a part moved down 6: z = 8, 12 mm deep; the part moved down 4 more:
+/// z = 4, 16 mm deep. In a second part moved up 5 with its own box (z 5 to 25), a hole to a point
+/// 14 mm up in that part ends at z = 19, 6 mm deep, whatever the first part does.
+#[test]
+fn hole_to_a_point_of_a_parts_sketch_ends_where_the_part_puts_it() {
+    let mut s = hole_reference_box();
+    run(&mut s, "component.create", json!({"name": "Marker"}));
+    let marker = s.doc.occurrence_of(s.doc.find_component("Marker").unwrap()).unwrap().id;
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, -14]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, -6], "move_grounded": true}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"sketch": side, "point": point}}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 12.0) < 1e-6, "{}", (v0 - volume(&mut s)) / (4.0 * PI));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, -4], "move_grounded": true}));
+    assert!(rel(v0 - volume(&mut s), PI * 4.0 * 16.0) < 1e-6, "{}", (v0 - volume(&mut s)) / (4.0 * PI));
+    run(&mut s, "component.create", json!({"name": "Holder", "parent": 0}));
+    let holder = s.doc.occurrence_of(s.doc.find_component("Holder").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "translate": [100, 0, 5], "move_grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Held"}));
+    let own = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OwnSide"}))["sketch"].as_u64().unwrap();
+    let own_point = run(&mut s, "sketch.point", json!({"point": [50, -14]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let held = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Held"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let w0 = held(&mut s);
+    // The middle of Held's top, in the world: (100 + 20, 15, 5 + 20).
+    run(&mut s, "solid.hole", json!({"position": [120, 15, 25], "diameter": 4, "to": {"sketch": own, "point": own_point}}));
+    assert!(rel(w0 - held(&mut s), PI * 4.0 * 6.0) < 1e-6, "{}", (w0 - held(&mut s)) / (4.0 * PI));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 3], "move_grounded": true}));
+    assert!(rel(w0 - held(&mut s), PI * 4.0 * 6.0) < 1e-6, "{}", (w0 - held(&mut s)) / (4.0 * PI));
+}
+
 /// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
 /// (#8527): the plane z = 10 + (x - 20) / 2 meets the axis x = 20 at z = 10, 4 pi 10 mm³. A
 /// plane the hole runs along gives no end.

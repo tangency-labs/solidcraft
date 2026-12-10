@@ -7976,21 +7976,42 @@ pub(crate) fn object_point(inputs: &[SelInput], label: &str) -> Option<Value> {
     })
 }
 
-/// An extrude's To or From Object pick, or a hole's To Object, as its parameter
-/// ([`object_point`]), where the end of another sketch's curve, picked as the point it woke, is
-/// that sketch's point `{sketch, point}`, so the feature follows it when the sketch changes
-/// (#29553). A curve's middle or centre stays the place it was picked.
-fn followed_object(app: &SolveApp, inputs: &[SelInput], label: &str) -> Option<Value> {
+/// A To or From Object pick (Extrude, Hole) of the end of another sketch's curve, which the
+/// curve woke, as that sketch's point: saved as `{sketch, point}`, the feature follows it when
+/// the sketch changes (#29553). Made when the pick is, so a place saved before stays a place
+/// until something is picked. A curve's middle or centre stays the place it was picked.
+pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
     use solidcraft_engine::snap::SnapKind;
-    if let Some(Sel::Vertex { body, point }) = inputs.iter().find(|i| i.label == label).and_then(|i| i.items.first())
+    let Sel::Vertex { body, point } = &sel else { return sel };
+    let object = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, Kind::Extrude { .. } | Kind::Hole { .. }) && d.active_input().is_some_and(|i| i.label == TO_OBJECT || i.label == FROM_OBJECT)
+    });
+    if object
         && body.is_empty()
-        && let Some((Sel::ExternalSketchCurve { sketch, .. }, snap)) = crate::snap_wake::snapped(app, *point)
+        && let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = crate::snap_wake::snapped(app, *point)
         && matches!(snap.kind, SnapKind::End | SnapKind::Vertex)
-        && let Some(id) = sketch_point_at(app, *sketch, *point)
+        && let Some(id) = curve_point_at(app, *sketch, curve, *point)
     {
-        return Some(json!({"sketch": sketch, "point": id}));
+        return Sel::ExternalSketchPoint { sketch: *sketch, id };
     }
-    object_point(inputs, label)
+    sel
+}
+
+/// The point of `curve` (in another sketch) at `at`: the curve's own end there, even where
+/// another point of the sketch lies at the same place; else any point of the sketch there.
+fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<String> {
+    let end = || {
+        let st = app.session.world_state().ok()?;
+        let ss = st.sketch(sketch)?;
+        let tol = 1e-6 * (1.0 + at.len());
+        let (a, b) = ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?.kind.ends()?;
+        [a, b]
+            .into_iter()
+            .find(|i| ss.sketch.point(*i).is_some_and(|q| ss.plane.to_world(q).dist(at) <= tol))
+            .and_then(|i| ss.sketch.points.get(i))
+            .map(|p| p.id.clone())
+    };
+    end().or_else(|| sketch_point_at(app, sketch, at))
 }
 
 /// Where another sketch's point `id` is now, in the world.
@@ -9554,7 +9575,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 common["through_all"] = json!(true);
             }
             if to_object_on(&d.inputs) {
-                common["to"] = followed_object(app, &d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
+                common["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
             }
             // The To bodies join only from Target Bodies, where the window shows them: an edited
@@ -9563,7 +9584,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 common["to_body_apart"] = json!(true);
             }
             if object_on(&d.inputs, FROM_OBJECT) {
-                common["from"] = followed_object(app, &d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
+                common["from"] = object_point(&d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             // Join, Cut and Intersect use the bodies picked in Target Bodies. None picked: every body the
             // extrusion touches, with no default stored at OK (the box says so).
@@ -10696,7 +10717,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     params["direction"] = direction.clone();
                 }
                 if to_object_on(&d.inputs) {
-                    params["to"] = followed_object(app, &d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
+                    params["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }

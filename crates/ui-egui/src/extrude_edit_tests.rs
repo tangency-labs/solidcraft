@@ -2788,7 +2788,9 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
     // On XZ the sketch's y runs down the world's Z: the line stands from z 5 to z 25 at x 30.
     let side = h.app.run("sketch.create", json!({"plane":"XZ","name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
-    h.app.run("sketch.line", json!({"points":[[30,-5],[30,-25]],"ids":["post"],"infer":false})).unwrap();
+    // A loose point drawn first where the line's top end is: the pick is the line's end, not it.
+    let loose = h.app.run("sketch.point", json!({"point":[30,-25]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[30,-5],[30,-25]],"ids":["post"],"infer":false,"connect":false})).unwrap();
     h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"horizontal","value":"30"})).unwrap();
     h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"vertical","value":"H"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -2798,10 +2800,8 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     let mut h = make_in(h, json!({"to":[30, 0, 25]}));
     assert_eq!(extent(&h).to_ref, None, "saved as the place");
     open(&mut h);
-    let d = h.app.dialog.as_mut().unwrap();
-    let to = d.inputs.iter().position(|i| i.label == "To Object").expect("the To Object input");
-    d.inputs[to].items.clear();
-    d.active = to;
+    let to = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").expect("the To Object input");
+    h.app.dialog.as_mut().unwrap().active = to;
     h.call("ui.view", json!({"view":"home"}));
     h.settle();
     h.app.cam.target = Vec3::new(15.0, 0.0, 12.0);
@@ -2810,6 +2810,13 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     // Over the line, then onto its top end, which the line woke.
     h.step(&json!({"move":{"world":[30, 0, 15]}})).unwrap();
     h.step(&json!({"move":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    // Only hovered, not picked: the saved place stays a place.
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!([30.0, 0.0, 25.0]), "{commands:?}");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[to].items.clear();
+    d.active = to;
     h.step(&json!({"click":{"world":[30, 0, 25]}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
@@ -2825,6 +2832,8 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     let state = crate::open_meshing::session_world(&h.app.session);
     let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
     assert!((volume - 4000.0).abs() < 1e-6, "10 x 10 x 40 mm: {volume}");
+    let left = solidcraft_engine::doc::construct::sketch_point_position(&state, side, &loose).unwrap();
+    assert!(left.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "the loose point stays: {left:?}");
     open(&mut h);
     let d = h.app.dialog.as_ref().unwrap();
     let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
