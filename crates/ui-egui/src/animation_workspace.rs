@@ -126,7 +126,7 @@ fn panel_drag(ui: &egui::Ui, response: &egui::Response, initial: egui::Vec2, dir
         ui.ctx().data_mut(|data| data.insert_temp(drag, initial));
     }
     if response.dragged() {
-        let initial = ui.ctx().data(|data| data.get_temp(drag))?;
+        let initial = ui.ctx().data(|data| data.get_temp::<egui::Vec2>(drag))?;
         let delta = response.interact_pointer_pos()? - ui.input(|input| input.pointer.press_origin())?;
         return Some(initial + delta * direction);
     }
