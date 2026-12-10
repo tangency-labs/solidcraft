@@ -3293,6 +3293,34 @@ fn intersect_through_a_turned_bodys_axis_lands_on_its_faces() {
     }
 }
 
+/// A body-wide Intersect through a face with no closed form in the plane (a cross hole whose
+/// axis leaves it) is never refused: the faces that have one are cut exactly and only the hole
+/// comes from the display mesh (#29763). The ring 4 to 9 about Z, 20 long, with a hole of
+/// radius 1 along Y at x = 6.5, z = 10, cut 7° off XZ (between two of the mesh's meridians): the
+/// hole adds its own chords, and every rim and bore line end lies on radius 4 or 9 within 1e-9,
+/// where a mesh section's would sit inside by a chord's sag (more than 1e-9, less than 1e-3).
+#[test]
+fn intersect_through_a_face_with_no_closed_form_cuts_the_other_faces_exactly() {
+    let steps = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "profile"})),
+        ("sketch.line", json!({"points": [[4, 0], [9, 0], [9, 20], [4, 20], [4, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "profile", "axis": "Z"})),
+        ("sketch.create", json!({"plane": "XZ", "name": "hole"})),
+        ("sketch.circle.center", json!({"center": [6.5, 10], "radius": 1})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "hole", "distance": 30, "direction": "symmetric", "operation": "cut"})),
+    ];
+    let a = 7f64.to_radians();
+    let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.det_cos(), a.det_sin(), 0]}});
+    let curves = intersect_curves(&steps, plane).unwrap();
+    assert!(curves.len() > 8, "{curves:?}");
+    let sagged = |v: f64| [4.0, 9.0].iter().any(|r| (1e-9..1e-3).contains(&(v.abs() - r).abs()));
+    let ends = line_ends(&curves);
+    assert!(!ends.is_empty(), "{curves:?}");
+    assert!(!ends.iter().any(|e| sagged(e[1]) || sagged(e[3])), "a rim or bore end from the mesh: {ends:?}");
+}
+
 /// Where Intersect's cut is already exact it stays as it is: a box's outline (through it and on
 /// its bottom face), a cylinder's and a sphere's circle, a tilted cylinder's 21 segments.
 #[test]
