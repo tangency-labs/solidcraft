@@ -485,7 +485,7 @@ SolidCraft already lets a person draw any body of a design as the view navigator
 
 ### What changes
 
-A package can carry view navigators: data files with the same snapshot the Custom navigator stores. While the package is turned on, its navigators are offered beside **Signed axes** and **Custom**. Nothing is chosen for the person: installing or turning on a package never changes their navigator. A package with only navigators has no runtime and runs no code, so it is a Theme on the Workshop (section 2.2), with the short approval screen and nothing to grant.
+A package can carry view navigators: data files with the same snapshot the Custom navigator stores. While the package is turned on, its navigators are offered beside **Signed axes** and **Custom**. A package may also offer one of them when it is first turned on, so installing a navigator package can be all the setting up a person does; the navigator changes only when the person says yes. A package with only navigators has no runtime and runs no code, so it is a Theme on the Workshop (section 2.2), with the short approval screen and nothing to grant.
 
 ### The manifest
 
@@ -494,9 +494,12 @@ A package can carry view navigators: data files with the same snapshot the Custo
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Lowercase letters, digits and `-`, unique in the package. The preference names it `plugin:<package-id>/<id>`. |
-| `source` | yes | A `.json` file name in the package's folder (lowercase, no folders). |
+| `source` | yes | A file name in the package's folder (lowercase, no folders): a `.json` navigator file (below), or a `.sc` design. |
+| `body` | with a `.sc` | The name of the body in the design to draw. |
+| `views`, `anchors`, `texture` | no | As in the navigator file below, for a `.sc` source. |
+| `offer` | no | `true` on at most one navigator: offer it when the package is first turned on (see *Offering a navigator*). |
 
-A package declares at most 8 navigators. Each file is at most 1 MiB.
+A package declares at most 8 navigators. A `.json` file is at most 1 MiB and a `.sc` design at most 16 MiB.
 
 ```json
 {
@@ -504,7 +507,7 @@ A package declares at most 8 navigators. Each file is at most 1 MiB.
   "name": "Cat tree navigator",
   "version": "1.0.0",
   "capabilities": ["navigators@0.1"],
-  "navigators": [{"id": "cat-tree", "source": "cat-tree.json"}]
+  "navigators": [{"id": "cat-tree", "source": "cat-tree.sc", "body": "Cat tree", "offer": true}]
 }
 ```
 
@@ -530,7 +533,9 @@ A package declares at most 8 navigators. Each file is at most 1 MiB.
 | `views` | Optional. A face (by its number in the snapshot) mapped to the direction a click on it looks along, `look`, and optionally which way is up, `up`, both in the body's own axes. A face not listed looks straight at itself, as the Custom navigator does today. This lets a curved face, or letters standing on a face, choose a view. |
 | `anchors` | Optional, at most 16 named points in the body's own coordinates, such as a perch or a doorway. Names are 1 to 32 lowercase letters, digits, `-` and `_`. This amendment only keeps and lists them; a later amendment to [RFC 0015](0015-plugin-ui-workspaces.md) can hand their on-screen positions to the same package's overlay, so a view overlay can play on the navigator. |
 
-**Making one.** A new command `view.navigator_export` writes the file from a body of the open design, with the same checks the Custom navigator makes: `{"body": "Body1", "name": "Cat tree", "path": "cat-tree.json"}`. The CLI and MCP run it too, so a navigator can be made from a `.sc` file in a script. The host never opens a design file from a package: a package carries the snapshot, not a design to be rebuilt.
+**A `.sc` source.** An author can ship the design itself. The host opens it the way File › Open reads any design, takes the named body's snapshot exactly as the Custom navigator's picker does, with the same limits, and keeps the snapshot; it does this once, on a worker thread, when the navigator is first listed, and again only when the package changes. A design that can't be read, has no such body, or gives a snapshot over the limits is not offered, and the reason is in the package's log and in `plugin check`. The design is only read: nothing in it runs and nothing is saved back.
+
+**Making a `.json` file.** A new command `view.navigator_export` writes the file from a body of the open design, with the same checks: `{"body": "Body1", "name": "Cat tree", "path": "cat-tree.json"}`. The CLI and MCP run it too. A `.json` file loads faster and is smaller; a `.sc` is easier to keep editing.
 
 ### What people see
 
@@ -538,6 +543,10 @@ A package declares at most 8 navigators. Each file is at most 1 MiB.
 - Choosing one draws it at once. The orbit and roll arrows, the Home button, the fit setting and a click on a face work as they do for Custom.
 - `view.navigator {"style": "plugin:cat-tree-navigator/cat-tree"}` chooses it from a script, and `navigator_style` saves it. Asking for a navigator that is not available is refused with an error, as an unknown style is today.
 - The package's card in Preferences › Plugins has a line "Navigators: <names>", and the install review lists them.
+
+### Offering a navigator
+
+A navigator with `"offer": true` is offered once, the first time its package is turned on in a window: a small panel shows it drawn as it would be, with **Use this navigator** and **Not now**. **Use this navigator** chooses it, as if the person had picked it in Preferences; **Not now** changes nothing. Either way the offer is not made again for that package, including after updates, unless the person removes and reinstalls it. An install from the CLI, over MCP or in a script never offers and never changes the navigator. The offer touches nothing but the navigator: a package cannot set other preferences, and it cannot choose for the person.
 
 ### When a navigator is not available
 
@@ -554,18 +563,18 @@ Navigators are drawn only in a window. In the CLI, over MCP and in tests nothing
 ### Tests
 
 1. A package with one navigator lists it in Preferences and in the navigator's menu while it is on, and not while it is off.
-2. Installing or turning on the package leaves the person's navigator as it was.
+2. Turning on a package with no `offer` leaves the person's navigator as it was. A package with `offer` shows the offer once in a window: **Use this navigator** chooses it, **Not now** leaves the navigator as it was, and neither is asked again, also after an update; a headless install never offers.
 3. Choosing it draws the body with its face colours; a click on a face listed in `views` looks along that face's `look` with its `up`, and a face not listed looks straight at itself.
 4. A file over 10,000 triangles, too thin, over 1 MiB, or with a `views` face the snapshot doesn't have, an anchor name that breaks the rules, or more than 16 anchors, is not offered, and `plugin check` names the reason.
 5. Turning the package off draws the signed axes and says so once; turning it back on lists it without choosing it.
 6. A settings profile naming a package navigator loads as signed axes on a machine without the package.
 7. `view.navigator_export` writes a file from a body that the Custom navigator accepts, refuses one it refuses, and the written file reads back to the same drawing.
 8. `view.navigator` chooses a package navigator headlessly and reports it; an unavailable one is refused with an error.
-9. A package with navigators and no runtime installs with nothing to grant and runs no code.
+9. A package with navigators and no runtime installs with nothing to grant and runs no code. A `.sc` source is read once into a snapshot equal to the picker's for the same body; a `.sc` without the named body, unreadable, or over the limits is not offered and `plugin check` says why.
 10. A host without `navigators@0.1` refuses the package with the update message.
 
 ### Not in this amendment
 
 - Handing anchors to an overlay (an RFC 0015 amendment, as above).
 - A navigator that moves or animates by itself; a navigator is a still body, and the view turns it.
-- Choosing a navigator for the person from a package. The person always chooses.
+- Changing any preference other than the navigator, or choosing without the person's yes.
