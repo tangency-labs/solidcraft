@@ -423,13 +423,19 @@ error. In a construction the topology intersector bounds each tolerance update b
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
 (`update_object_tolerance_within` in `geom/tol.rs`);
-`make_edge_in_face` refuses a dropped curve past the curve's and the face's tolerances in a
-construction, as the merge does a gap past the two inputs' tolerances (`merge_edge_interval` and
-`merge_face_interval` in `intersect/curve_class/p6.rs`); the seam merge and the curve imprint
-(which also serves read-time healing) mark their gaps as imported data's and keep upstream's
-growth, as does the blend's insertion, whose gap is its own δ (the fillet surface's
-approximation and a closed loop's closure residual), which it does not carry in the edge's or
-the face's tolerance yet. The lens collapse
+a drop onto a face (`make_edge_in_face` without a UV trim, `topology/brep/p5.rs`) states its own
+measured error: the new edge's tolerance covers the drop's distance and its UV curve's
+approximation deviation, so its growth is the construction's measured δ, not a gap between two
+certificates. The merge refuses a gap past the two inputs' tolerances (`merge_edge_interval` and
+`merge_face_interval` in `intersect/curve_class/p6.rs`), because it identifies two existing
+representations of one exact entity and constructs no new approximation between them.
+The merge keeps it along a seam edge too: a seam edge stands for the surface's own parameter
+seam, not for S1 ∩ S2, so a curve it runs along is not a second representation of the edge's
+exact curve and their distance is the merge's own identification of the two. The seam merge and
+the curve imprint (which also serves read-time healing) mark their gaps as imported data's and
+keep upstream's growth, as does the blend's insertion, whose gap is its own δ (the fillet
+surface's approximation and a closed loop's closure residual), which it does not carry in the
+edge's or the face's tolerance yet. The lens collapse
 (`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
 within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
 refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so

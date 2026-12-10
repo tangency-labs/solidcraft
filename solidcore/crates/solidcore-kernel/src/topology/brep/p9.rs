@@ -57,7 +57,6 @@
 //! (the fork's work count, tangency-labs/smlib@edf7414); it changes no result.
 
 use crate::curve::curve::Curve;
-use crate::error::boolean::BooleanFailure;
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignore_status, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -1592,12 +1591,6 @@ pub struct EdgeInFaceInput {
     pub orientation: OrientType,
     /// Converted `SmZoneTol3d` used for the curve.
     pub curve_zone_tol_3d: f64,
-    /// Whether the drop's gap is a construction's (validity §8): the curve and the face
-    /// stand for the same exact boundary, so a gap past their summed tolerances is refused.
-    /// `false` where the curve is imported data or a curve imprint the caller heals by
-    /// growth, as [`crate::intersect::curve_class::p6::MergeIntervalBrep::growth_is_bounded`]
-    /// decides for a merge.
-    pub growth_is_bounded: bool,
 }
 
 /// The edge created by `MakeEdgeInFaceWithVU`, and the optional split loop/face.
@@ -1716,59 +1709,6 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         _ => false,
     };
 
-    // Decide the drop and its §8 refusal before any topology is allocated: a refused
-    // insertion must leave the caller's B-rep as it found it.
-    let mut uv_trim = input.uv_trim;
-    let mut drop_fail = input.drop_fail;
-    let mut max_dist = 0.0;
-    let mut deviation = 0.0;
-    let projected = uv_trim.is_none();
-    if projected {
-        drop_fail = None;
-        let face_record = b.face(face)?;
-        let surface = required(face_record.surface.as_ref(), "face without surface")?
-            .clone_for_evaluation()?;
-        let uv_domain = face_record.uv_domain;
-        let face_tolerance = face_record.tolerance;
-        let dropped = drop_edge_curve_in_face(
-            k,
-            b,
-            face,
-            &surface,
-            &uv_domain,
-            &curve,
-            &input.interval,
-            face_tolerance,
-        )?;
-        let mut curves = dropped.uv_curves;
-        max_dist = dropped.max_drop_to_surf;
-        deviation = dropped.max_approx_dev;
-        if curves.len() == 1 {
-            uv_trim = curves.pop();
-            // pThisUVDropCurveFail is NULL and passed by value in the pinned
-            // native signature, so projection cannot populate this pointer.
-        }
-    }
-    // Validity §8: the dropped curve and the face's surface stand for the same exact
-    // boundary, so their distance is at most the sum of their tolerances. A measured gap
-    // past it refutes one certificate; the edge is not given a tolerance to cover it. The
-    // drop's approximation deviation is its own certificate, not a gap between the inputs.
-    // A caller whose curve is imported data or a curve imprint it heals by growth passes
-    // `growth_is_bounded: false` and keeps the native growth.
-    if projected && input.growth_is_bounded {
-        let face_tolerance = b.face(face)?.tolerance;
-        let bound =
-            crate::geom::tol::constructed_gap_bound(k, input.curve_zone_tol_3d, face_tolerance);
-        if crate::geom::tol::gap_past_bound(max_dist, bound) {
-            return Err(SolidError::boolean(
-                OP,
-                BooleanFailure::EdgeMergeOverreaches {
-                    needed: max_dist,
-                    limit: bound,
-                },
-            ));
-        }
-    }
     let edge_id = b.add_edge_record(crate::topology::Edge::new([start_vertex, end_vertex]))?;
     let mut uses = Vec::new();
     let mut vertexuses = Vec::new();
@@ -1801,6 +1741,36 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         ));
     };
     let [eu1, eu2, eu3, eu4] = [*eu1, *eu2, *eu3, *eu4];
+    let mut uv_trim = input.uv_trim;
+    let mut drop_fail = input.drop_fail;
+    let mut max_dist = 0.0;
+    let mut deviation = 0.0;
+    if uv_trim.is_none() {
+        drop_fail = None;
+        let face_record = b.face(face)?;
+        let surface = required(face_record.surface.as_ref(), "face without surface")?
+            .clone_for_evaluation()?;
+        let uv_domain = face_record.uv_domain;
+        let face_tolerance = face_record.tolerance;
+        let dropped = drop_edge_curve_in_face(
+            k,
+            b,
+            face,
+            &surface,
+            &uv_domain,
+            &curve,
+            &input.interval,
+            face_tolerance,
+        )?;
+        let mut curves = dropped.uv_curves;
+        max_dist = dropped.max_drop_to_surf;
+        deviation = dropped.max_approx_dev;
+        if curves.len() == 1 {
+            uv_trim = curves.pop();
+            // pThisUVDropCurveFail is NULL and passed by value in the pinned
+            // native signature, so projection cannot populate this pointer.
+        }
+    }
     let curve_identity = curve_identity.resolve(edge_id, &mut curve, env)?;
     // The native excessive-distance SE(SM_ERR) is logging-only.
     ignore_status(edge::set_curve(
@@ -4116,7 +4086,6 @@ mod tests {
                 interval: Extent1d::from_min_max(0.0, 1.0),
                 orientation: OrientType::Same,
                 curve_zone_tol_3d: crate::geom::tol::zone_tol3d(k, 1e-7),
-                growth_is_bounded: true,
             },
             &mut env,
             &curve_ref,
@@ -4153,10 +4122,10 @@ mod tests {
     }
 
     /// An off-face line drop on a box face: the line lies twice the summed certificates
-    /// above the face (within the drop's own tolerance), so a bounded insertion refuses it
-    /// and an unbounded one grows the edge to cover it. Returns the output, the bound the
-    /// two inputs certify and the edge's tolerance after the drop.
-    fn off_face_drop(growth_is_bounded: bool) -> Result<(EdgeInFaceOutput, f64, f64)> {
+    /// above the face (within the drop's own tolerance), so the drop grows the edge to
+    /// cover its measured distance. Returns the output, the bound the two inputs certify
+    /// and the edge's tolerance after the drop.
+    fn off_face_drop() -> Result<(EdgeInFaceOutput, f64, f64)> {
         use crate::topology::edgeuse::p1 as eu1;
         let k = &mut Kernel::default();
         let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
@@ -4216,9 +4185,6 @@ mod tests {
             type_code,
         };
         // no UV trim: the insertion drops the curve onto the face
-        let edges_before = b.edges().ids().count();
-        let edgeuses_before = b.edgeuses().ids().count();
-        let vertexuses_before = b.vertexuses().ids().count();
         let made = make_edge_in_face_with_vu(
             k,
             &mut b,
@@ -4235,62 +4201,25 @@ mod tests {
                 interval: Extent1d::from_min_max(0.0, 1.0),
                 orientation: OrientType::Same,
                 curve_zone_tol_3d,
-                growth_is_bounded,
             },
             &mut env,
             &curve_ref,
         );
-        if let Err(e) = &made {
-            // A refused insertion leaves no edge, edge use, vertex use or notification
-            // record behind: the bound is decided before the allocation.
-            if growth_is_bounded && e.is_edge_merge_overreach() {
-                assert_eq!(
-                    b.edges().ids().count(),
-                    edges_before,
-                    "a refused insertion left an edge: {e:?}"
-                );
-                assert_eq!(
-                    b.edgeuses().ids().count(),
-                    edgeuses_before,
-                    "a refused insertion left an edge use: {e:?}"
-                );
-                assert_eq!(
-                    b.vertexuses().ids().count(),
-                    vertexuses_before,
-                    "a refused insertion left a vertex use: {e:?}"
-                );
-                assert_eq!(
-                    records.values_mut().count(),
-                    0,
-                    "a refused insertion left a notification record: {e:?}"
-                );
-            }
-        }
         let made = made?;
         let tolerance = b.edge(made.edge)?.tolerance;
         Ok((made, bound, tolerance))
     }
 
     #[test]
-    fn an_off_face_curve_is_refused_past_the_tolerances_it_certifies() {
-        match off_face_drop(true) {
-            Ok(_) => panic!("a curve twice the certified bound off the face was inserted"),
-            // a dependency the success path needs may still be unported
-            Err(e) if e.is_unported_or_cancelled() && !e.is_edge_merge_overreach() => {}
-            Err(e) => assert!(e.is_edge_merge_overreach(), "{e:?}"),
-        }
-    }
-
-    #[test]
-    fn an_off_face_curve_of_imported_data_keeps_the_native_growth() {
-        match off_face_drop(false) {
+    fn an_off_face_curve_grows_the_edge_to_cover_the_drop() {
+        match off_face_drop() {
             Ok((_, bound, tolerance)) => assert!(
                 tolerance >= 2.0 * bound * (1.0 - 1e-9),
                 "edge tolerance {tolerance} does not cover the {:.3e} gap",
                 2.0 * bound
             ),
             Err(e) if e.is_unported_or_cancelled() => {}
-            Err(e) => panic!("an unbounded drop was refused: {e:?}"),
+            Err(e) => panic!("a drop was refused: {e:?}"),
         }
     }
 

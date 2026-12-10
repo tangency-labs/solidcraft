@@ -158,6 +158,19 @@ fn gap_past_merge_bound(bounds_growth: bool, gap: f64, bound: f64) -> Option<Boo
     })
 }
 
+/// Whether topology handle `edge` is a seam of its surface (`SmEdge::IsSeam`,
+/// [`crate::topology::vertex::is_seam_edge`]). A seam edge stands for the surface's own
+/// parameter seam, not for an intersection S1 ∩ S2, so a curve the merge runs along it is
+/// not a second representation of the edge's exact curve: their distance is the merge's
+/// own identification of the two, not a gap between two certificates (validity §8). An
+/// adapter that cannot resolve topology keeps the bounded rule.
+fn edge_is_seam<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> bool {
+    let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(edge) else {
+        return false;
+    };
+    crate::topology::vertex::is_seam_edge(b, e).unwrap_or(false)
+}
+
 /// Peer supplied through legacy handle metadata or an explicitly linked local pair.
 #[derive(Clone, Copy)]
 pub(super) enum FilletPeer<'a, O> {
@@ -1267,7 +1280,8 @@ impl<O: ClassObject> CurveClassification<O> {
 
     /// The coincident-edge branch of `MergeInterval`: the edge tolerance grows to the
     /// largest gap between the interval and the edge; a bounded merge refuses a gap past the
-    /// two curves' tolerances instead (validity §8).
+    /// two curves' tolerances instead (validity §8). A curve merged along a seam edge is not
+    /// the edge's second representation, so that edge keeps upstream's growth.
     fn merge_edge_interval(
         &mut self,
         a: &mut impl Imprint<O>,
@@ -1286,6 +1300,9 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut d_end = edge_interval.max();
         let edge_zone_tol_3d = object_zone_tol_3d(a.kernel(), a.geometry(), Some(e))?;
         let xsect_tol_3d = xsect_tol_3d_from_zones(a.kernel(), src_zone_tol_3d, edge_zone_tol_3d);
+        // A seam edge stands for the surface's seam, not for S1 ∩ S2: the merge's distance
+        // to it is its own identification, so it keeps upstream's growth (validity §8).
+        let bounds_growth = a.growth_is_bounded() && !edge_is_seam(a.geometry(), e);
 
         let new_tolerance = {
             let k = a.kernel();
@@ -1343,7 +1360,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     // their distance is at most the sum of their tolerances. A precise gap
                     // past it refutes one certificate; the edge is not grown to cover it.
                     if let Some(failure) =
-                        gap_past_merge_bound(a.growth_is_bounded(), max_dist_to_edge, xsect_tol_3d)
+                        gap_past_merge_bound(bounds_growth, max_dist_to_edge, xsect_tol_3d)
                     {
                         return Err(SolidError::boolean(OP, failure));
                     }
@@ -1513,7 +1530,7 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
     /// for the seam merge, the curve imprint (which also serves read-time healing of
     /// imported data) and a read-only adapter, which keep upstream's growth
     /// (`BrepSeamObjects`, `MergeCurvesWorld`). A bounded merge refuses a gap past the
-    /// sum, also at the curve drop it inserts into the face ([`crate::topology::brep::p9::EdgeInFaceInput::growth_is_bounded`]).
+    /// sum.
     fn growth_is_bounded(&self) -> bool {
         true
     }
@@ -2040,7 +2057,6 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
         interval: Extent1d,
         curve_zone_tol_3d: f64,
     ) -> Result<(O, Option<O>)> {
-        let growth_is_bounded = self.g.growth_is_bounded();
         let (mut ctx, _) = context_with(&mut *self.g, face, &[])?;
         let EntityRef::Face(f) = ctx.target else {
             return Err(wrong_target("handle does not name a face"));
@@ -2058,7 +2074,6 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
                 interval,
                 orientation: OrientType::Same,
                 curve_zone_tol_3d,
-                growth_is_bounded,
             },
             &mut ctx.notifications,
             ctx.curve_identity,

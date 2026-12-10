@@ -855,7 +855,6 @@ pub fn make_edge_in_face_in_context<O>(
     interval: Extent1d,
     orientation: OrientType,
     tolerance: f64,
-    growth_is_bounded: bool,
 ) -> Result<(Option<O>, Option<O>, Option<O>)> {
     let mut ctx = ctx;
     let EntityRef::Face(face) = ctx.target else {
@@ -876,7 +875,6 @@ pub fn make_edge_in_face_in_context<O>(
         interval,
         orientation,
         tolerance,
-        growth_is_bounded,
         &mut out,
         &mut ctx.notifications,
         ctx.curve_ref,

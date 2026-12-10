@@ -428,9 +428,6 @@ fn rust(i: &Inputs, mut b: Brep, initial: [f64; 2]) -> Result<Output, HarnessErr
                         interval: Extent1d::from_min_max(0.0, 1.0),
                         orientation: OrientType::Same,
                         curve_zone_tol_3d: zone_tol3d(&k, 1e-7),
-                        // the unit's curves are the construction inputs the operation
-                        // certifies; a drop past their bound is refused as in a boolean
-                        growth_is_bounded: true,
                     },
                     &mut env,
                     &curve_ref,

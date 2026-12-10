@@ -422,7 +422,6 @@ pub trait SweepAccess {
                 interval,
                 orientation,
                 tolerance,
-                true,
                 &mut output,
                 Some(env),
             )

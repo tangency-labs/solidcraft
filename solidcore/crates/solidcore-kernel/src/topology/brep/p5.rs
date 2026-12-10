@@ -2154,7 +2154,6 @@ pub fn make_edge_in_face(
         interval,
         orientation,
         max_gap_3d,
-        true,
         output,
         notifications,
     )
@@ -2175,7 +2174,6 @@ pub fn make_edge_in_face_with_uv_curve(
     interval: Extent1d,
     orientation: OrientType,
     max_gap_3d: f64,
-    growth_is_bounded: bool,
     output: &mut EdgeInFace,
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
@@ -2186,7 +2184,6 @@ pub fn make_edge_in_face_with_uv_curve(
                 b,
                 env,
                 curve_ref: &edge_curve_identity,
-                growth_is_bounded,
             },
             editing_enabled,
             face,
@@ -2221,7 +2218,6 @@ pub fn make_edge_in_face_in(
     interval: Extent1d,
     orientation: OrientType,
     max_gap_3d: f64,
-    growth_is_bounded: bool,
     output: &mut EdgeInFace,
     env: &mut EditNotifyEnv<'_>,
     curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
@@ -2233,7 +2229,6 @@ pub fn make_edge_in_face_in(
             b,
             env,
             curve_ref,
-            growth_is_bounded,
         },
         editing_enabled,
         face,
@@ -2259,13 +2254,6 @@ pub(crate) trait FaceEdgeBackend {
     type Output: Default;
     fn validate_face(&self, face: Self::Face) -> Result<()>;
     fn tolerance(&self) -> Result<f64>;
-    /// Whether this backend's insertion is a construction whose measured gap the curve's and
-    /// the face's tolerances certify ([`super::p9::EdgeInFaceInput::growth_is_bounded`]).
-    /// `false` serves imported data, or a construction whose own approximation error is not
-    /// carried in those tolerances (validity §8); the drop then keeps upstream's growth.
-    fn growth_is_bounded(&self) -> bool {
-        true
-    }
     fn sector(
         &mut self,
         face: Self::Face,
@@ -2368,7 +2356,6 @@ struct ArenaFaceEdge<'a, 'e> {
     b: &'a mut Brep,
     env: &'a mut EditNotifyEnv<'e>,
     curve_ref: &'a dyn Fn(EdgeId, i64) -> ObjectRef,
-    growth_is_bounded: bool,
 }
 impl FaceEdgeBackend for ArenaFaceEdge<'_, '_> {
     type Face = FaceId;
@@ -2377,9 +2364,6 @@ impl FaceEdgeBackend for ArenaFaceEdge<'_, '_> {
     type UvCurve = Curve;
     type Vertexuse = VertexuseId;
     type Output = EdgeInFace;
-    fn growth_is_bounded(&self) -> bool {
-        self.growth_is_bounded
-    }
     fn validate_face(&self, f: FaceId) -> Result<()> {
         self.b.face(f).map(|_| ())
     }
@@ -2436,7 +2420,6 @@ impl FaceEdgeBackend for ArenaFaceEdge<'_, '_> {
             interval,
             orientation,
             gap,
-            self.growth_is_bounded(),
             out,
             self.curve_ref,
         )
@@ -2498,7 +2481,6 @@ fn make_edge_in_face_with_vu(
     interval: Extent1d,
     orientation: OrientType,
     max_gap_3d: f64,
-    growth_is_bounded: bool,
     output: &mut EdgeInFace,
     curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
 ) -> Result<()> {
@@ -2514,7 +2496,6 @@ fn make_edge_in_face_with_vu(
             interval,
             orientation,
             curve_zone_tol_3d: crate::geom::tol::zone_tol3d(k, max_gap_3d),
-            growth_is_bounded,
         },
         env,
         curve_ref,
