@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -62,7 +63,7 @@ fn through_cut_preserves_a_larger_blind_pocket() {
     let plate = box_solid(Vec3::new(-30.0, -28.0, 0.0), Vec3::new(60.0, 22.0, 8.0)).unwrap();
     let pocket = cylinder(Vec3::ZERO, Vec3::Z, 11.0, 6.0).unwrap();
     let through = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 9.5, 10.0).unwrap();
-    let expected = 90.0 * 50.0 * 8.0 - PI * 11.0_f64.powi(2) * 6.0 - PI * 9.5_f64.powi(2) * 2.0;
+    let expected = 90.0 * 50.0 * 8.0 - PI * 11.0_f64.det_powi(2) * 6.0 - PI * 9.5_f64.det_powi(2) * 2.0;
     for reverse in [false, true] {
         let (first, second) = if reverse { (&through, &pocket) } else { (&pocket, &through) };
         let cut = boolean(&plate, first, BoolOp::Cut).unwrap().unwrap();
@@ -295,7 +296,7 @@ fn fillets_on_several_edges_and_angles() {
     let fp = fillet(&p, &[Vec3::new(0.0, 0.0, 5.0)], r).unwrap();
     // Removed area for interior angle φ: r²(cot(φ/2)) − r²(π − φ)/2.
     let phi = PI / 3.0;
-    let removed = r * r / (phi / 2.0).tan() - r * r * (PI - phi) / 2.0;
+    let removed = r * r / (phi / 2.0).det_tan() - r * r * (PI - phi) / 2.0;
     let v0 = measure(&p).unwrap().volume;
     assert!(rel(measure(&fp).unwrap().volume, v0 - removed * 10.0) < 2e-4, "{} vs {}", measure(&fp).unwrap().volume, v0 - removed * 10.0);
     // Adjacent edges meeting at a corner: their blends meet in a mitre.
@@ -363,8 +364,8 @@ fn fillet_ending_across_two_faces() {
         if t.dot(other) < 0.0 { t } else { -t }
     };
     let (t1, t2) = (into(n1, n2), into(n2, n1));
-    let phi = (-n1.dot(n2)).acos();
-    let s = r / (phi / 2.0).tan();
+    let phi = (-n1.dot(n2)).det_acos();
+    let s = r / (phi / 2.0).det_tan();
     let corner = Vec3::new(0.0, 0.0, 20.0 - k);
     let axis_at = corner + t1 * s - n1 * r;
     let removed_at = |q: Vec3| {
@@ -381,7 +382,7 @@ fn fillet_ending_across_two_faces() {
     };
     let samples = 4_000_000;
     let hits = (0..samples).filter(|_| removed_at(lo + Vec3::new(unit(), unit(), unit()) * span)).count();
-    let removed = span.powi(3) * hits as f64 / samples as f64;
+    let removed = span.det_powi(3) * hits as f64 / samples as f64;
     let lost = measure(&c).unwrap().volume - measure(&f).unwrap().volume;
     assert!((lost - removed).abs() < 0.07, "{lost} vs {removed}");
 }
@@ -482,7 +483,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     let (radii, b) = fillet_max_each(&body, &edges, 4.0, FilletTurn::Mitre, None).unwrap().unwrap();
     assert_eq!(radii, vec![4.0, 4.0], "{radii:?}");
     assert!(b.validity().is_empty(), "{:?}", b.validity());
-    let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).asin());
+    let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).det_asin());
     let fin_section = 2.0 * 4.0 - (disc(4.0) - disc(2.0));
     let removed = fin_section * 30.0 + (1.0 - PI / 4.0) * 16.0 * 20.0;
     assert!(rel(measure(&both).unwrap().volume, block + fin - removed) < 1e-6, "{}", measure(&both).unwrap().volume);
@@ -498,7 +499,7 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
 /// the cube. What is left is the square [0, 20]² inside that circle, with u = 21 − y,
 /// ∫₁^√440 (√(441 − u²) − 1) du, along 20: 6107.529370.
 fn round_wider_than_its_faces() -> f64 {
-    let f = |u: f64| 0.5 * (u * (441.0 - u * u).sqrt() + 441.0 * (u / 21.0).asin());
+    let f = |u: f64| 0.5 * (u * (441.0 - u * u).sqrt() + 441.0 * (u / 21.0).det_asin());
     let w = 440f64.sqrt();
     20.0 * (f(w) - f(1.0) - (w - 1.0))
 }
@@ -539,7 +540,7 @@ fn tapered_extrudes() {
         holes: vec![],
     };
     let b = extrude_tapered(&Plane::XY, &sq, 30.0, 1.0, 10f64.to_radians(), crate::DraftCorner::default()).unwrap();
-    let top = 40.0 + 2.0 * 30.0 * 10f64.to_radians().tan();
+    let top = 40.0 + 2.0 * 30.0 * 10f64.to_radians().det_tan();
     let v = 30.0 / 3.0 * (1600.0 + top * top + 40.0 * top);
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-6, "{} vs {v}", m.volume);
@@ -547,7 +548,7 @@ fn tapered_extrudes() {
     // Inward taper on a circle (a cone frustum), downward.
     let c = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![] };
     let b = extrude_tapered(&Plane::XY, &c, 10.0, -1.0, -20f64.to_radians(), crate::DraftCorner::default()).unwrap();
-    let r2 = 10.0 - 10.0 * 20f64.to_radians().tan();
+    let r2 = 10.0 - 10.0 * 20f64.to_radians().det_tan();
     let v = PI * 10.0 / 3.0 * (100.0 + r2 * r2 + 10.0 * r2);
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 5e-4, "{} vs {v}", m.volume);
@@ -555,7 +556,7 @@ fn tapered_extrudes() {
     // Inward 60° over 10: the circle closes to its centre at 10 / tan 60° (5.77), before the top,
     // so the solid is the cone to that apex, π r² h / 3 (#22149).
     let b = extrude_tapered(&Plane::XY, &c, 10.0, 1.0, -60f64.to_radians(), crate::DraftCorner::default()).unwrap();
-    let h = 10.0 / 60f64.to_radians().tan();
+    let h = 10.0 / 60f64.to_radians().det_tan();
     let v = PI * 100.0 * h / 3.0;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 5e-4, "{} vs {v}", m.volume);
@@ -563,7 +564,7 @@ fn tapered_extrudes() {
     // The square with a 10 × 10 square hole, 30 up, 5° inward: every wall leans in toward the
     // material's outside, so the outer frustum narrows and the hole's widens; the solid is the
     // one frustum less the other, with each wall a face of its own (four out, four in, two caps).
-    let t = 5f64.to_radians().tan();
+    let t = 5f64.to_radians().det_tan();
     let hole = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(-5.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0)]);
     let ring = Region2 { outer: sq.outer.clone(), holes: vec![hole] };
     let b = extrude_tapered(&Plane::XY, &ring, 30.0, 1.0, -5f64.to_radians(), crate::DraftCorner::default()).unwrap();
@@ -593,8 +594,8 @@ fn tapered_extrude_of_lines_and_arcs() {
         ],
     };
     let b = extrude_tapered(&Plane::XY, &Region2 { outer: slot, holes: vec![] }, h, 1.0, -a, crate::DraftCorner::default()).unwrap();
-    let (a0, p, t) = (2.0 * r * l + PI * r * r, 2.0 * l + 2.0 * PI * r, a.tan());
-    let v = a0 * h - p * t * h * h / 2.0 + PI * t * t * h.powi(3) / 3.0;
+    let (a0, p, t) = (2.0 * r * l + PI * r * r, 2.0 * l + 2.0 * PI * r, a.det_tan());
+    let v = a0 * h - p * t * h * h / 2.0 + PI * t * t * h.det_powi(3) / 3.0;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 5e-4, "{} vs {v}", m.volume);
     assert_eq!(m.merged.faces, 6);
@@ -612,7 +613,7 @@ fn tapered_extrude_of_lines_and_arcs() {
     // F(x) = ∫ √(R² − x²) dx.
     let section = |d: f64| {
         let big = r + d;
-        let f = |x: f64| 0.5 * (x * (big * big - x * x).max(0.0).sqrt() + big * big * (x / big).clamp(-1.0, 1.0).asin());
+        let f = |x: f64| 0.5 * (x * (big * big - x * x).max(0.0).sqrt() + big * big * (x / big).clamp(-1.0, 1.0).det_asin());
         let x1 = (big * big - d * d).sqrt();
         f(x1) - f(-d) + d * (x1 + d) + 2.0 * (f(big) - f(x1))
     };
@@ -648,7 +649,7 @@ fn tapered_extrude_of_arcs_meeting_at_corners() {
         (x, (r * r - x * x).sqrt())
     };
     let (x, y) = corner(r0, w0);
-    let at = |cx: f64, px: f64, py: f64| (py).atan2(px - cx);
+    let at = |cx: f64, px: f64, py: f64| (py).det_atan2(px - cx);
     let lobed = Loop2 {
         segs: vec![
             Seg2::Arc { center: Vec2::ZERO, radius: r0, start: at(0.0, x, y), sweep: at(0.0, -x, y) - at(0.0, x, y) },
@@ -661,12 +662,12 @@ fn tapered_extrude_of_arcs_meeting_at_corners() {
     // Union of the circle and two lobes: the circle plus each lobe less its lens with the circle.
     let area = |d: f64| {
         let (r, w) = (r0 - d, w0 - d);
-        let lens = r * r * ((c * c + r * r - w * w) / (2.0 * c * r)).acos() + w * w * ((c * c + w * w - r * r) / (2.0 * c * w)).acos()
+        let lens = r * r * ((c * c + r * r - w * w) / (2.0 * c * r)).det_acos() + w * w * ((c * c + w * w - r * r) / (2.0 * c * w)).det_acos()
             - 0.5 * ((-c + r + w) * (c + r - w) * (c - r + w) * (c + r + w)).sqrt();
         PI * r * r + 2.0 * (PI * w * w - lens)
     };
     let k = 200;
-    let v: f64 = (0..k).map(|j| area((j as f64 + 0.5) * h / k as f64 * a.tan())).sum::<f64>() * h / k as f64;
+    let v: f64 = (0..k).map(|j| area((j as f64 + 0.5) * h / k as f64 * a.det_tan())).sum::<f64>() * h / k as f64;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 2e-4, "{} vs {v}", m.volume);
     assert_eq!(m.merged.faces, 6);
@@ -690,7 +691,7 @@ fn tapered_extrude_of_conics() {
         ],
     };
     let b = extrude_tapered(&Plane::XY, &Region2 { outer: disc, holes: vec![] }, h, 1.0, -a, crate::DraftCorner::default()).unwrap();
-    let r1 = r - h * a.tan();
+    let r1 = r - h * a.det_tan();
     let v = PI * h / 3.0 * (r * r + r1 * r1 + r * r1);
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-3, "{} vs {v}", m.volume);
@@ -716,8 +717,8 @@ fn tapered_extrude_of_cubics_is_close_to_the_true_offset() {
     };
     let (area, perimeter) = (disc.signed_area().abs(), disc.segs.iter().map(|s| s.length()).sum::<f64>());
     let b = extrude_tapered(&Plane::XY, &Region2 { outer: disc, holes: vec![] }, h, 1.0, -a, crate::DraftCorner::default()).unwrap();
-    let t = a.tan();
-    let v = area * h - perimeter * t * h * h / 2.0 + PI * t * t * h.powi(3) / 3.0;
+    let t = a.det_tan();
+    let v = area * h - perimeter * t * h * h / 2.0 + PI * t * t * h.det_powi(3) / 3.0;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 5e-4, "{} vs {v}", m.volume);
 }
@@ -747,12 +748,12 @@ fn tapered_extrude_swallows_a_short_tip() {
         let (q, u) = moved(1, t);
         (meet(moved(0, t), moved(2, t)) - q).cross(u)
     };
-    let d = h * a.tan();
+    let d = h * a.det_tan();
     let closes = d * past_tip(0.0) / (past_tip(0.0) - past_tip(d));
-    let z_closes = closes / a.tan();
+    let z_closes = closes / a.det_tan();
     assert!(z_closes > 0.0 && z_closes < h, "the tip's wall closes partway up, at {z_closes}");
     let section = |z: f64| -> Vec<Vec2> {
-        let t = z * a.tan();
+        let t = z * a.det_tan();
         if t <= closes {
             (0..4).map(|i| meet(moved((i + 3) % 4, t), moved(i, t))).collect()
         } else {
@@ -779,7 +780,7 @@ fn tapered_extrude_between_with_a_foot() {
     };
     let (from, to, foot) = (-2.0, 10.0, 0.5);
     let b = extrude_tapered_between(&Plane::XY, &sq, from, to, foot, 1.0, a, crate::DraftCorner::default()).unwrap();
-    let side = |z: f64| 40.0 + 2.0 * z * a.tan();
+    let side = |z: f64| 40.0 + 2.0 * z * a.det_tan();
     let (s0, s1, rise) = (side(from), side(to), to - from - foot);
     let v = foot * s0 * s0 + rise / 3.0 * (s0 * s0 + s1 * s1 + s0 * s1);
     let m = measure(&b).unwrap();
@@ -815,8 +816,8 @@ fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     // = ((10 + 4t)³ − 1000) / (6t). The slot narrows to 0.2 − 2zt, its length staying 8 (its end
     // wall and the square's side both move up by zt), and it closes at z = 0.1/t (0.567, below
     // the top): it takes ∫ 8 (0.2 − 2zt) dz over 0..0.1/t = 0.08/t.
-    let t = a.tan();
-    let v = ((10.0 + 4.0 * t).powi(3) - 1000.0) / (6.0 * t) - 0.08 / t;
+    let t = a.det_tan();
+    let v = ((10.0 + 4.0 * t).det_powi(3) - 1000.0) / (6.0 * t) - 0.08 / t;
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-6, "{} vs {v}", m.volume);
     let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![Loop2::circle(Vec2::ZERO, 0.3).reversed()] };
@@ -833,7 +834,7 @@ fn polyhedra_shell_and_draft() {
     assert_eq!(m.merged.faces, 11);
     // Draft two side faces 5° in, about the bottom, pulling up.
     let d = draft(&b, &[Vec3::new(0.0, 20.0, 15.0), Vec3::new(50.0, 20.0, 15.0)], &Plane::XY, Vec3::Z, 5f64.to_radians()).unwrap();
-    let t = 30.0 * 5f64.to_radians().tan();
+    let t = 30.0 * 5f64.to_radians().det_tan();
     assert!(rel(measure(&d).unwrap().volume, 40.0 * 30.0 * (50.0 + 50.0 - 2.0 * t) / 2.0) < 1e-6, "{}", measure(&d).unwrap().volume);
     let tet = convex_polyhedron(&[
         HalfSpace { n: Vec3::new(0.0, 0.0, -1.0), d: 0.0 },
@@ -948,7 +949,7 @@ fn flat_loft_sides_are_planar_faces() {
         assert!(plane.height(face.centroid).abs() < 1e-6, "face {}: its plane runs through it", face.index);
         assert!((face.centroid - centre).dot(plane.normal()) > 0.0, "face {}: its plane faces out", face.index);
     }
-    let (sin, cos) = std::f64::consts::FRAC_PI_6.sin_cos();
+    let (sin, cos) = std::f64::consts::FRAC_PI_6.det_sin_cos();
     let turned = Loop2::polygon(&[(-6.0, -6.0), (6.0, -6.0), (6.0, 6.0), (-6.0, 6.0)].map(|(x, y)| Vec2::new(cos * x - sin * y, sin * x + cos * y)));
     let twisted = loft(&[(Plane::XY, rectangle(10.0, 10.0)), (Plane::XY.offset(20.0), turned)]).unwrap();
     assert_eq!((0..twisted.face_count()).filter(|&i| twisted.planar_face(i).is_some()).count(), 2, "only the ends are flat");
@@ -991,7 +992,7 @@ fn sweep_pipe_along_contiguous_tangent_3d_arcs_in_different_planes() {
         let axis = n.normalized().unwrap();
         let center = a + (n.cross(vb) * vc.len2() + vc.cross(n) * vb.len2()) * (0.5 / n.len2());
         let (u, v) = (a - center, b - center);
-        let mut angle = u.cross(v).dot(axis).atan2(u.dot(v));
+        let mut angle = u.cross(v).dot(axis).det_atan2(u.dot(v));
         if angle <= 0.0 {
             angle += std::f64::consts::TAU;
         }
@@ -1007,13 +1008,13 @@ fn sweep_pipe_along_contiguous_tangent_3d_arcs_in_different_planes() {
     let ang3 = 45.0_f64.to_radians();
 
     // Case 1: three directly contiguous exact tangent 3D arcs in perpendicular planes.
-    let p1_end = Vec3::new(bend_r * ang1.sin(), bend_r * (1.0 - ang1.cos()), 0.0);
-    let t1 = Vec3::new(ang1.cos(), ang1.sin(), 0.0);
+    let p1_end = Vec3::new(bend_r * ang1.det_sin(), bend_r * (1.0 - ang1.det_cos()), 0.0);
+    let t1 = Vec3::new(ang1.det_cos(), ang1.det_sin(), 0.0);
     let n2 = Vec3::Z;
     let axis2 = t1.cross(n2);
-    let p2_end = p1_end + t1 * (bend_r * ang2.sin()) + n2 * (bend_r * (1.0 - ang2.cos()));
-    let t2 = t1 * ang2.cos() + n2 * ang2.sin();
-    let n3 = Vec3::new(-ang1.sin(), ang1.cos(), 0.0);
+    let p2_end = p1_end + t1 * (bend_r * ang2.det_sin()) + n2 * (bend_r * (1.0 - ang2.det_cos()));
+    let t2 = t1 * ang2.det_cos() + n2 * ang2.det_sin();
+    let n3 = Vec3::new(-ang1.det_sin(), ang1.det_cos(), 0.0);
     let axis3 = t2.cross(n3);
     let exact_arcs = [
         PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(0.0, bend_r, 0.0), axis: Vec3::Z, angle: ang1 },
@@ -1030,14 +1031,14 @@ fn sweep_pipe_along_contiguous_tangent_3d_arcs_in_different_planes() {
     let lead = 20.0_f64;
     let bridge_len = 0.0009_f64;
     let q1_start = Vec3::new(lead, 0.0, 0.0);
-    let q1_mid = Vec3::new(lead + bend_r * (ang1 * 0.5).sin(), bend_r * (1.0 - (ang1 * 0.5).cos()), 0.0);
-    let q1_end = Vec3::new(lead + bend_r * ang1.sin(), bend_r * (1.0 - ang1.cos()), 0.0);
+    let q1_mid = Vec3::new(lead + bend_r * (ang1 * 0.5).det_sin(), bend_r * (1.0 - (ang1 * 0.5).det_cos()), 0.0);
+    let q1_end = Vec3::new(lead + bend_r * ang1.det_sin(), bend_r * (1.0 - ang1.det_cos()), 0.0);
     let q2_start = q1_end + t1 * bridge_len;
-    let q2_mid = q2_start + t1 * (bend_r * (ang2 * 0.5).sin()) + n2 * (bend_r * (1.0 - (ang2 * 0.5).cos()));
-    let q2_end = q2_start + t1 * (bend_r * ang2.sin()) + n2 * (bend_r * (1.0 - ang2.cos()));
-    let q3_mid = q2_end + t2 * (bend_r * (ang3 * 0.5).sin()) + n3 * (bend_r * (1.0 - (ang3 * 0.5).cos()));
-    let q3_end = q2_end + t2 * (bend_r * ang3.sin()) + n3 * (bend_r * (1.0 - ang3.cos()));
-    let t3 = t2 * ang3.cos() + n3 * ang3.sin();
+    let q2_mid = q2_start + t1 * (bend_r * (ang2 * 0.5).det_sin()) + n2 * (bend_r * (1.0 - (ang2 * 0.5).det_cos()));
+    let q2_end = q2_start + t1 * (bend_r * ang2.det_sin()) + n2 * (bend_r * (1.0 - ang2.det_cos()));
+    let q3_mid = q2_end + t2 * (bend_r * (ang3 * 0.5).det_sin()) + n3 * (bend_r * (1.0 - (ang3 * 0.5).det_cos()));
+    let q3_end = q2_end + t2 * (bend_r * ang3.det_sin()) + n3 * (bend_r * (1.0 - ang3.det_cos()));
+    let t3 = t2 * ang3.det_cos() + n3 * ang3.det_sin();
     let q_out = q3_end + t3 * lead;
     let (a1, m1, b1) = (round6(q1_start), round6(q1_mid), round6(q1_end));
     let (a2, m2, b2) = (round6(q2_start), round6(q2_mid), round6(q2_end));
@@ -1100,7 +1101,7 @@ fn moving_a_body_with_an_intersection_curve_edge_ends() {
 /// - A disc across the hole: worked before, and must stay exact.
 #[test]
 fn drain_pads_flush_under_a_floor_with_a_hole() {
-    let t = 1f64.to_radians().tan();
+    let t = 1f64.to_radians().det_tan();
     let hs = |n: Vec3, p: Vec3| {
         let n = n.normalized().unwrap();
         HalfSpace { n, d: n.dot(p) }
@@ -1171,7 +1172,7 @@ fn round_pads_crossing_a_shallow_fall() {
     };
     let block = box_solid(Vec3::ZERO, Vec3::new(300.0, 150.0, 80.0)).unwrap();
     // One fall along x at 1°: floor z = 8 + t (x − 10).
-    let t = 1f64.to_radians().tan();
+    let t = 1f64.to_radians().det_tan();
     let fall = boolean(&block, &walls(&[hs(Vec3::new(t, 0.0, -1.0), Vec3::new(10.0, 0.0, 8.0))]), BoolOp::Cut).unwrap().unwrap();
     let v0 = measure(&fall).unwrap().volume;
     for x in [60.0, 100.0] {
@@ -1190,7 +1191,7 @@ fn round_pads_crossing_a_shallow_fall() {
         }
     }
     // Four faces falling 2° toward a drain point, and a pad over a valley edge and a wall.
-    let t2 = 2f64.to_radians().tan();
+    let t2 = 2f64.to_radians().det_tan();
     let d = Vec3::new(240.0, 110.0, 8.0);
     let hopper = walls(&[
         hs(Vec3::new(t2, 0.0, -1.0), d),
@@ -1369,7 +1370,7 @@ fn chamfer_square_to_circle_loft() {
     let crease_len = (2.0 * inset * inset + side * side).sqrt();
     // Eight equal chords of the quarter: bisection stops at 11.25°, where the sag
     // `10 (1 − cos(π/32))` is under `40√3 / 1000` and the turn is under 20°.
-    let chords = 8.0 * 20.0 * (std::f64::consts::PI / 32.0).sin();
+    let chords = 8.0 * 20.0 * (std::f64::consts::PI / 32.0).det_sin();
     assert!(crease_len > side && side > quarter && quarter > chords, "crease {crease_len}, arc {quarter}, chords {chords}");
     let bottom_d = round3((side * 0.1).max(0.01));
     let top_d = round3((chords * 0.1).max(0.01));
@@ -1430,7 +1431,7 @@ fn chamfer_sloped_basin_rim() {
     // The removed triangular section has area s² sin(phi)/2. Its length varies
     // linearly between the sloped end walls, so its centroid gives the mean length.
     let wall_slope: f64 = (20.0 - 4.0) / (30.0 - 10.0); // horizontal run / vertical drop
-    let drop = 2.0 / (1.0 + wall_slope.powi(2)).sqrt();
+    let drop = 2.0 / (1.0 + wall_slope.det_powi(2)).sqrt();
     let removed = drop * (60.0 - drop / 3.0);
     let before = measure(&basin).unwrap();
     let after = measure(&result).unwrap();
@@ -1462,7 +1463,7 @@ fn sloped_basin(margin: f64) -> Body {
 /// ∬ (30 + z) dy dz over the clipped section, area · 30 + ∬ z, both exact by the shoelace sums
 /// over the polygon (the first moment Σ (z₀ + z₁)(y₀ z₁ − y₁ z₀) / 6).
 fn sloped_basin_rim_chamfer_removed(margin: f64, d: f64) -> f64 {
-    let len = ((20.0 - margin).powi(2) + 400.0).sqrt();
+    let len = ((20.0 - margin).det_powi(2) + 400.0).sqrt();
     let (e, t) = ((margin, 30.0), (margin - d, 30.0));
     let w = (margin + d * (20.0 - margin) / len, 30.0 - d * 20.0 / len);
     let poly = if t.0 >= 0.0 {
@@ -1490,7 +1491,7 @@ fn sloped_basin_rim_chamfer_removed(margin: f64, d: f64) -> f64 {
 #[test]
 fn chamfer_as_wide_as_sloped_basin_rim_builds() {
     // The formula reads the fitting chamfer of `chamfer_sloped_basin_rim` as that test does.
-    let drop = 2.0 / (1.0 + 0.8f64.powi(2)).sqrt();
+    let drop = 2.0 / (1.0 + 0.8f64.det_powi(2)).sqrt();
     assert!(rel(sloped_basin_rim_chamfer_removed(4.0, 2.0), drop * (60.0 - drop / 3.0)) < 1e-12);
     for margin in [0.5, 1.0] {
         let b = sloped_basin(margin);
@@ -1714,7 +1715,7 @@ fn a_line_meets_a_cylinders_face_ahead_on_a_tie_and_not_at_all_along_it() {
         assert!(got.dist(ahead) < 1e-9, "along {dir:?}: {got:?}, not {ahead:?}");
     }
     for a in [33f64.to_radians(), crate::build::SEAM_ANGLE] {
-        let rim = Vec3::new(20.0 * a.cos(), 20.0 * a.sin(), 0.0);
+        let rim = Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0);
         for (z, dir) in [(30.0, -Vec3::Z), (10.0, Vec3::Z)] {
             let on = rim + Vec3::new(0.0, 0.0, z);
             assert_eq!(b.face_line_hit(side, on, dir).unwrap(), None, "at {a} rad, z = {z}");
@@ -1778,7 +1779,7 @@ fn round_every_edge_of_a_box() {
     let r = 3.0f64;
     let (a, bb, c) = (40.0 - 2.0 * r, 30.0 - 2.0 * r, 20.0 - 2.0 * r);
     // Inner box grown by a ball (Steiner): V = abc + 2r(ab+bc+ca) + πr²(a+b+c) + 4/3πr³.
-    let want = a * bb * c + 2.0 * r * (a * bb + bb * c + c * a) + PI * r * r * (a + bb + c) + 4.0 / 3.0 * PI * r.powi(3);
+    let want = a * bb * c + 2.0 * r * (a * bb + bb * c + c * a) + PI * r * r * (a + bb + c) + 4.0 / 3.0 * PI * r.det_powi(3);
     assert!(rel(m.volume, want) < 1e-3, "{} vs {want}", m.volume);
     assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (26, 48, 24), "{:?}", m.merged);
 }
@@ -1849,7 +1850,8 @@ fn shell_of_a_basin_past_its_rim_keeps_the_rim_solid() {
     // 28 − 0.8 z − t√1.64 (or y = t, where that is less) to 35 + z/2 + t√5/2, for
     // z = 10 − t … 30 − t; its sides stay inside the shrunk slab in x and at the back for t ≤ 6.
     let (r5, r164) = (5f64.sqrt(), 1.64f64.sqrt());
-    let integral = |c: [f64; 3], lo: f64, hi: f64| c[0] * (hi - lo) + c[1] * (hi * hi - lo * lo) / 2.0 + c[2] * (hi.powi(3) - lo.powi(3)) / 3.0;
+    let integral =
+        |c: [f64; 3], lo: f64, hi: f64| c[0] * (hi - lo) + c[1] * (hi * hi - lo * lo) / 2.0 + c[2] * (hi.det_powi(3) - lo.det_powi(3)) / 3.0;
     // (w0 + z)(h0 + h1 z) as coefficients in z.
     let product = |w0: f64, h0: f64, h1: f64| [w0 * h0, w0 * h1 + h0, h1];
     let grown = |t: f64| {
@@ -1915,7 +1917,7 @@ fn trimmed_revolved_faces_measure_exactly() {
         let z = 30.0 + 60.0 * (i as f64 + 0.5) / n as f64;
         for j in 0..n {
             let y = -4.0 + 8.0 * (j as f64 + 0.5) / n as f64;
-            if (45.0..=75.0).contains(&z) && (z - 45.0).powi(2) + y * y >= 16.0 && (z - 75.0).powi(2) + y * y >= 16.0 {
+            if (45.0..=75.0).contains(&z) && (z - 45.0).det_powi(2) + y * y >= 16.0 && (z - 75.0).det_powi(2) + y * y >= 16.0 {
                 want += ((156.25 - y * y).sqrt() - 8.5) * (60.0 / n as f64) * (8.0 / n as f64);
             }
         }
@@ -1965,8 +1967,8 @@ fn draft_of_a_round_ended_pocket() {
     // The pocket narrows going down: at depth t its walls stand t·tan(a) further in.
     let (n, mut pocket) = (2000, 0.0);
     for k in 0..n {
-        let e = (k as f64 + 0.5) / n as f64 * 10.0 * a.tan();
-        pocket += (30.0 * (20.0 - 2.0 * e) + PI * (10.0 - e).powi(2)) * 10.0 / n as f64;
+        let e = (k as f64 + 0.5) / n as f64 * 10.0 * a.det_tan();
+        pocket += (30.0 * (20.0 - 2.0 * e) + PI * (10.0 - e).det_powi(2)) * 10.0 / n as f64;
     }
     let v = measure(&d).unwrap().volume;
     assert!(rel(v, 80.0 * 60.0 * 25.0 - pocket) < 1e-4, "{v} vs {}", 80.0 * 60.0 * 25.0 - pocket);
@@ -1983,11 +1985,11 @@ fn draft_of_arc_slightly_past_semicircle() {
     let p4 = Vec2::new(-4.999999999988708, -10.00000000002003);
     let c1 = Vec2::new(0.0, 10.0);
     let c2 = Vec2::new(0.0, -10.0);
-    let a1_start = (p2 - c1).y.atan2((p2 - c1).x);
-    let a1_end = (p3 - c1).y.atan2((p3 - c1).x);
+    let a1_start = (p2 - c1).y.det_atan2((p2 - c1).x);
+    let a1_end = (p3 - c1).y.det_atan2((p3 - c1).x);
     let a1_sweep = (a1_end - a1_start).rem_euclid(std::f64::consts::TAU);
-    let a2_start = (p4 - c2).y.atan2((p4 - c2).x);
-    let a2_end = (p1 - c2).y.atan2((p1 - c2).x);
+    let a2_start = (p4 - c2).y.det_atan2((p4 - c2).x);
+    let a2_end = (p1 - c2).y.det_atan2((p1 - c2).x);
     let a2_sweep = (a2_end - a2_start).rem_euclid(std::f64::consts::TAU);
     let a1 = Seg2::Arc { center: c1, radius: p2.dist(c1), start: a1_start, sweep: a1_sweep };
     let a2 = Seg2::Arc { center: c2, radius: p4.dist(c2), start: a2_start, sweep: a2_sweep };
@@ -2001,7 +2003,7 @@ fn draft_of_arc_slightly_past_semicircle() {
     // drafted inward by θ = 1° from the bottom face (t = tan 1°):
     // ∫_0^h [2 L (R - z t) + π (R - z t)^2] dz = 2 L h (R - h t / 2) + π h (R^2 - R h t + h^2 t^2 / 3)
     // ≈ 2188.592 mm³.
-    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().tan());
+    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().det_tan());
     let want = 2.0 * l * h * (r - 0.5 * h * t) + std::f64::consts::PI * h * (r * r - r * h * t + h * h * t * t / 3.0);
     assert!((v - want).abs() < 1e-3, "got {v}, want {want}");
 }
@@ -2052,7 +2054,7 @@ fn draft_of_a_pocket_on_a_body_with_a_far_rounded_edge() {
     // The pocket narrows going down: at depth t its walls stand t·tan(a) further in.
     let (n, mut pocket) = (2000, 0.0);
     for k in 0..n {
-        let e = (k as f64 + 0.5) / n as f64 * 10.0 * a.tan();
+        let e = (k as f64 + 0.5) / n as f64 * 10.0 * a.det_tan();
         pocket += (30.0 - 2.0 * e) * (20.0 - 2.0 * e) * 10.0 / n as f64;
     }
     let round = (r * r - PI * r * r / 4.0) * 80.0;
@@ -2071,7 +2073,7 @@ fn draft_of_a_round_hole_from_one_pick() {
     let b = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
     let a = 5f64.to_radians();
     let d = draft(&b, &[Vec3::new(40.0, 30.0, 12.5)], &Plane::XY.offset(25.0), Vec3::Z, a).unwrap();
-    let (big, small) = (10.0, 10.0 - 25.0 * a.tan());
+    let (big, small) = (10.0, 10.0 - 25.0 * a.det_tan());
     let want = 60.0 * 60.0 * 25.0 - PI * 25.0 / 3.0 * (big * big + big * small + small * small);
     let m = measure(&d).unwrap();
     assert!(rel(m.volume, want) < 1e-4, "{} vs {want}", m.volume);
@@ -2320,14 +2322,14 @@ fn fillet_sharp_arc_and_arc_loop() {
     assert!(blended.validity().is_empty(), "{:?}", blended.validity());
     let mesh = blended.mesh(&crate::MeshTolerance::chord(1e-4)).unwrap();
     for p in &mesh.positions {
-        assert!((p.x - 5.0).hypot(p.y) <= 10.0 + 1e-3 && (p.x + 5.0).hypot(p.y) <= 10.0 + 1e-3, "outside the lens: {p:?}");
+        assert!((p.x - 5.0).det_hypot(p.y) <= 10.0 + 1e-3 && (p.x + 5.0).det_hypot(p.y) <= 10.0 + 1e-3, "outside the lens: {p:?}");
     }
-    let area = |rho: f64| 2.0 * rho * rho * (5.0 / rho).acos() - 10.0 * (rho * rho - 25.0).sqrt();
+    let area = |rho: f64| 2.0 * rho * rho * (5.0 / rho).det_acos() - 10.0 * (rho * rho - 25.0).sqrt();
     let dt = (PI / 2.0) / 8192.0;
     let want: f64 = (0..8192)
         .map(|i| {
             let theta = (f64::from(i) + 0.5) * dt;
-            (area(10.0) - area(10.0 - 0.5 * (1.0 - theta.cos()))) * 0.5 * theta.cos() * dt
+            (area(10.0) - area(10.0 - 0.5 * (1.0 - theta.det_cos()))) * 0.5 * theta.det_cos() * dt
         })
         .sum();
     // Exact volumes (SMLib's, to 1e-8): the difference of two mesh volumes magnifies their sag.
@@ -2346,8 +2348,8 @@ fn tabbed_plate_area(da: f64, dt: f64) -> f64 {
     let cy = 280.0 / 9.0;
     let (big, rho) = (25.0 - da, 2.0 - dt);
     let tab = rho * rho * PI + 2.0 * rho * (2.0 + cy) + 4.0 * (cy + rho);
-    let yc = (big * big - (4.0 - dt).powi(2)).sqrt();
-    let at = yc.atan2(4.0 - dt);
+    let yc = (big * big - (4.0 - dt).det_powi(2)).sqrt();
+    let at = yc.det_atan2(4.0 - dt);
     0.5 * (big * big * (PI + 2.0 * at) + tab) + (4.0 - dt) * (cy - yc)
 }
 
@@ -2355,7 +2357,7 @@ fn tabbed_plate_area(da: f64, dt: f64) -> f64 {
 /// plate, x = ±4 tab sides, R2 corners centred at (±2, 280/9) and a 4 mm straight top.
 fn tabbed_plate_outline() -> Loop2 {
     use solidcore_record::Seg2;
-    let theta = (4.0_f64 / 25.0).acos();
+    let theta = (4.0_f64 / 25.0).det_acos();
     let y = (625.0_f64 - 16.0).sqrt();
     let corner_y = 280.0 / 9.0;
     Loop2 {
@@ -2400,7 +2402,7 @@ fn fillet_tabbed_plate_rim_and_one_corner_arc_together() {
 #[test]
 fn fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole() {
     // The hole's dimensions come from the public reproduction, not an original design file.
-    let theta = (4.0_f64 / 25.0).acos();
+    let theta = (4.0_f64 / 25.0).det_acos();
     let y = (625.0_f64 - 16.0).sqrt();
     let corner_y = 280.0 / 9.0;
     let hole_y = 262.0 / 9.0;
@@ -2439,8 +2441,8 @@ fn fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole() {
         (0..steps)
             .map(|i| {
                 let phi = (f64::from(i) + 0.5) * dphi;
-                let d = r * (1.0 - phi.cos());
-                (outline_area - tabbed_plate_area(if arc { d } else { 0.0 }, if tab { d } else { 0.0 })) * r * phi.cos() * dphi
+                let d = r * (1.0 - phi.det_cos());
+                (outline_area - tabbed_plate_area(if arc { d } else { 0.0 }, if tab { d } else { 0.0 })) * r * phi.det_cos() * dphi
             })
             .sum::<f64>()
     };
@@ -2462,11 +2464,11 @@ fn fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole() {
         assert!(blended.validity().is_empty(), "{:?}", blended.validity());
         let mesh = blended.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
         for p in &mesh.positions {
-            let inside = p.x.hypot(p.y) <= 25.001
+            let inside = p.x.det_hypot(p.y) <= 25.001
                 || (p.x.abs() <= 4.001 && p.y >= y - 0.001 && p.y <= corner_y)
                 || (p.x.abs() <= 2.001 && p.y >= corner_y && p.y <= corner_y + 2.001)
-                || (p.x - 2.0).hypot(p.y - corner_y) <= 2.001
-                || (p.x + 2.0).hypot(p.y - corner_y) <= 2.001;
+                || (p.x - 2.0).det_hypot(p.y - corner_y) <= 2.001
+                || (p.x + 2.0).det_hypot(p.y - corner_y) <= 2.001;
             assert!(inside && p.z >= -0.001 && p.z <= 2.001, "outside the plate: {p:?}");
         }
     }
@@ -2510,7 +2512,7 @@ fn fillet_mixed_arc_and_line_perimeter_edges() {
             "{bounds:?}"
         );
         for p in &mesh.positions {
-            assert!(p.x.hypot(p.y) <= 10.0 + tol, "outside the source semicircle: {p:?}");
+            assert!(p.x.det_hypot(p.y) <= 10.0 + tol, "outside the source semicircle: {p:?}");
         }
     }
 }
@@ -2523,10 +2525,10 @@ fn d_fillet_removed_reference(r: f64, steps: u32) -> f64 {
     (0..steps)
         .map(|i| {
             let theta = (f64::from(i) + 0.5) * dt;
-            let d = r * (1.0 - theta.cos());
+            let d = r * (1.0 - theta.det_cos());
             let rho = 10.0 - d;
-            let remaining = rho * rho * (d / rho).acos() - d * (rho * rho - d * d).sqrt();
-            (PI * 50.0 - remaining) * r * theta.cos() * dt
+            let remaining = rho * rho * (d / rho).det_acos() - d * (rho * rho - d * d).sqrt();
+            (PI * 50.0 - remaining) * r * theta.det_cos() * dt
         })
         .sum()
 }
@@ -2579,7 +2581,7 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
     );
     for p in &mesh.positions {
         if p.y > 20.0 + tol {
-            assert!((p.x - 20.0).hypot(p.y - 20.0) <= 10.0 + tol, "outside the source semicircle: {p:?}");
+            assert!((p.x - 20.0).det_hypot(p.y - 20.0) <= 10.0 + tol, "outside the source semicircle: {p:?}");
         }
     }
 }
@@ -2595,7 +2597,7 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
 fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
     let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
     let lift = lead * a0 / (2.0 * PI);
-    let turned = |v: Vec3| Vec3::new(a0.cos() * v.x - a0.sin() * v.y, a0.sin() * v.x + a0.cos() * v.y, v.z);
+    let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
     let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
         outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
         holes: Vec::new(),
@@ -2669,7 +2671,7 @@ fn booleans_found_by_the_survey() {
     let sp = sphere(Vec3::new(-2.894, 7.008, 8.081), 8.869).unwrap();
     let slab = box_solid(Vec3::new(-5.0, 0.0, 5.0), Vec3::new(-2.5, 5.0, 6.5)).unwrap();
     let c = boolean(&sp, &slab, BoolOp::Cut).unwrap().unwrap();
-    let want = 4.0 / 3.0 * PI * 8.869f64.powi(3) - 18.75;
+    let want = 4.0 / 3.0 * PI * 8.869f64.det_powi(3) - 18.75;
     assert!(rel(measure(&c).unwrap().volume, want) < 1e-3, "{}", measure(&c).unwrap().volume);
     // A sphere clipping a box's corner: the result comes out outward-facing.
     let sp = sphere(Vec3::new(-8.226, 9.539, -1.251), 11.8435).unwrap();
@@ -2914,11 +2916,11 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
 }
 
-/// #29324: a body whose outline box, grown as `Body::outline_may_reach` grows it, does not hold a
-/// pick has no edge within reach of it: on a box and on tilted cylinders (their rims are not in
-/// the box's planes), with picks from on an edge to far off; anything not finite keeps the search.
+/// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick
+/// (what `nearest_edge` finds): on a box and on tilted cylinders (their rims are not in the box's
+/// planes), with picks from on an edge to far off; anything not finite keeps the search.
 #[test]
-fn outline_may_reach_never_rules_out_an_edge_within_reach() {
+fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     let mut seed = 29324u64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -2928,30 +2930,30 @@ fn outline_may_reach_never_rules_out_an_edge_within_reach() {
     };
     let mut bodies = vec![box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 5.0, 4.0)).unwrap()];
     for k in 0..6 {
-        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd()).normalized().unwrap();
+        let axis = Vec3::new(rnd() - 0.5, rnd() - 0.5, 0.1 + rnd());
         bodies.push(cylinder(Vec3::new(rnd() * 50.0, rnd() * 50.0, 0.0), axis, 1.0 + f64::from(k) * 4.0, 0.5 + rnd() * 20.0).unwrap());
     }
     let (mut ruled_out, mut checked) = (0, 0);
     for body in &bodies {
         let size = body.size();
-        let (outline, tol, reach) = (body.outline_bounds(), (size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let (tol, reach) = ((size * 1e-3).max(1e-3), size * 0.05 + 1e-3);
+        let lines = body.edge_polylines(tol).unwrap();
         for _ in 0..400 {
-            let lines = body.edge_polylines(tol).unwrap();
             let line = &lines[(rnd() * lines.len() as f64) as usize];
-            let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
-            let p = line[(rnd() * line.len() as f64) as usize] + dir * (size * 10f64.powf(rnd() * 3.0 - 2.0));
+            // Any direction, from a hundredth of the body's size to ten times it.
+            let off = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * (size * 10f64.det_powf(rnd() * 3.0 - 2.0));
+            let p = line[(rnd() * line.len() as f64) as usize] + off;
             let (_, d) = body.nearest_edge(p, tol).unwrap().unwrap();
             checked += 1;
-            if !Body::outline_may_reach(outline, p, reach) {
+            if !body.edges_may_reach(p, reach) {
                 ruled_out += 1;
-                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but outside {outline:?}");
+                assert!(d > reach, "{p:?} is {d} from an edge, within {reach}, but ruled out");
             }
         }
-        assert!(Body::outline_may_reach(outline, Vec3::new(f64::NAN, 0.0, 0.0), reach));
-        assert!(Body::outline_may_reach(outline, Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::NAN, 0.0, 0.0), reach));
+        assert!(body.edges_may_reach(Vec3::new(f64::INFINITY, 0.0, 0.0), reach));
     }
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
-    assert!(Body::outline_may_reach(solidcraft_geom::Aabb3::EMPTY, Vec3::new(1e300, 0.0, 0.0), 1.0));
 }
 
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box
@@ -3015,7 +3017,7 @@ fn measure_of_a_body_with_many_faces() {
     let pts: Vec<Vec2> = (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            Vec2::new(20.0 * a.cos(), 20.0 * a.sin())
+            Vec2::new(20.0 * a.det_cos(), 20.0 * a.det_sin())
         })
         .collect();
     let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
@@ -3031,7 +3033,7 @@ fn perf_measure_5000_faces() {
     let pts: Vec<Vec2> = (0..5000)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / 5000.0;
-            Vec2::new(20.0 * a.cos(), 20.0 * a.sin())
+            Vec2::new(20.0 * a.det_cos(), 20.0 * a.det_sin())
         })
         .collect();
     let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
@@ -3082,7 +3084,7 @@ fn loft_joined_onto_a_box_top_is_one_shell() {
     // #396: a loft from a Ø12 circle on the box top (z = 20) to a hexagon at z = 35. The union
     // returned both shells side by side, touching on the disc, which an STL shows as two parts.
     let bx = box_solid(Vec3::new(-20.0, -15.0, 0.0), Vec3::new(20.0, 15.0, 20.0)).unwrap();
-    let hex: Vec<Vec2> = (0..6).map(|k| Vec2::new(4.0 * (PI / 3.0 * k as f64).cos(), 4.0 * (PI / 3.0 * k as f64).sin())).collect();
+    let hex: Vec<Vec2> = (0..6).map(|k| Vec2::new(4.0 * (PI / 3.0 * k as f64).det_cos(), 4.0 * (PI / 3.0 * k as f64).det_sin())).collect();
     let loft_at = |x: f64| {
         let hex: Vec<Vec2> = hex.iter().map(|p| *p + Vec2::new(x, 0.0)).collect();
         loft(&[(Plane::XY.offset(20.0), Loop2::circle(Vec2::new(x, 0.0), 6.0)), (Plane::XY.offset(35.0), Loop2::polygon(&hex))]).unwrap()
@@ -3123,7 +3125,7 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
             let s = shell(&rounded, open, t).unwrap_or_else(|e| panic!("round at z {edge_z}, t {t}: {e}"));
             assert!(s.validity().is_empty(), "round at z {edge_z}, t {t}: {:?}", s.validity());
             // The cavity: a plain cylinder the thickness in from the side and the closed end.
-            let want = v0 - PI * (rd - t).powi(2) * (h - t);
+            let want = v0 - PI * (rd - t).det_powi(2) * (h - t);
             let v = measure(&s).unwrap().volume;
             assert!(rel(v, want) < 1e-3, "round at z {edge_z}, t {t}: {v} vs {want}");
         }
@@ -3287,8 +3289,8 @@ fn loft_pairs_a_point_with_the_middle_of_a_round_end() {
     let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
     // A counter-clockwise arc about `c` from `a` to `b`.
     let arc = |c: (f64, f64), a: (f64, f64), b: (f64, f64)| {
-        let start = (a.1 - c.1).atan2(a.0 - c.0);
-        let sweep = ((b.1 - c.1).atan2(b.0 - c.0) - start).rem_euclid(2.0 * PI);
+        let start = (a.1 - c.1).det_atan2(a.0 - c.0);
+        let sweep = ((b.1 - c.1).det_atan2(b.0 - c.0) - start).rem_euclid(2.0 * PI);
         Seg2::Arc { center: Vec2::new(c.0, c.1), radius: Vec2::new(a.0 - c.0, a.1 - c.1).len(), start, sweep }
     };
     let tip = (37.0, 7.5);
@@ -3547,7 +3549,7 @@ fn loft_joins_a_corner_to_the_middle_of_a_rounded_corner() {
             let (c, diagonal) = (Vec2::new(cx, cy), Vec2::new(x - cx, y - cy));
             let near_middle = |q: &Vec3| {
                 let d = Vec2::new(q.x, q.y) - c;
-                (d.len() - r).abs() < 1e-9 && d.dot(diagonal) / (d.len() * diagonal.len()) > (10.0f64).to_radians().cos()
+                (d.len() - r).abs() < 1e-9 && d.dot(diagonal) / (d.len() * diagonal.len()) > (10.0f64).to_radians().det_cos()
             };
             assert!(ends.len() == 1 && ends.iter().all(near_middle), "corner ({x}, {y}) joins {ends:?}");
         }
@@ -3701,7 +3703,7 @@ fn loft_through_sections_too_large_to_pair_builds() {
     let n = 5000;
     let gon = |r: f64| Loop2::polygon(&(0..n).map(|k| Vec2::from_angle(k as f64 * std::f64::consts::TAU / n as f64) * r).collect::<Vec<_>>());
     let m = measure(&loft(&[(Plane::XY, gon(10.0)), (Plane::XY.offset(10.0), gon(10.0))]).unwrap()).unwrap();
-    let area = n as f64 / 2.0 * 100.0 * (std::f64::consts::TAU / n as f64).sin();
+    let area = n as f64 / 2.0 * 100.0 * (std::f64::consts::TAU / n as f64).det_sin();
     assert!(rel(m.volume, area * 10.0) < 1e-9, "{} vs {}", m.volume, area * 10.0);
 }
 
@@ -3826,7 +3828,7 @@ fn long_plate_with_small_holes(r: f64, tilt: f64) -> (Body, Vec<Vec3>) {
     let p = transform(&p, shift, Vec3::ZERO, Vec3::X, tilt).unwrap();
     let text = step_export(&[&p], "plate").unwrap();
     let p = step_import(&text).unwrap().bodies.remove(0).body;
-    let (s, c) = tilt.sin_cos();
+    let (s, c) = tilt.det_sin_cos();
     let placed = centres.iter().map(|q| Vec3::new(q.x, q.y * c - q.z * s, q.y * s + q.z * c) + shift).collect();
     (p, placed)
 }
@@ -3886,12 +3888,12 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
     for deg in [0.0_f64, 0.5, 1.0, 2.0, 3.0] {
         let a = deg.to_radians();
         let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
-        let boss = cylinder(Vec3::new(0.0, 0.0, 5.0), Vec3::new(a.sin(), 0.0, a.cos()), big_r, 15.0).unwrap();
+        let boss = cylinder(Vec3::new(0.0, 0.0, 5.0), Vec3::new(a.det_sin(), 0.0, a.det_cos()), big_r, 15.0).unwrap();
         let body = boolean(&block, &boss, BoolOp::Union).unwrap().unwrap();
         let before = measure(&body).unwrap().volume;
         // the root, where the wall meets the top, as a tangent chain from a point on it off the
         // turn's plane (as the fillet command takes it)
-        let root = crate::blend::tangent_chain(&body, &[Vec3::new(5.0 * a.tan(), big_r, 10.0)]).unwrap();
+        let root = crate::blend::tangent_chain(&body, &[Vec3::new(5.0 * a.det_tan(), big_r, 10.0)]).unwrap();
         let round = fillet(&body, &root, r).unwrap_or_else(|e| panic!("{deg} degrees: {e}"));
         assert!(round.validity().is_empty(), "{deg} degrees: {:?}", round.validity());
         let added = measure(&round).unwrap().volume - before;
@@ -4196,7 +4198,7 @@ fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
     let mut pinned = rod.clone();
     for i in 0..4 {
         let a = f64::from(i) * PI / 2.0;
-        let d = Vec3::new(a.cos(), a.sin(), 0.0);
+        let d = Vec3::new(a.det_cos(), a.det_sin(), 0.0);
         let pin = cylinder(d * 5.0 + Vec3::Z * (10.0 + 10.0 * f64::from(i)), d, 2.5, 20.0).unwrap();
         pinned = boolean(&pinned, &pin, BoolOp::Union).unwrap().unwrap();
         assert!(crate::blend::crease_candidates(&pinned).is_empty(), "pin {i}: {:?}", crate::blend::crease_candidates(&pinned));
@@ -4796,7 +4798,7 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
     assert_eq!(crate::build::path_plane_normal(&[PathSeg::Bezier(bowed)], 1e-6), None);
 
     // A rational span in the plane through the origin tilted 30° about x, then a line in it.
-    let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+    let (s, c) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
     let normal = Vec3::new(0.0, -s, c);
     let at = |u: f64, v: f64, lift: f64| Vec3::new(u, v * c, v * s) + normal * lift;
     let tilted = |lift: f64| {
@@ -4899,7 +4901,7 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
-    let half_turn = (DISPLAY_ANGLE * 0.5).cos();
+    let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
     let mut ts = vec![t0, t1];
     let mut k = 0;
     while k + 1 < ts.len() && ts.len() < MAX_POINTS {
@@ -4988,7 +4990,7 @@ impl Lcg {
 fn edge_points_random_edges_give_the_same_points_in_the_same_order() {
     let mut rng = Lcg(28211);
     for case in 0..300 {
-        let size = 10f64.powf(rng.range(-5.0, 3.0));
+        let size = 10f64.det_powf(rng.range(-5.0, 3.0));
         let point = |rng: &mut Lcg| [rng.range(-size, size), rng.range(-size, size), rng.range(-size, size)];
         let kind = (rng.next() * 6.0) as usize;
         let (curve, interval) = match kind {
@@ -5009,7 +5011,7 @@ fn edge_points_random_edges_give_the_same_points_in_the_same_order() {
         let chord = match case % 7 {
             0 => (size * 2e-3).max(1e-3),
             1 => size * 1e-4,
-            _ => size * 10f64.powf(rng.range(-5.0, 0.0)),
+            _ => size * 10f64.det_powf(rng.range(-5.0, 0.0)),
         };
         let (old, _, new, out) = same(&edge(curve, interval), chord, &format!("case {case}, kind {kind}"));
         if let Ok(points) = out {
@@ -5039,7 +5041,7 @@ fn edge_points_edge_cases_give_the_same_points_or_errors() {
         ("reversed", circle(10.0), [tau, 0.0], 0.01),
         ("one parameter", circle(10.0), [1.0, 1.0], 0.01),
         ("below a micron", circle(1e-4), [0.0, tau], 1e-9),
-        ("chord exactly a midpoint's", circle(1.0), [0.0, std::f64::consts::FRAC_PI_2], 1.0 - std::f64::consts::FRAC_PI_4.cos()),
+        ("chord exactly a midpoint's", circle(1.0), [0.0, std::f64::consts::FRAC_PI_2], 1.0 - std::f64::consts::FRAC_PI_4.det_cos()),
         ("chord 0", circle(10.0), [0.0, tau], 0.0),
         ("chord below 0: capped", circle(10.0), [0.0, tau], -1.0),
         ("chord NaN", circle(10.0), [0.0, tau], f64::NAN),
@@ -5136,8 +5138,43 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let slab_vol = 400.0 * dy * (6.0 - 0.5 * (p0.x - p1.x));
     let r = 4.5_f64;
     let d = 3.99_f64;
-    let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let seg_area = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     let expected_vol = slab_vol - seg_area * dy;
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
+}
+
+/// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
+/// and comes back to it at a sharp tip, so its one face has a pole at each end, shelled closed.
+/// The inward offset of the profile meets the axis short of the tip (at y = 173.494068 for
+/// d = 2); the offset generator was cut at the axis only where it met it once, and this one
+/// also meets it at the nose's offset, (0, d), so it ran on past the axis and the shell was
+/// refused (status 1001). The same curve split in two at t = 1/2 (two faces, one pole
+/// each) was shelled. The wall is the body less the cavity, each pi times the integral of
+/// r^2 dy (r the radius, y along the axis): the body's along the Bézier, the cavity's along its
+/// offset c + d n, whose derivative is c' + d n', from the nose's offset (0, d) to where it
+/// meets the axis (y = 173.494068 for d = 2), by adaptive quadrature to 1e-13: 28161.2768401
+/// for d = 2, 7487.5065305 for d = 0.5. The kernel's offset generator is a B-spline within its
+/// approximation tolerance of the offset: within a millionth.
+#[test]
+fn shell_a_body_revolved_from_one_spline_from_the_axis_back_to_it() {
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    let pts = [(0.0, 0.0), (10.0, 0.0), (24.0, 30.0), (26.0, 90.0), (10.0, 150.0), (0.0, 180.0)];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let profile = Region2 {
+        outer: Loop2 { segs: vec![Seg2::Bezier { n: 5, p }, Seg2::Line { a: Vec2::new(0.0, 180.0), b: Vec2::new(0.0, 0.0) }] },
+        holes: vec![],
+    };
+    let b = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let m = measure(&b).unwrap();
+    assert_eq!(m.faces, 1);
+    assert!(rel(m.volume, 114905.08514808142) < 1e-9, "{}", m.volume);
+    for (wall, want) in [(2.0, 28161.276840144725), (0.5, 7487.506530504761)] {
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let ms = measure(&s).unwrap();
+        assert!(rel(ms.volume, want) < 1e-6, "wall {wall}: {} vs {want}", ms.volume);
+        assert_eq!((ms.faces, ms.shells), (2, 2), "wall {wall}");
+    }
 }

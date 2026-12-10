@@ -1523,10 +1523,14 @@ impl Ellipse {
             + self.radius_x * cos_u * self.position.x_axis()
             + self.radius_y * sin_u * self.position.y_axis();
 
-        // return min seam values for closed ellipses
+        // return min seam values for closed ellipses (only when min and max actually coincide
+        // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
+        // wider than scaled zero, #30054)
+        let scale =
+            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
         if is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && are_same_to_tol(self.anal_domain.length(), 360.0, EFF_ZERO_DEG)
+            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
         {
             angular_param = self.anal_domain.min();
         }
@@ -4234,5 +4238,32 @@ mod tests {
         assert_eq!(actual.natural_knots, expected.natural_knots);
         assert_eq!(actual.angles, expected.angles);
         assert_eq!(actual.exact_conversion, expected.exact_conversion);
+    }
+
+    /// Regression for #30054: `step_inversion` at the end of an open `[0, 359.9999]` deg arc
+    /// (radius 38 -> slit 6.63e-5 mm) must NOT wrap `angular_param` to `0.0`, while a genuinely
+    /// closed `[0, 360]` deg circle still wraps to `0.0`.
+    #[test]
+    fn step_inversion_does_not_wrap_open_near_full_arc_to_start() {
+        let k = kernel();
+        let open = circle(&k, 0.0, 359.9999, 38.0, false);
+        let end_pt = open.step_point(359.9999);
+        let (ang, _) = open.step_inversion(&k, end_pt, false, 0.0);
+        assert!(
+            (ang - 359.9999).abs() < 1e-9,
+            "open near-full arc end must invert to 359.9999, got {ang}"
+        );
+        let round_trip = open.step_point(ang);
+        assert!(
+            round_trip.distance(end_pt) < 1e-11,
+            "round-trip gap {} at angle {ang}",
+            round_trip.distance(end_pt)
+        );
+
+        let closed = circle(&k, 0.0, 360.0, 38.0, false);
+        let seam_pt = closed.step_point(360.0);
+        let (seam_ang, loc) = closed.step_inversion(&k, seam_pt, true, 0.0);
+        assert_eq!(seam_ang, 0.0, "closed circle end must wrap to 0.0");
+        assert_eq!(loc, Some(CurveLocationType::Seam));
     }
 }

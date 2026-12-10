@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -138,10 +139,10 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
         let expected = (0..steps)
             .map(|i| {
                 let t = (f64::from(i) + 0.5) * step;
-                let r = tube_radius + round_radius * (1.0 - t.cos());
-                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let r = tube_radius + round_radius * (1.0 - t.det_cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).det_acos();
                 let span = TAU - 2.0 * blocked;
-                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+                r * span * round_radius * (1.0 - t.det_sin()) * round_radius * t.det_sin()
             })
             .sum::<f64>()
             * step;
@@ -583,7 +584,9 @@ thread_local! {
     static LISTED_BEFORE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// [`super::edge_points`] before #28211, word for word but for the counter.
+/// [`super::edge_points`] before #28211, word for word but for the counter. The refusal of a pick
+/// that several edges are as near to is worded by [`tied_edges`] in both, so that its words stay
+/// the same here (#12906).
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
@@ -862,10 +865,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
