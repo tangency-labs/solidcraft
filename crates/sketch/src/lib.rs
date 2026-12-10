@@ -103,6 +103,7 @@ pub use dims::encode_text;
 pub use dims::extension_start;
 pub use dims::in_sector;
 pub use dims::linear_axis;
+pub use dims::picked_far_side;
 pub use dims::turned_back;
 pub use ends::END_TOL;
 pub use ends::EndReport;
