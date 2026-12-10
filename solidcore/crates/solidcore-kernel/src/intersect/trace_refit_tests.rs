@@ -483,13 +483,143 @@ fn an_offset_is_refitted_across_its_bases_g1_knot_line_and_not_across_a_turn() {
         )
         .unwrap(),
     );
-    match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3).unwrap() {
+    // (where the net turns, the spans across the line are kept as they are and the parts
+    // either side refitted: never a fit across the turn)
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    assert_kept_across(&f2, &s2, 0.5);
+    for t in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = turned.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
+    }
+    // a smooth source across the turn (no C0 joint to cut it at) stays unproved
+    let smooth_across = Curve::from(BSplineCurve::from_nurb(
+        NlCurve::new(
+            (0..7)
+                .map(|i| CPoint::new(0.2 + 0.1 * f64::from(i), 0.5, NOZ, NOW))
+                .collect(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap(),
+        2,
+        false,
+    ));
+    match refit_trace_or_skip(
+        &k,
+        &[TraceMember::OnSurface(&smooth_across, &turned)],
+        1e-4,
+        1e-3,
+    )
+    .unwrap()
+    {
         Err(TraceSkip::SpeedUnproved {
             part: 0,
             why: SpeedRefusal::KnotJump,
             ..
         }) => {}
         other => panic!("refitted across a turn: {other:?}"),
+    }
+}
+
+/// Every span of the source `s` whose polygon reaches both sides of the line `u = kn` (or onto
+/// it, but for the curve's ends) is in the fit `f` exactly: the same points at its parameters.
+fn assert_kept_across(f: &NlCurve, s: &NlCurve, kn: f64) {
+    let (p, knots, pts) = (s.degree(), s.knots(), s.cpts());
+    let mut kept = 0;
+    for i in p..pts.len() {
+        let (a, b) = (knots[i], knots[i + 1]);
+        if a >= b {
+            continue;
+        }
+        let poly = &pts[i - p..=i];
+        let inner = |q: &&CPoint| q != &&pts[0] && q != &&pts[pts.len() - 1];
+        let below = poly.iter().filter(inner).any(|q| q.x <= kn);
+        let above = poly.iter().filter(inner).any(|q| q.x >= kn);
+        let lo = poly.iter().any(|q| q.x < kn);
+        let hi = poly.iter().any(|q| q.x > kn);
+        if !((lo && hi) || (below && above)) {
+            continue;
+        }
+        kept += 1;
+        for j in 0..16 {
+            let t = a + (b - a) * f64::from(j) / 16.0;
+            assert_eq!(at(f, t), at(s, t), "span [{a}, {b}] at {t}");
+        }
+    }
+    assert!(kept > 0, "no span across the line");
+}
+
+/// The UV path `(0.5 - 2.3e-6 + 0.35 t, 0.5 + 0.2 sin 3t)`: as [`beside_the_line`], but
+/// starting a rounding on the near side of the line (as the T-5017 vase's traces end next to
+/// its flutes' creases).
+fn from_past_the_line(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.5 - 2.3e-6 + 0.35 * t, 0.5 + 0.2 * det::sin(3.0 * t)],
+        [0.35, 0.6 * det::cos(3.0 * t)],
+    )
+}
+
+/// A trace that starts a sliver on the wrong side of a crease of an offset's base and crosses
+/// it in its first steps is refitted with the spans across the crease kept as they are (its
+/// end with them, exactly) and the rest refitted on its side; the image stays within the bound.
+#[test]
+fn an_offsets_trace_starting_a_sliver_past_a_crease_keeps_its_crossing_and_is_refitted() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let turned = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line([[1.0, 0.0, 0.3], [1.0, 3.0, 0.3]]),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    let (ts, c3, c2) = trace_of(from_past_the_line);
+    let fit = match refit_trace_or_skip(
+        &k,
+        &[
+            TraceMember::Space(&c3),
+            TraceMember::OnSurface(&c2, &turned),
+        ],
+        1e-4,
+        1e-3,
+    )
+    .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f3, s3) = (nl(&fit.curves[0]), nl(&c3));
+    let (f2, s2) = (nl(&fit.curves[1]), nl(&c2));
+    assert_eq!(f2.cpts().first(), s2.cpts().first());
+    assert_eq!(f2.cpts().last(), s2.cpts().last());
+    assert_eq!(f3.knots(), f2.knots());
+    assert_kept_across(&f2, &s2, 0.5);
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        assert!(
+            (at(&f3, t) - at(&s3, t)).length() <= fit.bounds[0],
+            "3D at {t}"
+        );
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = turned.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[1], "at {t}");
     }
 }
 
@@ -587,4 +717,288 @@ fn an_offsets_trace_beside_a_crease_of_its_base_is_refitted_on_its_side() {
         let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
         assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
+}
+
+/// A trace whose stations hold runs of spans under the floor (at its start, a span of `2e-8`
+/// in its middle between two stations held three times, and at its end), as a fit keeps them
+/// where they sit between held knots, has each run collapsed into one C0 joint: no span under
+/// the floor, the ends exact, fewer control points, and each member within its bound of its
+/// source at every parameter (the 3D curve in space, the UV curve's image). A budget under
+/// the runs' image sizes keeps the family as it is.
+#[test]
+fn a_run_of_spans_under_the_floor_is_collapsed_into_one_joint_within_its_bound() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (c3, c2) = {
+        // the trace's stations with a 2e-8 span after 0.5
+        let (_, c3, c2) = trace();
+        let (s3, s2) = (nl(&c3), nl(&c2));
+        let mid = 0.5;
+        let ins = vec![mid + 2e-8; 3];
+        let r3 = s3.refine(&ins).unwrap();
+        let mut r2 = s2.refine(&ins).unwrap();
+        for q in r2.cpts_mut() {
+            q.z = NOZ;
+        }
+        (
+            Curve::from(BSplineCurve::from_nurb(r3, 3, false)),
+            Curve::from(BSplineCurve::from_nurb(r2, 2, false)),
+        )
+    };
+    let floor = 1e-3;
+    let (s3, s2) = (nl(&c3), nl(&c2));
+    let before = s3.cpts().len();
+    let refit = TraceRefit {
+        curves: vec![c3.clone(), c2.clone()],
+        bounds: vec![0.0, 0.0],
+        before: before + 1,
+        after: before,
+    };
+    let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+    let budget = 1e-2;
+    let out = collapse_short_runs(&k, &members, refit.clone(), budget, floor);
+    let (f3, f2) = (nl(&out.curves[0]), nl(&out.curves[1]));
+    assert!(out.after < before, "{} -> {}", before, out.after);
+    assert_eq!(f3.knots(), f2.knots());
+    let mut breaks = f3.knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    assert_eq!(breaks.first(), Some(&0.0));
+    assert_eq!(breaks.last(), Some(&1.0));
+    for (f, src) in [(&f3, &s3), (&f2, &s2)] {
+        assert_eq!(f.cpts().first(), src.cpts().first());
+        assert_eq!(f.cpts().last(), src.cpts().last());
+    }
+    assert!(out.bounds.iter().all(|b| *b <= budget), "{:?}", out.bounds);
+    let mut samples: Vec<f64> = (0..=4000).map(|i| f64::from(i) / 4000.0).collect();
+    samples.extend([
+        1e-7,
+        3e-6,
+        5e-5,
+        1e-3,
+        0.5,
+        0.5 + 1e-8,
+        0.5 + 2e-8,
+        1.0 - 4e-5,
+        1.0 - 1e-6,
+    ]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(
+            gap <= out.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            out.bounds[0]
+        );
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(
+            gap <= out.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            out.bounds[1]
+        );
+    }
+    // a budget under the runs' image sizes: nothing collapsed
+    let kept = collapse_short_runs(&k, &members, refit, 1e-9, floor);
+    assert_eq!(nl(&kept.curves[0]).knots(), s3.knots());
+    assert_eq!(kept.after, before);
+}
+
+/// Two runs under the floor inside one trace piece (simple knots between the stations `0.5`
+/// and `0.525`) are each collapsed over the run and the one span after it, so their moves do
+/// not meet: the family's bound with both collapsed is the larger of the two alone, not their
+/// sum, and each member stays within it of its source at every parameter.
+#[test]
+fn runs_under_the_floor_in_one_piece_are_collapsed_over_parameters_that_do_not_meet() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (_, c3, c2) = trace();
+    let (t3, t2) = (nl(&c3), nl(&c2));
+    let family = |ins: &[f64]| {
+        let r3 = t3.refine(ins).unwrap();
+        let mut r2 = t2.refine(ins).unwrap();
+        for q in r2.cpts_mut() {
+            q.z = NOZ;
+        }
+        (
+            Curve::from(BSplineCurve::from_nurb(r3, 3, false)),
+            Curve::from(BSplineCurve::from_nurb(r2, 2, false)),
+        )
+    };
+    let (floor, budget) = (1e-3, 1e-2);
+    let collapsed = |ins: &[f64]| {
+        let (c3, c2) = family(ins);
+        let before = nl(&c3).cpts().len();
+        let refit = TraceRefit {
+            curves: vec![c3.clone(), c2.clone()],
+            bounds: vec![0.0, 0.0],
+            // (a dense source: the joints inserted at the runs and past them add points)
+            before: before + 100,
+            after: before,
+        };
+        let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+        (
+            collapse_short_runs(&k, &members, refit, budget, floor),
+            c3,
+            c2,
+        )
+    };
+    let (one, _, _) = collapsed(&[0.505, 0.505 + 2e-8, 0.52]);
+    let (two, _, _) = collapsed(&[0.515, 0.515 + 2e-8, 0.52]);
+    let (both, c3, c2) = collapsed(&[0.505, 0.505 + 2e-8, 0.515, 0.515 + 2e-8, 0.52]);
+    let mut breaks = nl(&both.curves[0]).knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    for m in 0..2 {
+        let (a, b, ab) = (one.bounds[m], two.bounds[m], both.bounds[m]);
+        assert!(a > 0.0 && b > 0.0, "{a:e} {b:e}");
+        assert!(
+            ab <= a.max(b) * (1.0 + 1e-9),
+            "member {m}: {ab:e} past {a:e}, {b:e}"
+        );
+    }
+    let (f3, f2, s3, s2) = (nl(&both.curves[0]), nl(&both.curves[1]), nl(&c3), nl(&c2));
+    let mut samples: Vec<f64> = (0..=4000)
+        .map(|i| 0.49 + 0.04 * f64::from(i) / 4000.0)
+        .collect();
+    samples.extend([
+        0.505,
+        0.505 + 1e-8,
+        0.505 + 2e-8,
+        0.515,
+        0.515 + 1e-8,
+        0.515 + 2e-8,
+    ]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(
+            gap <= both.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            both.bounds[0]
+        );
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(
+            gap <= both.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            both.bounds[1]
+        );
+    }
+}
+
+/// A trace collapsed as it is, with no fit ([`collapse_trace`]): its runs under the floor are
+/// gone, every other span is the source's own (its knots past the runs and its ends kept), and
+/// each member is within its bound of its source at every parameter. A trace with no span
+/// under the floor is left (`None`).
+#[test]
+fn a_trace_is_collapsed_as_it_is_within_its_bound() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (_, c3, c2) = trace();
+    let (s3, s2) = (nl(&c3), nl(&c2));
+    let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+    let (floor, budget) = (1e-3, 1e-2);
+    let out = collapse_trace(&k, &members, budget, floor)
+        .unwrap()
+        .unwrap();
+    let (f3, f2) = (nl(&out.curves[0]), nl(&out.curves[1]));
+    assert!(out.after < s3.cpts().len());
+    let mut breaks = f3.knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    // the stations away from the runs are the source's own knots
+    for i in 2..39 {
+        let x = f64::from(i) / 40.0;
+        assert!(breaks.contains(&x), "{x}");
+    }
+    for (f, src) in [(&f3, &s3), (&f2, &s2)] {
+        assert_eq!(f.cpts().first(), src.cpts().first());
+        assert_eq!(f.cpts().last(), src.cpts().last());
+    }
+    assert!(out.bounds.iter().all(|b| *b <= budget), "{:?}", out.bounds);
+    let mut samples: Vec<f64> = (0..=4000).map(|i| f64::from(i) / 4000.0).collect();
+    samples.extend([1e-7, 3e-6, 5e-5, 1e-3, 1.0 - 4e-5, 1.0 - 1e-6]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(
+            gap <= out.bounds[0],
+            "3D at {t}: {gap:e} > {:e}",
+            out.bounds[0]
+        );
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(
+            gap <= out.bounds[1],
+            "UV image at {t}: {gap:e} > {:e}",
+            out.bounds[1]
+        );
+    }
+    // nothing under a floor below the shortest span
+    assert!(collapse_trace(&k, &members, budget, 1e-8)
+        .unwrap()
+        .is_none());
+}
+
+/// The path `(0.6 + (0.4 + 1e-7) t, 0.3 + 0.4 t + 0.05 sin 3t)`: it ends `1e-7` past the
+/// saddle's `u = 1`.
+fn a_rounding_past(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [
+            0.6 + (0.4 + 1e-7) * t,
+            0.3 + 0.4 * t + 0.05 * det::sin(3.0 * t),
+        ],
+        [0.4 + 1e-7, 0.4 + 0.15 * det::cos(3.0 * t)],
+    )
+}
+
+/// An offset that may not extend evaluates a point past its base at that point clamped: a UV
+/// curve ending a rounding past the base's `u = 1` is fitted with its control points clamped
+/// into the domain, the move charged to its bound, its 3D ends the same points and its image
+/// within the bound. An offset that may extend holds no such clamp: it is left as it is.
+#[test]
+fn a_trace_a_rounding_past_a_clamping_offset_is_clamped_and_charged() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let off = OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap();
+    assert!(!off.allow_extension());
+    let s = Surface::from(off);
+    let (ts, _, c2) = trace_of(a_rounding_past);
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3).unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    assert!(f2.cpts().iter().all(|q| q.x <= 1.0));
+    let image = |c: &NlCurve, t: f64| {
+        let a = at(c, t);
+        s.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap()
+    };
+    assert_eq!(image(&f2, 0.0), image(&s2, 0.0));
+    assert_eq!(image(&f2, 1.0), image(&s2, 1.0));
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let gap = (image(&f2, t) - image(&s2, t)).length();
+        assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
+    }
+    // an offset that may extend: left as it is
+    let mut ext = OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap();
+    ext.set_allow_extension(true);
+    let ext = Surface::from(ext);
+    assert!(matches!(
+        refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &ext)], 1e-4, 1e-3).unwrap(),
+        Err(TraceSkip::OffDomain { member: 0 })
+    ));
 }

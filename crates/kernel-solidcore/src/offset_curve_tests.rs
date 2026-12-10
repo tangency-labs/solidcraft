@@ -2,9 +2,10 @@
 //! spline extrusion (all developable: the offset unrolled) and a sphere (along its meridians), the
 //! deviation reported on a ruled loft, the cut at a face's boundary, and the refusals.
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3, brep};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use std::f64::consts::{PI, TAU};
 
 use crate::*;
@@ -12,7 +13,7 @@ use crate::*;
 const TOL: f64 = 1e-4;
 
 fn points(c: &(brep::Curve, [f64; 2]), n: usize) -> Vec<Vec3> {
-    let e = CurveEval::new(&c.0).unwrap();
+    let e = ExactCurve::read(&c.0).unwrap();
     let [a, b] = c.1;
     (0..=n).map(|k| e.point(a + (b - a) * k as f64 / n as f64).unwrap()).collect()
 }
@@ -192,7 +193,7 @@ fn offset_on_a_ruled_loft_reports_its_deviation() {
     let arc = Seg2::Arc { center: Vec2::new(20.0, -21.0), radius: 29.0, start: 21f64.atan2(20.0), sweep: PI - 2.0 * 21f64.atan2(20.0) };
     let top = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
     let body = loft_sheet(&[(Plane::XY, vec![arc]), (top, vec![Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(0.0, 0.0) }])]).unwrap();
-    let s = SurfaceEval::new(body.record().faces[0].parameters()).unwrap();
+    let s = ExactSurface::new(body.record().faces[0].parameters()).unwrap();
     // The bottom arc, by 8 up the face.
     let r = offset_on_face(&body, 0, OffsetFrom::Edge(Vec3::new(20.0, 8.0, 0.0)), 8.0, Vec3::new(20.0, 4.0, 15.0), 0.01)
         .unwrap_or_else(|e| panic!("{e}"));

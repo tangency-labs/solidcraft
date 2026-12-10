@@ -63,15 +63,15 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{NOW, NOZ};
 use crate::query::brep::LazyBrep;
-use crate::query::face::p2::{face_surface_cache, FaceSurfaceCache};
+use crate::query::face::p2::{face_surface_cache, stored_face_surface_cache, FaceSurfaceCache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
 use crate::topology::face::p2 as fp2;
 use crate::topology::shell::{self, ShellType};
 use crate::topology::{
-    edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, EdgeId, EdgeuseId, FaceId, LoopId,
-    RegionId, ShellId,
+    edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, BrepEdit, EdgeId, EdgeuseId,
+    FaceId, LoopId, RegionId, ShellId,
 };
 use crate::{EntityRef, Result, SolidError};
 
@@ -1377,9 +1377,44 @@ pub fn point_3d_classify_at(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
-    let uv_domain = fp2::uv_domain(b, f)?;
+    point_3d_classify_edit(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+    )
+}
+
+/// [`point_3d_classify_at`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written
+/// through [`BrepEdit::edit`] only where the classification makes a lazy edit, so under
+/// [`Brep::with_rollback_on_write`] a classification that makes none takes no snapshot.
+/// The face's trimmed surface cache the surface keeps is reused as it is without a write
+/// ([`stored_face_surface_cache`], the same steps as [`face_surface_cache`]'s for it); one
+/// made (with the face's missing UV trim curves) is a write, as are the UV trim curves
+/// [`super::p2::point_classify`] makes, while the ones that exist are read.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`], among them those of [`Brep::snapshot`] at the first
+/// write.
+#[allow(clippy::too_many_arguments)]
+pub fn point_3d_classify_edit(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+) -> Result<Option<Point2>> {
+    let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
-    crate::query::face::p3::check_face_coordinates(k, b, f, OP_POINT)?;
+    crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1390,7 +1425,13 @@ pub fn point_3d_classify_at(
     // surface cache (built with its face containment when the face has loops), else
     // its surface cache. PointClassify below finds the trimmed one again
     // (SmCacheMgr::GetObjectCache) and classifies through its leaf nodes first.
-    let mut lease = FaceSurfaceCacheGuard(match face_surface_cache(k, b, f) {
+    // (the stored cache reused as it is writes nothing; a lookup that makes one writes)
+    let looked_up = match stored_face_surface_cache(&b, f) {
+        Ok(Some(lease)) => Ok(lease),
+        Ok(None) => face_surface_cache(k, b.edit()?, f),
+        Err(e) => Err(e),
+    };
+    let mut lease = FaceSurfaceCacheGuard(match looked_up {
         Ok(lease) => Some(lease),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(e) if e.upstream_status() == Some(crate::error::SM_ERR_NULL_POINTER) => {
@@ -1400,7 +1441,7 @@ pub fn point_3d_classify_at(
     });
 
     let uv = {
-        let surface = fp2::surface(b, f)?
+        let surface = fp2::surface(&b, f)?
             .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
 
         // when given a hint - use it in LocalSolve
@@ -1449,10 +1490,11 @@ pub fn point_3d_classify_at(
         return Ok(None);
     }
 
-    // else pass the call along to PointClassify to classify the UVPoint
-    super::p2::point_classify(
+    // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
+    // on the lent B-rep: the same call, no kept face cache)
+    super::p2::point_classify_live(
         k,
-        b,
+        b.reborrow(),
         f,
         uv,
         pc,
@@ -1468,11 +1510,12 @@ pub fn point_3d_classify_at(
                 .as_mut()
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
+        None,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between
     // the 3D point and its surface point instead.
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     if let Some(surface_point) = ignored(surface.evaluate_point(k, uv))? {
         pc.set_gap_3d(point.distance(surface_point));
@@ -1481,7 +1524,7 @@ pub fn point_3d_classify_at(
     // If we classified to something but not within the specified tolerance, return no
     // classification.
     if pc.point_class() != PointClassType::Unknown && pc.point_class() != PointClassType::Region {
-        let geometry = BrepGeometry { b };
+        let geometry = BrepGeometry { b: &b };
         let xsect_tol_3d =
             xsect_tol_3d_from_zones(k, src_zone_tol_3d, pc.obj_zone_tol_3d(k, &geometry)?);
         if pc.gap_3d(k, &geometry, None)? > xsect_tol_3d {

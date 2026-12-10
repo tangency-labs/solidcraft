@@ -599,43 +599,179 @@ fn perimeter(regions: &[Region2]) -> f64 {
     regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|s| s.length()).sum()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`same_loop`] ran on this thread.
+    static LOOPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many pairs the matching below tested on this thread: a piece's start against another
+    /// loop's piece in [`same_loop`], a recess or a countersink against another.
+    static PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) {
+    counter.with(|n| n.set(n.get() + 1));
+}
+
+/// Below this many pieces, loops, recesses or countersinks to match against, the matching below
+/// scans them all: an index would cost more than it saves.
+const SCAN_BELOW: usize = 8;
+
+/// How far out (in cells) [`Near`] numbers a point's cell: below 2⁴⁰ cells, a coordinate over a
+/// cell's width is off by at most 2⁻¹³ of a cell, so two points within half a cell of each other
+/// along an axis are in the same cell or in neighbouring ones.
+const KEYED_BELOW: f64 = 1_099_511_627_776.0;
+
+/// Items by points of theirs on a grid of square cells `2 tol` wide: an item with a point within
+/// `tol` of a given point (by their distance, so within `tol` along each axis) has it in one of the
+/// 3 × 3 cells round that point's. Only a pre-filter: the exact test still decides each item it
+/// gives, and an item it leaves out has no point within `tol` of the one asked about.
+struct Near {
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Near {
+    /// The grid of `points`, each an item and a point of its; `None` where `tol` is no positive
+    /// finite width, or a point won't take a cell number (not finite, or too far out): then scan
+    /// every item.
+    fn new(tol: f64, points: impl IntoIterator<Item = (usize, Vec2)>) -> Option<Near> {
+        let cell = 2.0 * tol;
+        if !(tol > 0.0 && cell.is_finite()) {
+            return None;
+        }
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (i, p) in points {
+            let items = cells.entry(cell_of(p, cell)?).or_default();
+            if items.last() != Some(&i) {
+                items.push(i);
+            }
+        }
+        Some(Near { cell, cells })
+    }
+
+    /// The items with a point in the 3 × 3 cells round `p`'s, in order, each once; `None` where
+    /// `p` won't take a cell number.
+    fn around(&self, p: Vec2) -> Option<Vec<usize>> {
+        let (x, y) = cell_of(p, self.cell)?;
+        let mut out: Vec<usize> = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                out.extend(self.cells.get(&(x + dx, y + dy)).into_iter().flatten());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+}
+
+/// The number of the cell `cell` wide that `p` lies in, if it is below [`KEYED_BELOW`] along
+/// each axis.
+fn cell_of(p: Vec2, cell: f64) -> Option<(i64, i64)> {
+    let (x, y) = (p.x / cell, p.y / cell);
+    (x.abs() < KEYED_BELOW && y.abs() < KEYED_BELOW).then(|| (x.floor() as i64, y.floor() as i64))
+}
+
+/// Whether `test` holds for one of the items `0..n`: of those `near` gives round `at` where it can
+/// (an item it leaves out fails `test`, which asks for a point within the grid's `tol` of `at`),
+/// else of them all.
+fn any_near(near: Option<&Near>, at: Option<Vec2>, n: usize, test: impl FnMut(usize) -> bool) -> bool {
+    match near.zip(at).and_then(|(g, p)| g.around(p)) {
+        Some(found) => found.into_iter().any(test),
+        None => (0..n).any(test),
+    }
+}
+
+/// [`Near`] over the ends of each of `loops`' pieces, item for loop, where there are enough loops
+/// to be worth it.
+fn by_ends<'a>(loops: impl ExactSizeIterator<Item = &'a Loop2>, tol: f64) -> Option<Near> {
+    if loops.len() < SCAN_BELOW {
+        return None;
+    }
+    Near::new(tol, loops.enumerate().flat_map(|(i, l)| l.segs.iter().flat_map(move |s| [(i, s.start()), (i, s.end())])))
+}
+
+/// Where loop `l` starts: its first piece's start, which [`same_loop`] asks to be within `tol` of
+/// an end of a piece of the other loop.
+fn first_start(l: &Loop2) -> Option<Vec2> {
+    l.segs.first().map(|s| s.start())
+}
+
 /// Whether loops `a` and `b` are one loop, within `tol`: as many pieces, starting at the same
 /// points, as long.
-fn same_loop(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+pub(crate) fn same_loop(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+    #[cfg(test)]
+    count(&LOOPS);
     if a.segs.len() != b.segs.len() {
         return false;
     }
     let length = |l: &Loop2| l.segs.iter().map(|s| s.length()).sum::<f64>();
-    (length(a) - length(b)).abs() <= tol * a.segs.len().max(1) as f64
-        && a.segs.iter().all(|s| b.segs.iter().any(|t| t.start().dist(s.start()) <= tol || t.end().dist(s.start()) <= tol))
+    (length(a) - length(b)).abs() <= tol * a.segs.len().max(1) as f64 && starts_on_ends(a, b, tol)
+}
+
+/// Whether each piece of `a` starts within `tol` of an end of a piece of `b`.
+fn starts_on_ends(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+    let ends = || Near::new(tol, b.segs.iter().enumerate().flat_map(|(k, t)| [(k, t.start()), (k, t.end())]));
+    let near = (b.segs.len() >= SCAN_BELOW).then(ends).flatten();
+    a.segs.iter().all(|s| {
+        let p = s.start();
+        any_near(near.as_ref(), Some(p), b.segs.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.segs.get(k).is_some_and(|t| t.start().dist(p) <= tol || t.end().dist(p) <= tol)
+        })
+    })
+}
+
+/// Whether each loop of `a` is one of `b`'s (see [`same_loop`]).
+fn each_among(a: &[Loop2], b: &[Loop2], tol: f64) -> bool {
+    let near = by_ends(b.iter(), tol);
+    a.iter().all(|h| any_near(near.as_ref(), first_start(h), b.len(), |k| b.get(k).is_some_and(|l| same_loop(h, l, tol))))
 }
 
 /// Whether regions `a` and `b` are the same regions, loop for loop.
 fn same_regions(a: &[Region2], b: &[Region2], tol: f64) -> bool {
-    let same = |x: &Region2, y: &Region2| {
-        x.holes.len() == y.holes.len() && same_loop(&x.outer, &y.outer, tol) && x.holes.iter().all(|h| y.holes.iter().any(|k| same_loop(h, k, tol)))
-    };
-    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| same(x, y)))
+    if a.len() != b.len() {
+        return false;
+    }
+    let same = |x: &Region2, y: &Region2| x.holes.len() == y.holes.len() && same_loop(&x.outer, &y.outer, tol) && each_among(&x.holes, &y.holes, tol);
+    let near = by_ends(b.iter().map(|y| &y.outer), tol);
+    a.iter().all(|x| any_near(near.as_ref(), first_start(&x.outer), b.len(), |k| b.get(k).is_some_and(|y| same(x, y))))
 }
 
 /// Whether the recesses `a` read from a panel are the ones `b` it has, to `tol`: as many, and each
 /// from the same face, as deep, over the same region.
 fn same_recesses(a: &[Recess], b: Vec<&Recess>, tol: f64) -> bool {
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            b.iter().any(|y| {
+    if a.len() != b.len() {
+        return false;
+    }
+    // The same region has the same outline (see [`same_regions`]).
+    let near = by_ends(b.iter().map(|y| &y.region.outer), tol);
+    a.iter().all(|x| {
+        any_near(near.as_ref(), first_start(&x.region.outer), b.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.get(k).is_some_and(|y| {
                 x.far == y.far
                     && (x.depth - y.depth).abs() <= tol
                     && same_regions(std::slice::from_ref(&x.region), std::slice::from_ref(&y.region), tol)
             })
         })
+    })
 }
 
 /// Whether the countersinks `a` read from a panel are the ones `b` it has, to `tol`.
 fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool {
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            b.iter().any(|y| {
+    if a.len() != b.len() {
+        return false;
+    }
+    let near = (b.len() >= SCAN_BELOW).then(|| Near::new(tol, b.iter().enumerate().map(|(k, y)| (k, y.center)))).flatten();
+    a.iter().all(|x| {
+        any_near(near.as_ref(), Some(x.center), b.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.get(k).is_some_and(|y| {
                 x.far == y.far
                     && x.center.dist(y.center) <= tol
                     && (x.outer_radius - y.outer_radius).abs() <= tol
@@ -644,6 +780,7 @@ fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool 
                     && (x.head_clearance - y.head_clearance).abs() <= tol
             })
         })
+    })
 }
 
 /// `list` unioned whenever any two regions come near each other, so a boolean taking them as one
@@ -1506,8 +1643,9 @@ pub(crate) fn frames(sk: &SurfaceSheet, dev: &Development) -> Result<Vec<Option<
 
 /// The frame `r` puts a chart in, within the plane of `base`.
 pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
-    let (x, y) = (base.x * r.cos + base.y * r.sin, base.y * r.cos - base.x * r.sin);
-    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * r.shift.x + base.y * r.shift.y }
+    let (cos, sin, shift) = (r.cos(), r.sin(), r.shift());
+    let (x, y) = (base.x * cos + base.y * sin, base.y * cos - base.x * sin);
+    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * shift.x + base.y * shift.y }
 }
 
 /// What feature `f` cut from each sheet made from surfaces whose body it changed, read back onto
@@ -1557,8 +1695,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for i in 0..after.surface_sheets.len() {
-        let Some(sk) = after.surface_sheets.get(i).cloned() else { continue };
+    for (i, sk) in after.surface_sheets.iter().enumerate() {
         // A sheet the feature changed itself (a cut read straight into it) has its body already.
         if before
             .surface_sheets
@@ -1571,13 +1708,12 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         if was.body.same_shape(&now.body) {
             continue;
         }
-        let (was, now) = (was.body.clone(), now.body.clone());
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
         // what later features change of it stays on it.
         if sk.altered_by.is_some() {
             continue;
         }
-        match cut(&sk, &was, &now, weigh, drawn) {
+        match cut(sk, &was.body, &now.body, weigh, drawn) {
             Ok((cut, built)) => {
                 let drilled_tip = matches!(
                     &f.kind,
@@ -2721,3 +2857,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sheet_surface_cuts_match_tests.rs"]
+mod match_tests;

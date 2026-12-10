@@ -342,7 +342,3 @@ pub struct LoadCaseResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_load_case_tests.rs"]
-mod tests;

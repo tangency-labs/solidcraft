@@ -13,13 +13,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::whole;
+use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
     feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
@@ -116,7 +117,7 @@ pub struct FingerJointParams {
 pub struct ExtrudeParams {
     /// How far: the length one way; with `direction: symmetric`, the total thickness (per side
     /// with `convention: legacy_per_side`); with `distance2`, the first side's length. Required
-    /// unless `through_all` or `to` is given.
+    /// unless `through_all`, `to` or `to_next` is given.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
@@ -125,7 +126,8 @@ pub struct ExtrudeParams {
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
     /// Which of the sketch's profiles to extrude. Default: all of them.
-    /// Must be omitted when `face` is given. Not allowed with `thin`.
+    /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
+    /// with `curves`).
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -160,9 +162,13 @@ pub struct ExtrudeParams {
     /// Extrude through everything in the way.
     #[serde(default)]
     pub through_all: Option<bool>,
-    /// `"through_all"`, the same as `through_all: true`.
+    /// `"through_all"`, the same as `through_all: true`, or `"to_next"`, as `to_next: true`.
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
+    /// To Next: each part of the profile runs on, one way as `direction` says, until it first
+    /// meets a solid body's material, or, where it starts inside it, until it leaves it.
+    #[serde(default)]
+    pub to_next: Option<bool>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
@@ -265,12 +271,14 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
-    /// A thin wall along sketch curves instead of solid profiles.
+    /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
+    /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
+    /// with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.
@@ -282,6 +290,10 @@ pub struct ExtrudeParams {
     /// With `thin` and `side: two_sides`: the thickness outside.
     #[serde(default)]
     pub thickness2: Option<LengthExpr>,
+    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
+    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -316,6 +328,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_arcs: Option<bool>,
+    /// Turn the pieces of one spline or ellipse as one face. Default: `join_profile_arcs`. Set
+    /// false to keep the face per span of Revolve features saved before it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub join_profile_curves: Option<bool>,
     /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
     /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1089,8 +1106,9 @@ pub struct CombineResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OffsetPlaneParams {
-    /// The plane it is parallel to.
-    pub base: PlaneOrFace,
+    /// The plane it is parallel to: a plane, a planar face (the plane's origin at its middle) or
+    /// a sketch (its plane, the origin at the middle of its geometry).
+    pub base: OffsetBase,
     /// How far from `base`, along its normal (negative: the other way). Required unless
     /// `through` is given; not with `through` (`null` counts as not given).
     #[serde(default)]
@@ -1100,6 +1118,12 @@ pub struct OffsetPlaneParams {
     /// toroidal face. `null` counts as not given.
     #[serde(default)]
     pub through: Option<GeoRefParam>,
+    /// With a planar face as `base`: true (the default) puts the plane's origin at the face's
+    /// middle, which it follows as the face changes; false keeps it where the world origin falls
+    /// on the face, as Offset Planes made before had it, so an edit leaves such a plane where it
+    /// is. `null` counts as not given.
+    #[serde(default)]
+    pub centred: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -1137,8 +1161,10 @@ pub struct PlaneAtAngleParams {
 }
 
 /// Copy features or bodies across a plane: the features replayed mirrored, or the bodies copied
-/// mirrored, each copy a body of its own unless `combine` joins it to its original. Give
-/// `features` or `bodies`: a call with neither is the handler's to refuse, with its message.
+/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or place
+/// whole components again as their mirror image (`components`, as `component.mirror` does). Give
+/// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
+/// message.
 /// Whether each name exists is the handler's to check.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1155,6 +1181,24 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
+    /// Whole components to mirror: occurrence or component names or ids, each as text (an id as
+    /// `"17"`). Not with `features`, `bodies` or what only those take. The plane is then read in the active component's frame.
+    #[serde(default)]
+    pub components: Option<StringList>,
+    /// With `components`: `instance` (the same part, the default) or `opposite_hand` (a new
+    /// `<name> (mirror)` part). See `component.mirror`.
+    #[serde(default, rename = "as", deserialize_with = "mirror_as", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorAsSchema")]
+    pub as_: Option<crate::cmd::MirrorAs>,
+    /// With `components`: the part's own mid-plane the placement reflects it in: auto (the
+    /// default), X, Y or Z.
+    #[serde(default, deserialize_with = "mirror_symmetry", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorSymmetrySchema")]
+    pub symmetry: Option<Option<usize>>,
+    /// With `components`: keep each mirrored occurrence at the mirror image of its source.
+    /// Default: true.
+    #[serde(default)]
+    pub follow: Option<bool>,
     /// The plane to mirror across. A picked planar face, construction plane or an explicit
     /// plane's origin given as length expressions is followed on rebuild.
     pub plane: PlaneOrFace,
@@ -1335,7 +1379,9 @@ pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
     pub edges: EdgeRefs,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
-    /// `distance2` or `angle` is given.
+    /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
+    /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs
+    /// from the circle of the thread's crests (the hole or the shaft as the thread left it).
     pub distance: LengthExpr,
     /// How far the bevel cuts back along the second face. Not with `angle`.
     #[serde(default)]
@@ -2266,7 +2312,7 @@ fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
     })
@@ -2320,6 +2366,10 @@ fn single_face_selection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>
 
 fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "continuous_flanks")
+}
+
+fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "cone_tip")
 }
 
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
@@ -2513,6 +2563,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// False keeps the ring older designs cut their chamfered ends with, and so their faces; true
+    /// cuts them as a Chamfer of the threaded rim does. Default: true.
+    #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub cone_tip: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.
@@ -2552,6 +2607,16 @@ pub struct ThreadFeatureResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What `solid.mirror` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MirrorResult {
+    /// With `features` or `bodies`: the Mirror feature.
+    Feature(Box<FeatureResult>),
+    /// With `components`: the mirrored occurrences.
+    Components(MirrorComponentsResult),
+}
+
 /// What a feature command returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FeatureResult {
@@ -2579,7 +2644,8 @@ pub struct FeatureResult {
     /// nothing in one body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<FeatureNotice>,
-    /// An informational message when a hole's start moved to the first face.
+    /// An informational message: a hole's start moved to the first face, or a cut or intersect
+    /// split a body into pieces (each with its volume; the first keeps the body's name, #29302).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.

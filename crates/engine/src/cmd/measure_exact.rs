@@ -11,6 +11,7 @@
 
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
@@ -135,7 +136,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
     let e = body.edge_exact(edge)?;
     let e_tolerance = body.edge_tolerance(edge)?;
     if matches!(e.curve, Curve::Line { .. }) {
-        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let c = solidcraft_kernel::record_eval().curve(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let (a, b) = (c.point(t0)?, c.point(t1)?);
         let off = |p: Vec3| (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance);
@@ -144,7 +145,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         }
         return Some(if forward { triangle(a, b) } else { triangle(b, a) });
     }
-    let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).ok()?;
+    let c = solidcraft_kernel::record_eval().curve(e.parameters()).ok()?;
     let [t0, t1] = e.interval;
     let h = (t1 - t0) / SWEEP_PANELS as f64;
     let mut swept = 0.0;
@@ -256,7 +257,7 @@ fn straight_along(body: &Body, edge: usize, axis: UnitVec3) -> bool {
     if !matches!(e.curve, Curve::Line { .. }) {
         return false;
     }
-    let Ok(c) = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()) else { return false };
+    let Ok(c) = solidcraft_kernel::record_eval().curve(e.parameters()) else { return false };
     let [t0, t1] = e.interval;
     let (Some(a), Some(b)) = (c.point(t0), c.point(t1)) else { return false };
     (b - a).normalized().is_some_and(|d| d.dot(axis.vec()).abs() >= 1.0 - 1e-9)

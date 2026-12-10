@@ -99,9 +99,11 @@ fn schemas_and_the_key_check_agree() {
             "to",
             "to2",
             "to_body_apart",
+            "to_next",
             "to_offset",
             "to_offset2",
             "touching",
+            "whole_curves",
         ],
     );
     assert_keys(
@@ -122,6 +124,7 @@ fn schemas_and_the_key_check_agree() {
             "face_body",
             "fixed",
             "join_profile_arcs",
+            "join_profile_curves",
             "name",
             "new_component",
             "operation",
@@ -235,14 +238,29 @@ fn schemas_and_the_key_check_agree() {
         &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
         &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
-        &["bodies", "body_name", "body_names", "combine", "features", "name", "participants", "placements", "plane", "touching"],
+        &[
+            "as",
+            "bodies",
+            "body_name",
+            "body_names",
+            "combine",
+            "components",
+            "features",
+            "follow",
+            "name",
+            "participants",
+            "placements",
+            "plane",
+            "symmetry",
+            "touching",
+        ],
     );
     assert_keys(
         input_schema_for::<FilletParams>(),
@@ -308,6 +326,7 @@ fn combine_schema_and_the_key_check_agree() {
             "chamfer_angle",
             "chamfer_depth",
             "class",
+            "cone_tip",
             "continuous_flanks",
             "designation",
             "ease_in",

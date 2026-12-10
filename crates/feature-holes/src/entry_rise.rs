@@ -7,7 +7,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use cad_values::Vec3;
-use solidcore_record::brep::{MAX_SPLINE_DEGREE, Surface};
+use solidcraft_kernel::api::record::brep::{MAX_SPLINE_DEGREE, Surface};
 use solidcraft_kernel::probe::{self, BodyProbe, SurfaceEval};
 use solidcraft_math::prelude::*;
 
@@ -1115,10 +1115,6 @@ pub fn spline_face_entry_rise(
             }
             let mut visited = 0usize;
             while let Some(patch) = stack.pop() {
-                visited += 1;
-                if visited > MAX_PATCHES {
-                    break;
-                }
                 let Some((min_x, max_x, min_y, max_y, max_h)) = patch_bounds_in_hole(&patch.net, ft, x, y, n_v) else {
                     continue;
                 };
@@ -1141,6 +1137,12 @@ pub fn spline_face_entry_rise(
                 };
                 if cx * cx + cy * cy > r_sq {
                     continue;
+                }
+                // Only patches that survive the rejections above count against the cap, so a face with
+                // thousands of spans that are cheap to reject still reaches the hole's patches.
+                visited += 1;
+                if visited > MAX_PATCHES {
+                    break;
                 }
                 let um = 0.5 * (patch.ua + patch.ub);
                 let vm = 0.5 * (patch.vc + patch.vd);
@@ -1329,5 +1331,56 @@ mod tests {
         let bez = blossom_span_1d(&uk, pu, 9, uk[9], uk[10], &poles).unwrap();
         assert_eq!(bez.len(), pu + 1);
         assert!(ctrl.len() == 17 * 4 && vk.len() == 8);
+    }
+
+    /// A probe that puts every point on the face and sees no rays.
+    struct WholeFaceProbe;
+
+    struct NoClassifier;
+
+    impl probe::PointMaterial for NoClassifier {
+        fn material_at(&mut self, _p: [f64; 3], _tolerance: f64) -> Option<bool> {
+            None
+        }
+    }
+
+    impl BodyProbe for WholeFaceProbe {
+        fn zone_tolerance(&mut self) -> f64 {
+            1e-6
+        }
+        fn ray_hits(&mut self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Vec<probe::ProbeHit>> {
+            Some(Vec::new())
+        }
+        fn outward_normal(&mut self, _face: usize, _p: [f64; 3]) -> Option<[f64; 3]> {
+            None
+        }
+        fn lies_on_face(&mut self, _face: usize, _p: [f64; 3], _tolerance: f64) -> bool {
+            true
+        }
+        fn classifier(&mut self) -> Box<dyn probe::PointMaterial + '_> {
+            Box::new(NoClassifier)
+        }
+    }
+
+    #[test]
+    fn spline_bump_on_a_face_with_more_spans_than_the_patch_cap_gives_its_rise() {
+        // Degree-1 plate of 60 x 40 = 2400 spans (more than MAX_PATCHES), flat but for a narrow hat
+        // of height 0.5 at control point (1, 1). The hat's spans are popped last and the polar
+        // samples all miss it, so counting every popped span stopped the walk before reaching it.
+        let (su, sv, step) = (60usize, 40usize, 0.02);
+        let knots = |spans: usize| {
+            let mut k = vec![0.0, 0.0];
+            k.extend((1..spans).map(|i| i as f64 / spans as f64));
+            k.extend([1.0, 1.0]);
+            k
+        };
+        let z = |i: usize, j: usize| if (i, j) == (1, 1) { 0.5 } else { 0.0 };
+        let points = (0..=su).map(|i| (0..=sv).map(|j| [step * i as f64, step * j as f64, z(i, j)]).collect()).collect();
+        let surface = Surface::Spline { u_knots: knots(su), v_knots: knots(sv), points };
+        let eval = probe::surface_eval(&surface).expect("evaluable spline");
+        let up = [0.0, 0.0, 1.0];
+        let rise = spline_face_entry_rise(&eval, &mut WholeFaceProbe, 0, [[0.0, 1.0], [0.0, 1.0]], [0.6, 0.4, 0.0], up, up, 0.8, 1e-4);
+        let rise = rise.expect("rise");
+        assert!((rise - 0.5).abs() < 1e-6, "rise {rise} should reach the hat height 0.5");
     }
 }
