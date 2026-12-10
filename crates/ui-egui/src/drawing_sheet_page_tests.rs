@@ -780,8 +780,10 @@ fn the_edit_view_card_takes_a_scale_typed_as_a_number_or_a_fraction() {
     assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Edit View");
     let message = "Type the scale as 1:2, as a number such as 3 or 0.5, or as a fraction such as 1/4.";
     for (typed, applied) in [("3", "3:1"), ("1/4", "1:4"), ("x", "1:4")] {
-        let field = crate::scenario::rect_of("dialog:Scale").expect("the Scale field").center();
-        h.step(&json!({"click": [field.x, field.y]})).unwrap();
+        // The field in the Scale row, showing the view's scale as it is now.
+        let shown = scale(&mut h).as_str().unwrap_or_default().to_owned();
+        let field = h.widget_near(&shown, "Scale").unwrap_or_else(|| panic!("the Scale field showing {shown}"));
+        h.step(&json!({"click": field})).unwrap();
         h.step(&json!({"key": "A", "cmd": true})).unwrap();
         h.step(&json!({"text": typed})).unwrap();
         h.frames(2);
