@@ -890,6 +890,56 @@ pub fn face_is_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3
     })
 }
 
+/// The axis two between-faces walls `a` and `b` of `component` share when they are the flat ends
+/// of one round part (#29653): a circle-centre snap at `a`'s end of the widest round face they
+/// border, so the origin between them sits on the part's axis wherever the walls were picked.
+/// `None` (the picks' midpoint stays) when the walls are on different bodies, are not square to
+/// one axis, or border anything but round faces coaxial with it: a slot's walls, a plate's faces
+/// around a hole.
+pub fn between_round_axis(doc: &Document, st: &ModelState, component: u64, a: &FacePick, b: &FacePick) -> Option<Snap> {
+    let fa = between_face(doc, st, component, a).ok()?;
+    let fb = between_face(doc, st, component, b).ok()?;
+    if !std::ptr::eq(fa.body, fb.body) || fa.face == fb.face {
+        return None;
+    }
+    let (pa, na) = fa.wall_plane(&a.face).ok()?;
+    fb.wall_plane(&b.face).ok()?;
+    let body = fa.body;
+    let tol = (body.body.size() * 1e-6).max(1e-9);
+    // Each neighbour of the walls as a round face's axis line and radius (a cone's: 0), in the
+    // component's coordinates; a neighbour that is not round ends the search.
+    let round = |f: usize| -> Option<(Vec3, Vec3, f64)> {
+        let (origin, axis, radius) = match solidcraft_kernel::face_surface(&body.body, f)? {
+            solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } => (origin, *axis, radius),
+            solidcraft_kernel::FaceSurface::Cone { apex, axis, .. } => (apex, *axis, 0.0),
+            _ => return None,
+        };
+        Some((apply_point(&fa.offset, origin), apply_vector(&fa.offset, axis).normalized()?, radius))
+    };
+    let mut line: Option<(Vec3, Vec3)> = None;
+    let mut widest: Option<(f64, usize)> = None;
+    for wall in [fa.face, fb.face] {
+        for (f, _) in adjacent_faces(body, wall) {
+            let (o, d, r) = round(f)?;
+            let (lo, ld) = *line.get_or_insert((o, d));
+            let off = o - lo;
+            if d.cross(ld).len() > 1e-9 || (off - ld * off.dot(ld)).len() > tol {
+                return None;
+            }
+            if wall == fa.face && widest.is_none_or(|(w, _)| r > w) {
+                widest = Some((r, f));
+            }
+        }
+    }
+    let ((lo, ld), (_, f)) = (line?, widest?);
+    if (ld.dot(na).abs() - 1.0).abs() > 1e-9 {
+        return None;
+    }
+    let face = crate::naming::face_names(body).get(f).filter(|n| !n.is_empty()).cloned()?;
+    let pick = lo + ld * (pa - lo).dot(ld);
+    Some(Snap::CircleCenter { pick, face: Some(face), end: Some(a.face.clone()), x: None })
+}
+
 /// A circle-centre snap for the round end of a component's cylindrical or conical face centred at
 /// `centre` (the component's coordinates; a circle given by its centre, where no face lies),
 /// with the face's name and its end's: `None` when no named cylinder or cone ends there.
