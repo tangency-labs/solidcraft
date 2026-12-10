@@ -769,11 +769,7 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// face has one). The base's own face is written with those knots too.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
     match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound, circle_joints)))
-            if bound <= tol && (circle_joints || !has_interior_c0_knot(k, &net)?) =>
-        {
-            return Ok(net)
-        }
+        Ok(Some((net, bound, circle_joints))) if bound <= tol && (circle_joints || !has_interior_c0_knot(k, &net)?) => return Ok(net),
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
         Ok(_) | Err(_) => {}
     }
