@@ -974,7 +974,8 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
 Errors: an unknown tool or arguments that don't match the tool's schema are JSON-RPC
 `-32602` errors (an unknown argument's error lists the tool's arguments); an engine failure
 (bad command parameters, a feature that fails) is a tool result with `isError: true` and the
-engine's message, which the model can read and correct.
+engine's message, which the model can read and correct. A request whose `id` is not a string or
+an integer (null included, as MCP requires) is refused unrun with `-32600` and a null `id`.
 
 ### Long-running requests
 

@@ -335,7 +335,8 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    // Any other id takes its turn and is refused there, as when nothing is in flight.
+    let id = msg.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?.clone();
     if msg["method"] != "tools/call" {
         return None;
     }
