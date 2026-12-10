@@ -1089,7 +1089,7 @@ fn band_at(
     let open = d.bands.entry(salt.to_owned()).or_insert(!salt.starts_with("model:") || !d.filter.is_empty());
     let response = table.group(ui, salt, &format!("{}{label}", INDENT.repeat(depth)), rows.len(), open);
     if salt.starts_with("model:") && d.redesign.reveal_group && d.redesign.selected_group.as_deref() == salt.strip_prefix("model:") {
-        table.reveal_row(response.rect);
+        table.reveal_row(redesign::clear_of_bar(ui, response.rect));
         d.redesign.reveal_group = false;
     }
     let section = match salt {
@@ -1738,7 +1738,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         }
     }
     if reveal {
-        table.reveal_row(draft_rect);
+        table.reveal_row(redesign::clear_of_bar(ui, draft_rect));
     }
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     let blank = d.new_expr.trim().is_empty();
