@@ -1707,7 +1707,7 @@ mod tests {
         let lengths = vec![13.0, 13.0];
         // The wall the free solve's fold dips under: a plane over the sliding anchor's bow,
         // the cable's own side below it (the anchors at y = 10 stand clear).
-        let wall = Wall { point: v(0.0, 16.4, 0.0), normal: v(0.0, -1.0, 0.0) };
+        let wall = Wall::Plane { point: v(0.0, 16.4, 0.0), normal: v(0.0, -1.0, 0.0) };
         let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
         assert!(deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < 0.0), "the free solve dips");
         let err = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap_err();
@@ -2206,12 +2206,11 @@ pub fn shape_with_wall(
     // The free solve, as `shape` solves it — sliding anchors' lengths shared out — so a cable
     // that never touches the wall is answered by the same shape `shape` would give.
     let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
-<<<<<<< HEAD
     // Where the free solve dips under the wall, the lean holds; a wall across a sliding
     // anchor's spans is one problem the solve does not take yet — the sliding share and the
     // lean would have to be solved together, and solving either first answers the other wrong.
     // Said so before any of it. A sliding route clear of the wall keeps `shape`'s own answer.
-    if deepest_crossing(&free, wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
+    if deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
         let sliding = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).any(|a| a.hold == Hold::Sliding);
         if sliding {
             return Err(WallError::Unsupported(
@@ -2219,10 +2218,7 @@ pub fn shape_with_wall(
             ));
         }
     }
-    match tied(anchors, lengths, seed, options, Some(wall), Some(free)) {
-=======
     match tied(anchors, lengths, seed, options, Some(&wall), Some(free)) {
->>>>>>> 8a70f28d2f (Cable shape: a rounded wall leans in the shared solve, cad-geom holding its maths (#3719))
         Ok(TiedOutcome::Solved(shape, contact)) => Ok(WallShape { shape, contact }),
         Ok(TiedOutcome::Refused(why)) => Err(WallError::Unsupported(why)),
         Ok(TiedOutcome::Unsettled { iterations, residual_mm }) => Err(WallError::Unsettled { iterations, residual_mm }),
