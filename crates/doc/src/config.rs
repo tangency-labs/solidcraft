@@ -307,7 +307,7 @@ impl Document {
     /// Freeze design-unit-sensitive configuration literals when changing display units.
     /// Explicit units and nonliteral expressions retain their source text.
     pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
-        let feature_lengths: Vec<String> = self
+        let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
             .flat_map(|feature| {
@@ -319,7 +319,8 @@ impl Document {
                     .map(|(name, _)| name.clone())
             })
             .collect();
-        let lengths: std::collections::BTreeSet<String> = feature_lengths.into_iter().chain(kept_parameters.iter().cloned()).collect();
+        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
+        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
@@ -329,14 +330,15 @@ impl Document {
             }
         }
         for rule in &mut self.configs.rules {
-            rule.preserve_length_units(&lengths, previous_unit);
+            rule.preserve_length_units(&feature_lengths, &kept, previous_unit);
         }
     }
 
     /// A column's current value in the design.
     pub fn config_current(&self, c: &Column) -> Option<String> {
         match c {
-            Column::Param(n) if self.text_param(n).is_some() => self.text_param(n).map(|p| p.text.clone()),
+            // As a parameters export writes it, so that applying the cell gives back the same text.
+            Column::Param(n) if self.text_param(n).is_some() => self.text_param(n).map(|p| crate::text_params::exported(&p.text, p.built)),
             Column::Param(n) => self.all_param_exprs().into_iter().find(|(m, _, _)| m == n).map(|(_, e, kind)| {
                 // Feature literals are stored in base units, unlike newly typed bare
                 // row cells. Capture their unit explicitly before editing in an inch design.
@@ -364,7 +366,16 @@ impl Document {
     pub fn config_key(&self, c: &Column) -> String {
         match c {
             Column::Param(n) => format!("param:{n}"),
-            Column::Suppress(id) => format!("suppress:{}", self.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string())),
+            Column::Suppress(id) => {
+                // As for joints and folders: the name when it picks out this feature alone, else the id.
+                let key = self
+                    .feature(*id)
+                    .filter(|f| {
+                        !f.name.is_empty() && f.name.parse::<u64>().is_err() && self.features.iter().filter(|other| other.name == f.name).count() == 1
+                    })
+                    .map_or_else(|| id.to_string(), |f| f.name.clone());
+                format!("suppress:{key}")
+            }
             Column::SuppressJoint(id) => {
                 let key = self
                     .joint(*id)
@@ -659,7 +670,11 @@ impl Document {
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
-            Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| p.text == crate::text_params::unquote(v)),
+            Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
+                // Read as applying the row reads it: a text built from parameters, or a text as typed.
+                let built = crate::text_params::is_built(v);
+                p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
+            }),
             Column::Param(name) => {
                 let kind = self
                     .features
@@ -881,6 +896,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         }

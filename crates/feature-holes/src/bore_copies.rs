@@ -5,6 +5,7 @@
 //! axes are parallel and nearer than their radii together over a shared stretch, and are two holes
 //! otherwise. Directions are compared as unit vectors; lengths in the model's units.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -58,7 +59,7 @@ fn arc_sine(x: f64) -> f64 {
     if x <= -1.0 {
         return -PI / 2.0;
     }
-    x.asin()
+    x.det_asin()
 }
 
 /// The arc cosine, held to zero and a half turn for a value past one either way.
@@ -69,7 +70,7 @@ fn arc_cosine(x: f64) -> f64 {
     if x <= -1.0 {
         return PI;
     }
-    x.acos()
+    x.det_acos()
 }
 
 /// The angle between `a` and `b` (neither zero), in radians: the arc cosine of the unit vectors'

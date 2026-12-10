@@ -4,6 +4,7 @@
 //! `viewBox`; y is flipped so the drawing reads upright in the sketch. A shape the file draws
 //! through a reference (a `use` element) is read where the reference stands (#15538).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use quick_xml::Reader;
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -162,13 +163,13 @@ fn parse_transform(s: &str) -> Tf {
             "translate" => Tf([1.0, 0.0, 0.0, 1.0, g(0, 0.0), g(1, 0.0)]),
             "scale" => Tf([g(0, 1.0), 0.0, 0.0, g(1, g(0, 1.0)), 0.0, 0.0]),
             "rotate" => {
-                let (s, c) = g(0, 0.0).to_radians().sin_cos();
+                let (s, c) = g(0, 0.0).to_radians().det_sin_cos();
                 let r = Tf([c, s, -s, c, 0.0, 0.0]);
                 let (cx, cy) = (g(1, 0.0), g(2, 0.0));
                 Tf([1.0, 0.0, 0.0, 1.0, cx, cy]).mul(r).mul(Tf([1.0, 0.0, 0.0, 1.0, -cx, -cy]))
             }
-            "skewX" => Tf([1.0, 0.0, g(0, 0.0).to_radians().tan(), 1.0, 0.0, 0.0]),
-            "skewY" => Tf([1.0, g(0, 0.0).to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+            "skewX" => Tf([1.0, 0.0, g(0, 0.0).to_radians().det_tan(), 1.0, 0.0, 0.0]),
+            "skewY" => Tf([1.0, g(0, 0.0).to_radians().det_tan(), 0.0, 1.0, 0.0, 0.0]),
             _ => Tf::ID,
         };
         t = t.mul(m);
@@ -407,7 +408,7 @@ impl Out {
     fn elliptic(&mut self, t: Tf, c: Vec2, rx: f64, ry: f64, phi: f64, t0: f64, dt: f64) -> Result<()> {
         let u = Vec2::from_angle(phi);
         let v = u.perp();
-        let at = |a: f64| c + u * (rx * a.cos()) + v * (ry * a.sin());
+        let at = |a: f64| c + u * (rx * a.det_cos()) + v * (ry * a.det_sin());
         let circle = t.uniform().filter(|_| (rx - ry).abs() < 1e-9 * rx.max(ry));
         if let Some(k) = circle {
             let (p0, p1) = (t.apply(at(t0)), t.apply(at(t0 + dt)));
@@ -435,8 +436,8 @@ impl Out {
         // Elliptic arc: cubic Béziers of at most 90 degrees each.
         let n = ((dt.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
         let h = dt / n as f64;
-        let k = 4.0 / 3.0 * (h / 4.0).tan();
-        let d = |a: f64| u * (-rx * a.sin()) + v * (ry * a.cos());
+        let k = 4.0 / 3.0 * (h / 4.0).det_tan();
+        let d = |a: f64| u * (-rx * a.det_sin()) + v * (ry * a.det_cos());
         for i in 0..n {
             let (a0, a1) = (t0 + h * i as f64, t0 + h * (i + 1) as f64);
             self.cubic(t, [at(a0), at(a0) + d(a0) * k, at(a1) - d(a1) * k, at(a1)])?;
@@ -457,10 +458,10 @@ fn arc_to(out: &mut Out, t: Tf, p0: Vec2, mut rx: f64, mut ry: f64, phi_deg: f64
         return out.line(t, p0, p1);
     }
     let phi = phi_deg.to_radians();
-    let (s, c) = phi.sin_cos();
+    let (s, c) = phi.det_sin_cos();
     let d = (p0 - p1) * 0.5;
     let x1 = Vec2::new(c * d.x + s * d.y, -s * d.x + c * d.y);
-    let lam = (x1.x / rx).powi(2) + (x1.y / ry).powi(2);
+    let lam = (x1.x / rx).det_powi(2) + (x1.y / ry).det_powi(2);
     if lam > 1.0 {
         rx *= lam.sqrt();
         ry *= lam.sqrt();
@@ -474,7 +475,7 @@ fn arc_to(out: &mut Out, t: Tf, p0: Vec2, mut rx: f64, mut ry: f64, phi_deg: f64
     let cx1 = Vec2::new(co * rx * x1.y / ry, -co * ry * x1.x / rx);
     let mid = (p0 + p1) * 0.5;
     let cc = Vec2::new(c * cx1.x - s * cx1.y, s * cx1.x + c * cx1.y) + mid;
-    let ang = |u: Vec2, v: Vec2| u.cross(v).atan2(u.dot(v));
+    let ang = |u: Vec2, v: Vec2| u.cross(v).det_atan2(u.dot(v));
     let u = Vec2::new((x1.x - cx1.x) / rx, (x1.y - cx1.y) / ry);
     let v = Vec2::new((-x1.x - cx1.x) / rx, (-x1.y - cx1.y) / ry);
     let t0 = ang(Vec2::X, u);
@@ -642,10 +643,12 @@ fn not_drawn(name: &str, a: &[(String, String)], referenced: bool) -> bool {
 
 /// The radii of a `rect`'s corners (SVG 1.1, 9.2): `rx` along its width and `ry` along its
 /// height, each standing in for the other where only one is given, and neither more than half the
-/// side it runs along. Both zero where the corners are square.
-fn corner_radii(a: &[(String, String)], w: f64, h: f64) -> (f64, f64) {
-    // A negative radius is an error there: it is read as not given.
-    let given = |k: &str| attr(a, k).map(numbers).and_then(|v| v.first().copied()).filter(|r| *r >= 0.0);
+/// side it runs along. Both zero where the corners are square. A radius is a length like the
+/// rectangle's others ([`Lengths`]): it may carry a unit, and `rx` in percent is of the viewport's
+/// width, `ry` of its height.
+fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
+    // A radius without a number, or a negative one (an error there), is read as not given.
+    let given = |k: &str| attr(l.a, k).filter(|v| !numbers(v).is_empty()).map(|_| if k == "rx" { l.x(k) } else { l.y(k) }).filter(|r| *r >= 0.0);
     let (rx, ry) = match (given("rx"), given("ry")) {
         (Some(rx), Some(ry)) => (rx, ry),
         (Some(r), None) | (None, Some(r)) => (r, r),
@@ -692,20 +695,6 @@ fn root_viewport(a: &[(String, String)], px_mm: f64) -> Viewport {
     }
     let px = |k: &str| attr(a, k).and_then(|v| length_mm(v, px_mm)).map(|mm| mm / px_mm);
     Viewport { width: px("width"), height: px("height") }
-}
-
-/// The viewport a nested `svg` element establishes for what it holds, in user units: its `viewBox`
-/// when it has one, else its `width` and `height`, a percentage of those being of the viewport the
-/// element itself stands in, and the whole of that viewport where it gives none (SVG 1.1 gives an
-/// unsized one 100% dimensions).
-fn nested_viewport(a: &[(String, String)], px_mm: f64, containing: Viewport) -> Viewport {
-    if let Some(vb) = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4)
-        && vb[2] > 0.0
-        && vb[3] > 0.0
-    {
-        return Viewport { width: Some(vb[2]), height: Some(vb[3]) };
-    }
-    instance_box(a, px_mm, Reference { size: Viewport::default(), containing })
 }
 
 /// The box a referenced element is drawn in, in user units: the size the reference gives, else the
@@ -941,9 +930,19 @@ impl SvgReader<'_> {
             // gives it, or not drawn at all when that box holds nothing.
             let mut pointed: Option<(Tf, Viewport)> = None;
             let mut nothing = false;
+            let is_root = name == "svg" && depth == 0 && root.is_none();
+            // A nested `svg` is drawn in the box its `x`, `y`, `width` and `height` give it, its
+            // `viewBox` scaled to fit that box, as a reference draws the element it points at.
+            let nested_svg = name == "svg" && !is_root && !referenced;
             if referenced {
                 match reference_tf(&a, self.px_mm, target.unwrap_or_default()) {
                     Ref::Draw(t, inside) => pointed = Some((t, inside)),
+                    Ref::Nothing => nothing = true,
+                }
+            } else if nested_svg {
+                let at = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
+                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing }) {
+                    Ref::Draw(t, inside) => pointed = Some((Tf::translate(at.x("x"), at.y("y")).mul(t), inside)),
                     Ref::Nothing => nothing = true,
                 }
             }
@@ -963,7 +962,6 @@ impl SvgReader<'_> {
                 Some(s) => parent.mul(parse_transform(s)),
                 None => parent,
             };
-            let is_root = name == "svg" && depth == 0 && root.is_none();
             if is_root {
                 let (r, _) = root_transform(&a, self.px_mm);
                 root = Some(r);
@@ -973,9 +971,12 @@ impl SvgReader<'_> {
             }
             if let Some((t, inside)) = pointed {
                 // The element a reference points at is drawn in the box the reference gives it,
-                // and what it holds stands in that box, measured in the element's own units.
+                // and what it holds stands in that box, measured in the element's own units. A
+                // nested `svg` gives its viewport back when it ends (below).
                 tf = tf.mul(t);
-                containing = inside;
+                if !nested_svg {
+                    containing = inside;
+                }
             }
             if !tf.is_finite() {
                 return Err(IoError::Invalid(OUT_OF_RANGE.into()));
@@ -989,7 +990,7 @@ impl SvgReader<'_> {
                     let (x, y, w, h) = (l.x("x"), l.y("y"), l.x("width"), l.y("height"));
                     if w > 0.0 && h > 0.0 {
                         // The four sides in turn, each ending where its corner starts.
-                        let (rx, ry) = corner_radii(&a, w, h);
+                        let (rx, ry) = corner_radii(&l, w, h);
                         let sides = [
                             (Vec2::new(x + rx, y), Vec2::new(x + w - rx, y)),
                             (Vec2::new(x + w, y + ry), Vec2::new(x + w, y + h - ry)),
@@ -1074,10 +1075,10 @@ impl SvgReader<'_> {
                 }
             }
             if !empty {
-                if name == "svg" && !is_root && !referenced {
+                if nested_svg && let Some((_, inside)) = pointed {
                     // A nested `svg` is a viewport of its own for what it holds.
                     nested.push((stack.len(), containing));
-                    containing = nested_viewport(&a, self.px_mm, containing);
+                    containing = inside;
                 }
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
@@ -1544,6 +1545,21 @@ mod tests {
                 );
             }
         }
+        // A radius is a length like the others: it may carry a unit, and in percent `rx` is of
+        // the viewport's width and `ry` of its height. Each of these is the same rectangle.
+        let bare = |body: &str| read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#)).unwrap();
+        for g in [
+            bare(r#"<rect x="10mm" y="10mm" width="40mm" height="20mm" rx="5mm"/>"#),
+            bare(r#"<rect x="1cm" y="1cm" width="4cm" height="2cm" rx="0.5cm" ry="5mm"/>"#),
+            read(r#"<rect x="10" y="10" width="40" height="20" rx="5%" ry="10%"/>"#),
+        ] {
+            assert_eq!(g.len(), 8, "{g:?}");
+            for i in 0..4 {
+                let (from, to) = sides[i];
+                assert!(matches!(g[2 * i], Geom2::Line(a, b) if near(a, from) && near(b, to)), "side {i} of {g:?}");
+                assert!(matches!(g[2 * i + 1], Geom2::Arc { c, .. } if near(c, centres[i])), "corner {i} of {g:?}");
+            }
+        }
         // Radii of half the sides leave no straight side: a square becomes a circle in four arcs.
         let g = read(r#"<rect x="10" y="10" width="20" height="20" rx="10"/>"#);
         assert_eq!(g.len(), 4, "{g:?}");
@@ -1845,6 +1861,40 @@ mod tests {
         let wide = r##"<defs><symbol id="w" viewBox="0 0 10 10"><line x1="0" y1="0" x2="100%" y2="0"/></symbol></defs>"##;
         let g = sized(&format!(r##"{wide}<use href="#w" width="20" height="20"/>"##));
         assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 0.0, 0.0) && near(b, 20.0, 0.0)), "{g:?}");
+    }
+
+    /// SVG 1.1, 7.9 and 14.3.3: a nested `svg` is a viewport placed at its `x` and `y`, `width`
+    /// by `height`, with its `viewBox` scaled to fit and centred in it; one of no size draws nothing.
+    #[test]
+    fn a_nested_svg_is_drawn_in_the_box_it_gives_itself() {
+        // A user unit of the outer drawing is a millimetre; y is flipped.
+        let read = |body: &str| read_svg(&format!(r#"<svg width="200mm" height="100mm" viewBox="0 0 200 100">{body}</svg>"#)).unwrap();
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        let line = |g: &[Geom2]| match g {
+            [Geom2::Line(a, b)] => Some((*a, *b)),
+            _ => None,
+        };
+        // Placed at (10, 20), its 10 units drawn 40 wide: four to the unit.
+        let g = read(r#"<svg x="10" y="20" width="40" height="40" viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="10"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 10.0, -20.0) && near(b, 50.0, -60.0)), "{g:?}");
+        // A box wider than its `viewBox` keeps the shape: two to the unit, centred along x.
+        let g = read(r#"<svg width="40" height="20" viewBox="0 0 10 10"><line x1="0" y1="0" x2="10" y2="0"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 10.0, 0.0) && near(b, 30.0, 0.0)), "{g:?}");
+        // The `viewBox`'s corner is drawn at the box's; `x` in percent is of the outer viewport.
+        let g = read(r#"<svg x="50%" width="10" height="10" viewBox="5 5 10 10"><line x1="5" y1="5" x2="15" y2="5"/></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 100.0, 0.0) && near(b, 110.0, 0.0)), "{g:?}");
+        // Without a `viewBox` its contents keep their units and are moved to `x` and `y`, and a
+        // nested one inside it is placed from there.
+        let g = read(r#"<svg x="10" y="10"><svg x="5" y="5"><line x1="0" y1="0" x2="1" y2="0"/></svg></svg>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 15.0, -15.0) && near(b, 16.0, -15.0)), "{g:?}");
+        // What follows it is drawn in the outer drawing's units again.
+        let g = read(r#"<svg x="10" y="20" width="40" height="40" viewBox="0 0 10 10"/><line x1="0" y1="0" x2="10" y2="10"/>"#);
+        assert!(line(&g).is_some_and(|(a, b)| near(a, 0.0, 0.0) && near(b, 10.0, -10.0)), "{g:?}");
+        // A box of no size, or a `viewBox` of no size, holds nothing.
+        for svg in [r#"<svg width="0" height="40">"#, r#"<svg width="40" height="40" viewBox="0 0 0 10">"#] {
+            let g = read(&format!(r#"{svg}<line x1="0" y1="0" x2="10" y2="10"/></svg>"#));
+            assert!(g.is_empty(), "{svg}: {g:?}");
+        }
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element

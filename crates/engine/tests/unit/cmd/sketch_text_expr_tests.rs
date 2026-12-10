@@ -276,6 +276,8 @@ fn a_text_expression_that_cannot_be_used_is_refused_and_changes_nothing() {
         (json!({"height": "tall - 30 mm"}), "`height` must be positive"),
         (json!({"height": "-3 mm"}), "`height` must be positive"),
         (json!({"height": "0 * tall"}), "`height` must be positive"),
+        // 200 m: refused as too tall, not as not positive.
+        (json!({"height": "tall * 10000"}), "`height` must be less than 100000 mm"),
         (json!({"height": ""}), "`height` must be a length"),
         (json!({"angle": "tall"}), "`angle`"),
         (json!({"angle": "5 mm"}), "`angle`"),
@@ -309,7 +311,10 @@ fn a_parameter_that_leaves_a_text_no_height_is_an_error_of_its_sketch_not_a_cras
     no_trouble(&s);
     run(&mut s, "parameters.change", json!({"name": "tall", "expression": "0 mm"}));
     let sketch = s.model.results.iter().find(|r| r.name == "S").unwrap();
-    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height")), "{:?}", sketch.error);
+    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height must be positive")), "{:?}", sketch.error);
+    run(&mut s, "parameters.change", json!({"name": "tall", "expression": "200 m"}));
+    let sketch = s.model.results.iter().find(|r| r.name == "S").unwrap();
+    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height must be less than 100000 mm")), "{:?}", sketch.error);
     run(&mut s, "parameters.change", json!({"name": "tall", "expression": "6 mm"}));
     no_trouble(&s);
     let (lo, hi) = text_box(&s);

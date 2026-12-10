@@ -1101,6 +1101,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.in_process()
     }
 
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
+    }
+
     fn notice(&self) -> Option<String> {
         self.inner.notice()
     }

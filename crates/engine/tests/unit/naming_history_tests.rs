@@ -3,6 +3,7 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1232,9 +1233,9 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
     // 0.095. The rod's wall leaves the cap leaning back over the rod at acos(2 / 3) to the cap's
     // plane (its normal there is (sqrt(5), 2) / 3 in y, z), so the corner outside it opens
     // 180 deg - acos(2 / 3). The lower cap's line is the mirror image in z 10.
-    let half = (std::f64::consts::PI - (2.0f64 / 3.0).acos()) / 2.0;
+    let half = (std::f64::consts::PI - (2.0f64 / 3.0).det_acos()) / 2.0;
     let [x, y, z] = rod_line(1.0);
-    let (up, down) = ([x, y + 0.05 * half.cos(), z + 0.05 * half.sin()], [x, y + 0.05 * half.cos(), 20.0 - z - 0.05 * half.sin()]);
+    let (up, down) = ([x, y + 0.05 * half.det_cos(), z + 0.05 * half.det_sin()], [x, y + 0.05 * half.det_cos(), 20.0 - z - 0.05 * half.det_sin()]);
     let rounded = |s: &Session| solid_at(s, up) && !solid_at(s, down);
     assert!(rounded(&s), "{:?}", names(&s, "Part"));
     assert!(names(&s, "Part").iter().any(|(n, _)| *n == format!("F{round}:blend({stored})")), "{:?}", names(&s, "Part"));
@@ -1419,7 +1420,7 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
     );
     // A round of 1 mm on both pieces of the split circle, as a pick made today stores it: the
     // pieces meet at the seams (angle 0 and 0.5 rad), and each pick sits between them.
-    let on_circle = |angle: f64| [30.0 * angle.cos(), 30.0 * angle.sin(), -5.0];
+    let on_circle = |angle: f64| [30.0 * angle.det_cos(), 30.0 * angle.det_sin(), -5.0];
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     let sharp = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"edges": [on_circle(std::f64::consts::PI), on_circle(0.25)], "radius": 1, "name": "Round"}));

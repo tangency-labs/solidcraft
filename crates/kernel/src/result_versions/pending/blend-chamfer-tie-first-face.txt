@@ -1,1 +1,0 @@
-blend: a two-distance chamfer where an edge's faces lean exactly alike keeps its first face through turns and the fill past the rim, and flip swaps it (#28456)
