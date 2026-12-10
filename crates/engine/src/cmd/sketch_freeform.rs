@@ -445,6 +445,15 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let closed = geo.closed(sk, ci);
     let mut removed_interval = None;
     let cs: Vec<Boundary> = if let Some(points) = points {
+        // A cut on a point held on the curve (a Divide Curve point) ends both pieces on that
+        // point, as the same cut given `at` does (#30180).
+        let mut held = Vec::new();
+        for (point, at) in boundary_points(sk, ci) {
+            let (u, on) = geo.project(at, cmd)?;
+            if u.is_finite() && on.dist(at) <= 1e-6 {
+                held.push((point, if closed && u >= n - 1e-9 { 0.0 } else { u }, on));
+            }
+        }
         let mut positions = Vec::new();
         for q in points {
             let (u, position) = geo.project(*q, cmd)?;
@@ -452,7 +461,10 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
                 return Err(bad(cmd, "break points must project inside the curve, away from its ends"));
             }
             let parameter = if closed && u >= n - 1e-9 { 0.0 } else { u };
-            positions.push(Boundary { parameter, position, point: None, cutter: None });
+            positions.push(match held.iter().find(|(_, _, at)| at.dist(position) <= 1e-6) {
+                Some(&(point, parameter, position)) => Boundary { parameter, position, point: Some(point), cutter: None },
+                None => Boundary { parameter, position, point: None, cutter: None },
+            });
         }
         positions.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
         positions.dedup_by(|a, b| (a.parameter - b.parameter).abs() <= 1e-9);

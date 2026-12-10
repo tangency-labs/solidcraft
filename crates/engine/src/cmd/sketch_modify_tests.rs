@@ -1089,6 +1089,99 @@ fn breaking_a_center_rectangle_diagonal_at_its_centre_keeps_one_centre() {
     }
 }
 
+/// A line extended up to a center rectangle's centre became the curve the break found at that
+/// place, and Break given `points` there on the second diagonal still left a free second point:
+/// the centre is held at the middle of the first diagonal, whichever curve cuts there.
+#[test]
+fn breaking_a_diagonal_at_a_centre_another_line_ends_on_keeps_one_centre() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center": [3, 2], "corner": [12, 6.5]}));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[3, -1], [3, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.extend", json!({"curve": line, "at": [3, -0.1]}));
+    let sk = sketch(&s);
+    let second = sk.curves.iter().filter(|c| c.construction).nth(1).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.break", json!({"curve": second, "points": [[3, 2]]}));
+    let sk = sketch(&s);
+    // The extended line's own end may sit there too, tied to the centre; both pieces end on the
+    // one point the first diagonal holds at its middle.
+    let centre = sk.constraints.iter().find_map(|k| match k.kind {
+        ConstraintKind::Midpoint { p, .. } if sk.point(p).is_some_and(|q| q.dist(Vec2::new(3.0, 2.0)) < 1e-7) => Some(p),
+        _ => None,
+    });
+    let centre = centre.expect("the centre is held at the first diagonal's middle");
+    let ending = sk.curves.iter().filter(|c| c.construction).filter_map(|c| c.kind.ends()).filter(|(a, b)| *a == centre || *b == centre).count();
+    assert_eq!(ending, 2, "both pieces of the second diagonal end on the centre");
+    let si = run(&mut s, "sketch.inspect", json!({}));
+    assert!(si["status"].as_str().is_none_or(|t| !t.contains("over") && t != "conflict"), "{si}");
+}
+
+/// Break given `points` on a spline at a point Divide Curve held on it added a second point
+/// beside the held one; `at` there ends both pieces on it, and now so does `points`.
+#[test]
+fn breaking_a_spline_with_points_at_a_divide_point_ends_both_pieces_on_it() {
+    let mut s = new_sketch();
+    let spline =
+        ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4]], "connect": false}))["curves"])[0].clone();
+    let divided = run(&mut s, "sketch.point.divide", json!({"curve": spline, "segments": 2}));
+    let point = divided["points"][0].as_str().unwrap().to_owned();
+    let sk = sketch(&s);
+    let at = sk.point(sk.resolve_point(&point).unwrap()).unwrap();
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": spline, "points": [[at.x, at.y]]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let sk = sketch(&s);
+    let held = sk.resolve_point(&point).unwrap();
+    assert_eq!(sk.points.iter().filter(|p| p.pos.dist(at) < 1e-6).count(), 1, "one point at the cut");
+    let ending = pieces.iter().filter_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.ends()).filter(|(a, b)| *a == held || *b == held).count();
+    assert_eq!(ending, 2, "both pieces end on the divide point");
+}
+
+/// Two `points` a hair either side of a point held at a line's middle both matched it and were
+/// both welded to it, leaving a piece from the point to itself: they make one cut there.
+#[test]
+fn two_break_points_either_side_of_a_held_point_make_one_cut() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0,0], [10,0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.point", json!({"point": format!("mid:{line}")}));
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "points": [[4.9999991, 0], [5.0000009, 0]]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let sk = sketch(&s);
+    assert_eq!(sk.points.iter().filter(|p| p.pos.dist(Vec2::new(5.0, 0.0)) < 1e-5).count(), 1, "one point at the cut");
+    for id in &pieces {
+        let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+        assert_ne!(a, b, "{id} goes from a point to itself");
+    }
+    let si = run(&mut s, "sketch.inspect", json!({}));
+    assert!(si["status"].as_str().is_none_or(|t| !t.contains("over") && t != "conflict"), "{si}");
+}
+
+/// Break given `points` keeps a point held on the line where nothing crosses it, and gives a
+/// plain crossing a new point of its own, held by nothing but the two pieces.
+#[test]
+fn break_points_keep_a_held_point_and_add_one_at_a_plain_crossing() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0,0], [10,0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let crossing = ids(&run(&mut s, "sketch.line", json!({"points": [[7,-3], [7,3]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{line}:3,0")}))["point"].as_str().unwrap().to_owned();
+    let before = sketch(&s).points.len();
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "points": [[3, 0], [7, 0]]}))["curves"]);
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), before + 1, "one new point, at the crossing");
+    assert_eq!(sk.points.iter().filter(|p| p.pos.dist(Vec2::new(3.0, 0.0)) < 1e-7).count(), 1, "the held point is the joint");
+    let held = sk.resolve_point(&held).unwrap();
+    let ending =
+        |p: usize| pieces.iter().filter_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.ends()).filter(|(a, b)| *a == p || *b == p).count();
+    assert_eq!(ending(held), 2);
+    let new = (0..sk.points.len()).find(|i| sk.points[*i].pos.dist(Vec2::new(7.0, 0.0)) < 1e-7).unwrap();
+    assert_eq!(ending(new), 2);
+    let l = sk.curve_index(&crossing).unwrap();
+    assert!(
+        !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, c: cc } if p == new && cc == l)),
+        "the new point is not held on the crossing line: {:?}",
+        sk.constraints
+    );
+}
+
 #[test]
 fn a_midpoint_boundary_stays_halfway_along_the_broken_line() {
     let mut s = new_sketch();

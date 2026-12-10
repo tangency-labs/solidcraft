@@ -1103,6 +1103,14 @@ fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usiz
     })
 }
 
+/// A line other than `ci` that holds a point at `at` at its middle.
+fn middle_holder(sk: &Sketch, at: Vec2, ci: usize) -> Option<usize> {
+    sk.constraints.iter().find_map(|k| match k.kind {
+        ConstraintKind::Midpoint { p, l } if l != ci && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(l),
+        _ => None,
+    })
+}
+
 /// Hold the new point `pi` that `cutter` cut a line at. A cut on a point already held there ends
 /// the pieces on that point instead, with no second point: the point to put in place of `pi` is
 /// returned. `midpoints` are the points held at the cut line's middle before `release_extent`
@@ -1541,19 +1549,40 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         refuse_offset_ends(sk, ci, "break", cmd)?;
         let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
         let (ts, cutters): (Vec<f64>, Vec<Option<Boundary>>) = if let Some(list) = &points {
-            // A cut on a point already there (a point on the curve, or one held at the middle of
-            // a line crossing it, as a center rectangle's centre) keeps that point, as the same
-            // cut given `at` does (#30180). A plain crossing still gets a free new point.
-            let known = trim_cuts(sk, ci, cmd)?.cuts;
+            // A cut on a point already there (a point held on the curve, or one held at the
+            // middle of any line through the cut, as a center rectangle's centre) keeps that
+            // point, as the same cut given `at` does (#30180). A plain crossing still gets a free
+            // new point. The crossings only serve that reuse: when they cannot be found (a
+            // free-form curve the search refuses), the points held on the curve still count and
+            // the break goes on.
+            let known = match trim_cuts(sk, ci, cmd) {
+                Ok(cuts) => cuts.cuts,
+                Err(_) => {
+                    let mut cuts = Vec::new();
+                    for (point, position) in boundary_points(sk, ci) {
+                        if let Some(parameter) = on_bounded(&sh, position) {
+                            Boundary::add_point(&mut cuts, parameter, position, point);
+                        }
+                    }
+                    cuts
+                }
+            };
             let mut v: Vec<(f64, Option<Boundary>)> = list
                 .iter()
                 .map(|q| {
                     let t = sh.param(sh.project(*q));
                     let at = sh.point(t);
-                    let there = |c: &&Boundary| {
-                        c.position.dist(at) < TOL * 10.0 && (c.point.is_some() || c.cutter.is_some_and(|l| held_middle(sk, at, |m| m == l).is_some()))
-                    };
-                    (t, known.iter().find(there).copied())
+                    let held = known.iter().find(|c| c.position.dist(at) < TOL * 10.0).and_then(|c| {
+                        if c.point.is_some() {
+                            return Some(*c);
+                        }
+                        // The line that holds the point at its middle is the cutter here, whichever
+                        // curve the crossing search kept for this place.
+                        middle_holder(sk, c.position, ci).map(|l| Boundary { cutter: Some(l), ..*c })
+                    });
+                    // Every entry on one held point cuts at that point: one cut, not one each
+                    // side of it.
+                    (held.map_or(t, |c| c.parameter), held)
                 })
                 .collect();
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1571,13 +1600,16 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         // A cut on (or a hair from) an end or another cut would make a piece of no length, and
         // its ties: where a curve ends, or touches a tangent arc, it is already broken.
         let ends = if sh.is_full() { Vec::new() } else { vec![sh.point(t0), sh.point(t1)] };
+        // A cut on a point already there goes first: a free cut a hair from it gives way.
         let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
-        for (t, c) in ts.iter().zip(&cutters) {
+        let (on_points, free): (Vec<_>, Vec<_>) = ts.iter().zip(&cutters).partition(|(_, c)| c.is_some());
+        for (t, c) in on_points.into_iter().chain(free) {
             let q = sh.point(*t);
             if !ends.iter().chain(kept.iter().map(|k| sh.point(k.0)).collect::<Vec<_>>().iter()).any(|e| e.dist(q) < BREAK_GAP) {
                 kept.push((*t, *c));
             }
         }
+        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
         if kept.is_empty() {
             return Err(bad(cmd, "the curve is already broken there"));
         }
