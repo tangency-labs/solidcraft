@@ -269,6 +269,7 @@ fn component_pattern(comps: usize, count: usize) -> Document {
         components: ids,
         occurrences: Vec::new(),
         join: false,
+        blend_copies_together: false,
     };
     doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
     doc
@@ -469,6 +470,7 @@ fn placed_pattern(comps: usize, count: usize) -> Document {
         components: ids,
         occurrences: made,
         join: false,
+        blend_copies_together: false,
     };
     doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
     doc
