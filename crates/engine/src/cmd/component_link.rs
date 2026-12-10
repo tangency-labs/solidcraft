@@ -12,6 +12,7 @@
 //! one (a linked subassembly), and each occurrence of it is rigid or flexible
 //! (`component_link_tree`).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -5900,7 +5901,7 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
             let dot = before[2][0] * after[2][0] + before[2][1] * after[2][1] + before[2][2] * after[2][2];
             let shifted = dist > 1e-3;
             let tilted = dot < 1.0 - 1e-4;
-            (shifted || tilted).then(|| (shifted.then_some(dist), tilted.then(|| dot.clamp(-1.0, 1.0).acos().to_degrees())))
+            (shifted || tilted).then(|| (shifted.then_some(dist), tilted.then(|| dot.clamp(-1.0, 1.0).det_acos().to_degrees())))
         });
         match moved {
             Some((Some(dist), Some(deg))) => out.push(format!(

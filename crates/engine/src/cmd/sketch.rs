@@ -1,5 +1,6 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
@@ -1870,7 +1871,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1895,6 +1896,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
+        edit_redo_len: None,
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
         pending_move_records: s.pending_move_records.clone(),
@@ -3166,7 +3168,7 @@ fn polygon(
             }
         }
         // Construction circle tying the polygon to its centre.
-        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).cos() };
+        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).det_cos() };
         let circ = sk.add_circle(center, rc, None, None)?;
         support_circle = sk.curves.get(circ).map(|c| c.id.clone()).unwrap_or_default();
         if let Some(cu) = sk.curves.get_mut(circ) {
@@ -3240,7 +3242,7 @@ fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
     let a = num(p, "angle").unwrap_or(90.0).to_radians();
-    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
+    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).det_cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
 fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3251,8 +3253,8 @@ fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
     if e < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
-    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).sin());
-    let apothem = rv * (std::f64::consts::PI / n as f64).cos();
+    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).det_sin());
+    let apothem = rv * (std::f64::consts::PI / n as f64).det_cos();
     let mid = (a + b) * 0.5;
     let dir = (b - a).normalized().unwrap_or(Vec2::X);
     let center = mid + dir.perp() * apothem;
@@ -5391,7 +5393,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                             between
                         }
                         (None, None) => {
-                            let mut ang = da.cross(db).atan2(da.dot(db));
+                            let mut ang = da.cross(db).det_atan2(da.dot(db));
                             let (mut ka, mut kb) = (a, b);
                             if ang < 0.0 {
                                 ang = -ang;
@@ -6051,7 +6053,7 @@ fn angle_from_shared_end(
         .find(|(p, q, ..)| p.dist(*q) <= tol)
         .map(|(_, _, sa, sb)| (sa, sb))?;
     let (ra, rb) = ((a1 - a0) * sa, (b1 - b0) * sb);
-    let mut ang = ra.cross(rb).atan2(ra.dot(rb));
+    let mut ang = ra.cross(rb).det_atan2(ra.dot(rb));
     let (mut first, mut second) = ((a, sa), (b, sb));
     if ang < 0.0 {
         ang = -ang;

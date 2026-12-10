@@ -1170,9 +1170,10 @@ rolls the numbering back with the design), so they can go straight into later co
 ```
 
 The ids of features, components, occurrences, joints and the design's other numbered items work
-the other way. A design never gives one of these ids twice, not even after an undo. After an
-undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next new item takes a
-new id. Redo brings an item back with the id it had.
+the other way. While a design is open, it never gives one of these ids twice, not even after an
+undo. After an undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next
+new item takes a new id. Redo brings an item back with the id it had. A design saved right after
+an undo and opened again can give an undone item's id again.
 
 A bare numeric `value` given to `sketch.dimension` (from the control channel, scripts or MCP) is
 read in the design's units, exactly as if it were typed into the dimension box: in an inch design

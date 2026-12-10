@@ -490,6 +490,7 @@ mod tests {
     use crate::PointClass::{OnBoundary, Outside};
     use crate::history::{Change, FaceOrigin};
     use crate::{extrude_sheet, measure, patch_region, stitch};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
@@ -684,7 +685,7 @@ mod tests {
         let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
-        let f = |phi: f64| 2.0 * a * a * phi.cos().powi(2) * r / (r * r - (a * phi.sin()).powi(2)).sqrt();
+        let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
         let h = PI / n as f64;
         let ends = (0..=n)
             .map(|k| {
@@ -700,7 +701,7 @@ mod tests {
             .sum::<f64>()
             * h
             / 3.0;
-        let inside = 16.0 * 2.0 * r * (a / r).asin() + ends;
+        let inside = 16.0 * 2.0 * r * (a / r).det_asin() + ends;
         let on = Vec3::new(0.0, r, 20.0);
         let kept = trim(&half, &tool, on).unwrap();
         eprintln!("slot on the cylinder: {} measured, {inside} analytic", area(&kept));
@@ -739,7 +740,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { origin: Vec3::new(0.0, d, 0.0), y: Vec3::Z, ..Plane::XZ };
-        let inside = 32.0 * r * (a / d).atan() + 2.0 * PI * r * ((a * a + d * d).sqrt() - d);
+        let inside = 32.0 * r * (a / d).det_atan() + 2.0 * PI * r * ((a * a + d * d).sqrt() - d);
         let all = PI * r * 40.0;
         let bound = 45e-6 * 2.0 * PI * a;
         let (on, beside) = (Vec3::new(0.0, r, 20.0), Vec3::new(r, 0.0, 20.0));

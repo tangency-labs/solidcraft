@@ -2,6 +2,9 @@
 //! Reads one bounded resource at a time and never changes a document or source asset.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo)]
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 // A developer tool run by hand, not a process another program starts (see print_stderr in Cargo.toml).
 #![allow(clippy::print_stderr)]
 

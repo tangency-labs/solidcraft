@@ -378,7 +378,30 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Whether the sketch being edited is as it was when it was opened: nothing was done in it, so
+/// the newest undo step is the one before it was opened, not one of its own.
+fn sketch_edit_untouched(s: &Session) -> bool {
+    let Some(entry) = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && !s.sheet_sketching()) else {
+        return false;
+    };
+    entry.edit_redo_len == Some(s.redo.len())
+        && s.undo.len() == entry.undo_len
+        && match (&entry.undo_top, s.undo.last()) {
+            (Some(top), Some(last)) => std::sync::Arc::ptr_eq(top, &last.doc),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+    // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
+    // step before it and take the last feature back (#29572): it closes the editing instead.
+    if sketch_edit_untouched(s) {
+        let spec = super::find_command("sketch.cancel").ok_or_else(|| EngineError::UnknownCommand("sketch.cancel".into()))?;
+        spec.run_nested(s, &json!({}))?;
+        s.refresh();
+        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
+    }
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
     let steps = prev.steps;

@@ -12,6 +12,7 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
@@ -1454,7 +1455,7 @@ fn nut_chamfer(s: &mut Session, af: f64, height: f64, width: f64) -> Result<()> 
     if w <= 0.0 {
         return Ok(());
     }
-    let drop = w * 20.0_f64.to_radians().tan();
+    let drop = w * 20.0_f64.to_radians().det_tan();
     let loops = vec![
         vec![Seg::Line(vec![(r_hex - w, height), (r_hex, height - drop), (r_hex, height)])],
         vec![Seg::Line(vec![(r_hex, drop), (r_hex, 0.0), (r_hex - w, 0.0)])],
@@ -1469,8 +1470,8 @@ fn crowned_rod(s: &mut Session, d: f64, len: f64, crown: f64, body_name: Option<
     let (r, h) = (d / 2.0, crown);
     let radius = (r * r + h * h) / (2.0 * h);
     // Halfway round an end's arc: half its angle, seen from the sphere's centre on the axis.
-    let half = (r / radius).asin() / 2.0;
-    let (mid_r, mid_depth) = (radius * half.sin(), radius * (1.0 - half.cos()));
+    let half = (r / radius).det_asin() / 2.0;
+    let (mid_r, mid_depth) = (radius * half.det_sin(), radius * (1.0 - half.det_cos()));
     // (r, z) → the XZ sketch, where a point's y is −z.
     let at = |(r, z): (f64, f64)| [r, -z];
     let (top, tip) = (0.0, -len);
@@ -1507,7 +1508,7 @@ fn crown(a: f64, c: f64, b: f64, k: f64) -> (f64, f64) {
     let r = (b * b + (k - zc) * (k - zc)).sqrt();
     // Halfway between the directions to the two ends.
     let (x, z) = ((a + b) / r, (c - zc + k - zc) / r);
-    let n = x.hypot(z);
+    let n = x.det_hypot(z);
     if n.is_finite() && n > 0.0 { (r * x / n, zc + r * z / n) } else { ((a + b) / 2.0, (c + k) / 2.0) }
 }
 
@@ -2322,7 +2323,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             Vec3::ZERO,
             Vec3::ZERO,
             Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-            Vec3::Z.dot(dir).clamp(-1.0, 1.0).acos(),
+            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
         );
         let mut m = m;
         m[3] = [pt.x, pt.y, pt.z, 1.0];
@@ -3066,6 +3067,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 
@@ -3231,7 +3233,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M8"}));
         let (lo, hi) = bbox(&n, "Hex Nut M8");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
+        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
         // A 608 bearing: 8 x 22 x 7.
         let mut b = Session::default();
         run(&mut b, "parts.insert", json!({"family": "bearing", "size": "608"}));
@@ -3273,7 +3275,7 @@ mod tests {
     #[test]
     fn inch_parts_follow_the_asme_and_ansi_tables() {
         const IN: f64 = 25.4;
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, out: &Value| {
             let comp = out["component"].as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -3407,7 +3409,7 @@ mod tests {
     /// than the ISO tables here and differ from them at some sizes.
     #[test]
     fn gost_parts_follow_the_gost_tables() {
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, component: &Value| {
             let comp = component.as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -3610,7 +3612,7 @@ mod tests {
         // leaves a ring of material around the socket's corners at r = 2.31.
         let st = s.world_state().unwrap();
         let widest = |above: f64| {
-            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max)
+            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.det_hypot(p.y)).fold(0.0, f64::max)
         };
         assert!((5.2..5.26).contains(&widest(-0.1)), "the rim: {}", widest(-0.1));
         assert!((5.2..5.26).contains(&widest(0.3)), "the flank: {}", widest(0.3));
@@ -3671,7 +3673,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &cad_values::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.det_hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -3744,7 +3746,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M24"}));
         let (lo, hi) = bbox(&n, "Hex Nut M24");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
+        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
         // An M30 washer: Ø56 x 4.
         let mut w = Session::default();
         run(&mut w, "parts.insert", json!({"family": "washer", "size": "M30"}));
@@ -3991,7 +3993,7 @@ mod tests {
         run(&mut s, "parts.insert", json!({"family": "dowel_pin", "size": "2", "length": 8}));
         let (r, crown, len) = (1.0_f64, 0.27_f64, 8.0_f64);
         let radius = (r * r + crown * crown) / (2.0 * crown);
-        let cap = 2.0 * std::f64::consts::PI * (radius * r * r / 2.0 - (radius.powi(3) - (radius - crown).powi(3)) / 3.0);
+        let cap = 2.0 * std::f64::consts::PI * (radius * r * r / 2.0 - (radius.det_powi(3) - (radius - crown).det_powi(3)) / 3.0);
         let cylinder = std::f64::consts::PI * r * r * len;
         let got = volume(&mut s);
         assert!((got - (cylinder - 2.0 * cap)).abs() < 1e-3, "{got} against {cylinder} less two caps of {cap}");

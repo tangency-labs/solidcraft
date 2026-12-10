@@ -14,6 +14,7 @@
 //! 2000 file without them). Layers can be dashed and a drawing can carry TEXT (for annotations).
 //! Group codes follow Autodesk's public DXF reference.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
@@ -300,13 +301,13 @@ pub fn loop_lwpolyline_scaled(lp: &Loop2, scale: f64) -> DxfShape {
                 } else if sweep.abs() > std::f64::consts::PI + 1e-9 {
                     // Arc larger than 180°: split into two pieces.
                     let half = sweep * 0.5;
-                    let b = (half / 4.0).tan();
+                    let b = (half / 4.0).det_tan();
                     let p0 = (center + Vec2::from_angle(start) * radius) * scale;
                     let p1 = (center + Vec2::from_angle(start + half) * radius) * scale;
                     verts.push((p0, b));
                     verts.push((p1, b));
                 } else {
-                    let b = (sweep / 4.0).tan();
+                    let b = (sweep / 4.0).det_tan();
                     let p0 = (center + Vec2::from_angle(start) * radius) * scale;
                     verts.push((p0, b));
                 }
@@ -377,7 +378,7 @@ impl DxfShape {
                 let (minor, sweep) = (major.perp() * *ratio, if (t1 - t0 - TAU).abs() < 1e-12 { TAU } else { (t1 - t0).rem_euclid(TAU) });
                 out.extend((0..=128).map(|i| {
                     let t = t0 + sweep * i as f64 / 128.0;
-                    *c + *major * t.cos() + minor * t.sin()
+                    *c + *major * t.det_cos() + minor * t.det_sin()
                 }));
             }
             // A spline lies within the hull of its control points.
@@ -1786,6 +1787,7 @@ fn bezier_spline(pts: &[Vec2], weights: Option<Vec<f64>>) -> DxfShape {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn owned_lwpolyline_refuses_distinct_vertices_lost_at_wire_precision() {
         use super::*;
@@ -2236,7 +2238,7 @@ mod tests {
 
     fn ellipse_point(e: &DxfShape, t: f64) -> Vec2 {
         let DxfShape::Ellipse { c, major, ratio, .. } = e else { panic!("{e:?}") };
-        *c + *major * t.cos() + major.perp() * (*ratio * t.sin())
+        *c + *major * t.det_cos() + major.perp() * (*ratio * t.det_sin())
     }
 
     fn values(e: &(String, Vec<(i32, String)>), code: i32) -> Vec<f64> {
@@ -2856,7 +2858,7 @@ mod tests {
     fn lwpolyline_with_bulge_and_units_round_trip() {
         // Closed loop with a line and a 90° arc segment (bulge tan(pi / 8)).
         let sweep = FRAC_PI_2;
-        let bulge = (sweep / 4.0).tan();
+        let bulge = (sweep / 4.0).det_tan();
         let loop2 = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(0.0, 0.0) },
@@ -3948,8 +3950,8 @@ mod tests {
     #[test]
     fn a_turned_ellipse_quarter_is_an_ellipse_entity() {
         let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
-        let u = Vec2::new(turn.cos(), turn.sin()) * 20.0;
-        let v = Vec2::new(-turn.sin(), turn.cos()) * 10.0;
+        let u = Vec2::new(turn.det_cos(), turn.det_sin()) * 20.0;
+        let v = Vec2::new(-turn.det_sin(), turn.det_cos()) * 10.0;
         let axes = [u, v, -u, -v];
         let mut file = DxfFile::new().unwrap();
         for i in 0..4 {
@@ -3959,7 +3961,7 @@ mod tests {
                 let shape = seg_shape(&piece);
                 let DxfShape::Ellipse { c, major, ratio, t0, t1 } = shape else { panic!("quarter {i}: {shape:?}") };
                 assert!(c.dist(center) < 1e-12 && (major.len() - 20.0).abs() < 1e-12 && (ratio - 0.5).abs() < 1e-12, "{shape:?}");
-                let at = |t: f64| c + major * t.cos() + major.perp() * (ratio * t.sin());
+                let at = |t: f64| c + major * t.det_cos() + major.perp() * (ratio * t.det_sin());
                 // Counter-clockwise from t0 to t1: the quarter's own ends, in its turning order.
                 let (from, to) = if (piece.end() - piece.start()).cross(center - piece.start()) > 0.0 {
                     (piece.start(), piece.end())
