@@ -2668,10 +2668,7 @@ fn an_entry_with_host_ui_false_stays_out_of_the_plugins_group_and_menu() {
         ["plugin_entry:agent:form"],
         "entries that opt out of the host UI have no Plugins group button"
     );
-    let Some(menu) = rows(&app).pop().map(|row| row.children).filter(|children| !children.is_empty()).or_else(|| rows(&app).pop().map(|row| vec![row])) else {
-        panic!("the plugin keeps its menu row")
-    };
-    assert_eq!(menu.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["entry:0:1"], "and no Plugins menu row; the other entry keeps its index");
+    assert_eq!(rows(&app).last().map(|row| row.id.as_str()), Some("entry:0:1"), "no Plugins menu row either; the other entry keeps its index");
     assert_eq!(app.plugin_menu.listed[0].entries.len(), 3, "the entries stay in the plugin's command list");
     app.toolbar_custom.load(&json!({"version":4,"panels":{"DESIGN/MODEL/CREATE":["agent.run"]}}));
     assert!(!ribbon_buttons(&app).iter().any(|b| b.id == "plugin_entry:agent:run"), "even a saved pin brings no button for an entry with no host UI");
