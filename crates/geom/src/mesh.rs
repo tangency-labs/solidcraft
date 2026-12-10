@@ -621,10 +621,14 @@ impl MeshGeom for Mesh {
     }
 
     fn measure(&self) -> MeshMeasure {
-        // The tetrahedra run from a corner of the mesh, not the coordinate origin: from there
-        // their volumes are on the scale of the part, however far from the origin it lies
-        // (as `cad_geom::mass::closed_mesh_mass_properties` takes them).
-        let origin = self.positions.first().copied().unwrap_or(Vec3::ZERO);
+        // A closed mesh measures the same from any point, so its tetrahedra run from a corner of
+        // one of its triangles, not the coordinate origin: from there their volumes are on the
+        // scale of the part, however far from the origin it lies (as
+        // `cad_geom::mass::closed_mesh_mass_properties` takes them). An open mesh's volume depends
+        // on the point it is measured from, so it keeps the coordinate origin: one that measures
+        // inside out from there still does, and its mass stays unknown.
+        let origin = if closed_by_position(self) { self.triangles.iter().find_map(|t| self.tri(t)).map(|[a, _, _]| a) } else { None };
+        let origin = origin.unwrap_or(Vec3::ZERO);
         let (mut v6, mut area, mut c) = (0.0, 0.0, Vec3::ZERO);
         for t in &self.triangles {
             let Some([a, b, cc]) = self.tri(t).map(|corners| corners.map(|p| p - origin)) else { continue };
@@ -745,6 +749,22 @@ impl MeshGeom for Mesh {
             .collect();
         InsideIndex { mesh: self, rays }
     }
+}
+
+/// Whether every edge of `mesh`'s triangles is met as often the other way round, corners matched
+/// by position (so a mesh welded or not): a closed surface, which bounds the same volume measured
+/// from any point.
+fn closed_by_position(mesh: &Mesh) -> bool {
+    let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+    let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), i64> = std::collections::HashMap::new();
+    for t in &mesh.triangles {
+        let Some([a, b, c]) = mesh.tri(t) else { continue };
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            *edges.entry((key(p), key(q))).or_default() += 1;
+            *edges.entry((key(q), key(p))).or_default() -= 1;
+        }
+    }
+    edges.values().all(|&n| n == 0)
 }
 
 /// Face-to-face adjacency across hidden (non-sharp) seam edges.
