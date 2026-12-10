@@ -294,7 +294,7 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 // at the angle asin(s / r), not s / r. Where the depth goes towards the axis, a
                 // point past the ring's inner circle misses the cap or floor.
                 let reach = if convex == (depth > 0.0) { 1.0 } else { r_in / r };
-                let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).asin(), h));
+                let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).det_asin(), h));
                 if !on_wall((theta, height)) || !corners.into_iter().all(|p| lands(laid(p))) {
                     return Err(refuse(NOT_FITTING));
                 }
@@ -3401,7 +3401,7 @@ mod tests {
         let cyl = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 30., 20.).unwrap();
         let wall = face_where(&cyl, |s| matches!(s, Surf::Cylinder { convex: true, .. }));
         let sketch = Plane::new(Vec3::new(30., 0., 10.), Vec3::Y, Vec3::Z).unwrap();
-        let quarter = |r: f64, y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).asin());
+        let quarter = |r: f64, y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin());
         for (w, d) in [(20., 0.5), (2., 0.5), (20., 3.), (25., -3.)] {
             let rect =
                 Region2 { outer: Loop2::polygon(&[Vec2::new(-w, -2.), Vec2::new(w, -2.), Vec2::new(w, 2.), Vec2::new(-w, 2.)]), holes: vec![] };
