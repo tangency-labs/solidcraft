@@ -541,6 +541,9 @@ confined to separate period cells.
 - **In SolidCraft:** `fill: gyroid` on `solid.lattice`, with `size` its period and `level` the
   value it is cut at; the body is the side where the function is at most the level (a network
   gyroid).
+  Parts of the solid thinner than the tolerance, down to single points where the box touches the
+  surface, can appear as small closed pieces within the reported deviation. Use a finer tolerance
+  or a slightly different box to avoid them.
 - **Don't use:** TPMS for this one surface (it names the whole family).
 - **Elsewhere:** gyroid infill, gyroid lattice.
 - **For translators:** a named surface; keep the mathematical name.
@@ -610,6 +613,9 @@ corners and centres, or a gyroid, cut to a box.
   32-bit or 64-bit floats. A lattice in a component at non-identity placement exports as an
   ordinary mesh, even if the component was already placed when the lattice was created. Body
   transfers, native links and geometry edits also export as ordinary meshes.
+  Parts of the solid thinner than the tolerance, down to single points where the box touches the
+  surface, can appear as small closed pieces within the reported deviation. Use a finer tolerance
+  or a slightly different box to avoid them.
 - **Don't use:** infill (a slicer's), cell grid (`solid.cell_grid`, which cuts a flat pattern of
   cells through a body).
 - **Elsewhere:** lattice structure, truss lattice, beam lattice.

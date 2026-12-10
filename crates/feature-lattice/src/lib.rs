@@ -182,7 +182,7 @@ impl LatticeSpec {
                 }
                 if !(high < 0.5 * size) {
                     return Err(LatticeError::Parameter(format!(
-                        "the strut radius must be less than half the cell size ({} mm), not {high}: the search checks only the current cell and its neighbours",
+                        "the strut radius must be less than half the cell size ({} mm), but the maximum radius is {high} mm",
                         0.5 * size
                     )));
                 }

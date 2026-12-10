@@ -294,14 +294,10 @@ fn hostile_parameters_are_refused_with_their_cause() {
     s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: -0.4 } };
     assert!(refused(s).contains("positive"));
     s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: 5.0 } };
-    let why = refused(s);
-    assert!(why.contains("less than half the cell size") && why.contains("search checks only the current cell and its neighbours"));
+    assert_eq!(refused(s), "the strut radius must be less than half the cell size (2 mm), but the maximum radius is 5 mm");
     s.fill =
         Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius: Grade::Linear { from: Vec3::ZERO, to: v(0.0, 0.0, 2.0), start: 0.5, end: 2.1 } };
-    assert_eq!(
-        refused(s),
-        "the strut radius must be less than half the cell size (2 mm), not 2.1: the search checks only the current cell and its neighbours"
-    );
+    assert_eq!(refused(s), "the strut radius must be less than half the cell size (2 mm), but the maximum radius is 2.1 mm");
     s.fill = Fill::Struts {
         cell: CellKind::Octet,
         size: 4.0,
