@@ -13,7 +13,7 @@ use crate::viewport::Hit;
 
 /// The colour the view draws a face of `kind` in: its kind's, else the theme's body grey.
 pub(crate) fn kind_colour(t: &Tokens, kind: FaceKind) -> Color32 {
-    FaceKind::ALL.iter().position(|k| *k == kind).and_then(|at| t.kernel_kinds.of(at)).map_or(t.body, |[r, g, b]| Color32::from_rgb(r, g, b))
+    FaceKind::ALL.iter().position(|k| *k == kind).and_then(|at| solidcraft_theme::kernel_kind(&t.kernel_kinds, at)).unwrap_or(t.body)
 }
 
 /// The name of a kind of face, as the legend and the tooltip say it.

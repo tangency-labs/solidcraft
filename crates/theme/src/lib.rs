@@ -1029,6 +1029,13 @@ pub fn srgb(c: [f32; 3]) -> Color32 {
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
 }
 
+/// The Surface Types view's colour for the kind of face at `index` in the kernel's `FaceKind::ALL`
+/// order, for drawing in the UI; `None` where the face keeps the body's colour (a plane).
+#[must_use]
+pub fn kernel_kind(colors: &KernelKindColors, index: usize) -> Option<Color32> {
+    colors.of(index).map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 /// Colours for native viewport markers and the agent pointer. Command artwork uses the SVG palette.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconColors {
