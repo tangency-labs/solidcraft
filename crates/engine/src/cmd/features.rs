@@ -852,7 +852,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
-        let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
+        let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         return match f.kind {
             FeatureKind::Sketch { .. } => Ok(f.id),
             _ => Err(bad(cmd, format!("`{key}` is not a sketch"))),
@@ -1203,6 +1203,17 @@ pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str
     s.doc.eval(e, kind).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
+/// A number or an expression under `key` that may be left out: `None` when absent, null or blank
+/// (a dialog sends an empty field). A value given that is neither (a number past 1e9, `true`, a
+/// list) is refused naming it, never read as left out, which would build the default instead.
+fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
 /// A pattern count: a whole, unit-less number (see `expr::eval_count`).
 pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result<()> {
     let (vals, _) = s.doc.param_values();
@@ -1456,10 +1467,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
-        f.body_names = names.clone();
-        f.requested_body_names = names.clone();
-        while f.requested_body_names.last().is_some_and(String::is_empty) {
-            f.requested_body_names.pop();
+        if f.keep_removed {
+            // A cut that keeps what it removes names the bodies of that material (#29393), in a
+            // list of their own: the pieces it splits a body into keep theirs.
+            f.kept_names = names.clone();
+        } else {
+            f.body_names = names.clone();
+            f.requested_body_names = names.clone();
+            while f.requested_body_names.last().is_some_and(String::is_empty) {
+                f.requested_body_names.pop();
+            }
         }
     }
     // A revolve To a plane through its axis stores the point it turns to, not the plane's origin
@@ -1486,7 +1503,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // keep them even when the profiles are later picked in another order.
     // Pattern layouts pin each made name in its own slot after this command. Compacting
     // them here would give a skipped copy the next copy's name on a fresh evaluation.
-    if names.first().is_some_and(|n| !n.trim().is_empty()) && s.model.state().pattern_body_layout(id).is_none() {
+    if names.first().is_some_and(|n| !n.trim().is_empty()) && !keep_removed && s.model.state().pattern_body_layout(id).is_none() {
         let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
         if made.len() > names.len()
             && let Some(f) = s.doc_mut().feature_mut(id)
@@ -2355,7 +2372,7 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => ThinSide::Center,
         Some(o) => ThinSide::parse(o).ok_or_else(|| bad(cmd, format!("unknown side `{o}` (center, inside, outside or two_sides)")))?,
     };
-    let thickness2 = expr(p, "thickness2");
+    let thickness2 = optional_expr(p, "thickness2", cmd)?;
     match (&thickness2, side) {
         (Some(t), ThinSide::TwoSides) => check_expr(s, t, Kind::Length, cmd, "thickness2")?,
         (None, ThinSide::TwoSides) => return Err(bad(cmd, "`side: two_sides` needs `thickness2` (the thickness outside)")),
@@ -2399,10 +2416,13 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance =
-        if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance = if through_all || to_object || to_next_given(p) {
+        optional_expr(p, "distance", cmd)?.unwrap_or_else(|| "0".into())
+    } else {
+        req_expr(cmd, p, "distance")?
+    };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let taper = expr(p, "taper");
+    let taper = optional_expr(p, "taper", cmd)?;
     if let Some(t) = &taper {
         check_expr(s, t, Kind::Angle, cmd, "taper")?;
     }
@@ -2426,25 +2446,27 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if (through_all2 || to2.is_some()) && direction == Direction::Symmetric {
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
-    let to_offset2 = expr(p, "to_offset2");
+    let to_offset2 = optional_expr(p, "to_offset2", cmd)?;
     if let Some(d) = &to_offset2 {
         check_expr(s, d, Kind::Length, cmd, "to_offset2")?;
     }
-    let distance2 = if through_all2 || to2.is_some() { Some(expr(p, "distance2").unwrap_or_else(|| "0".into())) } else { expr(p, "distance2") };
+    let distance2 = optional_expr(p, "distance2", cmd)?;
+    let distance2 = if through_all2 || to2.is_some() { Some(distance2.unwrap_or_else(|| "0".into())) } else { distance2 };
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
     // The second side's taper, as `thickness2` goes with a two-sided wall.
-    let taper2 = expr(p, "taper2");
+    let taper2 = optional_expr(p, "taper2", cmd)?;
     match (&taper2, &distance2) {
         (Some(t), Some(_)) => check_expr(s, t, Kind::Angle, cmd, "taper2")?,
         (Some(_), None) => return Err(bad(cmd, "`taper2` goes with `distance2` (the second side's taper)")),
         (None, _) => {}
     }
-    let start_offset = expr(p, "start_offset");
+    let start_offset = optional_expr(p, "start_offset", cmd)?;
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
+    let to_offset = optional_expr(p, "to_offset", cmd)?;
     let symmetric_offset = bool_(p, "symmetric_offset").unwrap_or(false);
     // A Join To Object can leave the body it runs to apart (#19671): the extent says so, and the
     // command refuses it where no body would be taken.
@@ -2482,7 +2504,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         taper2,
         corner,
         to,
-        to_offset: expr(p, "to_offset"),
+        to_offset,
         from,
         to_body_apart,
         through_all2,
@@ -2586,13 +2608,13 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => (feature_sketch(s, p, cmd)?, None, None),
     };
     let axis = axis_param(s, sketch, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let profiles = match face_profile {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
-    let angle2 = expr(p, "angle2");
+    let angle2 = optional_expr(p, "angle2", cmd)?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
@@ -2727,7 +2749,7 @@ fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<
 }
 
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
-    match (expr(p, "radius"), expr(p, "diameter")) {
+    match (optional_expr(p, "radius", cmd)?, optional_expr(p, "diameter", cmd)?) {
         (Some(r), _) => Ok(r),
         (None, Some(d)) => {
             let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
@@ -3798,7 +3820,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let (distance2, angle) = (expr(p, "distance2"), expr(p, "angle"));
+    let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
@@ -5425,7 +5447,7 @@ fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     let (origin, axis, axis_ref, axis_feature) = axis_line_exprs(s, p, cmd)?;
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let skip = pattern_placement_exclusions(p, cmd)?;
     let skip_members = pattern_member_exclusions(s, p, cmd)?;
@@ -5468,7 +5490,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    let (spacing, extent) = match (expr(p, "spacing"), expr(p, "distance")) {
+    let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
@@ -7482,7 +7504,11 @@ fn body_with_face_at(
 ///
 /// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
 /// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
-fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
+///
+/// `face::face_at_state` measures with `point_triangle_dist`, whose inside test is absolute: a
+/// sliver triangle can call a point far past its ends inside it, so nearer than its box. A body
+/// skipped here gives no such distance.
+pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
         return false;
@@ -7711,10 +7737,30 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn sketch_id(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<u64> {
     let key = sketch_key(v).ok_or_else(|| bad(cmd, format!("`{what}` must be a sketch id or name")))?;
-    match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => Ok(f.id),
-        _ => Err(bad(cmd, format!("no sketch `{key}`"))),
+    match find_sketch(s, &key, cmd)? {
+        Some(f) => Ok(f.id),
+        None => Err(bad(cmd, format!("no sketch `{key}`"))),
     }
+}
+
+/// The sketch `key` names: a sketch's id first, as sketch lookups always read one, then a name by
+/// the one rule every name lookup follows (#11258, #28953). The active component's own sketch
+/// wins, and a name several sketches share there is refused with their ids, never read as the
+/// first of them. `Ok(None)`: no sketch has that id or name.
+pub(crate) fn find_sketch<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::Sketch { .. });
+    if let Some(f) = key.parse::<u64>().ok().and_then(|id| s.doc.feature(id)).filter(|f| is_sketch(f)) {
+        return Ok(Some(f));
+    }
+    s.doc.find_one_feature_in(key, Some(s.active_component), is_sketch).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several sketches are called `{key}` (ids {ids}): give the sketch's id"))
+    })
+}
+
+/// [`find_sketch`], else the feature `key` names when it is no sketch, so the caller can say so.
+pub(crate) fn sketch_or_feature<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(find_sketch(s, key, cmd)?.or_else(|| s.doc.find_feature(key)))
 }
 
 /// The key [`sketch_id`] and [`feature_sketch`] look a sketch up by: an id (a number) or a name.
@@ -8452,11 +8498,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let ease_out = runout_param(s, p, cmd, "ease_out")?;
-    let length = expr(p, "length");
+    let length = optional_expr(p, "length", cmd)?;
     if let Some(l) = &length {
         check_expr(s, l, Kind::Length, cmd, "length")?;
     }
-    let offset = expr(p, "offset");
+    let offset = optional_expr(p, "offset", cmd)?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
         let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
@@ -8578,7 +8624,7 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_sketch, path, path_body, path_edges) = one_sketch_path(s, p, cmd)?;
     let diameter = req_expr(cmd, p, "diameter")?;
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    let wall = expr(p, "wall");
+    let wall = optional_expr(p, "wall", cmd)?;
     if let Some(w) = &wall {
         // A wall is a thickness. A word such as "hollow" is not one, and the message says so
         // instead of naming an unknown parameter (#18344).
@@ -8602,7 +8648,7 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
-    let margin = expr(p, "margin").unwrap_or_else(|| "0".into());
+    let margin = optional_expr(p, "margin", cmd)?.unwrap_or_else(|| "0".into());
     check_expr(s, &margin, Kind::Length, cmd, "margin")?;
     let margins = match p.get("margins").and_then(Value::as_array) {
         Some(a) if a.len() == 6 => {
@@ -8658,7 +8704,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`factors` must have three values")),
         None => None,
     };
-    let factor = match (&factors, expr(p, "factor")) {
+    let factor = match (&factors, optional_expr(p, "factor", cmd)?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
         (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
@@ -8768,6 +8814,89 @@ mod move_in_sketch_tests;
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
+
+/// A size or an angle a solid command may leave out, given as no number or expression (a number
+/// past 1e9, `true`, a list), is refused naming it, as Extrude's `distance` is. Before, it was
+/// read as left out: a taper of 1e10 extruded straight, a revolve angle of `true` turned a whole
+/// turn, and a cylinder's radius of 1e10 "needs `radius` or `diameter`". Left out, null or blank
+/// (a dialog's empty field), each still takes its default.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod optional_value_tests {
+    use super::*;
+
+    fn run(s: &mut Session, id: &str, p: Value) {
+        if let Err(e) = s.execute(id, &p) {
+            panic!("{id} {p}: {e}");
+        }
+    }
+
+    fn rectangle(s: &mut Session, center: [f64; 2]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(s, "sketch.rectangle.center", json!({"center": center, "corner": [center[0] + 5.0, center[1] + 5.0]}));
+        run(s, "sketch.line", json!({"points": [[0, 40], [30, 40]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+
+    #[test]
+    fn a_value_given_that_is_no_number_is_refused_naming_it() {
+        let profile = |s: &mut Session| rectangle(s, [0.0, 0.0]);
+        let off_axis = |s: &mut Session| rectangle(s, [20.0, 0.0]);
+        let cube = |s: &mut Session| run(s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+        let nothing = |_: &mut Session| {};
+        let both = |s: &mut Session| {
+            profile(s);
+            cube(s);
+        };
+        let axis = json!({"origin": [0, 0, 0], "dir": [0, 1, 0]});
+        let cases: [(&dyn Fn(&mut Session), &str, Value, &[&str]); 11] = [
+            (&profile, "solid.extrude", json!({"distance": 10}), &["taper", "distance2", "start_offset"]),
+            (&profile, "solid.extrude", json!({"distance": 10, "distance2": 5}), &["taper2"]),
+            (&off_axis, "solid.revolve", json!({"axis": axis}), &["angle", "angle2"]),
+            (&cube, "solid.chamfer", json!({"edges": [[10, 0, 20]], "distance": 2}), &["distance2", "angle"]),
+            (&cube, "solid.pattern.circular", json!({"bodies": ["B"], "axis": "Z", "count": 3}), &["angle"]),
+            (&both, "solid.pattern.path", json!({"bodies": ["B"], "path_sketch": "Profile", "path": ["l5"], "count": 2}), &["spacing"]),
+            (&profile, "solid.pipe", json!({"path_sketch": "Profile", "path": ["l5"], "diameter": 5}), &["wall"]),
+            (&cube, "solid.bounding_solid", json!({}), &["margin"]),
+            (&cube, "solid.scale", json!({"bodies": ["B"]}), &["factor"]),
+            (&nothing, "solid.cylinder", json!({"height": 10}), &["radius", "diameter"]),
+            (&nothing, "solid.cone", json!({"radius": 5, "height": 10}), &["radius"]),
+        ];
+        let mut wrong = Vec::new();
+        for (setup, cmd, base, keys) in &cases {
+            for key in *keys {
+                for (given, want) in [
+                    (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                    (json!(true), format!("`{key}` must be a number or an expression")),
+                    (json!([]), format!("`{key}` must be a number or an expression")),
+                ] {
+                    let mut s = Session::default();
+                    setup(&mut s);
+                    let before = s.doc.features.len();
+                    let mut p = base.clone();
+                    p[*key] = given.clone();
+                    match s.execute(cmd, &p) {
+                        Ok(_) => wrong.push(format!("{cmd} {key}={given}: accepted")),
+                        Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{cmd} {key}={given}: {e}")),
+                        Err(_) => assert_eq!(s.doc.features.len(), before, "{cmd} {key}={given}"),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Left out, null or blank, a value takes its default.
+        for (key, given) in [("taper", json!(null)), ("taper", json!("")), ("distance2", json!(" ")), ("start_offset", json!(""))] {
+            let mut s = Session::default();
+            profile(&mut s);
+            let mut p = json!({"distance": 10});
+            p[key] = given.clone();
+            run(&mut s, "solid.extrude", p);
+        }
+        let mut s = Session::default();
+        off_axis(&mut s);
+        run(&mut s, "solid.revolve", json!({"axis": axis, "angle": ""}));
+    }
+}
 
 /// `solid.fillet corner?: rolling|g2`: the default keeps the rolling ball's sphere corner, `g2`
 /// sets the corner back and fills it with the G2 patch (`solidcraft_kernel::fillet_g2_corners`),
