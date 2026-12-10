@@ -55,6 +55,11 @@ const STEP_LEVEL: i64 = 2;
 fn max_mesh_part() -> usize {
     crate::limits::max_step_bytes()
 }
+/// A Fast save deflates a mesh larger than this, at level 1 ([`part_level`]). A mesh is
+/// coordinates and vertex indices, which deflate to about a third. A design that links a part
+/// placed many times holds one mesh per placement: on the assembly of #24539, 168 MB of linked
+/// meshes deflated to 61 MB in about a second. A smaller mesh is stored, since it saves little.
+const FAST_MESH_DEFLATE_BYTES: usize = 1 << 20;
 /// Every other part is bounded by the file size limit.
 fn max_part() -> usize {
     max_design()
@@ -422,9 +427,10 @@ fn write_container(
                 let mut metadata = Vec::with_capacity(meshes.len());
                 for mesh in meshes {
                     let bytes = encode_mesh(mesh)?;
-                    // Fast saves store a mesh that fits. One past the file limit is deflated,
-                    // or it could never be saved (#6600). Compact deflates every mesh.
-                    let compress = compression == DesignCompression::Compact || bytes.len() > max_part();
+                    // Fast saves store a small mesh and deflate a large one
+                    // ([`FAST_MESH_DEFLATE_BYTES`], #24539). One past the file limit is always
+                    // deflated, or it could never be saved (#6600). Compact deflates every mesh.
+                    let compress = compression == DesignCompression::Compact || bytes.len() > FAST_MESH_DEFLATE_BYTES || bytes.len() > max_part();
                     let blob = writer.blob(&bytes, "mesh", compress)?;
                     let mut value = replace(mesh, fields([("positions", json!([])), ("triangles", json!([])), ("corner_normals", json!([]))]))
                         .map_err(invalid)?;
@@ -6581,6 +6587,39 @@ mod tests {
             upgraded.features.iter_mut().for_each(|f| f.least_face_piece_order = true);
             assert_eq!(crate::read_design(&legacy.finish().unwrap().into_inner()).unwrap(), upgraded);
         }
+    }
+
+    /// #24539: a large mesh is deflated by a Fast save too, so a design that links a part placed
+    /// many times does not keep every placement's mesh uncompressed. It reopens unchanged.
+    #[test]
+    fn a_fast_save_deflates_a_large_mesh_and_it_reopens() {
+        let side = 200u32;
+        let positions: Vec<f64> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (f64::from(i % side), f64::from(i / side));
+                [x * 0.5, y * 0.5, f64::from((i % side) * (i / side) % 97) * 0.01]
+            })
+            .collect();
+        let triangles: Vec<u32> = (0..side - 1)
+            .flat_map(|y| (0..side - 1).map(move |x| y * side + x))
+            .flat_map(|v| [v, v + 1, v + side, v + 1, v + side + 1, v + side])
+            .collect();
+        let large = MeshData { name: "Heightfield".into(), positions: positions.into(), triangles: triangles.into(), ..mesh() };
+        let encoded = encode_mesh(&large).unwrap().len();
+        assert!(encoded > FAST_MESH_DEFLATE_BYTES && encoded <= max_part(), "encoded {encoded}");
+        let mut doc = Document::new("Large mesh");
+        doc.add_feature(FeatureKind::MeshImport { file: "heightfield.stl".into(), meshes: vec![large] }, None).unwrap();
+        let bytes = write_design_container_with_compression(&doc, DesignCompression::Fast).unwrap();
+        {
+            let metadata: Value = serde_json::from_slice(&parts(&bytes)["document.json"]).unwrap();
+            let blob = metadata["features"][0]["meshes"][0]["mesh_blob"].as_str().unwrap();
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            let entry = archive.by_name(blob).unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            assert_eq!(entry.size(), encoded as u64);
+            assert!(entry.compressed_size() < entry.size() / 2, "{} of {} bytes", entry.compressed_size(), entry.size());
+        }
+        assert_eq!(crate::read_design(&bytes).unwrap(), doc);
     }
 
     /// #2721: the limit of a file being imported is the limit of its format, not the design

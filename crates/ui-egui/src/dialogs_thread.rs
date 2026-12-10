@@ -271,6 +271,7 @@ fn series_label(series: ThreadItem) -> &'static str {
         ThreadItem::Knuckle => "thread.series.knuckle",
         ThreadItem::StiInch => "thread.series.sti_inch",
         ThreadItem::StiMetric => "thread.series.sti_metric",
+        ThreadItem::CameraFilter => "thread.series.camera_filter",
         ThreadItem::Custom => "thread.series.custom",
     }
 }

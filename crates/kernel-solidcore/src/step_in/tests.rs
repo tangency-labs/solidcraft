@@ -8986,6 +8986,29 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
     }
 }
 
+#[test]
+fn a_failed_step_import_names_each_rejected_solid_despite_a_property_warning() {
+    let text = format!(
+        "{HEAD}#1=MANIFOLD_SOLID_BREP('First',#2);\n\
+         #2=CLOSED_SHELL('',());\n\
+         #3=PROPERTY_DEFINITION('finish','',#1);\n\
+         #4=PROPERTY_DEFINITION_REPRESENTATION(#3,#5);\n\
+         #5=REPRESENTATION('',(),$);\n\
+         #6=MANIFOLD_SOLID_BREP('Second',#7);\n\
+         #7=CLOSED_SHELL('',());\n\
+         #8=SHAPE_REPRESENTATION('',(#1,#6),$);\n{TAIL}"
+    );
+    let error = step_import_shared(&text).expect_err("both shells are empty").to_string();
+    assert!(error.contains("STEP import: no bodies"), "{error}");
+    assert!(error.contains("solid 'First': not imported: shell #2 has no faces"), "{error}");
+    assert!(error.contains("solid 'Second': not imported: shell #7 has no faces"), "{error}");
+
+    let selected = step_import_selection_shared(&text, Some(1)).expect_err("the second shell is empty").to_string();
+    assert!(selected.contains("body_index 1"), "{selected}");
+    assert!(selected.contains("solid 'Second': not imported: shell #7 has no faces"), "{selected}");
+    assert!(!selected.contains("solid 'First'"), "{selected}");
+}
+
 /// `body_index` selects one body occurrence: an index past the last is refused, a selection is
 /// cached apart from the whole read, and the selected body is the one the whole read has there.
 #[test]

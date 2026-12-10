@@ -1114,6 +1114,9 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     for balloon in d.balloons.iter_mut().filter(|balloon| balloon.view == id) {
         let balloon = Arc::make_mut(balloon);
         balloon.at = turned(balloon.at);
+        if let Some(tip) = balloon.tip {
+            balloon.tip = Some(turned(tip));
+        }
     }
     // A face's leader ends at a place on paper from the view's centre too.
     let turned_end = |controls: &mut Controls| {
