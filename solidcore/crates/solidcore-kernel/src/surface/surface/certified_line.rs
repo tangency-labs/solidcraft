@@ -8554,6 +8554,32 @@ mod tests {
         );
     }
 
+    /// A culled strip whose control points all lie farther from the line than the
+    /// tolerance is excluded by their hull with no enclosure (tangency-labs/solidcraft#25084:
+    /// an enclosure costs a piece per pair of knot spans its box crosses, and the strips a
+    /// ray's traversal culls on one large face cross most of them). The whole torus, 4 by 4
+    /// spans, whose control points lie within 5 of z = 0, and a line along x at z = 6: the
+    /// strip finishes with no record and no enclosure, as one excluded by its enclosure
+    /// finishes with no record.
+    #[test]
+    fn a_strip_whose_control_points_lie_far_is_excluded_with_no_enclosure() {
+        let k = Kernel::default();
+        let s = torus(&k);
+        let net = LineNet::of(&k, &s).unwrap().unwrap();
+        let whole = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let line = PassLine {
+            point: Vec3::new(-40.0, 0.0, 6.0),
+            vector: Vec3::new(80.0, 0.0, 0.0),
+            span: [0.0, 1.0],
+            solve_domain: whole,
+            tol: TOL,
+        };
+        let found = enclose_strip(&net, &line, &whole, None).unwrap();
+        assert_eq!(found.stop, Stop::Finished);
+        assert!(found.floor.is_empty(), "{:?}", found.floor);
+        assert_eq!(found.boxes, 0);
+    }
+
     /// A culled strip that runs out of its budget keeps what it left undecided with its line
     /// parameters: the quarter of the cylinder from u = 0 to π/2 (x and y above 0), whose
     /// feet on the line across the cylinder at y = 0.5 lie in t = (x + 1) / 2, [0.5, 1],
