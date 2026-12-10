@@ -1556,6 +1556,13 @@ pub(crate) mod tests {
         assert_eq!(read[1].triangles.len(), 8);
         // Loose has no colour of its own and takes none from the file's base materials.
         assert_eq!((read[0].color, read[1].color), (None, Some([1.0, 0.0, 0.0])));
+        // A part of plain members in a coloured file points at no material, nor do its triangles.
+        let mut red = tetra("Red");
+        red.color = Some([1.0, 0.0, 0.0]);
+        let plain = [tetra("Cube"), tetra("Dome"), red];
+        let x = model_xml_parts_as(&plain, &parts, &[], PartsAs::OneMesh);
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert!(part.starts_with('>') && !part.contains("pid="), "{x}");
         // Components stay the default, and a part with a tagged member stays components.
         assert_eq!(model_xml_parts_as(&objects, &parts, &[], PartsAs::Components), model_xml_parts(&objects, &parts, &[]));
         let mut tagged = objects.clone();
