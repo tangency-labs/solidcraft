@@ -899,8 +899,34 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
 fn shrink_message(sk: &Sketch, curve: &str) -> String {
     match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
         Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
-        None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        None => match full_round_radius(sk, curve) {
+            Some(r) => format!(
+                "that would shrink {curve} to a point: the arcs at its ends would make a full round (radius {} mm), which needs {curve} removed, and only the Fillet tool removes it; keep the radius below that, or make the full round with Fillet",
+                super::sketch_modify::plain_millimetres(r)
+            ),
+            None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        },
     }
+}
+
+/// The radius of the full round made by the arcs on both ends of line `curve`, which a solve
+/// squeezed to a point in `sk` (#29573): two fillets side by side whose radius reached half the
+/// width. The Fillet tool makes it by removing the line; a solve cannot remove a curve. The arcs
+/// are found by the end points they share with the line, not by where they lie.
+fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
+    let line = sk.curves.iter().find(|c| c.id == curve)?;
+    let CurveKind::Line { a: start, b: end } = line.kind else { return None };
+    let arc_at = |q: usize| {
+        sk.curves.iter().enumerate().find_map(|(i, c)| match c.kind {
+            CurveKind::Arc { a, b, .. } if a == q || b == q => Some(i),
+            _ => None,
+        })
+    };
+    let (first, second) = (arc_at(start)?, arc_at(end)?);
+    if first == second {
+        return None;
+    }
+    Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
