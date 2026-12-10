@@ -613,7 +613,7 @@ fn eval_component_chain(
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
-                note_cut_cavity(&state, &next, f, &mut warning);
+                note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
