@@ -104,6 +104,7 @@ mod carry_on;
 mod exact_round;
 mod rim_cone;
 mod room;
+mod wall_carried_down;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
 };
@@ -3392,6 +3393,30 @@ fn blend_impl_in(
                 match full_round_in_turns(body, asked, options) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            // (#29160) a round refused as running into the material where its edges run
+            // tangentially into the foot of a taller wall, the contact line still under the wall
+            // past the edge that touches it: kept at its radius and trimmed by the wall carried
+            // down, the touch points built with their tangent ends on local models; where that
+            // does not build, the refusal stands
+            if in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && !any_swept(turn, edge_turns)
+            {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                };
+                match wall_carried_down::round_ending_under_a_wall(body, asked, options, &refused) {
+                    Ok(Some(made)) => return Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
