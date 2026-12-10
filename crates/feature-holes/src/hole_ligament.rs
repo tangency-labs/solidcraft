@@ -71,12 +71,7 @@ pub fn parallel(direction: [f64; 3], axis: [f64; 3], tol: f64) -> bool {
     (direction - axis).len() < tol || (direction + axis).len() < tol
 }
 
-/// How far `point` stands from `origin` along `axis`: the dot product of `point - origin` with
-/// `axis`, which is the distance for a unit `axis`; negative behind `origin`.
-#[must_use]
-pub fn distance_along(origin: [f64; 3], axis: [f64; 3], point: [f64; 3]) -> f64 {
-    cad_geom::affine::distance_along(origin, axis, point)
-}
+pub use cad_geom::affine::distance_along;
 
 /// Whether `point` lies within `tol` mm of the line through `origin` along the unit `axis`.
 #[must_use]
