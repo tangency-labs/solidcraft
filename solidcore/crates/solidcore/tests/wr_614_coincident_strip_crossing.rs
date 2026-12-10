@@ -795,24 +795,16 @@ fn g2_band_join_union_is_one_valid_solid() {
 /// boss's foot (the fill) to the part it is joined to (the keep). The fill's top face lies
 /// in the keep's top plane and ends in a cusp at a vertex V: its outline e and the round's
 /// contact arc on the boss leave V tangent to each other and stay within the tolerance of
-/// each other for 0.085. Two defects of the intersection met there:
-/// - the coincident face pair classifies e on its own face against the arc, and the solve
-///   reports the run to V as a range ending at V and a point P 0.085 before it. Inserted,
-///   P made e meet the arc a second time, and both edges were split there. solidcore
-///   proves the stretches of the two edges from P to V within the tolerance of each other
-///   and takes the run as the contact the edges have at V
-///   (`intersect::curve_class::shared_vertex_run`), so neither edge is split;
-/// - with e split at P, the relation of an edge to the other body (`iir_edge_brep_into`)
-///   classified the edge's own curve, which the split trims in place: the later intervals
-///   named a piece the curve no longer had, and the merge was refused
-///   (`EdgeMergeOverreaches`, how this cut failed before either fix). The classifications
-///   read a copy. With the copy alone the cut ran through and kept the tip of the cusp
-///   between P and V as a face of its own between two edges within tolerance of each
-///   other ("Face has Coincident Edges", seven faces).
+/// each other for 0.085. The coincident face pair classifies e on its own face against the
+/// arc, and the solve reports the run to V as a range ending at V and a point P 0.085
+/// before it. Inserted, P made e meet the arc a second time, both edges were split there,
+/// and the merge was then refused (`EdgeMergeOverreaches`: the relation of an edge to the
+/// other body classifies the edge's own curve, which the split trims in place). solidcore
+/// proves the stretches of the two edges from P to V within the tolerance of each other
+/// and takes the run as the contact the edges have at V
+/// (`intersect::curve_class::shared_vertex_run`), so neither edge is split.
 ///
-/// MEASURED with the fixes switched off in turn: without the first this test fails (seven
-/// faces, fourteen edges with the copy; `EdgeMergeOverreaches` without it). Without the
-/// copy alone it passes: with no split at P that step has nothing to trim here.
+/// MEASURED with that step switched off: this test fails with `EdgeMergeOverreaches`.
 ///
 /// The intersection is one valid manifold solid, every edge between two faces, of six
 /// faces, twelve edges and eight vertices (MEASURED; 6 − 12 + 8 = 2). The intersection and

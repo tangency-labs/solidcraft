@@ -989,25 +989,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .ok_or(invalid(OP_IIR_EDGE, "edge handle is unknown"))?;
         let tolerance = tol_of(brep, edge)?;
 
-        // Not upstream (#15417): both classifications read a copy of the edge's curve, not
-        // the edge's own. Upstream classifies `pEdge->GetCurve()` itself (not owned), and the
-        // merge of the first classification into its B-rep splits `pEdge` where the two meet:
-        // `MakeVertexSplitEdge` trims the edge's curve in place to the piece the edge keeps,
-        // so the classification's curve shrinks under its own intervals. The intervals on the
-        // other piece then lie outside their curve's domain (an evaluation clamps them to the
-        // split point): their midpoints, taken to re-point them at the new edges, all drop
-        // onto the split vertex and pick the kept piece, and the coincident-edge merge then
-        // measures that piece against a curve clamped to one point. The edge's curve is solved
-        // against `target` as upstream does (the solver knows it as the edge's), and the copy
-        // is the same curve with the same domain, so every parameter and classification is the
-        // same until the split ([`classified_copy`]: the edge's knots exactly).
-        let classified = classified_copy(curve_of(&*brep, Some(curve))?)?;
-        let classified = brep
-            .insert_curve(classified)
-            .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
-
         // construct 1st CurveClassification to map curve to pEdge
-        let mut crv_class1 = new_curve_classification(k, classified, &interval, None, tolerance)?;
+        let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;
 
         // init CurveClassification to classify to pEdge
         // 1st Interval = [m_vStart = SM_PC_VERTEX, m_vMid = SM_PC_EDGE, m_vEnd = SM_PC_VERTEX]
@@ -1021,7 +1004,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         };
 
         // construct 2nd CurveClassification object to map curve to Brep
-        let mut crv_class2 = new_curve_classification(k, classified, &interval, None, tolerance)?;
+        let mut crv_class2 = new_curve_classification(k, curve, &interval, None, tolerance)?;
 
         // (upstream iterates once: InsertTopologyIntersections no longer reshapes the
         // curve)
@@ -3789,72 +3772,10 @@ fn nearest_vertex_pair_distance(b: &crate::topology::Brep) -> Result<f64> {
     Ok(nearest)
 }
 
-/// Not upstream (#15417): the copy of an edge's curve that both classifications of
-/// [`TopologyIntersector::iir_edge_brep`] read, while the solver reads the edge's own
-/// curve. It is that curve exactly ([`Curve::clone_detached`]): a [`Clone`] runs the copy
-/// constructor's knot fix-up, which spreads knots nearer than its tolerance, so a
-/// parameter the solver found in such a span would map to another point on the copy. Like
-/// a [`Clone`] it has no owner (it is not the edge's curve) and no notification identity.
-///
-/// # Errors
-///
-/// Those of [`Curve::clone_detached`] (geometry nested too deeply).
-fn classified_copy(curve: &Curve) -> Result<Curve> {
-    curve.clone_detached()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::solution_array::ObjectKind;
-
-    /// The classifications' copy of a B-spline edge curve with two knots nearer than the
-    /// copy constructor's fix-up tolerance keeps those knots: every parameter of the
-    /// solver's curve is the same point on it. A [`Clone`] moves them (the case the copy
-    /// guards against), and neither copy has an owner.
-    #[test]
-    fn the_classified_copy_keeps_the_solvers_knots() {
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        use crate::nurbs::math::{CPoint, NOW};
-        use crate::nurbs::nurbs_crv::allocate_nurb_curve;
-        let pts = [
-            [0.0, 0.0, 0.0],
-            [1.0, 2.0, 0.0],
-            [3.0, 3.0, 1.0],
-            [5.0, 1.0, 0.0],
-            [6.0, -1.0, 2.0],
-            [8.0, 0.0, 0.0],
-        ];
-        // 0.3 and the next double: a span the fix-up spreads
-        let close = f64::from_bits(0.3_f64.to_bits() + 1);
-        let u = [0.0, 0.0, 0.0, 0.0, 0.3, close, 1.0, 1.0, 1.0, 1.0];
-        let mut nurb = allocate_nurb_curve(5, 3, 9).unwrap();
-        for (d, s) in nurb.cpts_mut().iter_mut().zip(pts) {
-            *d = CPoint::new(s[0], s[1], s[2], NOW);
-        }
-        nurb.knots_mut().copy_from_slice(&u);
-        // (built borrowed so the constructor's own fix-up leaves the knots as given, as a
-        // trim or a knot insertion can leave an edge's curve; then owned, as an edge's is)
-        let mut spline = BSplineCurve::from_nurb(nurb, 3, true);
-        spline.nurb_is_borrowed = false;
-        let mut edge_curve = Curve::from(spline);
-        // owned by an edge (16016, `SM_TYPE` of an edge), as an edge's curve is
-        let edge = crate::geom::object::ObjectRef {
-            type_code: 16016,
-            key: crate::geom::attribute::ObjectKey(7),
-        };
-        let _ = edge_curve.set_owner(Some(edge), None);
-        assert_eq!(edge_curve.owner(), Some(edge));
-        let copy = classified_copy(&edge_curve).unwrap();
-        assert!(copy.same_definition(&edge_curve), "the solver's knots");
-        assert!(copy.owner().is_none());
-        let cloned = edge_curve.clone();
-        assert!(
-            !cloned.same_definition(&edge_curve),
-            "a Clone fixes them up"
-        );
-        assert!(cloned.owner().is_none());
-    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct Edge(u8);
