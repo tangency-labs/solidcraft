@@ -1178,9 +1178,10 @@ impl Curve {
     /// Not upstream (#30044): upstream's `SmEllipse::IsDegenerate` ignores its interval argument
     /// and tests only the full ellipse's radius and domain, which makes a sub-tolerance sliver on
     /// a non-degenerate circle look closed rather than degenerate during curve-classification
-    /// merging (for example when two concentric closed edges' seams nearly coincide). Here a
-    /// proper sub-interval of a non-degenerate ellipse delegates to [`is_degenerate_base`],
-    /// matching `BSplineCurve::is_degenerate`.
+    /// merging (for example when two concentric closed edges' seams nearly coincide). Here
+    /// [`crate::curve::ellipse::Ellipse::is_degenerate_on_interval`] keeps the full-ellipse fast
+    /// path and, for a proper sub-interval, rejects wide chords in O(1) before proving degeneracy
+    /// from the control-polygon convex-hull enclosure of the extracted rational NURB segment.
     ///
     /// # Errors
     ///

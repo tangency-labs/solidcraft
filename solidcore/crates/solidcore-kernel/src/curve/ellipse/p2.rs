@@ -172,6 +172,7 @@ use crate::math::{
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 
 /// Only a private query Kernel has an owner; source-frame observers do not.
@@ -1349,6 +1350,16 @@ impl Ellipse {
         }
         if u0 == u1 {
             return Ok(true);
+        }
+        // Fast O(1) lower-bound reject without allocating a trimmed NURB: the chord between
+        // the sub-arc's endpoints cannot exceed its diameter, so endpoints separated by at
+        // least `tol_hi` prove the sub-arc is not degenerate.
+        if let (Ok(p0), Ok(p1)) = (cur.eval(u0, Side::Left), cur.eval(u1, Side::Left)) {
+            let scaled_zero = EFF_ZERO * (1.0 + max2(p0.max_dimension(), p1.max_dimension())) * 2.0;
+            let tol_hi = max2(tol3d, scaled_zero);
+            if p0.distance_squared(p1) >= tol_hi * tol_hi {
+                return Ok(false);
+            }
         }
         let seg = match cur.extract_seg(u0, u1) {
             Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
