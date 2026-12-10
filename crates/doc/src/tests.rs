@@ -28,7 +28,6 @@ mod weld_tests {
                 tail: None,
             }),
             symbol_place: None,
-            symbol_hidden: false,
         }
     }
     #[test]

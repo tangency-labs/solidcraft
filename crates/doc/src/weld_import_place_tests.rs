@@ -52,7 +52,6 @@ fn record(number: u32, settings: &WeldSettings) -> WeldRecord {
         settings: settings.clone(),
         symbol: None,
         symbol_place: None,
-        symbol_hidden: false,
     }
 }
 

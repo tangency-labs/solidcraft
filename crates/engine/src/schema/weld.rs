@@ -294,7 +294,8 @@ mod tests {
         }
     }
     /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
-    /// what is already so adds none; the flag is saved only while hidden; bad lists are refused.
+    /// what is already so adds none; hidden ids save in the design's visibility list only while it
+    /// is not empty; bad lists are refused.
     #[test]
     fn weld_symbol_visibility() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
@@ -302,14 +303,15 @@ mod tests {
             s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap()
         };
         let (a, b) = (weld(&mut s), weld(&mut s));
-        let shown = |s: &Session| s.doc.welds.iter().map(|w| !w.symbol_hidden).collect::<Vec<_>>();
+        let shown = |s: &Session| s.doc.welds.iter().map(|w| !s.visibility.hidden_weld_symbols.contains(&w.id)).collect::<Vec<_>>();
+        let saved = |s: &Session| crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
         assert_eq!(shown(&s), [true, true], "a new weld's symbol shows");
         let schema = serde_json::to_value(output_schema_for::<WeldSymbolVisibility>()).unwrap();
         let reply = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
         assert!(conforms(&schema, &schema, &reply), "{reply}");
         assert_eq!(reply["changed"], json!([b]));
         assert_eq!(shown(&s), [true, false], "only that weld's symbol hides");
-        assert!(s.doc.to_json().contains("symbol_hidden"), "a hidden symbol is saved");
+        assert!(saved(&s).contains("hidden_weld_symbols"), "a hidden symbol is saved");
         let undo_depth = s.undo.len();
         let again = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
         assert_eq!(again["changed"], json!([]));
@@ -319,7 +321,8 @@ mod tests {
         s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":false})).unwrap();
         s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":true})).unwrap();
         assert_eq!(shown(&s), [true, true]);
-        assert!(!s.doc.to_json().contains("symbol_hidden"), "a shown symbol saves nothing");
+        assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new(), "showing both leaves the list empty");
+        assert!(!saved(&s).contains("hidden_weld_symbols"), "a shown symbol saves nothing");
         for bad in [
             json!({"ids":[],"visible":true}),
             json!({"ids":[a, a],"visible":true}),

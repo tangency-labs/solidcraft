@@ -1396,7 +1396,7 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let steps = h.app.session.undo.len();
     click(&mut h, "eye:W2");
     h.frames(2);
-    assert!(h.app.session.doc.welds.iter().any(|w| w.id == second && w.symbol_hidden), "W2's own symbol is hidden");
+    assert!(h.app.session.visibility.hidden_weld_symbols.contains(&second), "W2's own symbol is hidden");
     assert!(crate::model_weld_symbols::drawn_rect(second).is_none(), "W2's symbol is not drawn");
     assert!(crate::model_weld_symbols::drawn_rect(first).is_some(), "W1's still is");
     assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");

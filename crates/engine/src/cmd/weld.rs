@@ -79,7 +79,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "too many document identities"));
     }
     let id = s.doc_mut().allocate_id()?;
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, symbol_hidden: false });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None });
     serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// A fillet weld's size measured up to a picked edge, face or vertex (T355, the Size tab's "Up to"
@@ -271,6 +271,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
+    // The deleted weld's id leaves the hidden list, as a deleted joint's does.
+    s.visibility.hidden_weld_symbols.retain(|h| *h != record.id);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
@@ -320,23 +322,38 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if params.ids.is_empty() || params.ids.len() > MAX_VISIBILITY_IDS {
         return Err(bad(CMD, format!("`ids` must list 1..{MAX_VISIBILITY_IDS} welds")));
     }
-    let mut indices = Vec::with_capacity(params.ids.len());
+    let mut ids: Vec<u64> = Vec::with_capacity(params.ids.len());
     for id in &params.ids {
-        let index = s.doc.welds.iter().position(|w| w.id == *id).ok_or_else(|| bad(CMD, format!("weld graphic {id} does not exist")))?;
-        if indices.contains(&index) {
+        if !s.doc.welds.iter().any(|w| w.id == *id) {
+            return Err(bad(CMD, format!("weld graphic {id} does not exist")));
+        }
+        if ids.contains(id) {
             return Err(bad(CMD, format!("weld graphic {id} is listed twice")));
         }
-        indices.push(index);
+        ids.push(*id);
     }
-    let hidden = !params.visible;
-    let changing: Vec<usize> = indices.into_iter().filter(|i| s.doc.welds[*i].symbol_hidden != hidden).collect();
-    // Asking for what is already so changes nothing (no undo step).
-    if !changing.is_empty() {
-        let welds = &mut s.doc_mut().welds;
-        for i in &changing {
-            welds[*i].symbol_hidden = hidden;
+    // Hidden symbols live in the design's visibility list, as hidden joints do (`browser.visibility`):
+    // saved with the design, undone as a step of its own, and the welds themselves are untouched.
+    let list = &mut s.visibility.hidden_weld_symbols;
+    let mut changed = Vec::new();
+    if params.visible {
+        // Asking for the state it already has leaves the list exactly as it was: no reordering,
+        // so a redundant show is no change at all (no undo step, no unsaved changes).
+        list.retain(|id| {
+            if ids.contains(id) {
+                changed.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+    } else {
+        for id in &ids {
+            if !list.contains(id) {
+                list.push(*id);
+                changed.push(*id);
+            }
         }
     }
-    let changed = changing.iter().map(|i| s.doc.welds[*i].id).collect();
     serde_json::to_value(WeldSymbolVisibility { changed, visible: params.visible, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

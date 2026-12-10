@@ -52,7 +52,7 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, symbol_hidden: false };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -480,7 +480,6 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
             settings,
             symbol: None,
             symbol_place: None,
-            symbol_hidden: false,
         })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
@@ -739,7 +738,7 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
     let st = model.state();
     assert_eq!(st.bodies.len(), 2);
     let weld = fillet(&st, 0.0);
-    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None, symbol_hidden: false }];
+    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
     model.lay_weld_beads(&doc);
     let welded = model.state();
     assert_eq!(welded.bodies.len(), 3);

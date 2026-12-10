@@ -10,8 +10,8 @@
 //!   arrow.
 //! - The symbol faces the screen and keeps its size at any zoom, as notes and frames do.
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
-//!   them all, and each weld's row has its own eye (W18, `WeldRecord.symbol_hidden`); they stay
-//!   out of the way while a sketch is edited.
+//!   them all, and each weld's row has its own eye (W18, the design's
+//!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -47,8 +47,6 @@ pub(crate) struct Shown {
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Resolved>,
-    /// Its own eye hides it (W18).
-    pub(crate) hidden: bool,
 }
 
 thread_local! {
@@ -94,7 +92,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 .collect();
             let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&record.symbol_place.unwrap_or_default()));
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, hidden: record.symbol_hidden })
+            Some(Shown { id: record.id, name, symbol, convention: convention(record), place })
         })
         .collect();
     let shown = Arc::new(shown);
@@ -127,7 +125,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let height = f64::from(t.font_body).clamp(1.0, 20.0);
     let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
-    for w in worked(app).iter().filter(|w| !w.hidden) {
+    // Whether a symbol draws is read live: hiding one changes only the drawing, not the welds.
+    let hidden = &app.session.visibility.hidden_weld_symbols;
+    for w in worked(app).iter().filter(|w| !hidden.contains(&w.id)) {
         let Some(place) = w.place else { continue };
         let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
         // The elbow where its saved place puts it, else up and to the right of the arrow.

@@ -1,3 +1,4 @@
-//! Save that one weld's symbol is hidden in the 3D view (#24180, W18): `symbol_hidden: true` on the
-//! weld, left out while it is shown. Older designs have none, so every symbol shows as before. The
-//! last release warns about the newer format and preserves the weld data it cannot read when saving.
+//! Save that lists the weld symbols hidden in the 3D view (#24180, W18): `visibility.hidden_weld_symbols`,
+//! weld graphic ids, left out of the file while the list is empty. Older designs have none, so every
+//! symbol shows as before. The last release warns about the newer format and preserves the view
+//! state it cannot read when saving.

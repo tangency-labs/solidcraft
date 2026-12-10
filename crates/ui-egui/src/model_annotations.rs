@@ -456,9 +456,14 @@ pub(crate) fn browser_rows(
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
-    // Weld symbols are the root's: welds belong to the design.
-    let welds: Vec<(u64, String, bool)> =
-        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone(), w.hidden)).collect() } else { Vec::new() };
+    // Weld symbols are the root's: welds belong to the design. Hidden reads live from the design's
+    // visibility list (W18), so the row's eye follows what `weld.symbol.visibility` wrote.
+    let welds: Vec<(u64, String, bool)> = if component == 0 {
+        let hidden = &app.session.visibility.hidden_weld_symbols;
+        crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone(), hidden.contains(&w.id))).collect()
+    } else {
+        Vec::new()
+    };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
