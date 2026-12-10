@@ -19,6 +19,10 @@ from the project. They count the same as submitting malicious code:
 - **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
   new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
   maintainer asked for exactly that in an issue first. Not "off by default", not "optional", not "small".
+- **Building your own UI pieces** instead of using the UI kit (`crates/ui-kit`): hand-painted buttons,
+  switches, pills, panels or menus, your own icons or colours, your own spacing. Every control comes
+  from the kit, every icon from the app's icon set, every colour from theme tokens. If the kit lacks
+  what you need, open an issue to add it to the kit first. A PR with bespoke widgets is closed.
 - **Gaming a check**: editing a test, a ledger, a label, an expectation or a PR description only so a
   gate passes, instead of fixing what the gate found. If a check blocks you, say so in the PR and wait.
 - **Slipping scope**: a PR titled as one thing that also changes UI, defaults, dependencies, CI or

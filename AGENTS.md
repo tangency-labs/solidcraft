@@ -6,7 +6,7 @@ SolidCraft: clean-room Rust parametric CAD. Hard rules and skill router. Humans:
 Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, `good first issue`, `needs-triage`. Architecture: `docs/architecture.md`.
 
 ## Hard rules (what enforces each)
-- Review is strict. Title-bar items, new modes or gaming a check: closed and banned: `.agents/skills/solidcraft-contributing/SKILL.md`.
+- Review is strict. Title-bar items, new modes, non-kit UI, gamed checks: closed, banned: `.agents/skills/solidcraft-contributing/SKILL.md`.
 - Platform integrations need maintainer approval: `.agents/skills/solidcraft-packaging/SKILL.md`.
 - Never copy other products' code, icons, text or templates; never drive or take data from commercial CAD. `.agents/skills/solidcraft-ground-rules/SKILL.md`.
 - No GPL/LGPL/AGPL code, not even reading it (OpenCASCADE, FreeCAD, SolveSpace, CadQuery, LibreCAD, QCAD): `cargo xtask licences --check`.
