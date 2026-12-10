@@ -552,7 +552,7 @@ mod reexport_tests {
         worst
     }
 
-    fn fill(loops: &[Vec<[f64; 2]>]) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    fn fill(loops: &[Vec<[f64; 2]>]) -> Option<crate::PlanarFill> {
         crate::triangulate_planar(loops).ok()
     }
 
@@ -644,7 +644,7 @@ mod reexport_tests {
         }
         let line = |bump: f64| -> Vec<Vec3> {
             (0..=8)
-                .map(|i| Vec3::new(i as f64, if i == 4 { bump } else { 0.0 }, 0.0))
+                .map(|i| Vec3::new(f64::from(i), if i == 4 { bump } else { 0.0 }, 0.0))
                 .collect()
         };
         let small = cad_geom::feature_simplify::simplify_polyline(&line(0.01), 0.15);
