@@ -686,6 +686,25 @@ fn a_parts_list_renumber_is_one_undo_step_of_the_drawing() {
     assert_eq!(s.undo.len(), steps, "nothing changed, no step");
 }
 
+/// A renumber inside a batch that is coalesced into one undo step (as Move/Copy does) keeps the
+/// views it renumbered: one Ctrl+Z in Drawing puts the numbers back with the batch's other change.
+#[test]
+fn a_renumber_coalesced_into_one_step_is_undone_with_it() {
+    let (mut s, list, _) = gapped();
+    let gaps = shown(&s, list);
+    let steps = s.undo.len();
+    let table = ids::encode(list);
+    let commands = vec![(RENUMBER.to_string(), json!({"table": table})), (EDIT.to_string(), json!({"table": table, "set": {"row_height_mm": 9.0}}))];
+    let mut prepared = s.scratch().compute_commands(&commands, None).unwrap();
+    prepared.coalesce_undo("Renumber and edit");
+    s.accept_commands(prepared).unwrap();
+    assert_eq!((shown(&s, list), s.undo.len()), (closed(), steps + 1), "both commands, one step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s, list), gaps, "one Ctrl+Z puts the numbers back");
+    let height = &s.drawing("test").unwrap().tables.by_id(list).unwrap().table.row_height_mm;
+    assert_eq!(*height, 7.0, "and the row height");
+}
+
 /// A drawing undo puts back only the view its renumber changed: a view renumbered in Design since
 /// keeps its numbers, and a part added in between keeps a number of its own.
 #[test]
