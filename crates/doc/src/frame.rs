@@ -495,8 +495,8 @@ pub struct MemberRecord {
     #[serde(skip)]
     pub(crate) built: Option<solidcraft_kernel::Body>,
     /// Which ends (start, end) a Frame Trim moved: the others' planes in `ends` are where the trim found them (a
-    /// coped or fitted end's square bound at the body's tip), not cuts.
-    #[serde(skip)]
+    /// coped or fitted end's square bound at the body's tip), not cuts. Saved with the model, as nothing else
+    /// tells such a bound from a trim to the same place: a cache from before has none and is evaluated again.
     pub trimmed: [bool; 2],
 }
 

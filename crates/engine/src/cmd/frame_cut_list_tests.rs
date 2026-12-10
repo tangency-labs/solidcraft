@@ -220,3 +220,34 @@ fn a_trim_at_one_end_keeps_the_cope_at_the_other() {
     let coped = r["rows"].as_array().unwrap().iter().filter(|row| row["ends"].as_array().unwrap().iter().any(|e| e["cut"] == "coped")).count();
     assert_eq!((coped, &r["left_out"]), (1, &json!([])), "{r}");
 }
+
+/// The bar of `a_trimmed_end_is_listed_as_the_trim_cut_it`, saved and opened again from its saved model: by hand
+/// still 175, square and 45°, so the opened model knows which ends the trims moved. A cache saved before it kept
+/// that is evaluated again.
+#[test]
+fn a_trimmed_end_is_listed_alike_after_the_design_is_opened_again() {
+    let mut s = Session::default();
+    member(
+        &mut s,
+        "BarLine",
+        &[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+        json!({"profile": {"kind": "bar", "width": 10, "height": 10}, "body_name": "Bar"}),
+    );
+    run(&mut s, "frame.trim", json!({"members": ["Bar"], "to": {"plane": {"origin": [150, 0, 0], "normal": [1, 0, 1]}}}));
+    run(&mut s, "frame.trim", json!({"members": ["Bar"], "to": {"plane": {"origin": [-20, 0, 0], "normal": [1, 0, 0]}}, "end": "start"}));
+    let saved = s.model.saved(&s.doc).unwrap();
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "the saved model is adopted, not evaluated again");
+    let mut older = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    for state in older.records["states"].as_array_mut().unwrap() {
+        for member in state["frame_members"].as_array_mut().unwrap() {
+            member.as_object_mut().unwrap().remove("trimmed");
+        }
+    }
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &older).is_err(), "a cache without trim flags is evaluated again");
+    let mut opened = Session::opened(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), Some(&saved));
+    let r = run(&mut opened, "frame.cut_list", json!({}));
+    let row = &r["rows"][0];
+    assert_eq!((&r["total_pieces"], &r["left_out"]), (&json!(1), &json!([])), "{r}");
+    assert!(near(&row["length"], 175.0), "{row}");
+    assert_eq!((&row["ends"][0]["angle"], &row["ends"][1]["cut"], &row["ends"][1]["angle"]), (&json!(0.0), &json!("angle"), &json!(45.0)), "{row}");
+}

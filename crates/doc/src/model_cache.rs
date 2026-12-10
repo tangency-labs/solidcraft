@@ -1342,7 +1342,8 @@ impl SavedModel {
                     }
                     None => BTreeMap::new(),
                 },
-                // Kept since frame trims (#4003); a model saved before keeps no members.
+                // Kept since frame trims (#4003); a model saved before keeps no members. A record saved before its
+                // trim flags (`trimmed`) is refused, so the cache is evaluated again.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
                     v => serde_json::from_value(parse(v)?).map_err(invalid)?,
