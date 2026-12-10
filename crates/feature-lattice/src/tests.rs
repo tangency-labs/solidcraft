@@ -356,3 +356,28 @@ fn cancellation_stops_an_in_progress_certificate() {
     };
     assert_eq!(build_with_cancel(&spec, &Limits::default(), cancelled), Err(LatticeError::Cancelled));
 }
+
+#[test]
+fn cancellation_stops_each_phase_after_polygonisation() {
+    let polls = std::cell::Cell::new(0);
+    let cancelled = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 2
+    };
+
+    let cells = [[0, 0, 0], [1, 0, 0]];
+    let mixed = [[0, 0, 0]].into_iter().collect();
+    assert_eq!(mesh::reach(&cells, &mixed, 2, &|| false), Ok(Some(1)));
+    assert_eq!(mesh::reach(&cells, &mixed, 2, &cancelled), Err(LatticeError::Cancelled));
+
+    polls.set(0);
+    let tetra = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+    assert_eq!(mesh::check_closed(4, &tetra, &|| false), Ok(()));
+    assert_eq!(mesh::check_closed(4, &tetra, &cancelled), Err(LatticeError::Cancelled));
+
+    polls.set(0);
+    let solid = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25).solid();
+    let refine = |watch: &dyn Fn() -> bool| mesh::volume(&solid, vec![[0.0; 3], [1.0, 0.0, 0.0]], 1.0, Ivl::from(0.0), 16, watch);
+    assert!(refine(&|| false).is_ok());
+    assert_eq!(refine(&cancelled), Err(LatticeError::Cancelled));
+}

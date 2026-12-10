@@ -100,7 +100,17 @@ struct Tri {
 
 /// Shared vertices, merged at the precision they are written in (single, or double for tagged
 /// objects), and non-degenerate triangles.
-fn indexed(m: &MeshObject) -> (Vec<[f64; 3]>, Vec<Tri>) {
+fn indexed(m: &MeshObject, certified: bool) -> (Vec<[f64; 3]>, Vec<Tri>) {
+    if certified {
+        let verts = m.positions.iter().copied().map(<[f64; 3]>::from).collect();
+        let tris = m
+            .triangles
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| Tri { v, look: m.tri_looks.get(k).copied().unwrap_or(0), face: m.tri_faces.get(k).copied().unwrap_or(0) })
+            .collect();
+        return (verts, tris);
+    }
     let exact = m.tagged();
     let mut map: HashMap<[u64; 3], u32> = HashMap::new();
     let mut verts: Vec<[f64; 3]> = Vec::new();
@@ -474,6 +484,10 @@ pub fn model_xml_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Stri
 /// out of it, and a part left with fewer than two objects is not made: those objects are built
 /// on their own, as every object not in a part is.
 pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)]) -> String {
+    model_xml_export(objects, parts, metadata, &[])
+}
+
+fn model_xml_export(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], certified: &[bool]) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -514,9 +528,14 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
         let faces = if o.tagged() { format!(" ft:faces=\"{}\"", o.faces.max(1)) } else { String::new() };
         let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}{faces}>", esc(&o.name));
         x.push_str("   <mesh>\n    <vertices>\n");
-        let (verts, tris) = indexed(o);
-        for v in &verts {
-            let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0], v[1], v[2]);
+        let certified = certified.get(k).copied().unwrap_or(false);
+        let (verts, tris) = indexed(o, certified);
+        for [a, b, c] in verts {
+            if certified || o.tagged() {
+                let _ = writeln!(x, "     <vertex x=\"{a}\" y=\"{b}\" z=\"{c}\"/>");
+            } else {
+                let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", a as f32, b as f32, c as f32);
+            }
         }
         x.push_str("    </vertices>\n    <triangles>\n");
         for t in &tris {
@@ -585,6 +604,16 @@ pub fn write_3mf_parts(
     metadata: &[(&str, &str)],
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    write_3mf_export(objects, parts, metadata, thumbnail, &[])
+}
+
+pub(super) fn write_3mf_export(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    certified: &[bool],
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
@@ -601,7 +630,7 @@ pub fn write_3mf_parts(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts(objects, parts, metadata);
+    let model = model_xml_export(objects, parts, metadata, certified);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -1241,6 +1270,21 @@ pub(crate) mod tests {
             color: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn untagged_3mf_uses_full_precision_only_for_the_certified_object() {
+        let mut ordinary = tetra("Ordinary");
+        let mut certified = tetra("Certified");
+        let x = f64::from(0.1_f32);
+        ordinary.positions[1].x = x;
+        certified.positions[1].x = x;
+
+        let bytes = write_3mf_export(&[ordinary, certified.clone()], &[], &[], None, &[false, true]).unwrap();
+        let (objects, _) = read_3mf(&bytes).unwrap();
+        assert!(objects[0].positions.iter().any(|p| p.x == 0.1_f64));
+        assert_eq!(objects[1].positions, certified.positions);
+        assert_eq!(objects[1].triangles, certified.triangles);
     }
 
     /// #9449: a thumbnail is the package's standard thumbnail part, so file managers show it;

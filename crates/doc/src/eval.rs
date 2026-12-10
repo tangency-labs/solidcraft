@@ -201,10 +201,6 @@ impl ModelBody {
         self.body.same_shape(shape).then_some(mesh)
     }
 
-    pub(crate) fn carry_lattice_certificate(&mut self, source: &Self) {
-        self.lattice = source.lattice_certificate().map(|mesh| Arc::new((self.body.clone(), mesh.clone())));
-    }
-
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
@@ -1897,12 +1893,6 @@ impl ModelState {
             {
                 b.frame_member_line = old.frame_member_line.clone();
             }
-            if b.lattice_certificate().is_none() {
-                b.lattice = olds.iter().find_map(|old| {
-                    let mesh = old.lattice_certificate()?;
-                    b.body.same_shape(&old.body).then(|| Arc::new((b.body.clone(), mesh.clone())))
-                });
-            }
             let kept = olds.iter().find(|x| x.body.same(&b.body));
             match kept {
                 Some(x) => {
@@ -1951,7 +1941,7 @@ impl ModelState {
                     }
                     b.bytes = b.body.retained_bytes();
                     if let Some(mesh) = b.lattice_certificate() {
-                        b.bytes += std::mem::size_of_val(mesh.positions.as_slice()) + std::mem::size_of_val(mesh.indices());
+                        b.bytes += std::mem::size_of_val(mesh.positions()) + std::mem::size_of_val(mesh.indices());
                     }
                 }
             }
@@ -28947,7 +28937,6 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
-    moved.carry_lattice_certificate(b);
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
@@ -29107,6 +29096,9 @@ fn world_state_placed(
             let mut placed = if !placed_apart(b, &bm) {
                 let mut placed = b.clone();
                 placed.name = names.name(&b.name, comp, &path);
+                if !path.is_empty() {
+                    placed.lattice = None;
+                }
                 placed
             } else {
                 // The same order as the jobs: this body's, made above.
@@ -29125,7 +29117,6 @@ fn world_state_placed(
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
             placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
-            placed.carry_lattice_certificate(b);
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();

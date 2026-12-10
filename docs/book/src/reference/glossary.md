@@ -604,8 +604,9 @@ corners and centres, or a gyroid, cut to a box.
 
 - **In SolidCraft:** `solid.lattice` and its `LatticeFeature` timeline feature, with `fill` (`cubic`,
   `body_centred`, `face_centred`, `octet`, `gyroid`), `size`, `radius`, `level`, `grade`, `min`,
-  `max` and `tolerance`. A lattice is a mesh body. STL and 3MF preserve the certified mesh as built
-  or refuse the export. Modelling that changes the geometry drops the certificate.
+  `max` and `tolerance`. A lattice is a mesh body. STL and 3MF preserve the certified mesh in its build
+  placement. Placed or moved occurrences, body transfers, native links and geometry edits export
+  as ordinary meshes.
 - **Don't use:** infill (a slicer's), cell grid (`solid.cell_grid`, which cuts a flat pattern of
   cells through a body).
 - **Elsewhere:** lattice structure, truss lattice, beam lattice.

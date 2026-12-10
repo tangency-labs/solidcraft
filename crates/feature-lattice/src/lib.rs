@@ -1,13 +1,13 @@
 //! Lattices: strut lattices and network gyroids that fill a box, as a closed triangle mesh with a
 //! proved distance bound and a proved volume, for printing.
 //!
-//! The lattice is a mesh body with a certificate for its as-built geometry. A modelling operation
-//! that changes the geometry produces an ordinary uncertified mesh. The two bounds describe the
-//! exact solid represented by the original mesh:
+//! STL and 3MF preserve the certificate for the unchanged lattice in its build placement.
+//! Placed or moved occurrences, body transfers, native links and geometry edits export as ordinary
+//! meshes. The two bounds describe the exact solid represented by the original mesh:
 //!
-//! - [`LatticeMesh::deviation`]: every point of the mesh is within this distance of the solid's
+//! - [`LatticeMesh::deviation()`]: every point of the mesh is within this distance of the solid's
 //!   surface, and every point of the surface within it of the mesh.
-//! - [`LatticeMesh::volume`]: the solid's volume lies in this range, so its mass is the range
+//! - [`LatticeMesh::volume()`]: the solid's volume lies in this range, so its mass is the range
 //!   times the material's density.
 //!
 //! # What fills the box
@@ -110,18 +110,35 @@ impl Default for Limits {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LatticeMesh {
     /// Vertex positions in millimetres. Each is exactly a float in the definition frame.
-    pub positions: Vec<[f32; 3]>,
+    positions: Vec<[f32; 3]>,
     /// Triangles, wound counter-clockwise seen from outside.
-    pub triangles: Vec<[u32; 3]>,
+    triangles: Vec<[u32; 3]>,
     /// The proved two-sided distance between the mesh and the exact surface, in millimetres, at
     /// most the tolerance asked for.
-    pub deviation: f64,
+    deviation: f64,
     /// The proved lower and upper bounds of the exact solid's volume, in cubic millimetres.
-    pub volume: [f64; 2],
-    tolerance: f64,
+    volume: [f64; 2],
 }
 
 impl LatticeMesh {
+    /// The stored vertex coordinates, in millimetres.
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// The proved two-sided distance bound in millimetres.
+    #[must_use]
+    pub fn deviation(&self) -> f64 {
+        self.deviation
+    }
+
+    /// The proved volume enclosure in cubic millimetres.
+    #[must_use]
+    pub fn volume(&self) -> [f64; 2] {
+        self.volume
+    }
+
     /// The vertex positions as points in millimetres, each the float it was exactly.
     #[must_use]
     pub fn points(&self) -> Vec<Vec3> {
@@ -132,74 +149,6 @@ impl LatticeMesh {
     #[must_use]
     pub fn indices(&self) -> &[[u32; 3]] {
         &self.triangles
-    }
-
-    /// Vertices at file precision, if the placed and encoded facets stay within tolerance.
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn export_points(&self, m: &[[f64; 4]; 4], single_precision: bool) -> Option<Vec<Vec3>> {
-        use solidcraft_math::interval::Ivl;
-
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        if *m == identity {
-            return Some(self.points());
-        }
-        if m.iter().flatten().any(|x| !x.is_finite()) {
-            return None;
-        }
-        let linear = &m[..3];
-        let stretch = if linear == &identity[..3] {
-            Ivl::from(1.0)
-        } else {
-            let row_bound = |a: &[f64; 4]| {
-                let dot = |b: &[f64; 4]| (0..3).fold(Ivl::from(0.0), |sum, i| sum + Ivl::from(a[i]) * Ivl::from(b[i]));
-                linear.iter().fold(Ivl::from(0.0), |sum, b| sum + Ivl::from(dot(b).mag())).hi
-            };
-            Ivl::from(linear.iter().map(row_bound).fold(0.0, f64::max)).sqrt()
-        };
-        let placed_bound = stretch * Ivl::from(self.deviation);
-        let points: Vec<_> = self
-            .positions
-            .iter()
-            .map(|point| {
-                let mut encoded = [0.0; 3];
-                let mut error_squared = Ivl::from(0.0);
-                for (i, coordinate) in encoded.iter_mut().enumerate() {
-                    let linear_part = (0..3).fold(Ivl::from(0.0), |sum, j| sum + Ivl::from(m[j][i]) * Ivl::from(f64::from(point[j])));
-                    let placed = linear_part.mid() + m[3][i];
-                    *coordinate = if single_precision { f64::from(placed as f32) } else { placed };
-                    if !coordinate.is_finite() {
-                        return None;
-                    }
-                    let error = Ivl::from((linear_part + (Ivl::from(m[3][i]) - Ivl::from(*coordinate))).mag());
-                    error_squared = error_squared + error * error;
-                }
-                ((placed_bound + error_squared.sqrt()).hi <= self.tolerance).then(|| Vec3::from(encoded))
-            })
-            .collect::<Option<_>>()?;
-        let mut seen = std::collections::HashSet::with_capacity(points.len());
-        if points.iter().any(|p| !seen.insert(<[f64; 3]>::from(*p).map(|x| (x + 0.0).to_bits()))) {
-            return None;
-        }
-        let origin = <[f64; 3]>::from(*points.first()?);
-        let mut volume = Ivl::from(0.0);
-        for &[a, b, c] in &self.triangles {
-            let [a, b, c] = [a, b, c].map(|i| points.get(i as usize).copied().map(<[f64; 3]>::from));
-            let (Some(a), Some(b), Some(c)) = (a, b, c) else { return None };
-            let u: [Ivl; 3] = std::array::from_fn(|i| Ivl::from(b[i]) - Ivl::from(a[i]));
-            let v: [Ivl; 3] = std::array::from_fn(|i| Ivl::from(c[i]) - Ivl::from(a[i]));
-            let normal: [Ivl; 3] = std::array::from_fn(|i| {
-                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-                u[j] * v[k] - u[k] * v[j]
-            });
-            if !normal.iter().any(|area| area.lo > 0.0 || area.hi < 0.0) {
-                return None;
-            }
-            for i in 0..3 {
-                volume = volume + normal[i] * (Ivl::from(a[i]) - Ivl::from(origin[i]));
-            }
-        }
-        (volume.lo > 0.0 || volume.hi < 0.0).then_some(points)
     }
 }
 

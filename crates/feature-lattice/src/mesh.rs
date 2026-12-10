@@ -223,7 +223,7 @@ impl Pass<'_> {
 
 /// Checks that every edge is used twice in opposite directions and every vertex's triangles form
 /// one fan.
-fn check_closed(positions: usize, triangles: &[[u32; 3]], cancelled: &dyn Fn() -> bool) -> Result<(), LatticeError> {
+pub(super) fn check_closed(positions: usize, triangles: &[[u32; 3]], cancelled: &dyn Fn() -> bool) -> Result<(), LatticeError> {
     let mut edges: HashMap<(u32, u32), (u32, i32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
     let mut links: Vec<Vec<(u32, u32)>> = vec![Vec::new(); positions];
     for &[a, b, c] in triangles {
@@ -278,7 +278,7 @@ const VOLUME_LEVELS: u32 = 1;
 /// The volume enclosure: the proved-inside volume `solid`, and the unknown cells (lower corners,
 /// side `side`) halved up to [`VOLUME_LEVELS`] times while `budget` boxes allow, each half again
 /// proved inside, outside or unknown. Returns the enclosure.
-fn volume(
+pub(super) fn volume(
     solid: &Solid,
     mut boxes: Vec<[f64; 3]>,
     mut side: f64,
@@ -381,7 +381,7 @@ fn make_grid(region: &crate::field::Region, edge: f64) -> Result<Grid, LatticeEr
 
 /// The smallest reach, up to [`MOST_REACH`], within which every unknown cell has a mixed cell;
 /// `None` when some unknown cell has none that near.
-fn reach(unknown: &[Index], mixed: &HashSet<Index>, count: u32, cancelled: &dyn Fn() -> bool) -> Result<Option<u32>, LatticeError> {
+pub(super) fn reach(unknown: &[Index], mixed: &HashSet<Index>, count: u32, cancelled: &dyn Fn() -> bool) -> Result<Option<u32>, LatticeError> {
     let mut most = 0;
     for cell in unknown {
         check_cancel(cancelled)?;
@@ -474,7 +474,7 @@ pub(crate) fn mesh(solid: &Solid, tolerance: f64, limits: &Limits, cancelled: &d
                 .collect::<Result<Vec<_>, LatticeError>>()?;
             let volume = volume(solid, boxes, grid.edge, solid_volume, limits.max_cells.saturating_sub(cells), cancelled)?;
             check_cancel(cancelled)?;
-            return Ok(LatticeMesh { positions: pass.positions, triangles: pass.triangles, deviation: bound(d, grid.edge), volume, tolerance });
+            return Ok(LatticeMesh { positions: pass.positions, triangles: pass.triangles, deviation: bound(d, grid.edge), volume });
         }
         drop(pass);
         // A reach past the one the grid was sized for: size it for that reach. Some surface farther

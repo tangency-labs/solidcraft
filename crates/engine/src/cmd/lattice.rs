@@ -1,7 +1,6 @@
 //! `solid.lattice`: fill a box with a strut lattice or a network gyroid (#18155). The body is a mesh
 //! within a proved distance of the exact surface, with a proved volume, made for export and
-//! printing. Modelling that changes the mesh drops its certificate. The feature
-//! is `FeatureKind::Lattice`.
+//! printing. STL and 3MF preserve the unchanged mesh in its build placement.
 
 use serde_json::Value;
 use solidcraft_doc::FeatureKind;
@@ -25,7 +24,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.lattice", "Latti
     .contract(&LATTICE_CONTRACT)
     .output(output_schema_for::<LatticeResult>)
     .params(
-        "fill: cubic|body_centred|face_centred|octet|gyroid; size: number (the cell's edge, or the gyroid's period, mm); radius?: number (struts only: the strut radius, mm, less than half of size); level?: number (gyroid only: the solid is where the gyroid function is at most level, strictly between -1.5 and 1.5, default 0); grade?: {from: [x,y,z], to: [x,y,z], end: number} (the radius or level is its given value at from, end at to, linear between and held past them); min, max: [x,y,z] (the box's corners, mm; the lattice is anchored at min); tolerance?: number (the largest distance between the mesh and the exact surface, mm, default 0.2); name?. Makes a new mesh body: every point of its mesh is within the reported deviation of the exact surface and every point of the surface within it of the mesh, and the exact volume lies between volume_min and volume_max. STL and 3MF preserve the certified mesh as built or refuse the export. Modelling that changes the geometry produces an ordinary uncertified mesh. A tolerance that needs too many grid cells is refused, never returned without its proof → feature, deviation, volume_min, volume_max",
+        "fill: cubic|body_centred|face_centred|octet|gyroid; size: number (the cell's edge, or the gyroid's period, mm); radius?: number (struts only: the strut radius, mm, less than half of size); level?: number (gyroid only: the solid is where the gyroid function is at most level, strictly between -1.5 and 1.5, default 0); grade?: {from: [x,y,z], to: [x,y,z], end: number} (the radius or level is its given value at from, end at to, linear between and held past them); min, max: [x,y,z] (the box's corners, mm; the lattice is anchored at min); tolerance?: number (the largest distance between the mesh and the exact surface, mm, default 0.2); name?. Makes a new mesh body: every point of its mesh is within the reported deviation of the exact surface and every point of the surface within it of the mesh, and the exact volume lies between volume_min and volume_max. STL and 3MF preserve the certified mesh in its build placement. Placed or moved occurrences, body transfers, native links and geometry edits export as ordinary meshes. A tolerance that needs too many grid cells is refused, never returned without its proof → feature, deviation, volume_min, volume_max",
     )];
 
 fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
@@ -66,9 +65,9 @@ fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
         .and_then(|name| state.body(name))
         .and_then(|body| body.lattice_certificate())
         .ok_or_else(|| crate::EngineError::Internal(cmd.into(), "the lattice produced no certified body".into()))?;
-    result["deviation"] = mesh.deviation.into();
-    result["volume_min"] = mesh.volume[0].into();
-    result["volume_max"] = mesh.volume[1].into();
+    result["deviation"] = mesh.deviation().into();
+    result["volume_min"] = mesh.volume()[0].into();
+    result["volume_max"] = mesh.volume()[1].into();
     Ok(result)
 }
 

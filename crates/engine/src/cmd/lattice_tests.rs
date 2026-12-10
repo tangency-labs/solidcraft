@@ -64,24 +64,6 @@ fn stl_keeps_every_certified_facet_in_all_three_encodings() {
 }
 
 #[test]
-fn a_far_occurrence_cannot_export_an_uncertified_stl() {
-    let mut s = Session::default();
-    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
-    s.execute("component.activate", &json!({"component": part["component"]})).unwrap();
-    run(&mut s, one_cell());
-    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [134217728, 0, 0], "capture": true, "move_grounded": true}))
-        .unwrap();
-    s.execute("component.activate", &json!({"component": 0})).unwrap();
-    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
-    let state = s.world_state().unwrap();
-    let refused = |e| assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
-    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
-        refused(solidcraft_io::export(&state, &[], format, "Cell").unwrap_err());
-    }
-    refused(solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()).unwrap_err());
-}
-
-#[test]
 fn a_saved_lattice_opens_as_the_same_body() {
     let dir = std::env::temp_dir().join(format!("solidcraft-lattice-saved-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -153,7 +135,7 @@ fn modelling_changes_the_lattice_as_an_ordinary_mesh() {
     assert!(scaled.lattice_certificate().is_none());
     let bounds = scaled.body.exact_bounds().unwrap();
     assert!((bounds.max.x - 8.0).abs() < 0.5, "the 4 mm cell was not doubled");
-    assert!(solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Scaled").is_ok());
+    assert_ordinary_mesh_exports(&state, "Lattice");
 }
 
 #[test]
@@ -219,59 +201,68 @@ fn authoring_and_moving_a_graded_lattice_use_the_component_frame() {
     assert!(s.doc.find_feature("Refused").is_none());
 }
 
-#[test]
-fn float_mesh_exports_refuse_to_flatten_a_thin_lattice() {
-    let mut s = Session::default();
-    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
-    run(&mut s, json!({"fill": "cubic", "size": 4, "radius": 0.5, "min": [0, 0, 0], "max": [0.001, 0.125, 0.125], "tolerance": 0.237}));
-    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [524288, 0, 0], "move_grounded": true})).unwrap();
-    for transfer in [false, true] {
-        if transfer {
-            s.execute("component.move_bodies", &json!({"component": 0, "bodies": ["Lattice"]})).unwrap();
-        }
-        let state = s.world_state().unwrap();
-        for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
-            let e = solidcraft_io::export(&state, &[], format, "Thin").unwrap_err();
-            assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
-        }
-        assert!(matches!(
-            solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()),
-            Err(solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" }) if name == "Lattice"
-        ));
-        assert!(matches!(
-            solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Thin"),
-            Err(solidcraft_io::IoError::LatticeMeshDeviation { body, format: "3MF" }) if body == "Lattice"
-        ));
-        let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMfTagged, "Thin").unwrap();
-        let imported = solidcraft_io::mesh_import_feature(&bytes, "thin.3mf").unwrap();
-        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.kind else { panic!("expected a 3MF mesh") };
-        let mesh = &meshes[0];
-        let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
-        assert_eq!(mesh.triangles.len(), 3 * source.indices().len());
-        let x = || mesh.positions.iter().step_by(3).copied();
-        assert!(x().fold(f64::NEG_INFINITY, f64::max) > x().fold(f64::INFINITY, f64::min));
+fn assert_ordinary_mesh_exports(state: &solidcraft_doc::ModelState, name: &str) {
+    let body = state.body(name).unwrap();
+    assert!(body.body.is_mesh());
+    assert!(body.lattice_certificate().is_none());
+    let bodies = [name.to_owned()];
+    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        let bytes = solidcraft_io::export(state, &bodies, format, "Lattice").unwrap();
+        assert!(!solidcraft_io::read_stl(&bytes).unwrap().is_empty());
+    }
+    let (bytes, _) = solidcraft_io::export_stl_face_solids(state, &bodies, solidcraft_io::MeshQuality::default()).unwrap();
+    assert!(!solidcraft_io::read_stl(&bytes).unwrap().is_empty());
+    for format in [solidcraft_io::Format::ThreeMf, solidcraft_io::Format::ThreeMfTagged] {
+        let bytes = solidcraft_io::export(state, &bodies, format, "Lattice").unwrap();
+        let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
+        assert!(!objects[0].triangles.is_empty());
     }
 }
 
 #[test]
-fn ordinary_3mf_round_trips_certified_float_coordinates() {
+fn placed_moved_and_transferred_lattices_export_as_ordinary_meshes() {
     let mut s = Session::default();
     let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
-    run(&mut s, json!({"fill": "cubic", "size": 128, "radius": 16, "min": [0, 0, 0], "max": [128, 128, 128], "tolerance": 8}));
-    let shift = 524_288.0625;
-    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [shift, 0, 0], "move_grounded": true})).unwrap();
-    let state = s.world_state().unwrap();
-    let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Cell").unwrap();
-    let imported = solidcraft_io::mesh_import_feature(&bytes, "cell.3mf").unwrap();
-    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.kind else { panic!("expected a 3MF mesh") };
-    let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
-    let expected: Vec<_> = source.points().into_iter().flat_map(|p| [p.x + shift, p.y, p.z].map(|v| f64::from(v as f32))).collect();
-    assert_eq!(meshes[0].positions, expected);
-    assert_eq!(meshes[0].triangles.len(), 3 * source.indices().len());
+    run(&mut s, one_cell());
+    assert!(s.model.state().body("Lattice").unwrap().lattice_certificate().is_some());
+
+    assert_ordinary_mesh_exports(&s.world_state().unwrap(), "Lattice");
+    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [24, 0, 0], "move_grounded": true})).unwrap();
+    let moved = s.world_state().unwrap();
+    assert_ordinary_mesh_exports(&moved, "Lattice");
+    assert!(moved.body("Lattice").unwrap().body.exact_bounds().unwrap().min.x > 23.0);
+
+    s.execute("component.move_bodies", &json!({"component": 0, "bodies": ["Lattice"]})).unwrap();
+    assert!(s.model.state().body("Lattice").unwrap().lattice_certificate().is_none());
+    assert_ordinary_mesh_exports(&s.world_state().unwrap(), "Lattice");
 }
 
 #[test]
-fn simulator_writers_refuse_as_built_certificates() {
+fn identity_transfer_drops_the_lattice_certificate() {
+    let mut s = Session::default();
+    s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    run(&mut s, one_cell());
+    s.execute("component.move_bodies", &json!({"component": 0, "bodies": ["Lattice"]})).unwrap();
+    assert!(s.model.state().body("Lattice").unwrap().lattice_certificate().is_none());
+    assert_ordinary_mesh_exports(&s.world_state().unwrap(), "Lattice");
+}
+
+#[test]
+fn both_3mf_writers_round_trip_the_certified_mesh() {
+    let mut s = Session::default();
+    run(&mut s, one_cell());
+    let state = s.world_state().unwrap();
+    let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
+    for format in [solidcraft_io::Format::ThreeMf, solidcraft_io::Format::ThreeMfTagged] {
+        let bytes = solidcraft_io::export(&state, &[], format, "Cell").unwrap();
+        let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
+        assert_eq!(objects[0].positions, source.points());
+        assert_eq!(objects[0].triangles, source.indices());
+    }
+}
+
+#[test]
+fn simulator_writers_export_lattices_as_ordinary_meshes() {
     let mut s = Session::default();
     run(&mut s, one_cell());
     let state = s.model.state();
@@ -285,10 +276,11 @@ fn simulator_writers_refuse_as_built_certificates() {
         decals: Vec::new(),
         description: String::new(),
     };
-    assert!(matches!(solidcraft_io::sdf_model(&s.doc, &state, &options),
-        Err(solidcraft_io::IoError::LatticeSimulatorStl(body)) if body == "Lattice"));
-    assert!(matches!(solidcraft_io::urdf(&s.doc, &state, "Lattice", &solidcraft_io::UrdfOptions::default()),
-        Err(solidcraft_io::IoError::LatticeSimulatorStl(body)) if body == "Lattice"));
+    let sdf = solidcraft_io::sdf_model(&s.doc, &state, &options).unwrap();
+    let urdf = solidcraft_io::urdf(&s.doc, &state, "Lattice", &solidcraft_io::UrdfOptions::default()).unwrap();
+    for files in [sdf.files, urdf.meshes] {
+        assert!(files.iter().any(|(name, bytes)| name.ends_with(".stl") && !solidcraft_io::read_stl(bytes).unwrap().is_empty()));
+    }
 }
 
 #[test]
@@ -339,6 +331,9 @@ fn native_component_link_can_carry_a_lattice_as_an_ordinary_mesh() {
     assert_eq!(assembly.doc.links.len(), 1);
     let state = assembly.model.state();
     let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    let world = assembly.world_state().unwrap();
+    let linked = world.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
     assert!(mesh.lattice_certificate().is_none());
+    assert_ordinary_mesh_exports(&world, &linked.name);
     let _ = std::fs::remove_dir_all(&dir);
 }

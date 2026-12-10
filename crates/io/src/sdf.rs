@@ -116,9 +116,6 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     if let Some(missing) = options.bodies.iter().find(|n| !world.bodies.iter().any(|b| &b.name == *n)) {
         return Err(IoError::Invalid(format!("no body `{missing}`")));
     }
-    if let Some(body) = sel.iter().find(|b| b.lattice_certificate().is_some()) {
-        return Err(IoError::LatticeSimulatorStl(body.name.clone()));
-    }
     if sel.is_empty() && options.decals.is_empty() {
         return Err(IoError::Empty);
     }

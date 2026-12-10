@@ -384,10 +384,6 @@ pub const MAX_DESIGN_BYTES: usize = 256 << 20;
 pub enum IoError {
     #[error("unsupported format `{0}` (use stl, obj, step, 3mf, glb, urdf or sc)")]
     Format(String),
-    #[error("{format} placement or coordinate encoding of certified lattice `{body}` cannot preserve its closed mesh within tolerance")]
-    LatticeMeshDeviation { body: String, format: &'static str },
-    #[error("simulator STL export uses metres and cannot preserve the certificate of lattice `{0}`")]
-    LatticeSimulatorStl(String),
     #[error("nothing to export: the design has no bodies")]
     Empty,
     #[error("{0}")]
@@ -1413,15 +1409,24 @@ fn stl_solid_name(raw: &str) -> String {
     if name.is_empty() { "_".to_string() } else { name }
 }
 
-fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody, format: &'static str, single_precision: bool) -> Result<Option<Mesh>> {
+fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>> {
     let Some(lattice) = b.lattice_certificate() else { return Ok(None) };
-    let positions =
-        lattice.export_points(&b.source_transform, single_precision).ok_or_else(|| IoError::LatticeMeshDeviation { body: b.name.clone(), format })?;
-    let mut triangles = lattice.indices().to_vec();
-    if solidcraft_kernel::affine::linear_determinant(&b.source_transform) < 0.0 {
-        for triangle in &mut triangles {
-            triangle.swap(1, 2);
+    let watch = solidcraft_kernel::watch::current();
+    let check_cancelled = || {
+        if watch.as_ref().is_some_and(|watch| watch.cancelled()) {
+            return Err(IoError::Invalid("mesh export cancelled".into()));
         }
+        Ok(())
+    };
+    let mut positions = Vec::with_capacity(lattice.positions().len());
+    for p in lattice.positions() {
+        check_cancelled()?;
+        positions.push(Vec3::from(p.map(f64::from)));
+    }
+    let mut triangles = Vec::with_capacity(lattice.indices().len());
+    for &triangle in lattice.indices() {
+        check_cancelled()?;
+        triangles.push(triangle);
     }
     Ok(Some(Mesh { positions, tri_face: vec![0; triangles.len()], triangles, ..Mesh::default() }))
 }
@@ -1439,7 +1444,7 @@ fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody, format: &'static str, s
 pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: MeshQuality) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-        if let Some(mut mesh) = certified_lattice_mesh(b, "STL", true)? {
+        if let Some(mut mesh) = certified_lattice_mesh(b)? {
             let faces = std::mem::take(&mut mesh.tri_face);
             return Ok(((mesh, faces), Vec::new()));
         }
@@ -1967,7 +1972,6 @@ fn per_placed_body<'a, R: Send>(
                 successful.push((*b, val));
                 notes.extend(item_notes);
             }
-            Some(Err(e @ IoError::LatticeMeshDeviation { .. })) => return Err(e),
             Some(Err(e)) => {
                 if failures == MeshFailures::RequireAllSelected {
                     return Err(IoError::Invalid(format!("3MF export could not mesh selected body `{}`: {e}", b.name)));
@@ -2111,7 +2115,7 @@ pub fn export_with_parts_noted(
             // Each body welded on its own (as for 3MF), so shared vertices are written identically
             // and the file is closed where faces meet.
             let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-                if let Some(mesh) = certified_lattice_mesh(b, "STL", true)? {
+                if let Some(mesh) = certified_lattice_mesh(b)? {
                     return Ok((mesh, Vec::new()));
                 }
                 let (m, mut n) = body_mesh(b, body, quality)?;
@@ -2147,7 +2151,8 @@ pub fn export_with_parts_noted(
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
             let parts: Vec<(String, Vec<usize>)> = parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-            let bytes = write_3mf_parts(&objs, &parts, &threemf_metadata(meta), thumbnail)?;
+            let certified: Vec<_> = kept_bodies.iter().map(|b| b.lattice_certificate().is_some()).collect();
+            let bytes = threemf::write_3mf_export(&objs, &parts, &threemf_metadata(meta), thumbnail, &certified)?;
             (bytes, notes)
         }
         Format::Design => return Err(IoError::Format("sc (save the document instead)".into())),
@@ -2233,7 +2238,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
 /// each triangle keeps the B-rep face it came from.
 fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshQuality) -> Result<(MeshObject, Vec<String>)> {
-    let certified = certified_lattice_mesh(b, "3MF", !tagged)?;
+    let certified = certified_lattice_mesh(b)?;
     let preserves_facets = certified.is_some();
     let (mut m, mut notes) = match certified {
         Some(mesh) => (mesh, Vec::new()),
