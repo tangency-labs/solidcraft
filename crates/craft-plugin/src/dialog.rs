@@ -174,7 +174,11 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
             {
                 return Err(bad(key, "hook value violates a declarative condition"));
             }
-            if field.get("choices").and_then(Value::as_array).is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(choice_value(c), value))) {
+            if field
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(choice_value(c), value)))
+            {
                 return Err(bad(key, "hook default/value is outside its choices"));
             }
         }

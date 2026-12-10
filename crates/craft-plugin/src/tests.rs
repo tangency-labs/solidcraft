@@ -1747,7 +1747,8 @@ fn a_loss_report_is_bounded_printable_text() {
 #[test]
 fn hook_choices_annotation_is_a_plain_string_and_does_not_restrict_input() {
     let mut value = manifest();
-    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"tool":{"type":"string","x-solidcraft-choices":"hook"}}}}]);
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","properties":{"tool":{"type":"string","x-solidcraft-choices":"hook"}}}}]);
     let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(strict_input_schema(&entry.input_schema)["properties"]["tool"][HOOK_CHOICES_KEY], "hook");
     for tool in ["T7", "Unknown tool", ""] {
