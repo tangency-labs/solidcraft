@@ -2035,6 +2035,35 @@ mod tests {
         assert_eq!(panel.trace_state.active, Some(0));
     }
 
+    /// #24826: Add mode is for the model's selection; a plain click in the view on a canvas being
+    /// traced still replaces the region picked, as without it.
+    #[test]
+    fn in_add_mode_a_plain_click_still_replaces_the_trace_region() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.preferences.selection_click_adds = true;
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, id));
+        h.frames(6);
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        let world = |x: f64, y: f64| {
+            let p = plane.to_world(super::Vec2::new(x, y));
+            json!({ "click": { "world": [p.x, p.y, p.z] } })
+        };
+        let points = |h: &crate::scenario::Harness| h.app.tree.canvas_panel.as_ref().unwrap().points.clone();
+        h.step(&world(c.center.x - 20.0, c.center.y)).unwrap();
+        finish_selection(&mut h);
+        assert_eq!(points(&h).len(), 1);
+        h.step(&world(c.center.x + 20.0, c.center.y)).unwrap();
+        finish_selection(&mut h);
+        let picked = points(&h);
+        assert_eq!(picked.len(), 1, "a plain click replaces the region: {picked:?}");
+        assert!((picked[0][0] - (c.center.x + 20.0)).abs() < 1e-3, "{picked:?}");
+    }
+
     /// Trace Region: the shared modifier policy toggles or adds; a plain click replaces.
     #[test]
     fn trace_region_ctrl_click_adds_a_region() {

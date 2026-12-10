@@ -11691,6 +11691,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // In Add mode the second click of a double-click keeps what its first click selected: the
     // double-click's own action (editing a text, taking a chain or a loop) reads that selection.
     let allow_toggle = allow_toggle && !(resp.double_clicked() && add && !keys.0);
+    // Add mode is for the model's selection: a dialog's input, a pattern's skip list and a canvas
+    // being traced or calibrated take the keys as they are, so a plain click there still picks.
+    let (key_add, key_toggle) = keys;
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
@@ -11887,7 +11890,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
+            if crate::browser_canvas::click(app, &proj, p, key_add, key_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
@@ -11903,10 +11906,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, copy: false, .. }))
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
-                if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
+                if key_add && crate::dialogs_move::add_body_click(app, &hits, key_toggle) {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.
                 } else if let Some((Hit::PatternOpening { handle }, None)) = &cand {
-                    crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !add || allow_toggle);
+                    crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !key_add || key_toggle);
                 } else if let Some((hit, None)) = &cand
                     && crate::dialogs_frame::click_tube(app, hit)
                 {

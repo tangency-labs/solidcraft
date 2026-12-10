@@ -730,6 +730,21 @@ fn an_add_only_shift_click_keeps_a_picked_body_in_move() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![body("A")], "Ctrl still takes it out");
 }
 
+/// #24826: Add mode makes a plain click add to the model's selection, not to a dialog's input:
+/// once Move has gone on from Bodies, a plain click still picks the From point, as without it.
+#[test]
+fn in_add_mode_a_plain_click_in_move_still_picks_the_from_point() {
+    let mut h = three_bodies_in_move(POINT_TO_POINT);
+    h.app.preferences.selection_click_adds = true;
+    h.call("ui.camera", json!({"target":[40,10,0],"distance":200}));
+    h.step(&json!({ "click": { "world": [10, 10, 10] } })).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1, "a plain click goes on (#6170)");
+    h.step(&json!({ "click": { "world": [0, 0, 10] } })).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "A".into() }], "the plain click picked no body");
+    assert_eq!(d.inputs[1].items.len(), 1, "it picked {}", d.inputs[1].label);
+}
+
 /// #14205: while OK computes, a Ctrl or Shift click leaves Bodies as it is, as other picks do.
 #[test]
 fn a_ctrl_or_shift_click_holds_bodies_while_move_computes() {
