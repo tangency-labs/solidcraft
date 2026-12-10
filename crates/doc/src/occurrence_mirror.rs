@@ -369,7 +369,7 @@ mod tests {
         while doc.occurrences.len() < 100_000 {
             let k = doc.occurrences.len();
             let mut o = first.clone();
-            (o.id, o.name, o.parent) = (next, format!("A:{k}"), if k % 2 == 0 { sub } else { 0 });
+            (o.id, o.name, o.parent) = (next, format!("A:{k}"), if k.is_multiple_of(2) { sub } else { 0 });
             o.transform[3][0] = k as f64;
             doc.occurrences.push(o);
             next += 1;
@@ -380,7 +380,7 @@ mod tests {
         let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();
         for k in 0..MAX_MIRRORS {
             let (occurrence, source) = (ids[ids.len() - 2 - 2 * k], ids[ids.len() - 1 - 2 * k]);
-            let frame = if k % 2 == 0 { sub } else { 0 };
+            let frame = if k.is_multiple_of(2) { sub } else { 0 };
             doc.assembly.mirrors.push(OccurrenceMirror { occurrence, source, plane: plane.clone(), frame, local });
         }
         let st = ModelState::default();
