@@ -1,15 +1,17 @@
 //! What surface a face lies on (plane, cylinder, cone, sphere, torus), for construction
 //! geometry: axes through round faces, centres of spheres and tori.
 
+use cad_geom::det::DetMath;
+
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
+use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::HeldSurface;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -272,7 +274,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
         solidcore_record::brep::Surface::RationalSpline { .. } | solidcore_record::brep::Surface::Spline { .. } => {}
         _ => return None,
     }
-    let eval = SurfaceEval::new(f.parameters()).ok()?;
+    let eval = RecordSurfaceEval::new(f.parameters()).ok()?;
     let [ru, rv] = f.domain;
     if !(ru[0].is_finite() && ru[1].is_finite() && rv[0].is_finite() && rv[1].is_finite()) {
         return None;
@@ -288,7 +290,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
 
 /// Test if iso-curves in one parameter at stations of the other are circles of equal radius whose
 /// centers lie on a circular axis of the torus.
-fn find_torus(eval: &SurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
+fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
     const N_STATIONS: usize = 5;
     const N_ARC: usize = 16;
     let (s0, s1, t0, t1) = if swapped { (v0, v1, u0, u1) } else { (u0, u1, v0, v1) };
@@ -329,7 +331,7 @@ fn find_torus(eval: &SurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, 
             let h = to_axis.dot(axis);
             let radial = to_axis - axis * h;
             let d = radial.len();
-            let dist = ((d - major).powi(2) + h.powi(2)).sqrt();
+            let dist = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
             if (dist - minor).abs() > tol * 5.0 {
                 return None;
             }
@@ -454,6 +456,25 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
     Ok(solidcore_ops::axial_section::common_axis(&surfaces, tol))
 }
 
+/// A whole round hole or boss of a body: solidcore's
+/// [`solidcore_ops::like_features::RoundFeature`], its faces the body's face indices.
+pub use solidcore_ops::like_features::RoundFeature;
+
+/// The whole round holes and bosses of `b`, grouped into like features (same way, radius and
+/// length within the body's tolerance): solidcore's [`solidcore_ops::like_features::like_features`],
+/// whose documentation gives the rules. Groups are in face order; a group of one is a feature no
+/// other is like.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body and the kernel's refusals.
+pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("like features: a mesh body".into()));
+    }
+    solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))
+}
+
 /// A face's analytic surface as ops' surface of revolution (a plane included).
 fn revolved(surface: Option<FaceSurface>) -> Option<Revolved> {
     Some(match surface? {
@@ -574,7 +595,7 @@ fn circle_through(s: &[Vec3], tol: f64) -> Option<EdgeCircle> {
     let y = axis.cross(x);
     let turn = |p: Vec3| {
         let d = p - center;
-        let t = d.dot(y).atan2(d.dot(x));
+        let t = d.dot(y).det_atan2(d.dot(x));
         if t < 0.0 { t + std::f64::consts::TAU } else { t }
     };
     // Accumulate the turn sample to sample so the span is right whichever way the curve runs.
@@ -710,6 +731,7 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
         a.is_some_and(|a| a.dist(b) < 1e-12)
@@ -733,7 +755,7 @@ mod tests {
                 let w = p - apex;
                 let out = (w - axis * w.dot(axis)).normalized()?;
                 // The cone's line through the apex that p is nearest, in the plane of the axis and p.
-                let line = axis * half_angle.cos() + out * half_angle.sin();
+                let line = axis * half_angle.det_cos() + out * half_angle.det_sin();
                 Some(apex + line * w.dot(line).max(0.0))
             }
             FaceSurface::Sphere { center, radius } => Some(center + (p - center).normalized()? * radius),
@@ -813,6 +835,20 @@ mod tests {
         // samples' spacing: its nearest and farthest points fall between them).
         let s = faces_about_axis(&cyl, &[side], Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         assert!((s.near - 5.0).abs() < 0.02 && (s.far - 15.0).abs() < 0.02 && s.gap > 4.0, "{s:?}");
+    }
+
+    /// Two like through holes of a plate are one group, a bigger one its own.
+    #[test]
+    fn a_plate_s_like_holes_are_one_group() {
+        let mut plate = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 6.0)).unwrap();
+        for (x, r) in [(8.0, 2.0), (20.0, 3.0), (32.0, 2.0)] {
+            let tool = crate::cylinder(Vec3::new(x, 10.0, -1.0), Vec3::new(0.0, 0.0, 1.0), r, 8.0).unwrap();
+            plate = crate::boolean(&plate, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        let groups = like_features(&plate).unwrap();
+        let mut counts: Vec<_> = groups.iter().map(|g| (g.len(), (g[0].radius * 1e3).round() as i64, g[0].inward)).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [(1, 3000, true), (2, 2000, true)]);
     }
 
     /// #11876: A constant-radius fillet (held as a rational spline from SMLib) is recognized as a
@@ -982,7 +1018,7 @@ mod tests {
     /// Two tubes end to end (bore 40, wall 8): a 60° V, a land 2 and a gap 2, the right tube's
     /// axis `lift` above the left one's.
     fn v_tubes(lift: f64) -> (Body, Body) {
-        let o = 6.0 * 30.0_f64.to_radians().tan();
+        let o = 6.0 * 30.0_f64.to_radians().det_tan();
         let left = tube(&[(-30.0, 40.0), (-1.0, 40.0), (-1.0, 42.0), (-1.0 - o, 48.0), (-30.0, 48.0)], 0.0);
         let right = tube(&[(1.0, 40.0), (30.0, 40.0), (30.0, 48.0), (1.0 + o, 48.0), (1.0, 42.0)], lift);
         (left, right)

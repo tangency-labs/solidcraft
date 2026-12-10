@@ -238,3 +238,35 @@ fn bench_copies_of_the_design_per_applied_solution() {
     let [old, new] = applied(PUSHED);
     assert!(old.copies > new.copies);
 }
+
+/// The design is copied only for a solution that moves something (#28896): the code before
+/// copied it for each solution that placed anything, then dropped the copy when nothing moved.
+#[test]
+fn only_a_solution_that_moves_something_copies_the_design() {
+    for (shift, copies) in [(0.0, 0), (1e-12, 0), (7.5, 1)] {
+        let (mut s, _, _) = pushed(Case { shift, ..PUSHED });
+        let sol = super::solution(&s, &BTreeMap::new(), joints::Analysis::Placement);
+        assert!(!sol.world.is_empty(), "the code before copied the design for this solution");
+        super::solve_counts::take_copies();
+        super::apply_solution(&mut s, &sol, false);
+        assert_eq!(super::solve_counts::take_copies(), copies, "shift {shift}");
+    }
+}
+
+/// `joint.rigid_group` solves once for each joint it makes as built, and none of those solves
+/// moves a part: none copies the design now, where each did before.
+#[test]
+fn a_rigid_group_copies_the_design_in_none_of_its_solves() {
+    let mut s = Session::default();
+    let parts: Vec<u64> = (0..6).map(|i| part(&mut s, &format!("G{i}"), i == 0)).collect();
+    for (i, o) in s.doc_mut().occurrences.iter_mut().enumerate() {
+        o.transform[3][0] = 10.1 * i as f64;
+        o.transform[3][1] = 0.3 * i as f64;
+    }
+    super::solve_counts::take();
+    super::solve_counts::take_copies();
+    let r = run(&mut s, "joint.rigid_group", json!({"occurrences": parts}));
+    assert_eq!(r["joints"].as_array().map(Vec::len), Some(5), "{r}");
+    assert!(super::solve_counts::take().0 >= 5, "a solve for each joint");
+    assert_eq!(super::solve_counts::take_copies(), 0);
+}

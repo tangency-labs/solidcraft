@@ -5,7 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
+/// The record's history types, which every kernel's history is written in.
+pub use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 
 /// A face made from all of profile segments `numbers` (in any order, repeats allowed).
 pub fn profile<'a>(numbers: impl IntoIterator<Item = &'a usize>) -> FaceProv {

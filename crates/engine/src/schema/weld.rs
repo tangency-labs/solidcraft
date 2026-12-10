@@ -118,6 +118,7 @@ mod tests {
                 "tack_mode",
                 "tail_text",
                 "tangent_chain",
+                "treatment",
                 "weld_type",
                 "wps",
                 "wrap_corners",
@@ -139,6 +140,42 @@ mod tests {
         let reply = s.execute("weld.delete", &json!({"id":id})).unwrap();
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
+    }
+    /// W43 (#24180): the design's execution class is set, read, kept when set again (no undo
+    /// step), undone, cleared, saved only when set, and an unknown class is refused.
+    #[test]
+    fn weld_execution_class_is_set_read_undone_cleared_and_saved() {
+        let mut s = Session::default();
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldExecutionClass>()).unwrap();
+        assert_keys(input_schema_for::<WeldExecutionClassParams>(), &["class", "clear"]);
+        let r = s.execute("weld.execution_class", &json!({})).unwrap();
+        assert_eq!(r["execution_class"], json!(null), "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert!(saved(&s).get("weld_execution_class").is_none(), "not saved while unset");
+        let r = s.execute("weld.execution_class", &json!({"class":"EXC2"})).unwrap();
+        assert_eq!(r["execution_class"], "EXC2", "{r}");
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(saved(&s)["weld_execution_class"], "EXC2");
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.weld_execution_class, Some(solidcraft_doc::weld::ExecutionClass::Exc2), "read back");
+        let undo = s.undo.len();
+        s.execute("weld.execution_class", &json!({"class":"EXC2"})).unwrap();
+        assert_eq!(s.execute("weld.execution_class", &json!({})).unwrap()["execution_class"], "EXC2");
+        assert_eq!(s.undo.len(), undo, "setting the class it has, or reading it, adds no undo step");
+        s.execute("weld.execution_class", &json!({"class":"EXC3"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.weld_execution_class, Some(solidcraft_doc::weld::ExecutionClass::Exc2), "undone");
+        for wrong in [json!({"class":"EXC5"}), json!({"class":"exc2"}), json!({"class":"EXC1","clear":true}), json!({"level":"EXC1"})] {
+            assert!(s.execute("weld.execution_class", &wrong).is_err(), "{wrong}");
+        }
+        let r = s.execute("weld.execution_class", &json!({"clear":true})).unwrap();
+        assert_eq!(r["execution_class"], json!(null), "{r}");
+        assert!(saved(&s).get("weld_execution_class").is_none());
+        // a class this build does not know is dropped on reading, not the design
+        let mut v = saved(&s);
+        v["weld_execution_class"] = json!("EXC9");
+        assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_execution_class, None);
     }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
     /// and a pick off the joint's faces is refused in words.
@@ -366,6 +403,9 @@ pub struct WeldCreateParams {
     /// Filler metal designation, one line of at most 128 bytes.
     #[serde(default)]
     pub filler: Option<String>,
+    /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
+    #[serde(default)]
+    pub treatment: Option<WeldTreatmentParams>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
@@ -400,6 +440,21 @@ pub struct WeldNdtParams {
     pub note: Option<String>,
 }
 
+/// A weld's treatment; at least one field set.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldTreatmentParams {
+    /// Pre-heat, one plain line of at most 64 bytes, e.g. "min 100 °C".
+    #[serde(default)]
+    pub preheat: Option<String>,
+    /// Post-weld heat treatment, one plain line of at most 128 bytes.
+    #[serde(default)]
+    pub pwht: Option<String>,
+    /// Low-hydrogen consumables and practice required.
+    #[serde(default)]
+    pub low_hydrogen: bool,
+}
+
 /// Intermittent elements; dimensions accept length expressions in mm.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -428,6 +483,21 @@ pub struct WeldPickParams {
     /// Zero-based exact edge/face index.
     #[serde(default)]
     pub index: Option<usize>,
+    /// On a spot weld's fixed point: the id it has in the system it came from, kept with the point.
+    #[serde(default)]
+    pub source: Option<WeldPickSource>,
+}
+
+/// Where a spot weld's point came from. The id is used once in its system, and once among the
+/// points with no system; a weld that repeats one is refused.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldPickSource {
+    /// The point's id there: 1 to 256 bytes of text.
+    pub id: String,
+    /// The originating program or data set, as the user names it; never a file's path.
+    #[serde(default)]
+    pub system: Option<String>,
 }
 
 /// Optional manufacturing symbol, independent of bead geometry.
@@ -500,6 +570,26 @@ pub struct WeldDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDeleted {
     pub deleted: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Set, clear or read the design's execution class to EN 1090-2 (#24180 W43).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldExecutionClassParams {
+    /// EXC1, EXC2, EXC3 or EXC4: the class to set.
+    #[serde(default)]
+    pub class: Option<String>,
+    /// True: remove the class. Without class or clear the class is only read.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+/// The design's execution class after the command.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldExecutionClass {
+    /// EXC1 to EXC4, or null when the design has none.
+    pub execution_class: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -622,7 +712,7 @@ pub struct WeldStatusEntry {
 /// split into pieces. failed: its picks are found but it does not build there. suppressed: a part,
 /// face or edge it was picked on is made by a suppressed or rolled back feature. weld.status only
 /// reports this: it builds each weld on a copy of the design and keeps no shape.
-#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldStatusKind {
     Built,
@@ -631,4 +721,59 @@ pub enum WeldStatusKind {
     Ambiguous,
     Failed,
     Suppressed,
+}
+/// The file a weld export writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldExportFormat {
+    Csv,
+    Json,
+}
+/// The design's saved welds as a list for quality assurance: what each weld's record holds, nothing
+/// measured, built or worked out beyond the sums the list names. Read only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldExportParams {
+    /// csv or json; left out: by the path's ending, else json.
+    pub format: Option<WeldExportFormat>,
+    /// The file to write; left out: the text comes back in the reply.
+    pub path: Option<String>,
+    /// csv only: start the file with a UTF-8 byte order mark, which Excel needs to read it as UTF-8.
+    #[serde(default)]
+    pub bom: bool,
+    /// Only these welds, by the identity weld.create returned. One that does not exist is refused.
+    pub ids: Option<Vec<u64>>,
+    /// Only these welds, by their numbers (3 for W3). One that does not exist is refused.
+    pub numbers: Option<Vec<u32>>,
+    /// Only welds whose process is one of these ISO 4063 texts, exactly as saved (135, 131-D).
+    pub process: Option<Vec<String>>,
+    /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack).
+    pub weld_type: Option<Vec<String>>,
+    /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
+    /// again on its parts as they are now and built on a copy of the design, which takes longer.
+    /// Left out: those columns stay empty and nothing is built.
+    #[serde(default)]
+    pub with_status: bool,
+    /// Only welds whose weld.status is one of these (built, no_longer_fits, lost, ambiguous,
+    /// failed, suppressed); fills the status columns as `with_status` does.
+    pub statuses: Option<Vec<WeldStatusKind>>,
+}
+/// What a weld export wrote.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldExported {
+    pub format: WeldExportFormat,
+    /// How many welds the list holds.
+    pub welds: usize,
+    /// How many rows the csv holds beside its header: one for each side of each weld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
+    /// The file written, when a path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The list's text, when no path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }

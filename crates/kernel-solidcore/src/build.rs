@@ -2,6 +2,7 @@
 //! through SMLib ([`crate::smlib_sweeps`]); a profile face as its schema 4 record
 //! ([`planar_face_record`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -765,7 +766,7 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
                 *dst = *src;
             }
             // The middle weighs the inner points by binomials summing to 2^k − 2.
-            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.powi(k as i32) / (2f64.powi(k as i32) - 2.0));
+            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.det_powi(k as i32) / (2f64.det_powi(k as i32) - 2.0));
             for point in q.iter_mut().take(k).skip(1) {
                 *point += shift;
             }
@@ -1078,7 +1079,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().collect();
+        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().collect();
         let segs = segs.ok_or_else(|| crate::smlib_sweeps::refuse("draft extrusion that starts before its profile where the taper closes a side"))?;
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
@@ -1099,7 +1100,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().flatten().collect();
+        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     // The sections where the walls are farthest moved, the two ends: each hole stays inside the
@@ -1784,253 +1785,69 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
     Ok(out)
 }
 
-/// A 3D path segment for sweeps.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PathSeg {
-    Line {
-        a: Vec3,
-        b: Vec3,
-    },
-    /// Arc around `center`, rotating by `angle` about `axis` (right hand) from `a`.
-    Arc {
-        a: Vec3,
-        center: Vec3,
-        axis: Vec3,
-        angle: f64,
-    },
-    /// A free-form curve of a sketch (a Bézier or conic piece): `seg` on `plane`.
-    Curve {
-        plane: Plane,
-        seg: Seg2,
-    },
-    /// A rational Bézier span in space: a span of a drawn 3D sketch spline
-    /// ([`crate::PathPiece::Spline`]) or of an edge's curve ([`crate::edge_path`]).
-    Bezier(crate::point_path::SpaceBezier),
+/// A 3D path segment for sweeps: the kernel interface's one type, with its maths in `cad-geom`.
+pub use solidcraft_kernel_api::PathSpan as PathSeg;
+
+/// `p` turned by `angle` about the unit axis `k` through `center` (right hand).
+pub(crate) use cad_geom::path::rotate_about;
+
+/// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it: the one
+/// search a sweep uses to start where its profile is. `None` for no segments.
+pub fn path_nearest(path: &[PathSeg], q: Vec3) -> Option<(usize, f64)> {
+    crate::smlib_sweeps::nearest_on_chain(path, q)
 }
 
-impl PathSeg {
-    /// Where the segment starts.
-    pub fn start(&self) -> Vec3 {
-        match *self {
-            PathSeg::Line { a, .. } | PathSeg::Arc { a, .. } => a,
-            PathSeg::Curve { plane, seg } => plane.to_world(seg.start()),
-            PathSeg::Bezier(b) => b.start(),
+/// The unit normal of a plane the whole path lies in, within `tol` radians: the axis of its
+/// first arc, or else the turn between its first two directions of travel that are not
+/// parallel, checked against every segment over its whole length: a line's direction, an
+/// arc's axis, and a free-form segment's control points ([`control_points`]). A
+/// straight path lies in many planes and gets one of them. `None` for a path that leaves
+/// every plane, or has no direction. Solidcore decides it
+/// ([`solidcore_ops::path_plane::plane_normal`]); this reads the segments for it.
+pub fn path_plane_normal(path: &[PathSeg], tol: f64) -> Option<Vec3> {
+    use solidcore_ops::path_plane::{PathPlanePiece, PieceFit};
+    let directions = |s: &PathSeg| -> Vec<[f64; 3]> {
+        match s {
+            PathSeg::Line { .. } | PathSeg::Arc { .. } => s.tangents().map(|(a, b)| vec![point3(a), point3(b)]).unwrap_or_default(),
+            _ => (0..=8).filter_map(|i| s.along(f64::from(i) / 8.0).map(|(_, d)| point3(d))).collect(),
         }
-    }
-
-    /// Where the segment ends.
-    pub fn end(&self) -> Vec3 {
-        match *self {
-            PathSeg::Line { b, .. } => b,
-            PathSeg::Arc { a, center, axis, angle } => axis.normalized().map_or(a, |k| rotate_about(a, center, k, angle)),
-            PathSeg::Curve { plane, seg } => plane.to_world(seg.end()),
-            PathSeg::Bezier(b) => b.end(),
-        }
-    }
-
-    /// Unit directions of the path where the segment starts and ends.
-    pub fn tangents(&self) -> Option<(Vec3, Vec3)> {
-        match *self {
-            PathSeg::Line { a, b } => {
-                let t = (b - a).normalized()?;
-                Some((t, t))
-            }
-            PathSeg::Arc { a, center, axis, angle } => {
-                let k = axis.normalized()?;
-                let end = rotate_about(a, center, k, angle);
-                Some((k.cross(a - center).normalized()?, k.cross(end - center).normalized()?))
-            }
-            PathSeg::Curve { plane, seg } => {
-                Some((plane.dir_to_world(seg.start_tangent()).normalized()?, plane.dir_to_world(seg.end_tangent()).normalized()?))
-            }
-            PathSeg::Bezier(b) => Some((b.derivative(0.0)?.normalized()?, b.derivative(1.0)?.normalized()?)),
-        }
-    }
-
-    /// The segment as the rational Bézier span in space that is the same curve on the same
-    /// parameter: a sketch cubic, Bézier or conic carried onto its plane (an affine image keeps
-    /// the weights). `None` for a line or an arc, which have closed forms of their own, and for a
-    /// span that does not evaluate.
-    pub(crate) fn space_bezier(&self) -> Option<crate::point_path::SpaceBezier> {
-        use solidcraft_geom::bspline::HPoint;
-        let PathSeg::Curve { plane, seg } = *self else {
-            return match *self {
-                PathSeg::Bezier(b) => Some(b),
-                _ => None,
-            };
-        };
-        let w = |p: Vec2, weight: f64| HPoint::weighted(plane.to_world(p), weight);
-        match seg {
-            Seg2::Cubic { p0, p1, p2, p3 } => crate::point_path::SpaceBezier::new(&[w(p0, 1.0), w(p1, 1.0), w(p2, 1.0), w(p3, 1.0)]),
-            Seg2::Bezier { n, p } => {
-                let ctrl: Vec<HPoint> = p.get(..=usize::from(n))?.iter().map(|q| w(*q, 1.0)).collect();
-                crate::point_path::SpaceBezier::new(&ctrl)
-            }
-            Seg2::Conic { a, apex, b, w: weight } => crate::point_path::SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
-            Seg2::Line { .. } | Seg2::Arc { .. } => None,
-        }
-    }
-
-    /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
-    /// arc-length integral ([`crate::SpaceBezier::length`]). `None` for a segment that does not
-    /// evaluate.
-    pub fn length(&self) -> Option<f64> {
-        let l = match *self {
-            PathSeg::Line { a, b } => a.dist(b),
-            PathSeg::Arc { a, center, angle, .. } => a.dist(center) * angle.abs(),
-            PathSeg::Curve { plane, seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) } => return PathSeg::of_sketch(&plane, &seg).length(),
-            PathSeg::Curve { .. } | PathSeg::Bezier(_) => self.space_bezier()?.length()?,
-        };
-        l.is_finite().then_some(l)
-    }
-
-    /// The point a fraction `f` (0…1) of the way along the segment by arc length, and the unit
-    /// direction of travel there: a line's and an arc's in closed form (an arc's length grows
-    /// with its angle), a free-form span's at the parameter where its arc-length integral reaches
-    /// that fraction ([`crate::SpaceBezier::along`]). `None` for a segment that does not
-    /// evaluate or has no direction.
-    pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let f = f.clamp(0.0, 1.0);
-        match *self {
-            PathSeg::Line { a, b } => Some((a.lerp(b, f), (b - a).normalized()?)),
-            PathSeg::Arc { a, center, axis, angle } => {
-                let k = axis.normalized()?;
-                let p = rotate_about(a, center, k, angle * f);
-                Some((p, (k.cross(p - center) * angle.signum()).normalized()?))
-            }
-            PathSeg::Curve { plane, seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) } => PathSeg::of_sketch(&plane, &seg).along(f),
-            PathSeg::Curve { .. } | PathSeg::Bezier(_) => self.space_bezier()?.along(f),
-        }
-    }
-
-    /// The segment the other way round.
-    pub fn reversed(&self) -> PathSeg {
-        match *self {
-            PathSeg::Line { a, b } => PathSeg::Line { a: b, b: a },
-            PathSeg::Arc { center, axis, angle, .. } => PathSeg::Arc { a: self.end(), center, axis: axis * -1.0, angle },
-            PathSeg::Curve { plane, seg } => PathSeg::Curve { plane, seg: seg.reversed() },
-            PathSeg::Bezier(b) => PathSeg::Bezier(b.reversed()),
-        }
-    }
-
-    /// The segment carried by the rigid motion `point` of points and `vector` of directions
-    /// (a placement); `None` where a carried span no longer evaluates.
-    pub fn mapped(&self, point: impl Fn(Vec3) -> Vec3, vector: impl Fn(Vec3) -> Vec3) -> Option<PathSeg> {
-        Some(match *self {
-            PathSeg::Line { a, b } => PathSeg::Line { a: point(a), b: point(b) },
-            PathSeg::Arc { a, center, axis, angle } => PathSeg::Arc { a: point(a), center: point(center), axis: vector(axis), angle },
-            PathSeg::Curve { plane, seg } => PathSeg::Curve { plane: Plane::new(point(plane.origin), vector(plane.x), vector(plane.y))?, seg },
-            PathSeg::Bezier(b) => PathSeg::Bezier(b.mapped(point)?),
+    };
+    let fit = |s: &PathSeg| match *s {
+        PathSeg::Arc { axis, .. } => PieceFit::Axis(point3(axis)),
+        PathSeg::Line { .. } => PieceFit::Directions(directions(s)),
+        PathSeg::Curve { .. } | PathSeg::Bezier(_) => control_points(s),
+    };
+    let pieces: Vec<PathPlanePiece> = path
+        .iter()
+        .map(|s| PathPlanePiece {
+            directions: directions(s),
+            arc_axis: if let PathSeg::Arc { axis, .. } = *s { Some(point3(axis)) } else { None },
+            // A sketch line or arc carried as a curve is checked as the line or arc it is.
+            fit: match *s {
+                PathSeg::Curve { plane, seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) } => fit(&PathSeg::of_sketch(&plane, &seg)),
+                _ => fit(s),
+            },
         })
-    }
+        .collect();
+    let [x, y, z] = solidcore_ops::path_plane::plane_normal(&pieces, tol)?;
+    Some(Vec3::new(x, y, z))
+}
 
-    /// A sketch segment on `plane` as the path segment that is the same curve: a line, an arc
-    /// about the plane's normal, or the free curve on its plane.
-    pub fn of_sketch(plane: &Plane, s: &Seg2) -> PathSeg {
-        let w = |p: Vec2| plane.to_world(p);
-        match *s {
-            Seg2::Line { a, b } => PathSeg::Line { a: w(a), b: w(b) },
-            Seg2::Arc { center, sweep, .. } => {
-                PathSeg::Arc { a: w(s.start()), center: w(center), axis: plane.normal() * sweep.signum(), angle: sweep.abs() }
-            }
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => PathSeg::Curve { plane: *plane, seg: *s },
-        }
-    }
-
-    /// The path with each free-form curve as the lines of its polyline within 0.01 mm, as the
-    /// sheet sweeps follow it.
-    pub fn flattened(path: &[PathSeg]) -> Vec<PathSeg> {
-        path.iter()
-            .flat_map(|s| match *s {
-                PathSeg::Curve { plane, seg } => {
-                    seg.polyline(1e-2).windows(2).map(|q| PathSeg::Line { a: plane.to_world(q[0]), b: plane.to_world(q[1]) }).collect()
-                }
-                _ => vec![*s],
-            })
-            .collect()
-    }
-
-    /// Which segment of `path` holds the point nearest `q`, and how far (0…1) along it: the one
-    /// search a sweep uses to start where its profile is. `None` for no segments.
-    pub fn nearest(path: &[PathSeg], q: Vec3) -> Option<(usize, f64)> {
-        crate::smlib_sweeps::nearest_on_chain(path, q)
-    }
-
-    /// The unit normal of a plane the whole path lies in, within `tol` radians: the axis of its
-    /// first arc, or else the turn between its first two directions of travel that are not
-    /// parallel, checked against every segment over its whole length: a line's direction, an
-    /// arc's axis, and a free-form segment's control points ([`PathSeg::control_points`]). A
-    /// straight path lies in many planes and gets one of them. `None` for a path that leaves
-    /// every plane, or has no direction. Solidcore decides it
-    /// ([`solidcore_ops::path_plane::plane_normal`]); this reads the segments for it.
-    pub fn plane_normal(path: &[PathSeg], tol: f64) -> Option<Vec3> {
-        use solidcore_ops::path_plane::{PathPlanePiece, PieceFit};
-        let directions = |s: &PathSeg| -> Vec<[f64; 3]> {
-            match s {
-                PathSeg::Line { .. } | PathSeg::Arc { .. } => s.tangents().map(|(a, b)| vec![point3(a), point3(b)]).unwrap_or_default(),
-                _ => (0..=8).filter_map(|i| s.along(f64::from(i) / 8.0).map(|(_, d)| point3(d))).collect(),
-            }
-        };
-        let fit = |s: &PathSeg| match *s {
-            PathSeg::Arc { axis, .. } => PieceFit::Axis(point3(axis)),
-            PathSeg::Line { .. } => PieceFit::Directions(directions(s)),
-            PathSeg::Curve { .. } | PathSeg::Bezier(_) => s.control_points(),
-        };
-        let pieces: Vec<PathPlanePiece> = path
-            .iter()
-            .map(|s| PathPlanePiece {
-                directions: directions(s),
-                arc_axis: if let PathSeg::Arc { axis, .. } = *s { Some(point3(axis)) } else { None },
-                // A sketch line or arc carried as a curve is checked as the line or arc it is.
-                fit: match *s {
-                    PathSeg::Curve { plane, seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) } => fit(&PathSeg::of_sketch(&plane, &seg)),
-                    _ => fit(s),
-                },
-            })
-            .collect();
-        let [x, y, z] = solidcore_ops::path_plane::plane_normal(&pieces, tol)?;
-        Some(Vec3::new(x, y, z))
-    }
-
-    /// A free-form segment as [`PathSeg::plane_normal`] checks it against a plane: its start and
-    /// its control points in space (a rational Bézier span with positive weights lies in their
-    /// hull, so they decide the whole span). A segment that is no free-form span, or a control
-    /// point with no point in space, gives no points, which fit no plane.
-    fn control_points(&self) -> solidcore_ops::path_plane::PieceFit {
-        let Some(b) = self.space_bezier() else {
-            return solidcore_ops::path_plane::PieceFit::ControlPoints { start: point3(self.start()), points: None };
-        };
-        let points = b.ctrl().iter().map(|q| q.project().map(point3)).collect();
-        solidcore_ops::path_plane::PieceFit::ControlPoints { start: point3(b.start()), points }
-    }
-
-    /// Points along the segment (an arc within `tol` of its chords), without its start.
-    pub(crate) fn points_after_start(&self, tol: f64) -> Vec<Vec3> {
-        match *self {
-            PathSeg::Line { b, .. } => vec![b],
-            PathSeg::Curve { plane, seg } => seg.polyline(tol).into_iter().skip(1).map(|q| plane.to_world(q)).collect(),
-            PathSeg::Bezier(b) => b.polyline(tol),
-            PathSeg::Arc { a, center, axis, angle } => {
-                let Some(k) = axis.normalized() else { return vec![a] };
-                let r = (a - center).len();
-                let step = if r > tol { 2.0 * (1.0 - tol / r).acos() } else { angle.abs() };
-                let n = ((angle.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 512);
-                (1..=n).map(|i| rotate_about(a, center, k, angle * i as f64 / n as f64)).collect()
-            }
-        }
-    }
+/// A free-form segment as [`path_plane_normal`] checks it against a plane: its start and
+/// its control points in space (a rational Bézier span with positive weights lies in their
+/// hull, so they decide the whole span). A segment that is no free-form span, or a control
+/// point with no point in space, gives no points, which fit no plane.
+fn control_points(seg: &PathSeg) -> solidcore_ops::path_plane::PieceFit {
+    let Some(b) = seg.space_bezier() else {
+        return solidcore_ops::path_plane::PieceFit::ControlPoints { start: point3(seg.start()), points: None };
+    };
+    let points = b.ctrl().iter().map(|q| q.project().map(point3)).collect();
+    solidcore_ops::path_plane::PieceFit::ControlPoints { start: point3(b.start()), points }
 }
 
 /// A point or a direction as the plain numbers solidcore-ops takes.
 fn point3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
-}
-
-/// `p` turned by `angle` about the unit axis `k` through `center` (right hand).
-pub(crate) fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    let v = p - center;
-    let (s, c) = angle.sin_cos();
-    center + v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
 }
 
 /// [`sweep_with`] through SMLib: its curve sweep for the profile turning with the path or only
