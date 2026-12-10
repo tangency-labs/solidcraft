@@ -2580,8 +2580,10 @@ mod tests {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2972,6 +2974,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });

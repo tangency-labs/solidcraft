@@ -9,6 +9,7 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -80,7 +81,7 @@ impl Grid {
 /// in from the right at its new row (so a new column comes in from the right, and the column
 /// that goes slides back into the first).
 fn slid(from: &Grid, to: &Grid, i: usize, t: f32, room: f32) -> (egui::Vec2, f32) {
-    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).det_powi(3);
     let end = to.at(i);
     if i % from.columns == i % to.columns { (from.at(i) + (end - from.at(i)) * e, 1.0) } else { (egui::vec2(room + (end.x - room) * e, end.y), e) }
 }

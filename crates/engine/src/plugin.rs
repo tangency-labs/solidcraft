@@ -1241,7 +1241,7 @@ impl PluginHost for SolidCraftHost {
             .map(|c| CommandSchema {
                 name: c.id.into(),
                 input_schema: c.contract.map(|c| c.input_schema().to_value()).unwrap_or_else(|| json!({"type":"object"})),
-                output_schema: c.output.map(|f| f().to_value()).unwrap_or(json!({})),
+                output_schema: c.output.map(|f| crate::schema::published_output_schema(c.id, f)).unwrap_or(json!({})),
                 effect: c.effect,
                 group: command_group(c.id).map(String::from),
             })
@@ -1292,7 +1292,12 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                (solidcraft_io::vfs::PathScope::new(folders.iter().cloned()), Some(resolved))
+                let folders = folders.iter().cloned();
+                let scope = match solidcraft_io::vfs::current_scope() {
+                    Some(caller) => solidcraft_io::vfs::PathScope::new(folders).without_hidden().intersect(&caller),
+                    None => solidcraft_io::vfs::PathScope::new(folders).without_hidden(),
+                };
+                (scope, Some(resolved))
             }
             _ => (Default::default(), None),
         };
