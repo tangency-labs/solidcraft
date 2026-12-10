@@ -2219,6 +2219,26 @@ fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
     assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
 }
 
+/// Two components may each hold a plane of one name (#11258). A plane name mapped into the frame
+/// of a command's body is the plane the command takes by that name, the active component's own,
+/// not the first plane of that name in the timeline, which here sits in a moved part.
+#[test]
+fn a_plane_name_two_components_share_maps_the_active_components_own_plane() {
+    let mut s = Session::default();
+    let left = run(&mut s, "component.create", json!({"name": "Left", "grounded": false}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 3, "name": "Mid"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": left["occurrence"], "translate": [0, 0, 4]}));
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": "Mid"}));
+    let world = s.world_state().unwrap();
+    let mut tops: Vec<f64> = world.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| b.mesh().bounds().max.z).collect();
+    tops.sort_by(f64::total_cmp);
+    assert_eq!(tops.len(), 2, "{tops:?}");
+    assert!((tops[0] - 5.0).abs() < 1e-6, "split on Right's Mid (z = 5), not Left's (z = 7): {tops:?}");
+}
+
 /// A revolve in a moved component turns to a plane through its axis given as a plane object
 /// (#8527): read where the view shows it, the plane holds the axis.
 #[test]

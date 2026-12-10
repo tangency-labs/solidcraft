@@ -6852,6 +6852,13 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
+/// Endplate Connector and Frame Member start at the top of the view and take its full height:
+/// the axis view and the view's controls move left of them ([`crate::shell::navigator_clears`]).
+/// Every other dialog starts below the axis view and covers the controls it is dragged over.
+pub(crate) fn takes_full_height(kind: &Kind) -> bool {
+    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_))
+}
+
 /// Show the active dialog (if any), docked flush to an edge of the viewport just below the axis
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
@@ -6869,6 +6876,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_feature_edit(app);
     app.op_check.poll();
     crate::command_sketch::tick(app);
+    // Where last frame's dialog stood, which this frame's view controls were placed around.
+    let placed_around = app.viewport.dialog_rect;
     if app.tree.redefine.is_none() {
         app.viewport.dialog_rect = None;
     }
@@ -6936,7 +6945,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let placement = crate::shell::editor_space(app, vp);
     let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
+    let top = if takes_full_height(&d.kind) {
+        crate::shell::content_rect(app, placement).top()
+    } else {
+        crate::shell::panel_top(app, placement, placement.bottom(), side)
+    };
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
         app.dialog = Some(d);
@@ -7170,8 +7183,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::scenario::publish_target("dialog:card", r);
     }
     // Endplate Connector's Edit Plate window, beside the dialog.
+    let plate_window = |d: &Dialog| match &d.kind {
+        Kind::EndPlate(k) => k.canvas.window_rect,
+        _ => None,
+    };
+    let was = (placed_around, plate_window(&d));
     if let Kind::EndPlate(k) = &mut d.kind {
         crate::end_plate_canvas::show_window(app, ctx, k);
+    }
+    // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
+    // and the window stood last frame: once they move, it takes its place on the next.
+    if takes_full_height(&d.kind) && was != (app.viewport.dialog_rect, plate_window(&d)) {
+        ctx.request_repaint();
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives

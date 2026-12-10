@@ -5129,11 +5129,17 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
             if cu.link.is_some() {
                 continue;
             }
+            // A curve already as asked is not counted (nor is one listed twice).
+            let mut changed = cu.fixed != fix;
             cu.fixed = fix;
-            n += 1;
             if !fix {
                 let ids = cu.kind.point_ids();
+                let held = sk.constraints.len();
                 sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::Fix { p } if ids.contains(&p)));
+                changed |= sk.constraints.len() != held;
+            }
+            if changed {
+                n += 1;
             }
         }
         Ok(FixOutcome { fixed: fix, changed: n, note: only_projected.then(|| PROJECTED_FIXED.to_string()) })
