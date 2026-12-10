@@ -2819,6 +2819,72 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
     assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
 }
 
+/// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
+/// chain: whether a joint's end is grounded is looked up, not searched for through the design on
+/// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
+#[test]
+fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40.0, "width": 40.0, "height": 3.0, "corner": [-20.0, -40.0, 0.0], "operation": "new", "body_name": "BasePlate"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40.0, "width": 40.0, "height": 3.0, "corner": [-20.0, 0.0, 0.0], "operation": "new", "body_name": "LidPlate"}),
+    );
+    run(&mut s, "component.create", json!({"name": "Base", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["BasePlate"], "component": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Lid", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["LidPlate"], "component": "Lid"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "flip": true,
+        "a": {"occurrence": "Base", "point": [0.0, 0.0, 3.0], "z": [1.0, 0.0, 0.0]},
+        "b": {"occurrence": "Lid", "point": [0.0, 0.0, 3.0], "z": [1.0, 0.0, 0.0]}}),
+    );
+    let hinge = s.doc.assembly.joints[0].clone();
+    let lid = s.doc.occurrences.iter().find(|o| o.id == hinge.b.occurrence).unwrap().clone();
+    // 3,000 more lids, each hinged to the one before; the joints are listed from the base out, so
+    // gathering from the far end takes one link a pass.
+    let d = s.doc_mut();
+    let mut next = d.next_id;
+    let mut prev = lid.id;
+    for _ in 0..3000 {
+        let mut o = lid.clone();
+        (o.id, o.name) = (next, format!("Lid:{next}"));
+        let mut j = hinge.clone();
+        (j.id, j.name) = (next + 1, format!("Hinge{}", next + 1));
+        (j.a.occurrence, j.b.occurrence) = (prev, o.id);
+        d.occurrences.push(o);
+        d.assembly.joints.push(j);
+        prev = next;
+        next += 2;
+    }
+    d.next_id = next;
+    let last = s.doc.assembly.joints.last().unwrap().id;
+    let trace = solidcraft_doc::motion::MotionTrace {
+        sketch: 0,
+        wire: String::new(),
+        occurrence: vec![prev],
+        point: solidcraft_doc::joints::JointOrigin::new(prev, hinge.b.snap.clone()),
+        motion: solidcraft_doc::motion::TraceMotion::Joint { joint: last, index: 0, from: json!(0), to: json!(1) },
+        samples: None,
+        seeds: Vec::new(),
+    };
+    let started = std::time::Instant::now();
+    let (occurrences, joints) = super::associative::graph(&s, &trace);
+    let took = started.elapsed();
+    // Every lid, the base the first hinge holds it to, and every hinge.
+    assert_eq!(occurrences, s.doc.occurrences.iter().map(|o| o.id).collect::<std::collections::BTreeSet<u64>>());
+    assert_eq!(joints, s.doc.assembly.joints.iter().map(|j| j.id).collect::<std::collections::BTreeSet<u64>>());
+    assert!(took < std::time::Duration::from_secs(2), "gathering the chain took {took:?}");
+}
+
 #[test]
 fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
     let mut s = slider_and_hinge_with_params();
