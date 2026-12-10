@@ -1052,6 +1052,28 @@ impl std::fmt::Debug for OutlinePrep {
 /// ([`Body::outline_prepared`]).
 pub const OUTLINE_TRIM_SAMPLES: usize = 1024;
 
+/// Points measured per kernel pass by [`Body::faces_at_points`] and [`Body::faces_and_dists_at`]:
+/// a pass holds a distance per face for each of its points, so this bounds its memory.
+const NEAR_POINTS_PER_PASS: usize = 64;
+
+/// The nearest of the faces answered near a point, as `(distance, face)`; the first in face order
+/// on a tie.
+fn nearest(near: impl IntoIterator<Item = (usize, f64)>) -> Option<(f64, usize)> {
+    near.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// The face holding a point within `tolerance`, from the faces answered near it
+/// ([`Body::face_at_point`]).
+fn holding(near: Vec<(usize, f64)>, tolerance: f64) -> Option<usize> {
+    nearest(near).filter(|(d, _)| *d <= tolerance).map(|(_, face)| face)
+}
+
+/// The nearest face within `tol` of a point, from the faces answered near it
+/// ([`Body::face_and_dist_at`]).
+fn nearest_within(near: Vec<(usize, f64)>, tol: f64) -> Option<(f64, usize)> {
+    nearest(near.into_iter().filter(|(_, d)| *d <= tol))
+}
+
 /// The relative accuracy [`Body::face_area`] asks solidcore for. Its estimate is cautious: on a
 /// cut sphere 1e-6 already lands within 1e-15 of the exact area; 1e-8 keeps a margin for other
 /// surfaces at about 2 ms for a sphere face (#22556).
@@ -2332,17 +2354,17 @@ impl Body {
         if !p.is_finite() {
             return None;
         }
-        let form = self.ops_body()?;
-        let (ops, order) = &*form;
-        let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], tol).ok()?;
-        dists
-            .into_iter()
-            .enumerate()
-            .filter_map(|(f, row)| {
-                let d = row.first().copied().flatten()?;
-                (d <= tol).then_some((d, f))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+        nearest_within(self.face_distances_near(p, tol).ok()?, tol)
+    }
+
+    /// [`Body::face_and_dist_at`] of each of `pts`, in order, from one kernel pass for many points
+    /// instead of one per point. A point that is not finite has no face, as its own call answers,
+    /// and only the finite points are measured. `Err` where the pass fails (a face the kernel
+    /// cannot measure near any of the points): each point's own call still answers then.
+    pub fn faces_and_dists_at(&self, pts: &[Vec3], tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        let finite: Vec<Vec3> = pts.iter().copied().filter(|p| p.is_finite()).collect();
+        let mut near = self.face_distances_near_each(&finite, tol, |near| nearest_within(near, tol))?.into_iter();
+        Ok(pts.iter().map(|p| if p.is_finite() { near.next().flatten() } else { None }).collect())
     }
 
     /// Each face's box, in face order ([`solidcore_ops::Body::face_boxes`]): a point further
@@ -2361,7 +2383,15 @@ impl Body {
     /// every face (or a mesh body) holds no B-rep face.
     pub fn face_at_point(&self, p: Vec3) -> Result<Option<usize>> {
         let tolerance = self.tolerance();
-        Ok(self.nearest_face_query(p, tolerance)?.filter(|(d, _)| *d <= tolerance).map(|(_, face)| face))
+        Ok(holding(self.face_distances_near(p, tolerance)?, tolerance))
+    }
+
+    /// [`Body::face_at_point`] of each of `pts`, in order, from one kernel pass for many points
+    /// instead of one per point. `Err` where the pass fails, as [`Body::faces_and_dists_at`], and
+    /// for a point that is not finite, as `face_at_point` fails for it.
+    pub fn faces_at_points(&self, pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        let tolerance = self.tolerance();
+        self.face_distances_near_each(pts, tolerance, |near| holding(near, tolerance))
     }
 
     /// The face nearest `p` by exact trimmed-face distance, provided it lies within `reach`.
@@ -2383,14 +2413,35 @@ impl Body {
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
     fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
-        let Some(form) = self.ops_body() else { return Ok(Vec::new()) };
+        Ok(self.face_distances_near_each(&[p], reach, |near| near)?.pop().unwrap_or_default())
+    }
+
+    /// `answer` of [`Body::face_distances_near`] for each of `pts`, in order, a kernel pass per
+    /// [`NEAR_POINTS_PER_PASS`] points. The kernel measures each point on its own (which faces'
+    /// boxes it reaches, its distance to each), so a point answers as it does alone. Each pass is
+    /// reduced to its points' answers before the next, so its distances are held for one pass only.
+    fn face_distances_near_each<T>(&self, pts: &[Vec3], reach: f64, answer: impl Fn(Vec<(usize, f64)>) -> T) -> Result<Vec<T>> {
+        let Some(form) = self.ops_body() else { return Ok(pts.iter().map(|_| answer(Vec::new())).collect()) };
         let (ops, order) = &*form;
-        let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
-        Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
+        let mut out = Vec::new();
+        for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
+            let xyz: Vec<[f64; 3]> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
+            let mut near = vec![Vec::new(); chunk.len()];
+            for (f, row) in dists.into_iter().enumerate() {
+                for (faces, d) in near.iter_mut().zip(row) {
+                    if let Some(d) = d {
+                        faces.push((f, d));
+                    }
+                }
+            }
+            out.extend(near.into_iter().map(&answer));
+        }
+        Ok(out)
     }
 
     fn nearest_face_query(&self, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
-        Ok(self.face_distances_near(p, reach)?.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)))
+        Ok(nearest(self.face_distances_near(p, reach)?))
     }
 
     /// Where the rim of `faces` cuts `outline`, a curve over `interval` lying in the plane through

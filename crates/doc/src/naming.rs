@@ -1552,32 +1552,62 @@ pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
 /// does). Resolve against the exact trimmed faces: a display chord can put a point near a round
 /// rim nearer the adjacent wall and save that wall's name instead.
 pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
-    pts.iter()
-        .map(|p| {
-            // Exact distances of a point on two faces at once (walls touching along a line) differ
-            // only by rounding: within `ON` the first body's face is the one, as it is at 0.
-            const ON: f64 = 1e-9;
-            let mut best: Option<(f64, String)> = None;
-            for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-                // A point on a body's face, found by exact geometry, names that face (#20260).
-                if let Some(f) = b.body.face_at_point(*p).ok().flatten() {
-                    best = Some((0.0, face_names(b).get(f).cloned().unwrap_or_default()));
-                    break;
-                }
-                let tol = (b.body.size() * 1e-3).max(1e-3);
-                if let Some((d, f)) = b.body.face_and_dist_at(*p, tol)
-                    && best.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
-                {
-                    let name = face_names(b).get(f).cloned().unwrap_or_default();
-                    best = Some((d, name));
-                    if d <= ON {
-                        break;
-                    }
+    // Exact distances of a point on two faces at once (walls touching along a line) differ
+    // only by rounding: within `ON` the first body's face is the one, as it is at 0.
+    const ON: f64 = 1e-9;
+    // Each point goes through the bodies in order until one settles it, as it would alone. The
+    // points still open at a body are measured on it in one kernel call rather than one each (a
+    // point's distances depend on that point alone); should that call fail, each point is
+    // measured alone, as before.
+    let mut best: Vec<Option<(f64, String)>> = vec![None; pts.len()];
+    let mut open: Vec<(usize, Vec3)> = pts.iter().copied().enumerate().collect();
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        if open.is_empty() {
+            break;
+        }
+        let name = |f: usize| face_names(b).get(f).cloned().unwrap_or_default();
+        // A point on a body's face, found by exact geometry, names that face (#20260).
+        let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+        #[cfg(test)]
+        tests::record_face_calls(1);
+        let held = b.body.faces_at_points(&at).unwrap_or_else(|_| {
+            #[cfg(test)]
+            tests::record_face_calls(at.len());
+            at.iter().map(|p| b.body.face_at_point(*p).ok().flatten()).collect()
+        });
+        let mut rest = Vec::new();
+        for ((i, p), f) in open.into_iter().zip(held) {
+            match (f, best.get_mut(i)) {
+                (Some(f), Some(slot)) => *slot = Some((0.0, name(f))),
+                _ => rest.push((i, p)),
+            }
+        }
+        open = Vec::new();
+        if rest.is_empty() {
+            continue;
+        }
+        let tol = (b.body.size() * 1e-3).max(1e-3);
+        let at: Vec<Vec3> = rest.iter().map(|(_, p)| *p).collect();
+        #[cfg(test)]
+        tests::record_face_calls(1);
+        let near = b.body.faces_and_dists_at(&at, tol).unwrap_or_else(|_| {
+            #[cfg(test)]
+            tests::record_face_calls(at.len());
+            at.iter().map(|p| b.body.face_and_dist_at(*p, tol)).collect()
+        });
+        for ((i, p), hit) in rest.into_iter().zip(near) {
+            if let (Some((d, f)), Some(slot)) = (hit, best.get_mut(i))
+                && slot.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
+            {
+                *slot = Some((d, name(f)));
+                if d <= ON {
+                    continue;
                 }
             }
-            best.map(|(_, name)| name).unwrap_or_default()
-        })
-        .collect()
+            open.push((i, p));
+        }
+    }
+    best.into_iter().map(|b| b.map(|(_, name)| name).unwrap_or_default()).collect()
 }
 
 /// [`face_names_at`] for the pick of a face to thread. A pick on a rim of a cylinder lies on the
@@ -1793,6 +1823,19 @@ mod tests {
 
     fn take_warm_jobs() -> usize {
         WARM_JOBS.with(|jobs| jobs.replace(0))
+    }
+
+    thread_local! {
+        static FACE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Kernel calls [`face_names_at`] makes to find the faces at its points.
+    pub(super) fn record_face_calls(n: usize) {
+        FACE_CALLS.with(|calls| calls.set(calls.get() + n));
+    }
+
+    fn take_face_calls() -> usize {
+        FACE_CALLS.with(|calls| calls.replace(0))
     }
 
     fn lookup_bodies() -> ModelState {
@@ -2527,5 +2570,111 @@ mod tests {
         assert_eq!(mv2.names, naive_vertex_names(&from_mesh));
         assert_eq!(mv2.incident.len(), from_mesh.body.record().vertices.len());
         assert_eq!(locate_vertex(&from_mesh, &mv2.names[0], Vec3::ZERO).unwrap().vertex, 0);
+    }
+
+    /// [`face_names_at`] as it was before #28832: each point asked of each body on its own.
+    fn face_names_at_one_by_one(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
+        const ON: f64 = 1e-9;
+        let name = |b: &ModelBody, f: usize| face_names(b).get(f).cloned().unwrap_or_default();
+        let one = |p: &Vec3| {
+            let mut best: Option<(f64, String)> = None;
+            for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+                record_face_calls(1);
+                if let Some(f) = b.body.face_at_point(*p).ok().flatten() {
+                    return name(b, f);
+                }
+                record_face_calls(1);
+                let tol = (b.body.size() * 1e-3).max(1e-3);
+                if let Some((d, f)) = b.body.face_and_dist_at(*p, tol)
+                    && best.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
+                {
+                    best = Some((d, name(b, f)));
+                    if d <= ON {
+                        break;
+                    }
+                }
+            }
+            best.map(|(_, n)| n).unwrap_or_default()
+        };
+        pts.iter().map(one).collect()
+    }
+
+    const HOLES: [(f64, f64); 9] = [(15., 15.), (15., 45.), (15., 75.), (45., 15.), (45., 45.), (45., 75.), (75., 15.), (75., 45.), (75., 75.)];
+
+    /// A 90 x 90 x 10 plate with a through hole of radius 4 at each of [`HOLES`].
+    fn holed_plate() -> solidcraft_kernel::Body {
+        let mut plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(90., 90., 10.)).unwrap();
+        for (x, y) in HOLES {
+            let hole = solidcraft_kernel::cylinder(Vec3::new(x, y, -1.), Vec3::Z, 4., 12.).unwrap();
+            plate = solidcraft_kernel::boolean(&plate, &hole, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        }
+        plate
+    }
+
+    /// #28832: the walls picked in a body's holes are found in one kernel call, where each pick
+    /// took one of its own, and named as before; picks just off the walls take a second call.
+    #[test]
+    fn face_names_at_asks_a_body_once_for_all_its_picks() {
+        let st = ModelState::default().with_bodies(vec![ModelBody::new("Plate".into(), holed_plate(), 1)]);
+        let walls: Vec<Vec3> = HOLES.iter().map(|&(x, y)| Vec3::new(x + 4., y, 5.)).collect();
+        let near: Vec<Vec3> = HOLES.iter().map(|&(x, y)| Vec3::new(x + 3.995, y, 5.)).collect();
+        for (pts, calls) in [(&walls, (9, 1)), (&near, (18, 2))] {
+            take_face_calls();
+            let old = face_names_at_one_by_one(&st, pts);
+            let old_calls = take_face_calls();
+            assert_eq!(face_names_at(&st, pts), old);
+            assert_eq!((old_calls, take_face_calls()), calls);
+            let named: std::collections::HashSet<&String> = old.iter().filter(|n| !n.is_empty()).collect();
+            assert_eq!(named.len(), 9, "a wall each: {old:?}");
+        }
+    }
+
+    /// #28832: over bodies that share a wall, overlap and skip a mesh, points on, near and off
+    /// their faces, repeated, at corners and not finite are named as one at a time names them.
+    #[test]
+    fn face_names_at_names_many_points_as_one_at_a_time() {
+        let side = solidcraft_kernel::box_solid(Vec3::new(90., 0., 0.), Vec3::new(120., 30., 10.)).unwrap();
+        let pin = solidcraft_kernel::cylinder(Vec3::new(15., 15., -5.), Vec3::Z, 4., 20.).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
+        let st = ModelState::default().with_bodies(vec![
+            ModelBody::new("Plate".into(), holed_plate(), 1),
+            ModelBody::new("Mesh".into(), mesh, 2),
+            ModelBody::new("Side".into(), side, 3),
+            ModelBody::new("Pin".into(), pin, 4),
+        ]);
+        let mut seed: u64 = 28832;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut pts = Vec::new();
+        for k in 0..120 {
+            // A point on a face (the plate's top, a hole's wall, the shared wall) or anywhere,
+            // moved off it by about one of the tolerances in play.
+            let on = match k % 4 {
+                0 => Vec3::new(next() * 120., next() * 30., 10.),
+                1 => {
+                    let (x, y) = HOLES[(next() * 9.) as usize % 9];
+                    let a = next() * std::f64::consts::TAU;
+                    Vec3::new(x + 4. * a.cos(), y + 4. * a.sin(), next() * 10.)
+                }
+                2 => Vec3::new(90., next() * 30., next() * 10.),
+                _ => Vec3::new(next() * 130. - 5., next() * 100. - 5., next() * 20. - 5.),
+            };
+            let step = [0., 1e-12, 1e-9, 1e-6, 1e-3, 0.05, 0.2, 1.][(next() * 8.) as usize % 8];
+            pts.push(Vec3::new(on.x + (next() - 0.5) * step, on.y + (next() - 0.5) * step, on.z + (next() - 0.5) * step));
+        }
+        pts.extend([Vec3::ZERO, Vec3::new(90., 0., 10.), Vec3::new(45., 0., 10.), Vec3::new(90., 30., 0.), Vec3::new(19., 15., 10.)]);
+        pts.extend_from_within(..10);
+        let finite = face_names_at_one_by_one(&st, &pts);
+        assert_eq!(face_names_at(&st, &pts), finite);
+        // What `face_point_names` relies on to name its points in one call: each alone, the same.
+        let alone: Vec<String> = pts.iter().flat_map(|p| face_names_at(&st, std::slice::from_ref(p))).collect();
+        assert_eq!(alone, finite);
+        assert!(finite.iter().filter(|n| !n.is_empty()).count() > pts.len() / 3, "too few points on a face: {finite:?}");
+        // A point that is not finite fails the pass for the face holding each point (each is then
+        // asked alone); the pass for the nearest face within reach answers it with none.
+        pts.extend([Vec3::new(f64::NAN, 0., 5.), Vec3::new(f64::INFINITY, 1., 1.), Vec3::new(1e300, 0., 0.)]);
+        assert_eq!(face_names_at(&st, &pts), face_names_at_one_by_one(&st, &pts));
     }
 }
