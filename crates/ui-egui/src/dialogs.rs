@@ -3142,7 +3142,10 @@ impl Dialog {
                 *at = None;
             }
         }
-        if let Some(key) = stored_input_reference_key(self, self.active) {
+        // A list keeps the saved reference of each row still picked (`saved_rows`).
+        if let Some(key) = stored_input_reference_key(self, self.active)
+            && !self.active_input().is_some_and(|i| i.multi)
+        {
             self.extra.remove(key);
         }
         // A plane picked again is a new pick: an older face plane no longer keeps its origin.
@@ -3246,7 +3249,9 @@ impl Dialog {
         if sels.is_empty() {
             return;
         }
-        if let Some(key) = stored_input_reference_key(self, self.active) {
+        if let Some(key) = stored_input_reference_key(self, self.active)
+            && !self.active_input().is_some_and(|i| i.multi)
+        {
             self.extra.remove(key);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
@@ -3504,10 +3509,6 @@ impl Dialog {
                 gone.extend(fillet_edges(s, seed, true));
             }
             gone.extend(seeds);
-        }
-        // As a pick does, a removed row replaces the saved references of an edit.
-        if let Some(key) = stored_input_reference_key(self, i) {
-            self.extra.remove(key);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, i);
         clear_hole_saved_targets(self, i);
@@ -7840,6 +7841,18 @@ pub(crate) fn right_click(app: &mut SolveApp) {
     app.dialog = Some(d);
 }
 
+/// Where an edited list input keeps the rows its saved references (under `key`) were shown as.
+fn saved_rows_key(key: &str) -> String {
+    format!("{key}:shown")
+}
+
+/// An edited list input's saved references, each with the row it was shown as: a row still
+/// picked sends its own reference, so a fixed point or a component origin stays what it was.
+fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
+    let list = |k: &str| d.extra.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    list(&saved_rows_key(key)).into_iter().zip(list(key)).filter_map(|(shown, saved)| Some((serde_json::from_value(shown).ok()?, saved))).collect()
+}
+
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
@@ -7848,7 +7861,10 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     if !input.items.is_empty() {
         return false;
     }
-    // Otherwise a list parameter takes everything picked.
+    // A list parameter takes everything picked: `feature_commands` never falls back for it.
+    if input.multi {
+        return true;
+    }
     let Kind::Construct { keys, .. } = &d.kind else { return true };
     !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
 }
@@ -10259,17 +10275,20 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
-                    // An edited list keeps its saved references until its picks change.
-                    if let Some(saved) = d.extra.get(*key) {
-                        p.insert((*key).to_string(), saved.clone());
-                        continue;
-                    }
                     // A list parameter takes everything picked: two points or twenty, in any order.
                     let picked = sels(d, i);
                     if picked.len() < 2 {
                         return Err(format!("pick two or more {}", input.to_lowercase()));
                     }
-                    let refs = picked.iter().map(|sel| construct_ref(app, sel)).collect::<Result<Vec<_>, _>>()?;
+                    // An edited list's rows still picked keep their saved references.
+                    let mut saved = saved_rows(d, key);
+                    let refs = picked
+                        .iter()
+                        .map(|sel| match saved.iter().position(|(shown, _)| shown == sel) {
+                            Some(row) => Ok(saved.remove(row).1),
+                            None => construct_ref(app, sel),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     p.insert((*key).to_string(), Value::Array(refs));
                     continue;
                 }
@@ -14014,19 +14033,29 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             for (key, reference) in refs {
                 let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
                 let Ok(saved) = serde_json::to_value(reference) else { continue };
+                if input.multi {
+                    // Each saved point shows as a row, a component's origin too, and keeps its
+                    // reference with it (`saved_rows`).
+                    let pick = {
+                        let _world = WorldRefill::start();
+                        point_pick(s, reference)
+                    };
+                    let Ok(shown) = serde_json::to_value(&pick) else { continue };
+                    input.items.push(pick);
+                    for (k, value) in [(key.to_string(), saved), (saved_rows_key(key), shown)] {
+                        match d.extra.get_mut(&k) {
+                            Some(Value::Array(list)) => list.push(value),
+                            _ => {
+                                d.extra.insert(k, Value::Array(vec![value]));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let pick = {
                     let _world = WorldRefill::start();
                     saved_pick(s, reference)
                 };
-                if input.multi {
-                    input.items.extend(pick);
-                    if let Some(Value::Array(list)) = d.extra.get_mut(key) {
-                        list.push(saved);
-                    } else {
-                        d.extra.insert(key.into(), Value::Array(vec![saved]));
-                    }
-                    continue;
-                }
                 if let Some(pick) = pick {
                     input.items = vec![pick];
                 }
