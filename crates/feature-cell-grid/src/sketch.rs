@@ -39,6 +39,7 @@
 //! exactly (the same trimming as the built-in cells, which needs no convexity). [`Clip::Snap`] is
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
@@ -170,10 +171,10 @@ fn centroid(prims: &[Prim]) -> Vec2 {
                 continue;
             }
             let s = 0.5 * r * r * flat * sweep.signum();
-            let dist = 4.0 * r * ((theta / 2.0).sin()).powi(3) / (3.0 * flat);
+            let dist = 4.0 * r * ((theta / 2.0).det_sin()).det_powi(3) / (3.0 * flat);
             let mid = a0 + sweep / 2.0;
             area += s;
-            moment += (c + Vec2::new(mid.cos(), mid.sin()) * dist) * s;
+            moment += (c + Vec2::new(mid.det_cos(), mid.det_sin()) * dist) * s;
         }
     }
     if area.abs() > 1e-300 { moment / area } else { poly_centroid(&pts) }
@@ -187,7 +188,7 @@ fn theta_minus_sin(theta: f64) -> f64 {
         let t2 = theta * theta;
         theta * t2 / 6.0 * (1.0 - t2 / 20.0 * (1.0 - t2 / 42.0 * (1.0 - t2 / 72.0)))
     } else {
-        theta - theta.sin()
+        theta - theta.det_sin()
     }
 }
 
@@ -198,7 +199,7 @@ fn reach_of(prims: &[Prim]) -> f64 {
     for p in prims {
         m = m.max(p.start().length()).max(p.end().length());
         if let Prim::Arc { c, r, .. } = *p
-            && p.contains_angle(c.y.atan2(c.x), 0.0)
+            && p.contains_angle(c.y.det_atan2(c.x), 0.0)
         {
             m = m.max(c.length() + r);
         }

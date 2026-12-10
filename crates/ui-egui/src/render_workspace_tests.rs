@@ -1,5 +1,6 @@
 use super::*;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use egui::Color32;
 use solidcraft_engine::Session;
 
@@ -380,7 +381,7 @@ fn environment_ring_drag_is_one_undo_snaps_and_never_navigates_the_camera() {
     environment::commit_environment(&mut h.app, json!({"rotation_deg":170})).unwrap();
     environment_ring_frame(&mut h, Modifiers::NONE, vec![]);
     let ring = h.app.render_workspace.view.environment_ring.geometry.unwrap();
-    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().cos(), degrees.to_radians().sin()) * ring.radius;
+    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * ring.radius;
     let press = at(0.0);
     let before = h.app.session.doc.clone();
     let camera = h.app.cam;
@@ -761,6 +762,26 @@ fn render_workspace_frame_aspect_fits_a_progressive_cpu_shot() {
     assert!(saved.job.is_none());
     assert_eq!((saved.width, saved.height), (1360, 765));
     super::cpu::validate_progressive_image(&h.app).unwrap();
+}
+
+/// A saved shot that is not the workspace's, with fixed CPU sampling (Compact, 16 primary
+/// samples, supersampling 2): 16:9 at 1360 × 765 traces 2720 × 1530 × 16 = 66,585,600 camera
+/// samples, over Compact's 16,777,216, so the button sets 672 × 378 (16,257,024; the next step
+/// up, 688 × 387, is 17,040,384), which Render takes once the shot is active.
+#[test]
+fn render_workspace_frame_aspect_fits_a_saved_fixed_sampling_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","primary_samples":16,"supersampling":2}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    assert_ne!(h.app.render_workspace.view.name, "Hero");
+    shot::choose_aspect(&mut h.app, "Hero", 0).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (672, 378));
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    assert_eq!(h.app.render_workspace.view.method, super::ImageMethod::CpuRaytrace);
+    assert_eq!(h.app.render_workspace.view.studio.supersampling, 2);
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+    assert!(super::cpu::validate_image_size(&h.app, 688, 387).is_err());
 }
 
 #[test]
@@ -1475,8 +1496,8 @@ fn opaque_pbr_product_gpu_and_cpu_share_color_and_material_semantics() {
 fn product_preview_lights_decode_simple_colours_as_the_cpu_image_does() {
     use solidcraft_viewport::StandardView;
     // The CPU image's transfer (`job::image` decode/encode, `studio::tone_map`).
-    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
-    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).det_powf(2.4) };
+    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.det_powf(1.0 / 2.4) - 0.055 };
     // One uniform light of radiance π: every lit pixel is the albedo itself, whatever its normal.
     let mut light = [0.0_f32; 16];
     light[3] = 4.0;
@@ -2482,6 +2503,51 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
         assert!(decode_image(png.get_ref(), width, height).is_err(), "{width}x{height}");
     }
     assert!(decode_image(b"invalid PNG", 2, 1).is_err());
+}
+
+#[test]
+fn only_penumbra_accepts_proportional_tiled_checkpoint_dimensions() {
+    let penumbra = solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    for (sensor, checkpoint) in [([1920, 1080], [240, 135]), ([1921, 1081], [480, 270]), ([1, 8192], [1, 256])] {
+        assert!(checkpoint_size_matches(penumbra, sensor, checkpoint));
+        assert!(!checkpoint_size_matches("gpu-path", sensor, checkpoint));
+        assert!(!checkpoint_size_matches("cpu-raytrace", sensor, checkpoint));
+    }
+    assert!(checkpoint_size_matches("gpu-path", [1920, 1080], [1920, 1080]));
+    for bad in [[0, 135], [240, 136], [240, 1080], [3840, 2160]] {
+        assert!(!checkpoint_size_matches(penumbra, [1920, 1080], bad));
+    }
+}
+
+#[test]
+fn reduced_penumbra_checkpoint_disables_actual_size_until_exact_final() {
+    let mut h = Harness::new();
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    enter(&mut h.app, true).unwrap();
+    let final_frame = h.app.session.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+    let mut info = final_frame.info.clone();
+    info.executor = solidcraft_engine::render::ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+    (info.width, info.height) = (258, 131);
+    let load = |name, size| h.ctx.load_texture(name, egui::ColorImage::filled(size, Color32::BLACK), egui::TextureOptions::LINEAR);
+    h.app.render_workspace.view.job = Some(job);
+    h.app.render_workspace.preview_image = Some(PreviewImage {
+        info: PreviewInfo { frame_sequence: 1, samples_per_pixel: 3, adaptive: None, frame: info.clone() },
+        sensor_size: [517, 263],
+        image: Ok(load("provisional", [258, 131])),
+    });
+    let display = displayed_image(&h.app).unwrap();
+    assert_eq!(display.sensor_size, [517, 263]);
+    assert!(reduced_display(&h.app));
+    assert!(h.app.run("render.result.view", json!({"view":"actual"})).is_err());
+
+    // A native-sized final replaces the checkpoint and makes Actual available.
+    h.app.render_workspace.preview_image = None;
+    (info.width, info.height) = (517, 263);
+    h.app.render_workspace.image_info = Some(info);
+    h.app.render_workspace.image = Some((job, Ok(load("final", [517, 263]))));
+    assert!(!reduced_display(&h.app));
+    h.app.run("render.result.view", json!({"view":"actual"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Actual);
 }
 
 #[test]
@@ -11520,7 +11586,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         let draft = light::editor_draft(&h.app).unwrap();
         assert_eq!(draft.0, "directional:0");
-        assert_eq!(draft.2, 3.0_f64.log2());
+        assert_eq!(draft.2, 3.0_f64.det_log2());
         assert_eq!(draft.3, 0.0);
         h.step(&json!({"click":{"handle":"render:tree:lights"}})).unwrap();
         click_gpu_light_add(&mut h, "sun");
@@ -11543,7 +11609,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         h.step(&json!({"click":{"handle":"render:tree:light:1"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:1".into()));
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.det_log2());
         let document = h.app.session.doc.clone();
         let visibility = h.app.render_workspace.view.lights.visibility.clone();
         let selected = h.app.render_workspace.view.selection.clone();
@@ -11653,7 +11719,7 @@ fn verified_numerical_light_undo_redo_preserves_same_source_visibility_and_selec
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         assert!(h.app.render_workspace.view.lights.visibility.muted.contains("directional:0"));
         assert_eq!(light::rows(&h.app).unwrap()[0].intensity, intensity);
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.det_log2());
     }
 }
 

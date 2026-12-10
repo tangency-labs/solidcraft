@@ -102,7 +102,12 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 /// just under the round's tube, the case the stall stop above was added for; measured
 /// 2026-11-15, release build) is not refused either: its two certificates take 23 halvings
 /// of 209 and 19 of 188, and it builds the same body, to every printed digit, with the budget
-/// lifted. A budget predicted from each span's own bound (a halving
+/// lifted. The longest measured round, a curvature-continuous fillet along a car body's 6.4 m
+/// shoulder (`solidcore-ops/tests/fillet_sheets_long_run.rs`, measured 2026-12-09 with the
+/// budget lifted), certifies after 928 halvings on 130 first spans, 7.1 per first span, in six
+/// rounds, and builds (G2 with both sheets). Under two levels per first span its budget was
+/// 518 and it was refused at 301 halvings; four levels give it 2,078 (2.24 times). A budget
+/// predicted from each span's own bound (a halving
 /// divides a proved span's bound by 16, the Hermite remainder's `h^4`) was tried before #16652
 /// and did not refuse that round: once proved, its spans converge at that rate, so the
 /// prediction allowed its whole cost. Counted, not timed: the kernel has no clock, and a count
@@ -110,10 +115,15 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 pub const GN_HALVING_BUDGET: usize = 128;
 
 /// The halvings a G^n section certificate may make per first span, beyond
-/// [`GN_HALVING_BUDGET`]: three, two full levels of halving (a span halved, then both its
-/// halves), so a long round that needs two levels on every first span builds on the per-span
-/// part alone, however many first spans it has.
-pub const GN_HALVINGS_PER_SPAN: usize = 3;
+/// [`GN_HALVING_BUDGET`]: fifteen, four full levels of halving (1 + 2 + 4 + 8: a span halved,
+/// then its halves, its quarters and its eighths), so a long round that needs four levels on
+/// every first span builds on the per-span part alone, however many first spans it has. Four,
+/// not two: the 6.4 m shoulder round (see [`GN_HALVING_BUDGET`]) needs 7.1 halvings per first
+/// span, more than the 3 of two levels; with three levels (7) it would fit only through the
+/// fixed part, by 1.12 times. Each level divides a proved span's bound by 16 or more in the
+/// typical case (the Hermite remainder's `h^4`), so four levels cover a first span up to
+/// 16^4 = 65,536 times over its target.
+pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
@@ -3167,8 +3177,8 @@ mod tests {
 
     /// The certificate's work budget ([`GN_HALVING_BUDGET`], [`GN_HALVINGS_PER_SPAN`]): the
     /// ball of radius 2 at the root of a cylinder of radius 8 standing on a plane (as in
-    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-3 after halving `h` = 15
-    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 3` beyond the
+    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-4 after halving `h` = 29
+    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 15` beyond the
     /// per-span allowance) it builds the same certificate; with one less the round that would
     /// pass it is refused as not certified ([`BlendFailure::NotCertified`], status `SM_ERR`),
     /// and no fallback may swallow the refusal. On its own thread with a larger stack: the
@@ -3177,14 +3187,14 @@ mod tests {
     fn a_certificate_past_its_work_budget_is_refused_not_certified() {
         std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(|| work_budget_case(1, 1e-3))
+            .spawn(|| work_budget_case(1, 1e-4))
             .unwrap()
             .join()
             .unwrap();
     }
 
     /// A round that halves every first span through two full levels builds on the per-span
-    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], three halvings per first span): the
+    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
     /// at 1e-6 halves each first span and then both its halves, 48 halvings, and builds with
     /// the fixed part [`GN_HALVING_BUDGET`] set to 0. That is the budget a round on many first
@@ -3200,7 +3210,7 @@ mod tests {
                 built.unwrap();
                 let first = g.certified_spans - g.halvings;
                 assert_eq!((first, g.halvings), (16, 3 * 16));
-                assert_eq!(GN_HALVINGS_PER_SPAN, 3);
+                assert_eq!(GN_HALVINGS_PER_SPAN, 15);
             })
             .unwrap()
             .join()

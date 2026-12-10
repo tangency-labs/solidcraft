@@ -7,6 +7,7 @@
 //! `Session::preview_world` (shipped in #4455); these tests pin the placement of the cut tool
 //! the preview draws.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -93,7 +94,7 @@ fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors,
     for k in 0..3 {
         assert!((mid[k] - want[k]).abs() < 0.1, "tool centre {mid:?}, want {want:?} (the local-frame bug drew it centred near {buggy:?})");
     }
-    let off = ((mid[0] - buggy[0]).powi(2) + (mid[1] - buggy[1]).powi(2) + (mid[2] - buggy[2]).powi(2)).sqrt();
+    let off = ((mid[0] - buggy[0]).det_powi(2) + (mid[1] - buggy[1]).det_powi(2) + (mid[2] - buggy[2]).det_powi(2)).sqrt();
     assert!(off > 15.0, "the tool sits at the component-local place the bug drew it ({buggy:?}, off by {off})");
     let want_span = [22.0, 6.0, 5.0];
     for k in 0..3 {

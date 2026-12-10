@@ -59,6 +59,81 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// A coarse operand can carry a wide tolerance on an edge well away from the join.
+/// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
+/// the third plane while the exact boundary of the box is unchanged.
+#[test]
+fn a_union_keeps_a_carried_edge_within_the_results_tolerance_limit() {
+    use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+    all_fixes();
+    let fine = make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let fine_tolerance = fine.to_record().unwrap().0.tolerance;
+    let (mut coarse, _) = make_box([1.0, 1.0, 1.0], [2.0, 2.0, 2.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    coarse.tolerance = 4.0 * fine_tolerance;
+    for edge in &mut coarse.edges {
+        edge.tolerance = coarse.tolerance;
+    }
+    for vertex in &mut coarse.vertices {
+        vertex.tolerance = coarse.tolerance;
+    }
+    let wide = 2.0 * LARGE_SMALL_SIZE_RATIO * fine_tolerance;
+    let edge = coarse
+        .edges
+        .iter_mut()
+        .find(|edge| {
+            edge.vertices
+                .iter()
+                .all(|&v| coarse.vertices[v as usize].point[0] == 3.0)
+        })
+        .unwrap();
+    edge.tolerance = wide;
+    for v in edge.vertices {
+        coarse.vertices[v as usize].tolerance = wide;
+    }
+    let [displaced, fixed] = edge.vertices.map(|v| v as usize);
+    let fixed = coarse.vertices[fixed].point;
+    for delta in [0.0, 0.001] {
+        let mut operand = coarse.clone();
+        let vertex = &mut operand.vertices[displaced];
+        vertex.point[0] -= delta;
+        let point = vertex.point;
+        let gap = 3.0 - point[0];
+        let (operand, _) = Body::from_record(&operand, true).unwrap();
+        assert!(operand.check(CheckLevel::All).unwrap().is_valid());
+
+        let joined = boolean(fine.copy().unwrap(), operand, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        // The overlap is a unit cube. Both boxes keep all six faces. Two original
+        // corners are interior and six vertices lie on the intersection, so V = 20.
+        // The boundary has one shell of genus zero, so E = V + F - 2 = 30.
+        one_valid_solid_of_volume(&joined, [12, 30, 20], 2.0 * 8.0 - 1.0, 1e-10);
+        let (result, _) = joined.to_record().unwrap();
+        assert_eq!(result.shells.len(), 1);
+        assert_eq!(result.tolerance, fine_tolerance);
+        let kept_edge = result
+            .edges
+            .iter()
+            .find(|edge| {
+                let [a, b] = edge.vertices.map(|v| result.vertices[v as usize].point);
+                [a, b] == [point, fixed] || [b, a] == [point, fixed]
+            })
+            .unwrap();
+        let kept_vertex = result.vertices.iter().find(|v| v.point == point).unwrap();
+        // The vertex check requires twice the gap to x = 3. The record stores twice
+        // that local zone width as its intersection tolerance. The kept edge covers
+        // the vertex bound as well.
+        for width in [kept_edge.tolerance, kept_vertex.tolerance] {
+            assert!(width >= 4.0 * gap, "{width} for gap {gap}");
+            assert!(width < LARGE_SMALL_SIZE_RATIO * fine_tolerance);
+        }
+    }
+}
+
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
 #[test]
 fn a_union_of_overlapping_collars_keeps_both_input_bodies() {
@@ -9478,6 +9553,34 @@ fn cone_cut_flat_through_its_rim() -> Body {
     boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap()
 }
 
+/// Exact rim contact must keep the plane/cone section analytic, not fit it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed-form reference point
+fn plane_touching_a_cone_rim_keeps_its_exact_hyperbola() {
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::Vec3;
+
+    all_fixes();
+    let cone = make_cone([0.0; 3], 100.0, 50.0, 100.0).unwrap();
+    let tool = make_box([-150.0, 50.0, -10.0], [300.0, 200.0, 120.0]).unwrap();
+    let body = boolean(cone, tool, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    // At z = 50 the cone radius is 75; on y = 50 the positive branch
+    // is at x = sqrt(75^2 - 50^2). Do not require an exact pick to measure it.
+    let (k, brep) = common::kernel_copy(&body);
+    let q = Vec3::new(3125.0_f64.sqrt(), 50.0, 50.0);
+    let mut distance = f64::INFINITY;
+    for &edge in brep.edge_list() {
+        let nearest = edge_closest_point(&k, &brep, edge, q).unwrap();
+        distance = distance.min(nearest.closest.distance);
+    }
+    assert!(
+        distance <= 1e-12,
+        "exact plane/cone midpoint miss: {distance:e} mm"
+    );
+}
+
 /// The material outside a round of radius `r` in the corner between the planes `y = 50` and
 /// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
 #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
@@ -10325,4 +10428,207 @@ fn empty_boolean_respects_coarse_vertex_tolerance() {
             .unwrap()
             .is_none()
     );
+}
+
+/// tangency-labs/solidcraft#29332: cutting a cylinder whose radius equals the wall
+/// thickness of a hollowed closed spline extrusion (`t = -1.9`, `r = 1.9`) makes the
+/// cutter wall tangent to the inner offset spline wall (`y ≈ 16.1` at `(0, 18, 12.5)` and
+/// symmetrically at `(±30.07319, 1.89631, 12.5)`). Before absorbing grazing face self-loops
+/// into their proto vertex, the `+X`/`-X` cylinder seam split the bottom circle's ~1 µm
+/// grazing chord into a dangling degree-1 spur on the inner wall face and refused the cut
+/// with "keeps faces that bound no material". Every position and seam orientation must yield
+/// one valid solid with consistent volume, decreasing monotonically across `r ∈ {1.899, 1.9, 1.901}`.
+#[test]
+fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
+    all_fixes();
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        2.3644462148286856,
+        2.3644462148286856,
+        2.3644462148286856,
+        3.7288924296573707,
+        3.7288924296573707,
+        3.7288924296573707,
+        4.72889242965737,
+        4.72889242965737,
+        4.72889242965737,
+        5.72247296245332,
+        5.72247296245332,
+        5.72247296245332,
+        7.011354564409313,
+        7.011354564409313,
+        7.011354564409313,
+        8.300236166365305,
+        8.300236166365305,
+        8.300236166365305,
+        9.293816699161257,
+        9.293816699161257,
+        9.293816699161257,
+        9.293816699161257,
+    ];
+    let points = vec![
+        [30.0, 0.0, 0.0],
+        [30.673825483413076, 5.32064353123241, 0.0],
+        [27.23978185386842, 11.828872446190253, 0.0],
+        [22.7, 15.1, 0.0],
+        [16.50571183334128, 19.563277609017522, 0.0],
+        [8.252855916670642, 18.0, 0.0],
+        [0.0, 18.0, 0.0],
+        [-8.252855916670642, 18.0, 0.0],
+        [-16.50571183334128, 19.563277609017522, 0.0],
+        [-22.7, 15.1, 0.0],
+        [-27.23978185386842, 11.828872446190253, 0.0],
+        [-30.673825483413076, 5.32064353123241, 0.0],
+        [-30.0, 0.0, 0.0],
+        [-29.330500117178946, -5.286487834579224, 0.0],
+        [-24.60570250002315, -9.400588676408523, 0.0],
+        [-19.7, -13.1, 0.0],
+        [-13.336278602242025, -17.898909636068662, 0.0],
+        [-6.668139301121012, -22.0, 0.0],
+        [0.0, -22.0, 0.0],
+        [6.668139301121012, -22.0, 0.0],
+        [13.336278602242025, -17.898909636068662, 0.0],
+        [19.7, -13.1, 0.0],
+        [24.60570250002315, -9.400588676408523, 0.0],
+        [29.330500117178946, -5.286487834579224, 0.0],
+        [30.0, 0.0, 0.0],
+    ];
+    let make_shelled = || {
+        let curve = [Curve::Nurbs {
+            degree: 3,
+            knots: knots.clone(),
+            points: points.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect(),
+        }];
+        let body = extrude(
+            &curve,
+            [0.0, 0.0, 1.0],
+            25.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let order = body.to_record().unwrap().1;
+        solidcore_ops::offset::shell(&body, &order, &[], -1.9).unwrap();
+        round_tripped(&body)
+    };
+    let cut_with = |base: [f64; 3], radius: f64, reference: [f64; 3]| -> f64 {
+        let target = make_shelled();
+        let rim = [Curve::Arc {
+            center: base,
+            axis: [0.0, 0.0, 1.0],
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }];
+        let tool = round_tripped(
+            &extrude(
+                &rim,
+                [0.0, 0.0, 1.0],
+                12.5,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap(),
+        );
+        let out = boolean(target, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "base={base:?} r={radius} ref={reference:?}: failed: {e:?} detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .expect("non-empty cut");
+        let check = out.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "base={base:?} r={radius} ref={reference:?}: invalid: {}",
+            check.text
+        );
+        assert_eq!(
+            out.solid_count().unwrap(),
+            1,
+            "base={base:?} r={radius} ref={reference:?}"
+        );
+        volume(&out)
+    };
+
+    let before_vol = volume(&make_shelled());
+    let full_cyl = PI * 1.9 * 1.9 * 12.5;
+    let seams = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    let mut recorded = Vec::new();
+    for (name, base, refs) in [
+        ("top_0_18", [0.0, 18.0, 12.5], seams.as_slice()),
+        (
+            "repro_pos",
+            [30.073191071849813, 1.8963088922587372, 12.5],
+            seams.as_slice(),
+        ),
+        (
+            "repro_neg",
+            [-30.073191071849813, 1.8963088922587372, 12.5],
+            &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]][..],
+        ),
+        (
+            "start_30_0",
+            [30.0, 0.0, 12.5],
+            &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]][..],
+        ),
+    ] {
+        let mut first_vol: Option<f64> = None;
+        for &reference in refs {
+            let vol = cut_with(base, 1.9, reference);
+            let removed = before_vol - vol;
+            assert!(
+                removed > 0.25 * full_cyl && removed < 0.75 * full_cyl,
+                "{name} ref={reference:?}: removed {removed} outside plausible wall-notch range for full_cyl={full_cyl}"
+            );
+            if let Some(v0) = first_vol {
+                assert!(
+                    (vol - v0).abs() <= 1e-4,
+                    "{name} ref={reference:?}: vol {vol} differs from {v0}"
+                );
+            } else {
+                first_vol = Some(vol);
+            }
+        }
+        recorded.push((name, first_vol.unwrap()));
+    }
+    let vol_pos = recorded.iter().find(|&&(n, _)| n == "repro_pos").unwrap().1;
+    let vol_neg = recorded.iter().find(|&&(n, _)| n == "repro_neg").unwrap().1;
+    assert!(
+        (vol_pos - vol_neg).abs() <= 1e-4,
+        "symmetric cuts repro_pos ({vol_pos}) and repro_neg ({vol_neg}) must match"
+    );
+
+    // Monotonicity and continuity across wall-thickness tangency at `top_0_18` and `repro_pos`.
+    for (name, base) in [
+        ("top_0_18", [0.0, 18.0, 12.5]),
+        ("repro_pos", [30.073191071849813, 1.8963088922587372, 12.5]),
+    ] {
+        let v_thin = cut_with(base, 1.899, [1.0, 0.0, 0.0]);
+        let v_exact = cut_with(base, 1.9, [1.0, 0.0, 0.0]);
+        let v_thick = cut_with(base, 1.901, [1.0, 0.0, 0.0]);
+        assert!(
+            v_thin > v_exact && v_exact > v_thick,
+            "{name} volumes must decrease monotonically across r=1.9: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
+        );
+        assert!(
+            (v_thin - v_exact) < 0.2 && (v_exact - v_thick) < 0.2,
+            "{name} tangent cut must sit continuously between non-grazing neighbours: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
+        );
+    }
 }
