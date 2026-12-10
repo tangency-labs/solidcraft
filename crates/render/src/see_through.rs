@@ -78,12 +78,26 @@ fn lacks(opacity: f64, transmission: Option<Transmission>) -> bool {
     opacity != 1.0 && transmission.is_none()
 }
 
-/// The opacities of a body's see-through looks without glass settings: its own, then its faces'.
+/// Whether any triangle is drawn with the body's own look: a face look replaces it on that
+/// face's triangles, so a body whose every face has one never shows its own.
+fn shows_own_look(body: &crate::ProductMesh) -> bool {
+    let triangles = body.mesh.triangles.len();
+    if triangles == 0 {
+        return false;
+    }
+    if body.faces.is_empty() || body.mesh.tri_face.len() < triangles {
+        return true;
+    }
+    let mut faces: Vec<u32> = body.faces.iter().map(|face| face.face).collect();
+    faces.sort_unstable();
+    body.mesh.tri_face.iter().take(triangles).any(|face| faces.binary_search(face).is_err())
+}
+
+/// The opacities of a body's see-through looks without glass settings: its own where a triangle
+/// shows it, then its faces'.
 fn lacking(body: &crate::ProductMesh) -> impl Iterator<Item = (bool, f64)> + '_ {
-    std::iter::once((false, body.opacity, body.transmission))
-        .chain(body.faces.iter().map(|face| (true, face.opacity, face.transmission)))
-        .filter(|(_, opacity, transmission)| lacks(*opacity, *transmission))
-        .map(|(on_face, opacity, _)| (on_face, opacity))
+    let own = (lacks(body.opacity, body.transmission) && shows_own_look(body)).then_some((false, body.opacity));
+    own.into_iter().chain(body.faces.iter().filter(|face| lacks(face.opacity, face.transmission)).map(|face| (true, face.opacity)))
 }
 
 /// `None` when every see-through look of the scene has glass settings.

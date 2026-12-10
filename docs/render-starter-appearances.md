@@ -12,8 +12,9 @@ selected recipe response; `pbr: null` deliberately selects scalar shading.
 
 Glass recipes require a genuine certified refraction path. Color, PBR and opacity
 overrides do not bypass their refusal. They are not approximated by transparency.
-A see-through look without a glass recipe is a different case: the GPU path tracer
-renders it as thin glass by default ([see-through looks without glass settings](render-transmission.md#see-through-looks-without-glass-settings)).
+A see-through look without a glass recipe is a different case: by default the GPU
+path tracer renders it as thin glass, or opaque in its own colour when its opacity
+is above 0.5 ([see-through looks without glass settings](render-transmission.md#see-through-looks-without-glass-settings)).
 
 A copied look's `name` is inert data, distinct from the `appearance` selector.
 Catalog application uses that inert label and replaces the complete PBR value;

@@ -2633,6 +2633,29 @@ fn half_magenta_cover_and_lid_face() -> ProductScene {
     scene
 }
 
+/// A body's own see-through look that no triangle shows, because every face has a look of its
+/// own, is not drawn: it is neither refused nor reported as thin glass. One triangle back on the
+/// body's look and it counts again.
+#[test]
+fn a_see_through_body_look_that_every_face_replaces_is_not_drawn() {
+    use solidcraft_render::see_through::{renderings, without_glass};
+    let mut scene = half_magenta_cover_and_lid_face();
+    // The cover keeps its see-through look, under an opaque look on its one face; the lid's face look turns opaque.
+    scene.meshes[1].faces.push(solidcraft_render::FaceAppearance { face: 0, color: [10, 20, 30], opacity: 1.0, surface: None, transmission: None });
+    scene.meshes[2].faces[0].opacity = 1.0;
+    assert_eq!(without_glass(&scene), None);
+    assert_eq!(renderings(&scene, SeeThrough::ThinGlass), (false, false));
+    assert!(matches!(scene::see_through(&scene, SeeThrough::ThinGlass).unwrap(), std::borrow::Cow::Borrowed(_)));
+    admission(&scene, &request(16), JobOptions { see_through: SeeThrough::Refuse, ..Default::default() }).unwrap();
+    scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+
+    Arc::make_mut(&mut scene.meshes[1].mesh).tri_face[0] = 7;
+    let found = without_glass(&scene).unwrap();
+    assert_eq!((found.first, found.on_face, found.opacity, found.others), ("Cover", false, HALF_MAGENTA.1, 0));
+    assert_eq!(renderings(&scene, SeeThrough::ThinGlass), (true, false));
+    assert!(admission(&scene, &request(16), JobOptions { see_through: SeeThrough::Refuse, ..Default::default() }).is_err());
+}
+
 /// By default a see-through look without glass settings is traced as a thin sheet of glass made
 /// from its colour and opacity, on the body or on the one face that has it; `opaque` traces its
 /// colour instead. Glass settings win over both.

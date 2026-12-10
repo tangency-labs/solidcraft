@@ -621,7 +621,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 for p in t.p {
                     lo = lo.min(p);
                     hi = hi.max(p);
-                    if t.transmission.is_some() {
+                    if t.transmission.is_some_and(authored) {
                         optical_lo = optical_lo.min(p);
                         optical_hi = optical_hi.max(p);
                     }

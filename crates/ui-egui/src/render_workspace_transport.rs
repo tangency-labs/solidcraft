@@ -119,7 +119,12 @@ fn see_through_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// rendered as thin glass or opaque: the first body, how many more, and where glass settings are.
 /// `None` when the reply reports none.
 pub(super) fn see_through_note(reply: &serde_json::Value) -> Option<String> {
-    let looks = reply.get("see_through_looks")?;
+    see_through_looks_note(reply.get("see_through_looks")?)
+}
+
+/// The note for a reply's `see_through_looks`, in this thread's language: call it where the text
+/// is shown, not on a worker thread, which has no language of its own.
+pub(super) fn see_through_looks_note(looks: &serde_json::Value) -> Option<String> {
     let body = looks.get("body")?.as_str()?;
     let others = looks.get("others")?.as_u64()?;
     let key = match (looks.get("rendered_as")?.as_str()?, others) {

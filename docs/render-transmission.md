@@ -130,9 +130,11 @@ explicit optics always win. Opacity outside 0..1 is an error in every mode.
 rules (no contact with other glass, no triangle that collapses at upload
 precision, at most 128 dielectric bodies). Nobody made the surface of a
 see-through look to be glass, so its sheet is traced as the mesh gives it, as an
-opaque surface is: touching, crossing or sliver triangles do not refuse the job,
-and such bodies do not count toward the 128. Photon caustics are not aimed at
-these sheets.
+opaque surface is: on a body that has no glass settings, touching, crossing or
+sliver triangles do not refuse the job, and such a body does not count toward the
+128. On a body that also has glass settings on some face, the whole body is
+checked as before, its other faces included, whatever their look. Photon caustics
+are not aimed at these sheets.
 
 This is an approximation with known limits:
 
