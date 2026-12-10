@@ -915,10 +915,15 @@ impl Surface {
             if singular || approx_singular {
                 // make an extra 3d check on the size of the boundary curve
                 let edge_max_length = edge_box.max_length();
+                // Rational homogeneous evaluation at an exact pole carries O(eps * |P|)
+                // rounding from storing (w_i * P, w_i) and dividing back by sum(N_i * w_i),
+                // which scales with the pole's coordinate magnitude rather than the
+                // patch's intrinsic size (#29999).
+                let pole_rounding = 128.0 * f64::EPSILON * edge_box.max_dimension();
 
                 approx_singular &= edge_max_length <= approx_tol;
                 if approx_singular {
-                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along);
+                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along) + pole_rounding;
                 } else {
                     singular = false;
                 }
@@ -3632,5 +3637,80 @@ mod tests {
             |twist: f64| check_shape_match(&mut saddle(1.0), &mut saddle(twist), 1e-6, 1e-6).ok();
         assert_eq!(matches(1.0), Some(true));
         assert_eq!(matches(f64::NAN), Some(false));
+    }
+
+    /// #29999: a rational B-spline surface whose boundary row is an exact pole far from the
+    /// origin (`(100000, -200000, 50000)`) with varying weights carries `O(eps * |P|)`
+    /// evaluation rounding across the pole row; `get_singularities` must classify that side
+    /// as both `singular` and `approx_singular` (no false `Bad Surf Pole Approximation`),
+    /// while a boundary genuinely split by `1e-6` mm (within `approx_tol = 5e-6`, well past
+    /// coordinate rounding) must still be reported as `approx_singular` only.
+    #[test]
+    fn rational_pole_far_from_origin_is_singular_while_split_pole_is_approx_only() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+
+        let k = Kernel::default();
+        let origin = Point3::new(100000.0, -200000.0, 50000.0);
+        let pole = origin + Vec3::new(0.0, 0.0, 8.0);
+        let make_patch = |pole_gap: f64| {
+            // u_degree = 2 (3 control points along u), v_degree = 1 (2 rows along v).
+            // Row j = 0 is the pole row with non-uniform rational weights [1, 0.7071..., 1];
+            // row j = 1 is a quarter-circle arc of radius 8.
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let points = [
+                pole,
+                origin + Vec3::new(8.0, 0.0, 0.0),
+                pole + Vec3::new(pole_gap, 0.0, 0.0),
+                origin + Vec3::new(8.0, 8.0, 0.0),
+                pole,
+                origin + Vec3::new(0.0, 8.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            let knots = [0.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+
+        let exact = make_patch(0.0);
+        let sing_exact = exact.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_exact.singular & SS_VMIN,
+            SS_VMIN,
+            "exact pole far from origin must be singular: {sing_exact:?}"
+        );
+        assert_eq!(
+            sing_exact.approx_singular, sing_exact.singular,
+            "exact pole must not report an un-tightened approx singularity: {sing_exact:?}"
+        );
+
+        let split = make_patch(1e-6);
+        let sing_split = split.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_split.approx_singular & SS_VMIN,
+            SS_VMIN,
+            "1e-6 split pole must still be approx_singular: {sing_split:?}"
+        );
+        assert_eq!(
+            sing_split.singular & SS_VMIN,
+            0,
+            "1e-6 split pole must NOT be classified as an exact pole: {sing_split:?}"
+        );
     }
 }
