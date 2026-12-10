@@ -11672,11 +11672,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::pencil::finish_sketch_stroke(app);
     }
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
-    // crossed nothing was a click that moved on the way (#2448): the release clicks.
+    // crossed nothing was a click that moved on the way (#2448): the release clicks. A move that
+    // arrives with the release (a quick flick) joins the path before it ends, however short its
+    // last step; a move after the release in the same frame does not. A release outside the view
+    // ends the path where it last was in the view; only a frame without a release event (the
+    // button went up unseen) takes the pointer's latest position.
     if app.viewport.trim_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let at = match released {
+                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                None => at,
+            };
+            if let Some(p) = at {
+                crate::sketch_tools::trim_drag_release_at(app, &proj, p);
+            }
             if !crate::sketch_tools::trim_drag_end(app)
                 && let Some(p) = at
                 && app.tool.is_some()
