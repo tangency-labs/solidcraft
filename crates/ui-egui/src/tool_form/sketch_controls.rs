@@ -187,7 +187,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             // Words that start with `=` are an expression of parameters (sketch text): the box
             // lists their names as a value field does (#29737). Plain words list nothing.
             if value.trim_start().starts_with('=') {
-                crate::expression_complete::complete(ui, &response, value);
+                crate::expression_complete::complete_text(ui, &response, value);
             }
             if *focus_all {
                 response.request_focus();

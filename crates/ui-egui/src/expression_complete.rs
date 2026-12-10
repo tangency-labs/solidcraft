@@ -183,6 +183,16 @@ fn in_quotes(text: &str, at: usize) -> bool {
 }
 
 pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    complete_in(ui, resp, text, false)
+}
+
+/// [`complete`] for a box of words (sketch Text's `=` expressions): a name in quotes there is
+/// text, so nothing is listed. A number field reads `1'` as a foot, so it keeps listing.
+pub(crate) fn complete_text(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    complete_in(ui, resp, text, true)
+}
+
+fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quoted_is_text: bool) -> bool {
     let ctx = ui.ctx().clone();
     // The field's right-click menu is open (#8875): the suggestions wait rather than cover it.
     if ui_kit::text_menu_open(&ctx, resp.id) {
@@ -208,8 +218,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     let state = egui::TextEdit::load_state(&ctx, resp.id);
     let cursor = state.as_ref().and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0).unwrap_or_else(|| text.chars().count());
     let (start, word) = word_before(text, cursor);
-    // Words in quotes are text as typed, not names (`='p_S'`, #29737 review): nothing to list.
-    if in_quotes(text, start) {
+    // In a box of words, words in quotes are text as typed, not names (`='p_S'`, #29737
+    // review): nothing to list. In a number field `1'` is a foot.
+    if quoted_is_text && in_quotes(text, start) {
         if ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| p.editor == resp.id) {
             ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
         }
