@@ -34157,7 +34157,7 @@ mod blend_failing_edge_diagnostic_tests {
                 operation: crate::Operation::NewBody,
                 targets: Vec::new(),
             },
-            Some("Extrude1".into()),
+            Some("Extrude1"),
         )
         .unwrap();
         let mut model = Model::new();
@@ -34182,7 +34182,7 @@ mod blend_failing_edge_diagnostic_tests {
                     plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false },
                     sketch: rect_sketch(8.0),
                 },
-                Some("Sketch2".into()),
+                Some("Sketch2"),
             )
             .unwrap();
         let sk3 = doc
@@ -34191,7 +34191,7 @@ mod blend_failing_edge_diagnostic_tests {
                     plane: PlaneRef::Offset { base: Box::new(xy.clone()), distance: crate::Expr::new("30") },
                     sketch: rect_sketch(6.0),
                 },
-                Some("Sketch3".into()),
+                Some("Sketch3"),
             )
             .unwrap();
         // Cut away Extrude1's entire top cap while keeping Body1 intact.
@@ -34237,7 +34237,7 @@ mod blend_failing_edge_diagnostic_tests {
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                 },
-                Some("LoftTest".into()),
+                Some("LoftTest"),
             )
             .unwrap();
             let mut m = Model::new();
@@ -34294,13 +34294,13 @@ mod blend_failing_edge_diagnostic_tests {
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                 },
-                Some("Extrude1".into()),
+                Some("Extrude1"),
             )
             .unwrap();
         split_doc
             .add_feature(
                 FeatureKind::OffsetFace { faces: vec![crate::FacePick(picked.origin)], distance: crate::Expr::new("2"), body: Some("Body1".into()) },
-                Some("OffsetFace1".into()),
+                Some("OffsetFace1"),
             )
             .unwrap();
         let mut split_model = Model::new();
@@ -34325,7 +34325,7 @@ mod blend_failing_edge_diagnostic_tests {
                     },
                     sketch: rect_sketch(8.0),
                 },
-                Some("Sketch2".into()),
+                Some("Sketch2"),
             )
             .unwrap();
         let sk_s3 = split_doc
@@ -34334,7 +34334,7 @@ mod blend_failing_edge_diagnostic_tests {
                     plane: PlaneRef::Offset { base: Box::new(xy_split), distance: crate::Expr::new("30") },
                     sketch: rect_sketch(6.0),
                 },
-                Some("Sketch3".into()),
+                Some("Sketch3"),
             )
             .unwrap();
         split_doc
@@ -34350,7 +34350,7 @@ mod blend_failing_edge_diagnostic_tests {
                     direction: None,
                     drawn_polylines: false,
                 },
-                Some("SplitFace1".into()),
+                Some("SplitFace1"),
             )
             .unwrap();
         let split_errors = loft_on(&split_doc, [sk_s3, sk_s2], [kernel::Continuity::G0, kernel::Continuity::G1]);
