@@ -455,6 +455,29 @@ mod tests {
         }
     }
 
+    /// #24826 (review): in Add mode a double-click on a letter of a text that is already selected
+    /// opens Edit Text. The double-click's first click takes the text off and its second click
+    /// puts it back, so whether the click lands on the selected text must be read after the
+    /// second click, not from the selection between the two.
+    #[test]
+    fn in_add_mode_double_clicking_a_selected_text_opens_it_for_editing() {
+        let (mut h, link) = setup();
+        h.app.preferences.selection_click_adds = true;
+        h.app.session.selection.clear();
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let inside = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[0].centroid;
+        h.step(&json!({"click":{"sketch":[inside.x,inside.y]}})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "the first click selected the text");
+        h.step(&json!({"click":{"sketch":[inside.x,inside.y]},"double":true})).unwrap();
+        h.frames(2);
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Text(tx)) => assert_eq!(tx.link, link),
+            other => panic!("Edit Text is not open for a text selected before the double-click: {other:?}"),
+        }
+    }
+
     /// #24826 (review): in Add mode a double-click on empty sketch space keeps the text selected
     /// but opens no Edit Text: a text opens only on a double-click on it, as without Add mode.
     #[test]

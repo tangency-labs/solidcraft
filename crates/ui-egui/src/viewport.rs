@@ -11696,7 +11696,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (key_add, key_toggle) = keys;
     // A double-click opens a text only when it lands on that text: on empty space or other
     // geometry Add mode keeps the selection, and that alone must not open the text it holds.
-    let on_text = cand.as_ref().and_then(|(_, sel)| sel.as_ref()).is_some_and(|sel| crate::sketch_text::holds(app, sel));
+    // What is under the pointer is kept here and checked against the selection only once this
+    // click has changed it: in Add mode a double-click's first click takes a selected text off
+    // and its second click puts it back.
+    let clicked = cand.as_ref().and_then(|(_, sel)| sel.clone());
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
@@ -12044,7 +12047,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && app.tool.is_none()
             && app.dialog.is_none()
-            && on_text
+            && clicked.as_ref().is_some_and(|sel| crate::sketch_text::holds(app, sel))
             && let Some(entity) = crate::sketch_text::selected_entity(app)
         {
             crate::sketch_text::open(app, &entity);
