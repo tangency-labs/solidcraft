@@ -647,6 +647,22 @@ mod tests {
         assert!(solidcraft_doc::Document::from_json(&target.doc.to_json()).is_ok());
     }
 
+    /// A plane offset typed as a formula (`=height`, #4681) in an inch design keeps its size when
+    /// pasted into a millimetre one: the inch is written after the expression, without the `=`.
+    #[test]
+    fn foreign_sketch_paste_keeps_the_unit_of_an_offset_typed_as_a_formula() {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units":"in"}));
+        run(&mut source, "parameters.add", json!({"name":"height","expression":"2","unit":""}));
+        run(&mut source, "sketch.create", json!({"plane":"XY","offset":"=height","name":"Raised"}));
+        run(&mut source, "sketch.line", json!({"points":[[0,0],[10,0]]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Raised"]}));
+        let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+        let id = run(&mut target, "timeline.paste", json!({"from_design":true}))["pasted"][0]["id"].as_u64().unwrap();
+        assert!((target.model.state().sketch(id).unwrap().plane.origin.z - 50.8).abs() < 1e-9);
+    }
+
     #[test]
     fn foreign_sketch_paste_copies_equation_parameters_but_not_the_local_variable() {
         let mut source = Session::default();

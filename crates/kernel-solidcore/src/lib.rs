@@ -487,7 +487,6 @@ pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
 pub use measure::box_levels;
-pub use measure::direction_cosine_2d;
 pub use measure::levels_along;
 pub use measure::levels_along_direction;
 pub use measure::line_meets_box;

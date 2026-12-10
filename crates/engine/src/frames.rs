@@ -234,7 +234,7 @@ fn minus(a: &Value, b: &Value) -> Option<(Value, Option<String>)> {
     }
     let text = |v: &Value| match v {
         Value::Number(n) => crate::params::number_text(n),
-        Value::String(t) => Some(t.trim().to_string()),
+        Value::String(t) => Some(solidcraft_doc::expr::without_formula_marker(t).trim().to_string()),
         _ => None,
     };
     let a = text(a)?;

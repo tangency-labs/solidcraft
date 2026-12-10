@@ -5,6 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -150,7 +151,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point.
                 let want = if *flip { b } else { b * -1.0 };
                 let axis = a.cross(want);
-                let ang = axis.len().atan2(a.dot(want));
+                let ang = axis.len().det_atan2(a.dot(want));
                 let axis = axis.normalized().unwrap_or_else(|| a.any_perp());
                 if ang.abs() > 1e-12 {
                     m = rotation(from, axis, ang);
@@ -1378,7 +1379,7 @@ fn segment_runs(
 /// body, or there is none.
 fn no_sheet(body: &Option<crate::BodyName>) -> DocError {
     match body {
-        Some(n) => DocError::Invalid(format!("`{n}` is not a sheet metal body")),
+        Some(n) => DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())),
         None => DocError::Invalid("there is no sheet metal body".into()),
     }
 }
@@ -2017,7 +2018,7 @@ pub(super) fn sheet_eval(
                 .flat_map(|(edge, runs)| {
                     runs.iter().map(move |&(_, _, _, angle, flip)| {
                         let toward = edge.far_face != flip;
-                        let setback = if toward { rr + t } else { rr } * (angle / 2.0).tan();
+                        let setback = if toward { rr + t } else { rr } * (angle / 2.0).det_tan();
                         angle * (rr + k * t) - 2.0 * setback
                     })
                 })
@@ -2353,7 +2354,7 @@ pub(super) fn sheet_eval(
                     st.surface_sheets
                         .iter()
                         .position(|s| &s.body == n)
-                        .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                        .ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?,
                 ],
                 None => (0..st.surface_sheets.len()).collect(),
             };
@@ -2428,11 +2429,9 @@ pub(super) fn sheet_eval(
                 s.bead_line(origin, normal, crate::apply_point(&m, a), crate::apply_point(&m, b))
             };
             let i = match body {
-                Some(n) => st
-                    .surface_sheets
-                    .iter()
-                    .position(|s| &s.body == n)
-                    .ok_or_else(|| DocError::Invalid(format!("`{n}` is not a sheet metal body")))?,
+                Some(n) => {
+                    st.surface_sheets.iter().position(|s| &s.body == n).ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?
+                }
                 None => {
                     let on: Vec<usize> =
                         (0..st.surface_sheets.len()).filter(|&i| st.surface_sheets.get(i).is_some_and(|s| on(s, a0, b0).is_ok())).collect();
@@ -3702,7 +3701,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 Some(e) => len(e)?.max(0.0),
                 None => 0.0,
             };
-            let r_top = r0 - h * dr.tan();
+            let r_top = r0 - h * dr.det_tan();
             if r_top <= 0.0 {
                 return Err(DocError::Invalid("the draft closes the boss before its top".into()));
             }
@@ -3741,7 +3740,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 }
                 for k in 0..n as usize {
                     let a = std::f64::consts::TAU * k as f64 / n;
-                    let (u, v) = (x * a.cos() + z.cross(x) * a.sin(), z.cross(x) * a.cos() - x * a.sin());
+                    let (u, v) = (x * a.det_cos() + z.cross(x) * a.det_sin(), z.cross(x) * a.det_cos() - x * a.det_sin());
                     let rp = Plane::new(position.0, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
                     let rect = Region2 {
                         outer: Loop2::polygon(&[
@@ -3892,7 +3891,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             if !(dr.abs() < 1.0) {
                 return Err(DocError::Invalid("the rest's draft must be under 57°".into()));
             }
-            let shrink = h * dr.tan();
+            let shrink = h * dr.det_tan();
             let closes = match t {
                 Some(t) => 2.0 * shrink >= t,
                 None => 2.0 * shrink >= w.min(l.unwrap_or(w)),

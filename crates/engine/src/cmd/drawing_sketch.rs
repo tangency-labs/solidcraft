@@ -155,7 +155,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
             .as_ref()
             .is_some_and(|active| active.drawing == owner.id && active.owner == record.owner && active.sketch == sketch),
         solved: solved.report.keeps_orientation(),
-        dof: solved.report.dof,
+        dof: solved.report.shown_dof(),
         points: solved
             .sketch
             .points

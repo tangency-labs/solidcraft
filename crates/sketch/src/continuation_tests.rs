@@ -3,6 +3,7 @@
 //! dimension edits from its previous solved state, with every failure that remains proven
 //! infeasible; an edit the continuation cannot reach, solved in steps; and the solve without
 //! continuation when nothing it could help with changed.
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -105,7 +106,7 @@ fn feasible(d: &[f64], keep: Option<[bool; 2]>, near: Option<(&[Vec2], f64)>) ->
             }
             for q5 in tops.into_iter().filter(|q5| keep.is_none_or(|k| (q4.cross(*q5) > 0.0) == k[1])) {
                 let miss = |phi: f64, theta: f64, w: f64| {
-                    let rot = |q: Vec2| Vec2::new(q.x * theta.cos() - q.y * theta.sin(), q.x * theta.sin() + q.y * theta.cos());
+                    let rot = |q: Vec2| Vec2::new(q.x * theta.det_cos() - q.y * theta.det_sin(), q.x * theta.det_sin() + q.y * theta.det_cos());
                     let p3 = Vec2::from_angle(phi) * d03;
                     let (p4, p5) = (p3 + rot(q4), p3 + rot(q5));
                     if far(3, p3, lip * w) || far(4, p4, lip * w) || far(5, p5, lip * w) {
@@ -452,7 +453,7 @@ fn a_large_edit_moves_hexagons_on_a_lines_ends_instead_of_squeezing_their_sides(
         let corners: Vec<usize> = (0..6)
             .map(|k| {
                 let a = std::f64::consts::FRAC_PI_3 * (k + 4) as f64;
-                sk.add_point(center + Vec2::new(a.cos(), a.sin()) * 8.0, None).unwrap()
+                sk.add_point(center + Vec2::new(a.det_cos(), a.det_sin()) * 8.0, None).unwrap()
             })
             .collect();
         let lines: Vec<usize> = (0..6).map(|k| sk.add_line_pts(corners[k], corners[(k + 1) % 6], None).unwrap()).collect();

@@ -1,6 +1,7 @@
 //! Review markups (`markup.*`): marking faces, following them through rebuilds, the history
 //! marker and configurations, threads and closing, pictures, writers that meet, and hostile input.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::{EngineError, Session};
@@ -141,7 +142,7 @@ fn an_edge_named_without_a_point_is_marked_at_a_point_on_it() {
     let d: Vec<f64> = (0..3).map(|i| q[i] - p[i]).collect();
     let len2: f64 = d.iter().map(|x| x * x).sum();
     let k = ((0..3).map(|i| (at[i] - p[i]) * d[i]).sum::<f64>() / len2).clamp(0.0, 1.0);
-    let off: f64 = (0..3).map(|i| (at[i] - (p[i] + k * d[i])).powi(2)).sum::<f64>().sqrt();
+    let off: f64 = (0..3).map(|i| (at[i] - (p[i] + k * d[i])).det_powi(2)).sum::<f64>().sqrt();
     assert!(off < 1e-6, "{at:?} is {off} mm off the edge {p:?}..{q:?}");
     assert_eq!(listed(&mut s).last().unwrap()["found"]["state"], "anchored");
 }
