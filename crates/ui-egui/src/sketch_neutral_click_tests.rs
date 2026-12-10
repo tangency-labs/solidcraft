@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -179,10 +180,10 @@ fn click_near_a_tangent_point(command: &str, align_points: bool) -> (cad_values:
     use cad_values::Vec2;
     let (o, r, first) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
     let to_first = first - o;
-    let turn = (r / to_first.length()).acos();
-    let along = to_first.y.atan2(to_first.x) + turn;
-    let tangent = o + Vec2::new(along.cos(), along.sin()) * r;
-    let pointer = o + Vec2::new((along + 0.053).cos(), (along + 0.053).sin()) * r;
+    let turn = (r / to_first.length()).det_acos();
+    let along = to_first.y.det_atan2(to_first.x) + turn;
+    let tangent = o + Vec2::new(along.det_cos(), along.det_sin()) * r;
+    let pointer = o + Vec2::new((along + 0.053).det_cos(), (along + 0.053).det_sin()) * r;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.preferences.sketch_align_points = align_points;
@@ -242,4 +243,141 @@ fn a_line_click_near_a_tangent_point_takes_the_tangent_point() {
         assert!(hovered.dist(tangent) < 1e-6, "align {align_points}: the hover shows the tangent point: {hovered:?}, {tangent:?}");
         assert!(points.iter().any(|p| p.dist(tangent) < 1e-6), "align {align_points}: no point at {tangent:?}: {points:?}");
     }
+}
+
+/// Circle r 10 at (20, 10) and a small circle r 2 at (-40, 25), copied with Cmd+C. Returns the
+/// harness, the tangent point on the big circle seen from (-20, -10), and a point on its rim 0.53
+/// mm along from it (#29526).
+fn copied_circle_near_a_tangent_point(align_points: bool) -> (Harness, solidcraft_kernel::api::record::Vec2, solidcraft_kernel::api::record::Vec2) {
+    use solidcraft_kernel::api::record::Vec2;
+    let (o, r, end) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
+    let to_end = end - o;
+    let along = to_end.y.det_atan2(to_end.x) + (r / to_end.length()).det_acos();
+    let tangent = o + Vec2::new(along.det_cos(), along.det_sin()) * r;
+    let pointer = o + Vec2::new((along + 0.053).det_cos(), (along + 0.053).det_sin()) * r;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.sketch_align_points = align_points;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [o.x, o.y], "radius": r})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [-40, 25], "radius": 2})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.step(&json!({"move": {"sketch": [-38, 25]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [-38, 25]}})).unwrap();
+    h.step(&json!({"key": "C", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.session.sketch_clipboard.is_some(), "the small circle is copied: {:?}", h.app.status);
+    (h, tangent, pointer)
+}
+
+/// Draw a line from (-30, -10) to (-20, -10) and leave the chain waiting there.
+fn line_chain_waiting_at_minus_20_minus_10(h: &mut Harness) {
+    h.step(&json!({"start": "sketch.line"})).unwrap();
+    for at in [[-30.0, -10.0], [-20.0, -10.0]] {
+        h.step(&json!({"move": {"sketch": at}})).unwrap();
+        h.step(&json!({"click": {"sketch": at}})).unwrap();
+        h.frames(2);
+    }
+}
+
+/// End the running tool with the pointer off the view (on the ribbon), so no hover reaches the snap
+/// after the one on its way there, which the chain's last point still took.
+fn end_the_tool_off_the_view(h: &mut Harness) {
+    h.step(&json!({"move": {"sketch": [0, 20]}})).unwrap();
+    h.frames(2);
+    let rect = h.app.viewport.rect.unwrap();
+    h.call("ui.move", json!({"x": rect.center().x, "y": rect.top() - 30.0}));
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.tool.is_none(), "the tool has ended");
+}
+
+/// The centre of the circle Cmd+V pastes with the pointer at `at`.
+fn paste_at(h: &mut Harness, at: solidcraft_kernel::api::record::Vec2) -> solidcraft_kernel::api::record::Vec2 {
+    let curves = |h: &mut Harness| h.app.run("sketch.inspect", json!({})).unwrap()["curves"].as_array().cloned().unwrap_or_default();
+    let before: Vec<serde_json::Value> = curves(h).iter().map(|c| c["id"].clone()).collect();
+    h.step(&json!({"move": {"sketch": [at.x, at.y]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "V", "cmd": true})).unwrap();
+    h.frames(2);
+    let new: Vec<serde_json::Value> = curves(h).into_iter().filter(|c| !before.contains(&c["id"])).collect();
+    assert_eq!(new.len(), 1, "one circle pasted: {:?}", h.app.status);
+    let c = &new[0]["center_at"];
+    solidcraft_kernel::api::record::Vec2::new(c[0].as_f64().unwrap(), c[1].as_f64().unwrap())
+}
+
+/// #29526: a Line that ends with its chain waiting and no hover in between (the pointer on the
+/// ribbon) leaves nothing for the snap: a later Cmd+V near a circle pastes under the pointer, not
+/// on the tangent point seen from the line's old end, with "Line up with other sketch points" off
+/// or on.
+#[test]
+fn a_paste_after_the_line_ended_off_the_view_lands_under_the_pointer_29526() {
+    for align_points in [false, true] {
+        let (mut h, tangent, pointer) = copied_circle_near_a_tangent_point(align_points);
+        line_chain_waiting_at_minus_20_minus_10(&mut h);
+        end_the_tool_off_the_view(&mut h);
+        let centre = paste_at(&mut h, pointer);
+        assert!(centre.dist(tangent) > 0.4, "align {align_points}: pasted on the ended Line's tangent point {tangent:?}: {centre:?}");
+        assert!(centre.dist(pointer) < 0.05, "align {align_points}: pasted under the pointer {pointer:?}: {centre:?}");
+    }
+}
+
+/// #29526: the Dimension tool's hover runs no snap, so its click must not take an earlier tool's
+/// points either. After a Line ended off the view, a radius dimension on the big circle whose
+/// text is placed by a click on the rim near the old tangent point keeps its text there, not on
+/// the tangent point.
+#[test]
+fn a_dimension_text_after_the_line_ended_lands_under_the_pointer_29526() {
+    let (mut h, tangent, pointer) = copied_circle_near_a_tangent_point(false);
+    line_chain_waiting_at_minus_20_minus_10(&mut h);
+    end_the_tool_off_the_view(&mut h);
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.dimension"), "the Dimension tool runs");
+    h.step(&json!({"move": {"sketch": [30, 10]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 10]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::live().is_some(), "the circle's dimension takes the keyboard: {:?}", h.app.status);
+    h.step(&json!({"move": {"sketch": [pointer.x, pointer.y]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [pointer.x, pointer.y]}})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    // A radius dimension keeps its text relative to the circle's centre.
+    let centre = solidcraft_kernel::api::record::Vec2::new(20.0, 10.0);
+    let text = centre + sk.constraints.iter().find_map(|c| c.text).unwrap_or_else(|| panic!("a dimension with its text: {:?}", h.app.status));
+    assert!(text.dist(tangent) > 0.4, "the text went to the ended Line's tangent point {tangent:?}: {text:?}");
+    assert!(text.dist(pointer) < 0.05, "the text is under the pointer {pointer:?}: {text:?}");
+}
+
+/// #29215: in a 3D sketch, a corner added with Include 3D Geometry is offered as a 3D point
+/// (`{wire}:0`). The Coincident tool takes it as that included point, which holds a 3D line's
+/// end where the corner is, not as the model vertex under it, which it would project onto the
+/// sketch plane. A tool that takes no 3D point still sees no point there.
+#[test]
+fn coincident_takes_an_included_3d_corner_as_itself() {
+    use crate::viewport::Hit;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let link = h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap()["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wire = {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let node = Hit::SketchPoint3d { sketch, id: format!("{wire}:0"), at: cad_values::Vec3::new(40.0, 20.0, 10.0) };
+    assert_eq!(super::active_entity(&h.app, std::slice::from_ref(&node), "sketch.constraint.coincident"), Some((wire, false)));
+    assert_eq!(super::active_entity(&h.app, &[node], "sketch.constraint.horizontal"), None);
 }

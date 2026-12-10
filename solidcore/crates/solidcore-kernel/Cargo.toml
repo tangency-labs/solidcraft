@@ -28,6 +28,10 @@ serde = { version = "1", features = ["derive"] }
 spade = { version = "2.15", default-features = false, features = ["std"] }
 thiserror.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The kept workers of `beside::work_beside` (the browser build works its items one by one).
+rayon = "1.12"
+
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

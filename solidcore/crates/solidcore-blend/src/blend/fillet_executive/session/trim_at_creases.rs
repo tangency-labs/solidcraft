@@ -117,6 +117,47 @@ fn input_missing(input: OverflowInput) -> SolidError {
     SolidError::blend(OP, BlendFailure::OverflowInputMissing(input))
 }
 
+/// Whether a face of `gone` (faces of `target` the trim takes off) reaches past the box round
+/// `sheet`'s edges and the blended edges' curves (`blended`), by more than `tol` (T-5609).
+/// The box is the curves' own (their extreme points), and each face is sampled along its
+/// edges, so a sample outside it is outside the material the blend takes off.
+fn takes_off_past_the_sheet(
+    k: &Kernel,
+    target: &Brep,
+    sheet: &Brep,
+    blended: &[Curve],
+    gone: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    let mut reach = crate::geom::extent3d::Extent3d::new();
+    for c in blended {
+        reach = reach.union(&c.calculate_tight_bounding_box(k, &c.natural_interval())?);
+    }
+    for e in crate::topology::brep::p1::edges(sheet, None)? {
+        if let Some(c) = edge::curve(sheet, e)? {
+            reach = reach.union(&c.calculate_tight_bounding_box(k, &edge::interval(sheet, e)?)?);
+        }
+    }
+    if !reach.is_defined() {
+        return Ok(false);
+    }
+    for &f in gone {
+        for e in face::p4::edges(target, f, None, false, None)? {
+            let Some(c) = edge::curve(target, e)? else {
+                continue;
+            };
+            let ivl = edge::interval(target, e)?;
+            for i in 0..=4_u32 {
+                let p = c.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+                if !reach.contains_point(p, tol) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A step the executive's own construction guarantees, failed ([`BlendFailure::Defect`],
 /// status `SM_ERR`), `why` saying why it is the kernel's fault.
 fn defect(why: &'static str) -> SolidError {
@@ -3066,6 +3107,19 @@ impl FilletSession<'_> {
                     }
                 }
             }
+        }
+        // T-5609 (not the fork's): the material a blend past its faces takes off lies between
+        // its sheet and the blended edges, so a face reached past the box of the two is a face
+        // the creases and rails leave open, not one they enclose: a part of the body standing
+        // on the band that the trim would take off whole with it (a bar joined on a tube's
+        // rim when a chamfer as wide as the wall leaves no rim face under it)
+        if takes_off_past_the_sheet(k, target, &sheet, &blended_curves, &gone_order, on_tol)? {
+            return refuse(
+                note,
+                FilletErrorType::BadMerge,
+                CreaseTrimStop::TakesOffPastTheSheet,
+                "Fillet Error: a blend past its faces would take off part of the body beyond its sheet (its creases and rails do not cut the body there)",
+            );
         }
         if gone.is_empty() {
             return refuse(

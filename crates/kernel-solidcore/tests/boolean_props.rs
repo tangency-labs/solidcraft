@@ -13,6 +13,8 @@
 //! copy the shrunk case into a `#[test]` below (ignored, with its issue, until the kernel is fixed).
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use proptest::prelude::*;
@@ -382,8 +384,8 @@ fn crossing_cylinders_union_moved_far() {
 /// pi * 2.5^2 * 10 / 2, including after a scale that makes the radius 0.125 mm.
 #[test]
 fn half_cylinder_intersection_scales_with_the_solid() {
-    let overlap = std::f64::consts::PI * 2.5f64.powi(2) * 10.0 / 2.0;
-    let cylinder_volume = std::f64::consts::PI * 2.5f64.powi(2) * 17.5;
+    let overlap = std::f64::consts::PI * 2.5f64.det_powi(2) * 10.0 / 2.0;
+    let cylinder_volume = std::f64::consts::PI * 2.5f64.det_powi(2) * 17.5;
     let box_volume = 12.5 * 5.0 * 10.0;
     for k in [1.0, 0.05] {
         let a = Prim::Cyl { at: [12.5, 5.0, 5.0].map(|x| x * k), axis: 2, r: 2.5 * k, h: 17.5 * k }.body();

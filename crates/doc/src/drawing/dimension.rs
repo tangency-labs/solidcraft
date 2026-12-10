@@ -69,6 +69,7 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -86,7 +87,7 @@ use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, decimal_text, format_number, unit_scale};
+use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -121,19 +122,24 @@ pub enum LabelKind {
     SphericalDiameter,
 }
 
-/// Format a rounded decimal using the profile. The legacy path also covers values
-/// outside the shared formatter's range.
-fn decimal_label(value: f64, decimals: u8, number: NumberFormat) -> String {
-    if number == NumberFormat::default() || !value.is_finite() {
-        return format!("{:.*}", usize::from(decimals), value);
+/// Round a length or angle on its decimal digits as the tolerance beside it is, then apply the
+/// profile's number format. At two places, 3/8 in reads 0.38 even if the unit conversion left it
+/// a fraction below 0.375. The default format keeps the drawing's hyphen-minus (#15539).
+fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64, number: NumberFormat) -> String {
+    let default = number == NumberFormat::default();
+    match format_value(value, kind, unit, decimals, &number) {
+        Ok(shown) if default => shown.text.replace('\u{2212}', "-"),
+        Ok(shown) => shown.text,
+        Err(_) if !default && converted.is_finite() => {
+            decimal_text(&format!("{:.*}", usize::from(decimals), converted.abs()), converted.is_sign_negative(), &number)
+        }
+        Err(_) => format!("{:.*}", usize::from(decimals), converted),
     }
-    format_number(value, decimals, &number)
-        .map_or_else(|_| decimal_text(&format!("{:.*}", usize::from(decimals), value.abs()), value.is_sign_negative(), &number), |shown| shown.text)
 }
 
 /// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
 fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
-    let (scale, _) = unit_scale(units);
+    let (scale, unit) = unit_scale(units);
     let value = mm * scale;
     if let LengthFormat::FractionalInch { denominator } = format
         && scale == unit_scale("in").0
@@ -141,7 +147,7 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, nu
     {
         return text;
     }
-    decimal_label(value, decimals, number)
+    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, value, number)
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
@@ -171,7 +177,7 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
         LabelKind::Length => length(),
         LabelKind::Angle => {
             let number = NumberFormat { trailing_zeros: true, ..number };
-            format!("{}°", decimal_label(value.to_degrees(), decimals, number))
+            format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
         }
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
@@ -852,6 +858,29 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
+    /// exactly off the body's face (never its mesh): a cylinder, a cone or a sphere, which a
+    /// dimension measures off its outline, or another surface (a torus, a spline, a flat face).
+    /// None when the face isn't found on one surface (a lost or mesh body, a name that finds faces
+    /// on different surfaces).
+    pub fn face_round(&self, model: &Model, face: &ModelFace) -> Option<RoundFace> {
+        let lookup = Lookup::new(self, model);
+        let (i, _) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+        let b = lookup.state.bodies.get(i)?;
+        let (found, _) = faces_named(b, &face.name);
+        let kinds: Vec<RoundFace> = found
+            .iter()
+            .map(|&f| match face_surface(&b.body, f) {
+                Some(FaceSurface::Cylinder { .. }) => RoundFace::Cylinder,
+                Some(FaceSurface::Cone { .. }) => RoundFace::Cone,
+                Some(FaceSurface::Sphere { .. }) => RoundFace::Sphere,
+                _ => RoundFace::Other,
+            })
+            .collect();
+        let first = *kinds.first()?;
+        kinds.iter().all(|k| *k == first).then_some(first)
+    }
+
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
     /// plane and its normal, in the design's frame, exactly (the body's planar face, never its mesh).
     /// A face that isn't flat is refused.
@@ -1335,7 +1364,7 @@ impl Curved {
             (Curved::Cylinder(a), Curved::Cylinder(b)) => same_cylinder(a, b, tol),
             (Curved::Sphere(a), Curved::Sphere(b)) => a.center.dist(b.center) < tol && (a.radius - b.radius).abs() < tol,
             (Curved::Cone(a), Curved::Cone(b)) => {
-                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).cos() > SAME_WAY
+                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).det_cos() > SAME_WAY
             }
             _ => false,
         }
@@ -1353,6 +1382,17 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// The surface a face lies on, as a dimension reads its outline in a view: a cylinder's Ø, a cone's
+/// included angle, a sphere's SØ or SR, or none of them ([`Document::face_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundFace {
+    Cylinder,
+    Cone,
+    Sphere,
+    /// Any other surface: a torus, a spline, a flat face. No dimension reads a size off its outline.
+    Other,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
@@ -1386,7 +1426,7 @@ impl OnCylinder {
     /// a triangle of them lies across it.
     fn covers(&self, way: Vec3) -> bool {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).atan2((p - origin).dot(way));
+        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).det_atan2((p - origin).dot(way));
         self.corners.iter().any(|t| straddles(t.map(round), self.tol / radius.max(self.tol)))
     }
 
@@ -1938,7 +1978,7 @@ impl<'a> Lookup<'a> {
             let c_axis = Vec3::from(c.axis);
             let from = c.start - c.center;
             let whole = c.angle >= TAU - SAME_ANGLE;
-            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
+            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).det_atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
             for p in [c.start, c.end]
                 .into_iter()
                 .chain([along, -along].into_iter().map(|side| side * c.radius).filter(|u| on_arc(*u)).map(|u| c.center + u))
@@ -2532,7 +2572,7 @@ fn needed_decimals(display_val: f64) -> u8 {
     let abs = display_val.abs();
     let tol = 1e-9 * abs.max(1.0);
     for p in 0..=MAX_DECIMALS {
-        let factor = 10_f64.powi(i32::from(p));
+        let factor = 10_f64.det_powi(i32::from(p));
         let rounded = (abs * factor).round() / factor;
         if (abs - rounded).abs() <= tol {
             return p;

@@ -2,6 +2,7 @@
 //! click sets the anchor, the marker's drag sets `locate` or snaps to a dot; off, or with
 //! unfinished values, nothing is drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
@@ -71,7 +72,7 @@ fn world(p: Vec3) -> Value {
 }
 
 fn near(a: [f64; 2], b: [f64; 2]) -> bool {
-    (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0
+    (a[0] - b[0]).det_hypot(a[1] - b[1]) < 1.0
 }
 
 fn drag(h: &mut Harness, to: Value) {
@@ -183,7 +184,7 @@ fn the_hot_points_and_the_marker_are_published_on_the_first_line() {
     let marker = h.at(&json!({"handle": "frame_anchor:position"})).unwrap();
     assert!(near(origin, marker), "the marker sits on the origin, the default anchor: {origin:?} {marker:?}");
     let (tl, br) = (h.at(&json!({"handle": "frame_anchor:top_left"})).unwrap(), h.at(&json!({"handle": "frame_anchor:bottom_right"})).unwrap());
-    assert!((tl[0] - br[0]).hypot(tl[1] - br[1]) > 60.0, "the dots stand apart: {tl:?} {br:?}");
+    assert!((tl[0] - br[0]).det_hypot(tl[1] - br[1]) > 60.0, "the dots stand apart: {tl:?} {br:?}");
 }
 
 /// A click on a hot point makes it the anchor and drops a located point; the section moves so
@@ -354,9 +355,9 @@ fn the_arc_turns_the_section_about_the_point_on_the_line_in_15_degree_steps() {
     let before = view(&h);
     let grip = h.at(&json!({"handle": "frame_anchor:rotate"})).unwrap();
     let g = section_at(&mut h, &before, grip);
-    let (r, a) = ((g.y - before.at.y).hypot(g.x - before.at.x), (g.y - before.at.y).atan2(g.x - before.at.x));
+    let (r, a) = ((g.y - before.at.y).det_hypot(g.x - before.at.x), (g.y - before.at.y).det_atan2(g.x - before.at.x));
     // The grip carried 88° on about the point on the line.
-    let turned = Vec2::new(before.at.x + r * (a + 88f64.to_radians()).cos(), before.at.y + r * (a + 88f64.to_radians()).sin());
+    let turned = Vec2::new(before.at.x + r * (a + 88f64.to_radians()).det_cos(), before.at.y + r * (a + 88f64.to_radians()).det_sin());
     let to = h.at(&world(before.world(turned))).unwrap();
     drag_handle(&mut h, "frame_anchor:rotate", to, false);
     assert_eq!(member(&mut h).angle, "90 deg", "88° snapped to 15° steps");
@@ -485,7 +486,7 @@ fn a_press_next_to_an_arrow_keeps_the_lines() {
     let mut h = post();
     let grip = h.at(&json!({"handle": "frame_anchor:arrow_a"})).unwrap();
     let right = h.at(&json!({"handle": "frame_anchor:right"})).unwrap();
-    let len = (grip[0] - right[0]).hypot(grip[1] - right[1]);
+    let len = (grip[0] - right[0]).det_hypot(grip[1] - right[1]);
     let (dx, dy) = ((grip[0] - right[0]) / len, (grip[1] - right[1]) / len);
     // Beside the arrow, across it: off the arrow, inside the margin round it.
     let beside = [grip[0] - dy * 20.0, grip[1] + dx * 20.0];
@@ -608,8 +609,8 @@ fn a_drag_out_a_step_and_back_restores_the_press_value() {
     let before = view(&h);
     let grip = h.at(&json!({"handle": "frame_anchor:rotate"})).unwrap();
     let g = section_at(&mut h, &before, grip);
-    let (r, a) = ((g.y - before.at.y).hypot(g.x - before.at.x), (g.y - before.at.y).atan2(g.x - before.at.x));
-    let turned = |deg: f64| Vec2::new(before.at.x + r * (a + deg.to_radians()).cos(), before.at.y + r * (a + deg.to_radians()).sin());
+    let (r, a) = ((g.y - before.at.y).det_hypot(g.x - before.at.x), (g.y - before.at.y).det_atan2(g.x - before.at.x));
+    let turned = |deg: f64| Vec2::new(before.at.x + r * (a + deg.to_radians()).det_cos(), before.at.y + r * (a + deg.to_radians()).det_sin());
     let (half, out) = (h.at(&world(before.world(turned(9.0)))).unwrap(), h.at(&world(before.world(turned(18.0)))).unwrap());
     press(&mut h, grip);
     move_to(&mut h, half);
