@@ -127,7 +127,7 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::offset::offset_geometry_creation::{OffsetGeometryCreation, SsiData};
+use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::OffsetSurface;
@@ -259,10 +259,16 @@ pub struct OffsetExecutive {
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
     extended_surfaces: BTreeMap<u64, Surface>,
+    /// Not upstream: the intersections of the extended surfaces of two offset faces
+    /// (in mate order) worked out ahead for the mapped edges' mates, each taken by the
+    /// first mate of those faces whose inputs are the ones it was worked out from
+    /// ([`crate::offset::offset_geometry_creation::MateSsiAhead`]).
+    pub(super) mate_ssis_ahead: BTreeMap<(FaceId, FaceId), MateSsiAhead>,
     /// Not upstream: how far each original face's surface must reach past the face for
     /// its neighbours' offsets to meet its own ([`super::reach::extension_reach`]), by the
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
+    thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -414,7 +420,9 @@ impl OffsetExecutive {
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
+            mate_ssis_ahead: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
+            thread_reach: None,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -941,7 +949,7 @@ impl OffsetExecutive {
 
     /// The offset B-rep (a defect where it is not there: [`NO_OFFSET`]).
     #[track_caller]
-    fn required_offset_brep(&self) -> Result<&Brep> {
+    pub(super) fn required_offset_brep(&self) -> Result<&Brep> {
         present(self.offset_brep.as_ref(), NO_OFFSET)
     }
 
@@ -1010,7 +1018,9 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
-        let reach = if self.local_faces.is_empty() {
+        let reach = if let Some(thread) = &self.thread_reach {
+            thread.margin(face)
+        } else if self.local_faces.is_empty() {
             super::reach::extension_reach(
                 kernel,
                 original,
@@ -1060,6 +1070,14 @@ impl OffsetExecutive {
             self.faceuse_extension_reaches.insert(faceuse, reach);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+        self.thread_reach = Some(reach);
+    }
+
+    pub(super) fn has_thread_reach(&self) -> bool {
+        self.thread_reach.is_some()
     }
 
     /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
@@ -1353,23 +1371,32 @@ impl OffsetExecutive {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 // The obsolete offset-specific `else` at cpp:2158 is unreachable:
                 // NER(pBase) already established pOrigSurf == pBase != NULL.
-                let extension = if margin == 0.0 {
-                    base.clone()
+                let thread = self.thread_reach.as_ref().zip(
+                    base.kept_sweep()
+                        .filter(|d| d.normal_offset_source().is_some()),
+                );
+                let extension = if let Some((thread, definition)) = thread.filter(|_| margin != 0.0)
+                {
+                    crate::sweep::screw::continue_screw_support(
+                        kernel,
+                        definition,
+                        margin,
+                        thread.turns,
+                        self.approximation_tol_3d,
+                    )?
                 } else {
-                    // a blend as its net (above)
-                    let net;
-                    let base = match base.kind() {
-                        SurfaceKind::ProceduralBlend(pb) => {
-                            net = Surface::from(pb.net.clone());
-                            &net
-                        }
-                        _ => base,
-                    };
-                    super::reach::extended_by_margin(kernel, base, margin)?
+                    // (a margin of zero: the base itself)
+                    extension_of(kernel, base, margin)?
                 };
                 Ok(entry.insert(extension))
             }
         }
+    }
+
+    /// The extension [`Self::get_create_extended_surface`] has cached for `base_key`, if
+    /// one is made; never makes one.
+    pub(super) fn extended_surface(&self, base_key: u64) -> Option<&Surface> {
+        self.extended_surfaces.get(&base_key)
     }
 
     /// Caches `surface` as the extension of `base_key` (`m_vSurfExtSurf.Insert`), replacing
@@ -2166,7 +2193,7 @@ impl OffsetExecutive {
 
     /// The geometry creator this executive's scalars stand for
     /// (`m_rGeometryCreation`), with its angular tolerance.
-    fn geometry_creator(&self) -> OffsetGeometryCreation {
+    pub(super) fn geometry_creator(&self) -> OffsetGeometryCreation {
         OffsetGeometryCreation::new(self.offset_distance, self.approximation_tol_3d)
             .with_tangency_tol_radians(self.tangency_tol_radians)
     }
@@ -5130,6 +5157,31 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
         }
     }
     Ok(held)
+}
+
+/// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
+/// miss other than a thread's support: `base` itself for a margin of zero, else `base`
+/// (a blend as its net) extended `margin` past every side
+/// ([`super::reach::extended_by_margin`]). It reads nothing but its arguments, so a worker
+/// making a mate's intersection ahead makes the same one.
+///
+/// # Errors
+///
+/// Those of the extension.
+pub(super) fn extension_of(kernel: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+    if margin == 0.0 {
+        return Ok(base.clone());
+    }
+    // a blend as its net
+    let net;
+    let base = match base.kind() {
+        SurfaceKind::ProceduralBlend(pb) => {
+            net = Surface::from(pb.net.clone());
+            &net
+        }
+        _ => base,
+    };
+    super::reach::extended_by_margin(kernel, base, margin)
 }
 
 #[cfg(test)]

@@ -2234,7 +2234,7 @@ mod tests {
         // German separates default numbers with a space, matching `browser.sketch_name`.
         let de = Locale::for_language("de");
         assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
-        assert_eq!(de.given_name("Chamfer2"), "Abschrägung 2");
+        assert_eq!(de.given_name("Chamfer2"), "Abschrägen 2");
         // Japanese and RTL locales format default feature names cleanly.
         assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
         assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");

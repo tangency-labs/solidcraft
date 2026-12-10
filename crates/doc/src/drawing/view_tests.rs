@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1268,6 +1269,31 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
 }
 
+/// A detail view saves its border only when it has one (#25423): an older drawing's detail has none,
+/// and reads back the same bytes; one with a border reads back as saved. Anything but true or false
+/// is refused.
+#[test]
+fn a_detail_views_border_is_saved_when_it_has_one() {
+    let (mut d, mut id_source, front) = front();
+    let boundary = DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 };
+    let kind = ViewKind::Detail { parent: front, boundary, border: false };
+    let detail = add(&mut d, &mut id_source, kind, ViewPlace::At([300.0, 100.0]), scaled("2:1"));
+    d.validate().unwrap();
+    let front_id = ids::encode(front);
+    let at = d.views.iter().position(|v| v.id == detail).unwrap();
+    let saved = |d: &Drawing| file(d)["views"][at]["kind"].clone();
+    let circle = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle}}));
+    view_mut(&mut d, detail).kind = ViewKind::Detail { parent: front, boundary, border: true };
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle, "border": true}}));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    for bad in [json!(1), json!("yes"), json!(null)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
+}
+
 /// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
 /// view is isometric): `"dimetric"` and `{"scales": [x, y, depth]}` read back as saved, the same
 /// bytes, and resolve to `pictorial_basis` in that axonometry. An unknown axonometry, scales that
@@ -1630,7 +1656,7 @@ fn a_turned_view_draws_turned_and_its_children_dont() {
     let drawn = turned.drawn();
     solidcraft_geom::section::validate_plane(&drawn).unwrap();
     let p = Vec3::new(12.0, -7.0, 31.0);
-    let (unturned, (sin, cos)) = (turned.basis.to_local(p), 30f64.to_radians().sin_cos());
+    let (unturned, (sin, cos)) = (turned.basis.to_local(p), 30f64.to_radians().det_sin_cos());
     let want = Vec2::new(unturned.x * cos - unturned.y * sin, unturned.x * sin + unturned.y * cos);
     assert!(drawn.to_local(p).dist(want) < 1e-12, "{:?} vs {want:?}", drawn.to_local(p));
     let front = d.resolve_view(front).unwrap();
@@ -1791,6 +1817,17 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
     }
 }
 
+/// Switching a detail's shape keeps its centre and size, and a square switches back exactly (#25423).
+#[test]
+fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
+    let circle = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let square = DetailBoundary::Rectangle { min: [1.0, -2.0], max: [9.0, 6.0] };
+    assert_eq!(circle.switched(), square);
+    assert_eq!(square.switched(), circle);
+    let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
+    assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
+}
+
 fn parallel_breaks() -> ViewBreaks {
     ViewBreaks { line_angle: -std::f64::consts::FRAC_PI_2, shortening_axis: [1.0, 0.0], bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }] }
 }
@@ -1907,7 +1944,7 @@ fn broken_view_static_limits_keep_future_edits_explicit() {
     view_mut(&mut drawing, base).centre_marks = Some(AutoMarks::default());
     assert!(drawing.validate().unwrap_err().to_string().contains("automatic centre marks"));
     view_mut(&mut drawing, base).centre_marks = None;
-    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 } };
+    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 }, border: false };
     add(&mut drawing, &mut source, detail, ViewPlace::At([250.0, 50.0]), scaled("1:1"));
     assert!(drawing.validate().unwrap_err().to_string().contains("section trace or detail marker"));
 }
@@ -1929,6 +1966,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         align: None,
         branches: Vec::new(),
         hardware: None,
+        format: false,
     })]);
     drawing.validate().unwrap();
     let index = drawing.notes.index_of(note).unwrap();
@@ -1984,8 +2022,8 @@ fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
     assert_eq!(found[0].holes, vec![0, 1, 2, 3]);
     // Three at 0, 120 and 240 degrees round (5, 5) with radius 10: neighbours are all 10*sqrt(3)
     // apart, so the circle is diameter 20 centred on (5, 5).
-    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).sin();
-    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).cos();
+    let s = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).det_sin();
+    let c = 10.0 * (std::f64::consts::PI * 2.0 / 3.0).det_cos();
     let three = [mark(15.0, 5.0, 3.0), mark(5.0 + c, 5.0 + s, 3.0), mark(5.0 + c, 5.0 - s, 3.0)];
     let found = circles(&three);
     assert_eq!(found.len(), 1, "{found:?}");
@@ -2093,7 +2131,7 @@ fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     let alternating: Vec<_> = (0..8)
         .map(|k| {
             let angle = f64::from(k) * std::f64::consts::FRAC_PI_4;
-            mark("Plate", 20.0 * angle.cos(), 20.0 * angle.sin(), if k % 2 == 0 { 3.0 } else { 4.0 })
+            mark("Plate", 20.0 * angle.det_cos(), 20.0 * angle.det_sin(), if k % 2 == 0 { 3.0 } else { 4.0 })
         })
         .collect();
     let got = found(&alternating);

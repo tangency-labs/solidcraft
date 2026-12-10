@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
@@ -328,7 +329,7 @@ fn model_faces_report_rounds_corner_patches_and_spline_faces() {
 /// about the middle of that edge, so `model.edges` lists the bump's arc twice (bottom and top).
 fn plate_with_arc_bump(r: f64, theta: f64) -> Session {
     let half = 0.5 * theta;
-    let (reach, sagitta) = (r * half.sin(), r * (1.0 - half.cos()));
+    let (reach, sagitta) = (r * half.det_sin(), r * (1.0 - half.det_cos()));
     let top = 10.0;
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bump"}));
@@ -355,14 +356,14 @@ fn plate_with_arc_bump(r: f64, theta: f64) -> Session {
 #[test]
 fn model_edges_report_a_short_arc_by_its_radius_and_sweep() {
     const R: f64 = 0.1;
-    for theta in [2.0 * (0.0312_f64 / R).asin(), std::f64::consts::FRAC_PI_2, 10.0_f64.to_radians()] {
+    for theta in [2.0 * (0.0312_f64 / R).det_asin(), std::f64::consts::FRAC_PI_2, 10.0_f64.to_radians()] {
         let degrees = theta.to_degrees();
         let mut s = plate_with_arc_bump(R, theta);
         let edges = run(&mut s, "model.edges", json!({"body": "Bump"}));
         let edges = edges["edges"].as_array().cloned().unwrap_or_default();
         let arcs: Vec<&Value> = edges.iter().filter(|e| num(&e["length"]) < 1.0).collect();
         assert_eq!(arcs.len(), 2, "{degrees}°: the bump's arc on each face: {edges:?}");
-        let sagitta = R * (1.0 - (0.5 * theta).cos());
+        let sagitta = R * (1.0 - (0.5 * theta).det_cos());
         for e in arcs {
             let (start, end, mid) = (triple(&e["start"]), triple(&e["end"]), triple(&e["mid"]));
             let off = [0, 1, 2].map(|i| mid[i] - 0.5 * (start[i] + end[i]));

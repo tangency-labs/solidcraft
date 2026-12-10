@@ -242,7 +242,7 @@ fn the_start_end_and_up_to_picks_reach_the_command() {
     assert!(p.get("up_to").is_none() && p.get("length").is_none());
     let d = h.app.dialog.as_mut().unwrap();
     assert_eq!(d.inputs[d.active].label, UP_TO, "the new pick is the active one");
-    d.inputs[2].items = vec![Sel::Plane { name: "XY".into() }];
+    d.inputs[2].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     assert_eq!(params(&h)["up_to"], "XY");
     let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(0.0, 0.0, 0.0)).expect("the bottom face");
     let Sel::Face { point, .. } = face.clone() else { panic!("{face:?}") };
@@ -348,7 +348,7 @@ fn the_command_error_is_what_the_dialog_shows() {
     assert!(d.error.as_deref().is_some_and(|e| expected.contains(e) || e.contains(&expected)), "{:?} vs {expected}", d.error);
 }
 
-/// The Series lists are the thread catalogue's: its 30 series in its order, each labelled by its
+/// The Series lists are the thread catalogue's: its 31 series in its order, each labelled by its
 /// own message (`thread.series.<its key>`) under its group's heading, every one offered by the
 /// Thread dialog, the square thread among them and Custom last. The Designation field's example
 /// is the series' size nearest 20 mm. A designation reads as its series' size: a lead names the
@@ -357,7 +357,7 @@ fn the_command_error_is_what_the_dialog_shows() {
 fn the_series_lists_are_the_catalogues_under_its_groups() {
     crate::i18n::install();
     let catalogue = solidcraft_kernel::threads::items();
-    assert_eq!(catalogue.len(), 30);
+    assert_eq!(catalogue.len(), 31);
     assert_eq!(catalogue.last().map(|c| (c.item, c.group)), Some((ThreadItem::Custom, ThreadGroup::Custom)));
     for c in &catalogue {
         let label = series_label(c.item);
@@ -1725,4 +1725,29 @@ fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_
     }
     assert!(failed.is_empty(), "{} built, {} failed:\n{}", built, failed.len(), failed.join("\n"));
     assert!(built >= 40, "{built}");
+}
+
+#[test]
+fn the_thread_and_hole_dialogs_offer_camera_filter() {
+    crate::i18n::install();
+    assert_eq!(solidcraft_ui_text::tr_by_id(series_label(ThreadItem::CameraFilter)), "Camera filter (ISO 1948)");
+    let listed = sizes(ThreadItem::CameraFilter, false);
+    assert_eq!(listed.len(), 28);
+    assert_eq!(listed.first().map(String::as_str), Some("M13.5x0.5"));
+    assert_eq!(listed.last().map(String::as_str), Some("M122x1"));
+
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.camera_filter");
+    choose_listed(&mut h, "Size", "M52x0.75");
+    let p = params(&h);
+    assert_eq!(p["series"], "camera_filter");
+    assert_eq!(p["designation"], "M52x0.75");
+
+    let mut hole = tapped_hole();
+    assert!(hole_series().contains(&ThreadItem::CameraFilter));
+    choose_listed(&mut hole, "thread.series", "thread.series.camera_filter");
+    choose_listed(&mut hole, "Size", "M52x0.75");
+    let hp = params(&hole);
+    assert_eq!(hp["thread"], "M52x0.75");
+    assert!(hole.widget("51.2 mm").is_some(), "ISO 2306 drill 51.2 mm for M52x0.75");
 }

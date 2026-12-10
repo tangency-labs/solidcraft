@@ -1111,8 +1111,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
-    /// in one step. Default: false.
+    /// With `tree_folders` of groups or Sketches folders only: also the groups inside them and
+    /// every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -1816,6 +1816,19 @@ pub struct ViewEntry {
     /// World axis pointing up, serialized as "z" or "y".
     #[schemars(with = "String")]
     pub up: solidcraft_viewport::UpAxis,
+    /// The design frame the angles are in: the design's own FRONT and TOP when the view was
+    /// saved, or the frame its camera named. Left out: the up axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ViewEntryFrame>,
+}
+
+/// The design frame a named view's angles are in: two world axes at right angles.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewEntryFrame {
+    /// Out of the FRONT face, a world axis: [x, y, z].
+    pub front: [f64; 3],
+    /// Out of the TOP face, a world axis: [x, y, z].
+    pub top: [f64; 3],
 }
 
 /// What `view.list` returns.

@@ -9,6 +9,7 @@
 //! hostile parameters never panic. Most tests use six straight-sided teeth, which build quickly; involute teeth
 //! appear where a test is about them.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -162,7 +163,7 @@ fn chamfers(faces: &[Face], far: bool) -> usize {
 
 /// The angle of a face's centroid about Z, in degrees counter-clockwise from +X.
 fn angle_of(f: &Face) -> f64 {
-    f.centroid[1].atan2(f.centroid[0]).to_degrees()
+    f.centroid[1].det_atan2(f.centroid[0]).to_degrees()
 }
 
 /// Whether each point at `radius` and at each of `angles` (degrees from +X), at height `z`, is in the body's
@@ -170,7 +171,7 @@ fn angle_of(f: &Face) -> f64 {
 fn material_at(s: &Session, name: &str, radius: f64, z: f64, angles: &[f64]) -> Vec<bool> {
     let st = s.model.state();
     let body = st.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
-    let points: Vec<Vec3> = angles.iter().map(|a| Vec3::new(radius * a.to_radians().cos(), radius * a.to_radians().sin(), z)).collect();
+    let points: Vec<Vec3> = angles.iter().map(|a| Vec3::new(radius * a.to_radians().det_cos(), radius * a.to_radians().det_sin(), z)).collect();
     let classes = body.body.classify_points(&points).unwrap();
     classes
         .iter()
@@ -192,7 +193,7 @@ fn area(outline: &Outline) -> f64 {
             Piece::Line { from, to, .. } => from[0] * to[1] - to[0] * from[1],
             Piece::Arc { centre, radius, start, sweep, .. } => {
                 let (a0, a1) = (*start, start + sweep);
-                radius * (centre[0] * (a1.sin() - a0.sin()) - centre[1] * (a1.cos() - a0.cos())) + radius * radius * sweep
+                radius * (centre[0] * (a1.det_sin() - a0.det_sin()) - centre[1] * (a1.det_cos() - a0.det_cos())) + radius * radius * sweep
             }
             Piece::Spline { degree, knots, control, .. } => {
                 let nodes = [(-0.861_136_311_594_052_6, 0.347_854_845_137_453_9), (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1)];
@@ -495,7 +496,7 @@ fn a_new_straight_shaft_has_the_volume_worked_out_by_hand_from_its_teeth() {
     let mut s = Session::default();
     run(&mut s, CMD, straight());
     let (teeth, w, r, big_r, length) = (6.0, 6.0, 23.0 / 2.0, 28.0 / 2.0, 20.0);
-    let strip = |rho: f64| (w / 2.0) * (rho * rho - (w / 2.0) * (w / 2.0)).sqrt() + rho * rho * (w / (2.0 * rho)).asin();
+    let strip = |rho: f64| (w / 2.0) * (rho * rho - (w / 2.0) * (w / 2.0)).sqrt() + rho * rho * (w / (2.0 * rho)).det_asin();
     let by_hand = (PI * r * r + teeth * (strip(big_r) - strip(r))) * length;
     assert_close("the shaft's volume worked out by hand", volume(&mut s, "Spline Shaft"), by_hand);
 }
@@ -547,7 +548,7 @@ fn the_teeth_and_the_master_spline_are_where_the_angles_say() {
     // Straight-sided teeth of width `w` on 28 over 23 mm, probed on the circle of radius 13, halfway up: a tooth's
     // flank crosses it asin(w / 26) from the tooth's middle. Each probe is 1.5 degrees (0.34 mm) inside or outside
     // a flank, more than the 0.05 mm side clearance, so there the hub's material is exactly where the shaft's is not.
-    let flank = |w: f64| (w / 26.0).asin().to_degrees();
+    let flank = |w: f64| (w / 26.0).det_asin().to_degrees();
     let both = with(straight(), json!({"make": "both", "hub_diameter": 40}));
     // No master spline: tooth 0 is on +X.
     let mut s = Session::default();
@@ -670,7 +671,7 @@ fn a_spline_given_no_start_face_stores_its_end_and_keeps_it_when_the_shaft_grows
         panic!("no start stored: {:?}", last_spline(&s))
     };
     let at = start.0;
-    assert!((at.z - 60.0).abs() < 1e-9 && (at.x.hypot(at.y) - 7.0).abs() < 1e-9, "{at:?}");
+    assert!((at.z - 60.0).abs() < 1e-9 && (at.x.det_hypot(at.y) - 7.0).abs() < 1e-9, "{at:?}");
     assert_eq!(material_at(&s, "Shaft", 13.0, 50.0, &[0.0, 30.0]), [true, false], "the teeth are at the top");
     // The shaft made 200 mm long: the pick at z = 50 is now nearer the bottom, and the spline stays at the top.
     run(&mut s, "parameters.change", json!({"name": "tall", "expression": "200 mm"}));
@@ -1253,7 +1254,7 @@ fn a_chamfer_runs_across_the_end_as_far_as_its_second_distance_or_its_angle_says
         }
     }
     let half = made(json!({"end_chamfer": 1, "end_chamfer_distance2": 0.5, "entry_chamfer": 1, "entry_chamfer_distance2": 0.5}));
-    let slope = 0.5_f64.atan().to_degrees();
+    let slope = 0.5_f64.det_atan().to_degrees();
     let sloped = made(json!({"end_chamfer": 1, "end_chamfer_angle": slope, "entry_chamfer": 1, "entry_chamfer_angle": slope}));
     for (((part, half), sloped), alone) in ["shaft", "hub"].iter().zip(&half).zip(&sloped).zip(&alone) {
         assert!(*half > alone + 1e-3, "the {part}: half as far across takes less metal off: {half} against {alone}");
@@ -1292,7 +1293,7 @@ fn a_chamfer_second_distance_or_angle_is_kept_on_the_feature_and_changed_by_an_e
     assert_eq!((chamfers(&fs, false), chamfers(&fs, true)), (6, 6), "{fs:?}");
     let two_distances = volume(&mut s, "Shaft");
     // The same chamfer as a distance and an angle: the angle whose tangent is a half.
-    let edited = with(without(p, "end_chamfer_distance2"), json!({"end_chamfer_angle": 0.5_f64.atan().to_degrees()}));
+    let edited = with(without(p, "end_chamfer_distance2"), json!({"end_chamfer_angle": 0.5_f64.det_atan().to_degrees()}));
     redefine(&mut s, f, edited);
     assert_eq!(chamfer_values(&s), [false, true, false, false], "{:?}", last_spline(&s));
     let fs = faces(&mut s, "Shaft");
