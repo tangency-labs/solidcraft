@@ -163,6 +163,9 @@ pub struct ModelBody {
     /// For a piece a cut or intersect split off a body (past its first, which keeps the body's
     /// name): that body's name, so the piece can take its material and look.
     pub split_from: Option<String>,
+    /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
+    /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
+    pub kept_removed: bool,
     /// The look it was imported with, carried through later features.
     pub imported: Option<Arc<crate::appearance::ImportedLook>>,
     /// A component's envelope (a Bounding Solid of its contents): a stand-in for checks, never
@@ -468,6 +471,7 @@ impl ModelBody {
             component: 0,
             transferred: false,
             split_from: None,
+            kept_removed: false,
             imported: None,
             envelope: false,
             sheet: false,
@@ -4345,6 +4349,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         link_threads,
         touching,
         keep_removed,
+        kept_names,
         profile_frame,
         plate_face_history,
         kind,
@@ -4378,6 +4383,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *link_threads == b.link_threads
         && *touching == b.touching
         && *keep_removed == b.keep_removed
+        && *kept_names == b.kept_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && file == file_b
@@ -13509,12 +13515,16 @@ fn apply_traced_with(
             // renamed piece keeps its own name through a rebuild instead of landing on a sibling
             // of the body it was cut from.
             let mut extra = 0usize;
+            // The kept bodies take their names from the feature's own list of them, in this order.
+            let mut kept_slot = 0usize;
             let mut split: Vec<ModelBody> = Vec::new();
             for mb in std::mem::take(&mut state.bodies) {
-                // The material kept from this body comes right after it, and takes the first of
-                // this feature's names, ahead of the pieces the cut split the body into: a cut that
-                // leaves the body whole names the kept body with its Body Name.
-                let removed = kept.remove(&mb.name).map(|removed| kept_pieces(&mb, removed, state, &mut taken, f, &mut extra));
+                // The material kept from this body comes right after it, ahead of the pieces the
+                // cut split the body into, and takes the next of the feature's kept names.
+                let removed = kept
+                    .remove(&mb.name)
+                    .map(|removed| kept_pieces(&mb, removed, doc.model_body_offset(&mb), state, &mut taken, f, &mut kept_slot))
+                    .transpose()?;
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
@@ -13538,7 +13548,7 @@ fn apply_traced_with(
                 split.extend(made);
             }
             for (mb, removed) in kept_whole {
-                let pieces = kept_pieces(&mb, removed, state, &mut taken, f, &mut extra);
+                let pieces = kept_pieces(&mb, removed, doc.model_body_offset(&mb), state, &mut taken, f, &mut kept_slot)?;
                 split.extend(pieces);
             }
             state.bodies = split;
@@ -14022,18 +14032,21 @@ fn named_pieces(mb: &ModelBody, pieces: Vec<Body>, taken: &mut std::collections:
 
 /// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
 /// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
-/// name stored for it at `extra`, where one is set and free, else the next `BodyN`; material in
-/// several pieces is a body per piece, the pieces past the first named as a split's are.
+/// name stored for it in the feature's `kept_names` at `kept`, where one is set and free, else the
+/// next `BodyN`; material in several pieces is a body per piece, the pieces past the first named
+/// as a split's are, from the kept names after it. `offset`: `from`'s saved offset
+/// ([`Document::model_body_offset`]), which the material takes into its geometry.
 fn kept_pieces(
     from: &ModelBody,
     removed: Traced,
+    offset: Option<&Mat>,
     state: &mut ModelState,
     taken: &mut std::collections::BTreeSet<String>,
     feature: &Feature,
-    extra: &mut usize,
-) -> Vec<ModelBody> {
-    let stored = feature.body_names.get(*extra).filter(|n| !n.trim().is_empty() && !taken.contains(*n)).cloned();
-    *extra += 1;
+    kept: &mut usize,
+) -> Result<Vec<ModelBody>> {
+    let stored = feature.kept_names.get(*kept).filter(|n| !n.trim().is_empty() && !taken.contains(*n)).cloned();
+    *kept += 1;
     let name = stored.unwrap_or_else(|| {
         loop {
             state.body_counter += 1;
@@ -14045,21 +14058,37 @@ fn kept_pieces(
         }
     });
     taken.insert(name.clone());
+    // The material is in `from`'s frame. A body moved into its component the older way is shown
+    // through an offset saved under its name, which the kept body does not have: the material
+    // takes it into its geometry, as Split Body's pieces do, and is then kept in the component.
+    let offset = offset.filter(|m| !crate::is_identity(m));
+    let (removed, source_transform, support_frame) = match offset {
+        Some(m) => (
+            Traced::step(kernel::transform_matrix(&removed.body, *m)?, &[&removed]),
+            crate::mat_mul(m, &from.source_transform).into(),
+            from.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame))),
+        ),
+        None => (removed, from.source_transform.clone(), from.support_frame.clone()),
+    };
     let mut body = ModelBody::traced_new(name, removed, feature.id);
     body.component = from.component;
-    body.source_transform = from.source_transform.clone();
-    body.support_frame = from.support_frame.clone();
+    body.source_transform = source_transform;
+    body.support_frame = support_frame;
     body.transferred = true;
+    body.kept_removed = true;
     let pieces = if body.body.is_mesh() { Vec::new() } else { body.body.lumps().unwrap_or_default() };
     if pieces.len() <= 1 {
-        return vec![body];
+        return Ok(vec![body]);
     }
-    // Every piece is new material, none a piece split off a body that was there.
-    let mut pieces = named_pieces_of(&body, pieces, taken, feature.id, &feature.body_names, extra);
+    // Every piece is new material, none a piece split off a body that was there, and each stays
+    // in `from`'s component and frame, the first too: a root cut's material from a placed part.
+    let mut pieces = named_pieces_of(&body, pieces, taken, feature.id, &feature.kept_names, kept);
     for piece in &mut pieces {
         piece.split_from = None;
+        piece.transferred = true;
+        piece.kept_removed = true;
     }
-    pieces
+    Ok(pieces)
 }
 
 /// [`named_pieces`] for a feature that made the pieces past the first: they are `feature`'s, and

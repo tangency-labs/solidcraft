@@ -6199,6 +6199,13 @@ pub struct Feature {
     /// by default; only a cut sets it, and the cut is as without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_removed: bool,
+    /// Names for the bodies of material a cut that keeps what it removes makes (#29393), in the
+    /// order it makes them; missing ones are numbered `BodyN`. Kept apart from `body_names`, the
+    /// names of the pieces the cut splits a body into, so turning `keep_removed` on or off never
+    /// hands a piece's name to another body. Stays when `keep_removed` is turned off, so the
+    /// kept body takes its name again when it is turned back on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -6275,6 +6282,23 @@ impl Feature {
                 stored.clone_from(name);
             }
         }
+    }
+
+    /// `kept_names` with `kept` in its first places: the names the bodies of material this cut
+    /// kept have now (#29393), in the order it makes them, so they stay as they are whatever comes
+    /// and goes before it. The names stored past them stay too. `None` when they are stored so.
+    pub fn kept_names_pinned<S: AsRef<str>>(&self, kept: &[S]) -> Option<Vec<String>> {
+        if kept.len() <= self.kept_names.len() && self.kept_names.iter().zip(kept).all(|(stored, name)| stored == name.as_ref()) {
+            return None;
+        }
+        let mut names = self.kept_names.clone();
+        if names.len() < kept.len() {
+            names.resize(kept.len(), String::new());
+        }
+        for (stored, name) in names.iter_mut().zip(kept) {
+            name.as_ref().clone_into(stored);
+        }
+        Some(names)
     }
 
     /// Whether the session keeps exactly the names of the bodies the feature makes now, none
@@ -8348,6 +8372,7 @@ impl Document {
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
+            kept_names: Vec::new(),
             profile_frame: None,
             kind,
         };

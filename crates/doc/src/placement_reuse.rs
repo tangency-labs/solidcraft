@@ -1234,6 +1234,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         participants,
         touching,
         keep_removed,
+        kept_names,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
@@ -1260,6 +1261,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed
+        && *kept_names == b.kept_names
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order

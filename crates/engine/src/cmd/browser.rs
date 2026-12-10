@@ -2729,10 +2729,21 @@ fn apply_feature_body_renames(
     // renamed. Read the feature's own result so siblings removed by later features keep their
     // names too.
     let made = s.model.result(fid).map_or(&st.bodies, |r| &r.state.bodies);
-    let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid).map(|x| x.name.clone()).collect();
+    // The material a cut kept (#29393) has its names in the feature's `kept_names`, in the order
+    // it makes them, apart from the names of its other bodies.
+    let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && !x.kept_removed).map(|x| x.name.clone()).collect();
+    let kept_siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && x.kept_removed).map(|x| x.name.clone()).collect();
+    let kept_index: std::collections::HashMap<&str, usize> = kept_siblings.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let kept_renames: Vec<(usize, &str)> =
+        pairs.iter().filter_map(|(old, target)| kept_index.get(old.as_str()).map(|k| (*k, target.as_str()))).collect();
     let sibling_index: std::collections::HashMap<&str, usize> = siblings.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let indexed: Vec<(&str, usize, &str)> =
-        pairs.iter().map(|(old, target)| (old.as_str(), sibling_index.get(old.as_str()).copied().unwrap_or(0), target.as_str())).collect();
+    let indexed: Vec<(&str, usize, &str)> = pairs
+        .iter()
+        .filter(|(old, _)| !kept_index.contains_key(old.as_str()))
+        .map(|(old, target)| (old.as_str(), sibling_index.get(old.as_str()).copied().unwrap_or(0), target.as_str()))
+        .collect();
+    // A kept body with no name stored for it is numbered by the counter.
+    let kept_counted = |f: &solidcraft_doc::Feature, k: usize| f.kept_names.get(k).is_none_or(|n| n.trim().is_empty());
     let (own_left_out, own_layout) =
         s.model.result(fid).map(|r| (r.state.pattern_left_out(fid).to_vec(), r.state.pattern_body_layout(fid).cloned())).unwrap_or_default();
     // A body numbered by the counter (`BodyN`) gives its number back once it has a name of its
@@ -2742,7 +2753,9 @@ fn apply_feature_body_renames(
     // Bodies later features name after this one (`Top (1)`, a split's other piece) keep their
     // names too: they would otherwise follow it, and break what names them (#3510).
     let at = s.doc.features.iter().position(|f| f.id == fid);
-    let any_counts = at.and_then(|i| s.doc.features.get(i)).is_some_and(|f| indexed.iter().any(|(_, k, _)| counted(f, *k)));
+    let any_counts = at
+        .and_then(|i| s.doc.features.get(i))
+        .is_some_and(|f| indexed.iter().any(|(_, k, _)| counted(f, *k)) || kept_renames.iter().any(|(k, _)| kept_counted(f, *k)));
     let derived_prefixes: Vec<String> = pairs.iter().map(|(old, _)| format!("{old} (")).collect();
     let later: Vec<_> = match at {
         Some(at) => s
@@ -2752,17 +2765,18 @@ fn apply_feature_body_renames(
             .skip(at + 1)
             .filter_map(|f| {
                 let state = &s.model.result(f.id)?.state;
-                let made: Vec<String> = state.bodies.iter().filter(|x| x.feature == f.id).map(|x| x.name.clone()).collect();
-                let keep =
-                    (any_counts && (0..made.len()).any(|i| counted(f, i))) || made.iter().any(|n| derived_prefixes.iter().any(|p| n.starts_with(p)));
-                keep.then(|| (f.id, made, state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
+                let made: Vec<String> = state.bodies.iter().filter(|x| x.feature == f.id && !x.kept_removed).map(|x| x.name.clone()).collect();
+                let kept: Vec<String> = state.bodies.iter().filter(|x| x.feature == f.id && x.kept_removed).map(|x| x.name.clone()).collect();
+                let keep = (any_counts && ((0..made.len()).any(|i| counted(f, i)) || (0..kept.len()).any(|k| kept_counted(f, k))))
+                    || made.iter().chain(&kept).any(|n| derived_prefixes.iter().any(|p| n.starts_with(p)));
+                keep.then(|| (f.id, made, kept, state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
             })
             .collect(),
         None => Vec::new(),
     };
     // Frame members are named by their lines (#4003): each keeps the name it has now on its
     // line, whichever lines come and go later, and each renamed one takes its new name.
-    let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, _, _, _)| member_pins(s, *id)).collect();
+    let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, ..)| member_pins(s, *id)).collect();
     let own_pins = member_pins(s, fid).and_then(|mut pins| {
         let mut any = false;
         for (old, target) in pairs {
@@ -2818,7 +2832,7 @@ fn apply_feature_body_renames(
     }
 
     let d = s.doc_mut();
-    for ((id, made, left_out, layout), pins) in later.iter().zip(later_pins) {
+    for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
             if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (pins, &mut f.kind) {
                 *names = pins;
@@ -2826,10 +2840,25 @@ fn apply_feature_body_renames(
             } else {
                 f.pin_body_names(made, left_out, layout.as_ref());
             }
+            if let Some(names) = f.kept_names_pinned(kept) {
+                f.kept_names = names;
+            }
         }
     }
     let f = d.feature_mut(fid).ok_or_else(|| bad(cmd, "the body's feature is gone"))?;
-    if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (own_pins, &mut f.kind) {
+    if !kept_renames.is_empty() {
+        if let Some(names) = f.kept_names_pinned(&kept_siblings) {
+            f.kept_names = names;
+        }
+        for &(k, target) in &kept_renames {
+            if let Some(stored) = f.kept_names.get_mut(k) {
+                *stored = target.to_string();
+            }
+        }
+    }
+    if indexed.is_empty() && !kept_renames.is_empty() {
+        // Only kept bodies were renamed: the feature's other names stay as they are.
+    } else if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (own_pins, &mut f.kind) {
         *names = pins;
         f.body_names.clear();
     } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {

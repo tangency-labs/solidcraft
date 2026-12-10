@@ -740,6 +740,66 @@ fn every_feature_that_cuts_with_its_own_tool_can_keep_what_it_removes() {
     check(&mut s, "coil", "solid.coil", keep(json!({"sketch": "Groove", "revolutions": 3, "pitch": 8, "targets": ["Shaft"]})), 2.0 * PI * 3.0 * 18.5);
 }
 
+/// #29393: the kept body's name is stored apart from the names of the pieces a cut splits a body
+/// into, so turning Keep Removed Material on or off never hands a piece's name to another body.
+/// A 2 mm slot across the 40 × 20 × 10 plate at x 19..21 splits it into halves of 3,800 mm³;
+/// the half renamed RightHalf stays that half when the cut later keeps its 400 mm³ slab, and
+/// when it stops keeping it again. A rename of the kept body holds through a rebuild too.
+#[test]
+fn turning_keep_removed_material_on_or_off_never_moves_a_split_pieces_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [19, -1], "p1": [21, 21]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "S", "distance": 10, "operation": "cut", "targets": ["Plate"], "name": "Slot"});
+    run(&mut s, "solid.extrude", cut.clone());
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Plate", "Plate (1)"]);
+    let bounds = |s: &Session, name: &str| {
+        let b = s.world_state().unwrap().body(name).unwrap_or_else(|| panic!("no {name}: {:?}", names(s))).mesh().bounds();
+        [b.min.x, b.max.x].map(|x| (x * 1e6).round() / 1e6)
+    };
+    let volume_of = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Plate (1)", "name": "RightHalf"}));
+    let right = bounds(&s, "RightHalf");
+    let left = bounds(&s, "Plate");
+    let redefine = |s: &mut Session, keep: bool| {
+        let mut p = cut.clone();
+        p["keep_removed"] = json!(keep);
+        run(s, "timeline.redefine", json!({"feature": "Slot", "command": "solid.extrude", "params": p}));
+    };
+    // Kept, the slab is a new body of its own name; the halves keep theirs.
+    redefine(&mut s, true);
+    let slab_name = |s: &Session| names(s).into_iter().find(|n| bounds(s, n) == [19.0, 21.0]).unwrap_or_else(|| panic!("{:?}", names(s)));
+    let slab = slab_name(&s);
+    assert_eq!(names(&s), ["Plate", slab.as_str(), "RightHalf"]);
+    assert_eq!((bounds(&s, "RightHalf"), bounds(&s, "Plate"), bounds(&s, &slab)), (right, left, [19.0, 21.0]));
+    assert!((volume_of(&mut s, "RightHalf") - 3_800.0).abs() < 1e-6);
+    assert!((volume_of(&mut s, &slab) - 400.0).abs() < 1e-6);
+    // Off again, the halves are as they were.
+    redefine(&mut s, false);
+    assert_eq!(names(&s), ["Plate", "RightHalf"]);
+    assert_eq!((bounds(&s, "RightHalf"), bounds(&s, "Plate")), (right, left));
+    // On again, the kept body renamed: both names hold through a rebuild and a reopen.
+    redefine(&mut s, true);
+    let slab = slab_name(&s);
+    run(&mut s, "body.rename", json!({"body": slab, "name": "Slab"}));
+    redefine(&mut s, true);
+    assert_eq!(names(&s), ["Plate", "Slab", "RightHalf"]);
+    assert_eq!((bounds(&s, "RightHalf"), bounds(&s, "Slab")), (right, [19.0, 21.0]));
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert_eq!(names(&reopened), ["Plate", "Slab", "RightHalf"]);
+    assert_eq!((bounds(&reopened, "RightHalf"), bounds(&reopened, "Slab")), (right, [19.0, 21.0]));
+    // The Body Name of an edit names the kept body, not a piece.
+    let mut named = cut.clone();
+    named["body_name"] = json!("Offcut");
+    run(&mut s, "timeline.redefine", json!({"feature": "Slot", "command": "solid.extrude", "params": named}));
+    assert_eq!(names(&s), ["Plate", "Offcut", "RightHalf"]);
+    assert_eq!(bounds(&s, "Offcut"), [19.0, 21.0]);
+}
+
 /// A join that bridges two bodies makes them one body, not an overlap of the first and the second.
 #[test]
 fn extrude_a_face_where_another_body_lies_flush_on_it() {
@@ -5549,6 +5609,63 @@ fn split_body_pieces_are_shown_where_the_body_was() {
         assert!(p.min.x >= before.min.x - 1e-6 && p.max.x <= before.max.x + 1e-6, "{p:?} outside {before:?}");
     }
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
+}
+
+/// #29393: a cut made in the root that keeps what it takes from a body of a placed part, in two
+/// pieces: each piece is a body of the part, shown where the material was. The 10 mm block is
+/// shown at x 30..40; two 2 × 2 holes through it, at x 31..33 and 36..38, keep 2 × 2 × 10 = 40 mm³
+/// each.
+#[test]
+fn material_a_root_cut_keeps_in_two_pieces_of_a_placed_part_stays_in_the_part() {
+    let mut s = Session::default();
+    let (component, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [31, 2], "p1": [33, 4]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [36, 6], "p1": [38, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Holes", "distance": 10, "operation": "cut", "targets": ["Block"], "keep_removed": true}));
+    let world = s.world_state().unwrap();
+    let mut kept: Vec<[f64; 2]> = Vec::new();
+    for b in world.bodies.iter().filter(|b| b.name != "Block") {
+        let bounds = b.mesh().bounds();
+        kept.push([bounds.min.x, bounds.max.x].map(|x| (x * 1e6).round() / 1e6));
+        assert!((solidcraft_kernel::measure(&b.body).unwrap().volume - 40.0).abs() < 1e-6, "{}", b.name);
+    }
+    kept.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(kept, [[31.0, 33.0], [36.0, 38.0]]);
+    assert!(body_components(&s).iter().all(|(_, c)| *c == component), "{:?}", body_components(&s));
+}
+
+/// #29393: the material a cut keeps from a body moved into a component the older way (with a
+/// saved offset) is shown where it was taken from. The block is shown 30 mm along x; a 2 × 2 hole
+/// through it at x 31..33 keeps a 40 mm³ body there, not at x 1..3.
+#[test]
+fn material_a_cut_keeps_from_a_body_with_a_legacy_offset_is_shown_where_it_was() {
+    let mut s = Session::default();
+    let (component, _) = block_in_component(&mut s);
+    let mut offset = crate::doc::IDENTITY;
+    offset[3][0] = 30.0;
+    s.doc_mut().body_offsets.insert("Block".into(), offset);
+    s.refresh();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [31, 2], "p1": [33, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Hole", "distance": 10, "operation": "cut", "targets": ["Block"], "keep_removed": true, "body_name": "Core"}),
+    );
+    let world = s.world_state().unwrap();
+    let bounds = |name: &str| {
+        let b = world.body(name).unwrap().mesh().bounds();
+        [b.min.x, b.max.x, b.min.y, b.max.y].map(|x| (x * 1e6).round() / 1e6)
+    };
+    assert_eq!(bounds("Block"), [30.0, 40.0, 0.0, 10.0]);
+    assert_eq!(bounds("Core"), [31.0, 33.0, 2.0, 4.0]);
+    assert!((solidcraft_kernel::measure(&world.body("Core").unwrap().body).unwrap().volume - 40.0).abs() < 1e-6);
+    assert_eq!(body_components(&s), [("Block".to_string(), component), ("Core".to_string(), component)]);
 }
 
 #[test]

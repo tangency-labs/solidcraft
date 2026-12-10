@@ -1456,10 +1456,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if !names.is_empty()
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
-        f.body_names = names.clone();
-        f.requested_body_names = names.clone();
-        while f.requested_body_names.last().is_some_and(String::is_empty) {
-            f.requested_body_names.pop();
+        if f.keep_removed {
+            // A cut that keeps what it removes names the bodies of that material (#29393), in a
+            // list of their own: the pieces it splits a body into keep theirs.
+            f.kept_names = names.clone();
+        } else {
+            f.body_names = names.clone();
+            f.requested_body_names = names.clone();
+            while f.requested_body_names.last().is_some_and(String::is_empty) {
+                f.requested_body_names.pop();
+            }
         }
     }
     s.active_sketch = None;
@@ -1475,7 +1481,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // keep them even when the profiles are later picked in another order.
     // Pattern layouts pin each made name in its own slot after this command. Compacting
     // them here would give a skipped copy the next copy's name on a fresh evaluation.
-    if names.first().is_some_and(|n| !n.trim().is_empty()) && s.model.state().pattern_body_layout(id).is_none() {
+    if names.first().is_some_and(|n| !n.trim().is_empty()) && !keep_removed && s.model.state().pattern_body_layout(id).is_none() {
         let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
         if made.len() > names.len()
             && let Some(f) = s.doc_mut().feature_mut(id)
