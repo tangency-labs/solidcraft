@@ -413,9 +413,10 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
 /// The `kind` outline picks make with the pointer at `at`, on the view's own axes. A curved face
 /// seen side on is measured by its outline, by the surface the face lies on ([`Picked::round`]):
 /// one of its outline lines, or both, is a cylinder's Ø, a cone's included angle (#24658) or a
-/// sphere's SØ or SR. One outline line with the pointer beside it, not past one of its ends, is
-/// its own length (#23177): between the centres of its face's two round edges ([`Picked::ends`]),
-/// a cylinder's height or a rounded corner's length. Otherwise one outline of only part of a
+/// sphere's SØ or SR. One outline line of a cylinder with the pointer beside it, not past one of
+/// its ends, is its own length (#23177): between the centres of its face's two round edges
+/// ([`Picked::ends`]), a cylinder's height or a rounded corner's length. A cone's line gives its
+/// angle there too: between its rims' centres runs its axis, not the slanted line. Otherwise one outline of only part of a
 /// cylinder (a fillet's quarter round) has no Ø and measures nothing until a second line is
 /// picked (#27328); an outline of any other surface (a torus) is never picked (`no_size` in
 /// [`on_sheet`]). Two
@@ -435,7 +436,9 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     };
     match picks {
         [one] => match (one.ends, one.on_view()) {
-            (Some([a, b]), Shape::Straight([from, to])) if cad_geom::sketch::end_passed(from, to, at).is_none() => {
+            (Some([a, b]), Shape::Straight([from, to]))
+                if one.round == Some(RoundFace::Cylinder) && cad_geom::sketch::end_passed(from, to, at).is_none() =>
+            {
                 Some(json!({"linear": {"a": one.centre_of(a), "b": one.centre_of(b), "direction": "aligned"}}))
             }
             _ => of_face(one, true),
