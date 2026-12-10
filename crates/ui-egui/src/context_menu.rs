@@ -141,6 +141,11 @@ pub enum Target {
     NamedSelection {
         name: String,
     },
+    /// The browser's Exploded Views folder, and one exploded view in it, by id (#26898).
+    ExplodedViews,
+    ExplodedView {
+        id: u64,
+    },
     /// A canvas (reference image).
     Canvas {
         id: u64,
@@ -880,6 +885,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
         Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
+        Target::ExplodedViews => crate::browser::exploded_views_items(app),
+        Target::ExplodedView { id } => crate::browser::exploded_view_items(app, *id),
         Target::InsertDesign => insert_design_items(app),
         Target::ReplaceSketchFile { sketch, path, sketches } => sketches
             .iter()
@@ -3756,6 +3763,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
+        Target::ExplodedViews => !doc.assembly.exploded.is_empty(),
+        Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.

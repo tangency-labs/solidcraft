@@ -3229,3 +3229,64 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
     assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
 }
+
+/// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A
+/// click on a row's mark shows that view and marks it; Assembled, or Collapse on the folder's
+/// menu, puts the parts back. Deleting the view shown puts them back too. A design without an
+/// exploded view has no folder.
+#[test]
+fn exploded_views_folder_shows_switches_and_collapses_views() {
+    use crate::context_menu::{self, Target};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    h.settle();
+    assert!(handle_at("row:Exploded Views").is_none(), "no folder while the design has no exploded view");
+    let apart = h.app.run("explode.create", json!({"name":"Apart","scale":1})).unwrap()["view"].as_u64().unwrap();
+    let up =
+        h.app.run("explode.create", json!({"name":"Up","moves":[{"occurrence":"Right","translate":[0,0,30]}]})).unwrap()["view"].as_u64().unwrap();
+    h.settle();
+    for row in ["row:Exploded Views", "row:Assembled", "row:Apart", "row:Up"] {
+        assert!(handle_at(row).is_some(), "{row}");
+    }
+    let shown = |h: &Harness| solidcraft_engine::shown_exploded_view(&h.app.session);
+    assert_eq!(shown(&h), None, "the design opens assembled");
+    let pick = |h: &mut Harness, key: &str| {
+        h.frames(40);
+        h.step(&json!({"click":{"handle":format!("activate:explodedview:{key}")}})).unwrap();
+        h.settle();
+    };
+    pick(&mut h, &up.to_string());
+    assert_eq!(shown(&h), Some(up), "a click on the row's mark shows the view");
+    assert!(!h.app.session.pending_moves.is_empty());
+    pick(&mut h, &apart.to_string());
+    assert_eq!(shown(&h), Some(apart), "another row switches to its view");
+    pick(&mut h, "assembled");
+    assert_eq!(shown(&h), None, "Assembled puts the parts back");
+    assert!(h.app.session.pending_moves.is_empty());
+    assert_eq!(h.app.session.doc.assembly.exploded.len(), 2, "showing changes no view");
+
+    // The menus: Show on a view, Collapse on the folder (only while a view is shown), Delete.
+    let item = |h: &Harness, target: &Target, id: &str| context_menu::items(&h.app, target).into_iter().find(|i| i.id == id && i.enabled);
+    let collapse = |h: &Harness| item(h, &Target::ExplodedViews, "explode.show");
+    assert!(collapse(&h).is_none(), "nothing to collapse while assembled");
+    let show = item(&h, &Target::ExplodedView { id: up }, "explode.show").expect("Show");
+    context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    assert_eq!(shown(&h), Some(up));
+    assert!(item(&h, &Target::ExplodedView { id: up }, "explode.show").is_none(), "the view shown offers no Show");
+    let collapse_now = collapse(&h).expect("Collapse while a view is shown");
+    context_menu::run_item(&mut h.app, &collapse_now, egui::Pos2::ZERO);
+    assert_eq!(shown(&h), None);
+    assert!(context_menu::items(&h.app, &Target::ExplodedViews).iter().any(|i| i.id == "explode.create"), "a new view from the folder");
+    context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    let delete = item(&h, &Target::ExplodedView { id: up }, "explode.delete").expect("Delete");
+    context_menu::run_item(&mut h.app, &delete, egui::Pos2::ZERO);
+    h.settle();
+    assert_eq!(shown(&h), None, "deleting the view shown puts the parts back");
+    assert!(h.app.session.pending_moves.is_empty());
+    assert!(handle_at("row:Up").is_none() && handle_at("row:Apart").is_some());
+}

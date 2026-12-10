@@ -1,0 +1,12 @@
+{
+  "en": {
+    "ui.exploded_views": "Exploded Views",
+    "ui.exploded_views_assembled": "Assembled",
+    "ui.exploded_views_show": "Show this exploded view"
+  },
+  "de": {
+    "ui.exploded_views": "Explosionsdarstellungen",
+    "ui.exploded_views_assembled": "Zusammengebaut",
+    "ui.exploded_views_show": "Diese Explosionsdarstellung zeigen"
+  }
+}
