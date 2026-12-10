@@ -1,6 +1,7 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
+pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
 use solidcraft_geom::prelude::*;
 
@@ -132,7 +133,12 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     Ok(())
 }
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
-    let (body, report, _) = convert_source(definition, tolerance)?;
+    convert_with(definition, tolerance, StarFit::Independent)
+}
+/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
+/// finished Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
+    let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
     Ok((body, report))
 }
 /// Exact skin and logical guide routes from the very same source fit.
@@ -147,19 +153,20 @@ pub fn convert_with_selection(
     definition: &Definition,
     tolerance: f64,
 ) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides, SelectionFrames)> {
-    let (body, report, source) = convert_source_with_preview(definition, tolerance, true)?;
+    let (body, report, source) = convert_source_with_preview(definition, tolerance, true, StarFit::Independent)?;
     let mut frames = SelectionFrames::from_faces(definition, &source);
     let guides = selection_guides::from_source(definition, source);
     frames.add_guides(definition, &guides);
     Ok((body, report, guides, frames))
 }
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
-    convert_source_with_preview(definition, tolerance, false)
+    convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
 }
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
     compact_preview: bool,
+    stars: StarFit,
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     validate_definition(definition)?;
     #[cfg(test)]
@@ -171,7 +178,7 @@ fn convert_source_with_preview(
         .transpose()
         .map_err(|error| DocError::Invalid(error.to_string()))?
         .unwrap_or_default();
-    let mut source = fitted_source(definition, tolerance)?;
+    let mut source = fitted_source_with(definition, tolerance, stars)?;
     for (face, rim) in caps {
         quad_cap::FittedQuadCap::append(definition, &mut source, face, rim)?;
     }
@@ -337,6 +344,9 @@ struct FittedSource {
     quad_caps: Vec<quad_cap::FittedQuadCap>,
 }
 fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource> {
+    fitted_source_with(definition, tolerance, StarFit::Independent)
+}
+fn fitted_source_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<FittedSource> {
     if let Some(hierarchy) = &definition.hierarchy
         && hierarchy.has_trim_wall()
     {
@@ -359,7 +369,7 @@ fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource
     {
         return Ok(FittedSource { fit, sheets, trimmed_roots: true, quad_caps: Vec::new() });
     }
-    let mut fit = definition.cage.fit_patches(tolerance).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let mut fit = definition.cage.fit_patches_with(tolerance, stars).map_err(|e| DocError::Invalid(e.to_string()))?;
     if let Some(hierarchy) = &definition.hierarchy {
         filter_evaluator_patches(&mut fit, hierarchy)?;
     }
@@ -441,6 +451,7 @@ impl crate::walk::Walk for Definition {
 mod tests {
     use super::*;
     use crate::kernel::history::BodyHistory;
+    use cad_geom::det::DetMath;
 
     fn assert_surface_cell_owners(fit: &ProfileFit, cage: &Cage) {
         let roots = fit.patch_roots.as_ref().expect("the fitted surface must retain its CAD cells");
@@ -808,7 +819,7 @@ mod tests {
         let mut loop_points: Vec<_> = (0..32)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / 32.0;
-                Vec3::new(8.0 * a.cos(), 8.0 * a.sin(), (2.0 * a).sin())
+                Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), (2.0 * a).det_sin())
             })
             .collect();
         loop_points.push(loop_points[0]);
@@ -900,7 +911,7 @@ mod tests {
         let circle = (0..=16)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / 16.0;
-                Vec3::new(a.cos(), a.sin(), 0.0)
+                Vec3::new(a.det_cos(), a.det_sin(), 0.0)
             })
             .collect();
         let closed = Network::new(vec![PathEdge { key: "circle".into(), points: circle }]).unwrap();
@@ -941,7 +952,7 @@ mod tests {
         let points = (0..=24)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / 24.0;
-                Vec3::new(a.cos() * 10.0, a.sin() * 10.0, (2.0 * a).sin())
+                Vec3::new(a.det_cos() * 10.0, a.det_sin() * 10.0, (2.0 * a).det_sin())
             })
             .collect();
         let network = Network::new(vec![PathEdge { key: "closed".into(), points }]).unwrap();
@@ -964,18 +975,19 @@ mod tests {
     fn surface_rim_parameters_keep_exact_closed_seam_identity_and_refuse_unrelated_rewrites() {
         use solidcraft_kernel::api::Vec3;
         let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 2.0).unwrap();
-        let source = body.record().edges.iter().find(|edge| edge.vertices[0] == edge.vertices[1]).unwrap();
+        let topology = body.topology();
+        let seam = (0..topology.edge_count()).find(|&edge| topology.edge_vertices(edge).is_some_and(|[a, b]| a == b)).unwrap();
+        let source = &body.edge_exact(seam).unwrap();
         let [low, high] = source.interval;
         let middle = 0.5 * low + 0.5 * high;
-        let parameter = super::profile::quilt::rim_parameter;
+        let parameter = |source, value, interval| super::profile::quilt::rim_parameter(source, true, value, interval);
         assert_eq!(parameter(source, low, [middle, high]), Some(high));
         assert_eq!(parameter(source, high, [low, middle]), Some(low));
         assert_eq!(parameter(source, middle, [low, middle]), Some(middle));
         assert_eq!(parameter(source, middle, [middle + 0.25 * (high - low), high]), None, "interior parameters never wrap");
         assert_eq!(parameter(source, f64::from_bits(low.to_bits() + 1), [middle, high]), None, "near an endpoint is not that endpoint");
-        let mut open = source.clone();
-        open.vertices[1] = open.vertices[0] + 1;
-        assert_eq!(parameter(&open, low, [middle, high]), None, "an open edge does not establish a seam alias");
+        let open = super::profile::quilt::rim_parameter(source, false, low, [middle, high]);
+        assert_eq!(open, None, "an open edge does not establish a seam alias");
         assert_eq!(parameter(source, low, [middle, high - 0.01 * (high - low)]), None, "the other exact endpoint must belong to the known interval");
         assert_eq!(parameter(source, f64::NAN, [low, high]), None);
     }
@@ -991,7 +1003,7 @@ mod tests {
         let source = serde_json::to_value((&profile, &cage)).unwrap();
         let interior: Vec<_> = (0..cage.points.len()).filter(|i| !profile.boundary().contains(i)).collect();
         assert_eq!(interior.len(), 2);
-        assert!(interior.iter().all(|&i| cage.points[i].x.hypot(cage.points[i].y) < 3.0));
+        assert!(interior.iter().all(|&i| cage.points[i].x.det_hypot(cage.points[i].y) < 3.0));
         let ring = cage.boundary_loops().unwrap().pop().unwrap();
         let perimeter: std::collections::BTreeSet<_> =
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
@@ -1099,7 +1111,7 @@ mod tests {
             for curve in &curves {
                 for point in curve {
                     assert!(
-                        (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                        (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                         "every perimeter sample must stay on the original exact circle"
                     );
                 }
@@ -1171,7 +1183,7 @@ mod tests {
             let boundary = profile.boundary();
             let centre = (0..cage.points.len())
                 .filter(|id| !boundary.contains(id))
-                .min_by(|&a, &b| cage.points[a].x.hypot(cage.points[a].y).total_cmp(&cage.points[b].x.hypot(cage.points[b].y)))
+                .min_by(|&a, &b| cage.points[a].x.det_hypot(cage.points[a].y).total_cmp(&cage.points[b].x.det_hypot(cage.points[b].y)))
                 .unwrap();
             let ring = cage.boundary_loops().unwrap().pop().unwrap();
             let perimeter: std::collections::BTreeSet<_> =
@@ -1215,7 +1227,7 @@ mod tests {
                     if perimeter.contains(&edge) {
                         for point in curve {
                             assert!(
-                                (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                                (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                                 "all perimeter samples remain on the fixed original circle"
                             );
                         }
@@ -1237,7 +1249,7 @@ mod tests {
         let polygon: Vec<_> = (0..9)
             .map(|i| {
                 let angle = std::f64::consts::TAU * i as f64 / 9.0;
-                Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin())
+                Vec2::new(3.0 * angle.det_cos(), 3.0 * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&polygon), holes: vec![] };
@@ -1699,6 +1711,7 @@ mod tests {
     #[test]
     fn moved_circular_surface_quilt_retains_the_resized_source_rim_at_saved_tolerance() {
         use solidcraft_kernel::api::Vec3;
+        use solidcraft_kernel::api::eval::CurveEval as _;
         let mut doc = crate::Document::new("Moved circular Surface display");
         let source = doc
             .add_feature(
@@ -1776,8 +1789,8 @@ mod tests {
         };
         let origins = map(fit.patch.history().unwrap()).unwrap();
         let outer = fit.patch.record().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
-        let source_edge = &state.bodies[0].body.record().edges[origins[outer].unwrap()];
-        let patch_edge = &fit.patch.record().edges[outer];
+        let source_edge = &state.bodies[0].body.edge_exact(origins[outer].unwrap()).unwrap();
+        let patch_edge = &fit.patch.edge_exact(outer).unwrap();
         assert_ne!(source_edge.parameters(), patch_edge.parameters(), "the fixture must exercise actual native coefficient roundoff");
         let retained = super::profile::quilt::retained_parameters;
         assert!(retained(source_edge, patch_edge));
@@ -1790,7 +1803,7 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         for knot in knots {
@@ -1799,33 +1812,33 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::record_curve(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::record_curve(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.form.as_mut().unwrap() else {
             panic!("rational rim")
         };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);
@@ -1871,7 +1884,7 @@ mod tests {
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
         for (edge, curve) in edges.iter().zip(&mesh.edges).filter(|(edge, _)| perimeter.contains(*edge)) {
             for point in curve {
-                assert!(((point.x - 7.0).hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
+                assert!(((point.x - 7.0).det_hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
             }
             for t in rim.stations(*edge).unwrap() {
                 let fixed = rim.sample(*edge, t).unwrap().unwrap();
@@ -1908,7 +1921,7 @@ mod tests {
         let body = &state.bodies[0].body;
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         let (profile, cage) = Profile::seed(&state.bodies[0], top, [3, 2], 0).unwrap();
-        assert!(cage.points.iter().any(|p| p.x.hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
+        assert!(cage.points.iter().any(|p| p.x.det_hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
         let definition = Definition {
             imported: None,
             pipe: None,
@@ -1926,7 +1939,7 @@ mod tests {
         let support = profile.source.resolve(&state).unwrap();
         for anchor in &profile.chart.as_ref().unwrap().anchors {
             let point = support.at_coordinate(&anchor.coordinate).unwrap().0;
-            assert!((point.x.hypot(point.y) - 3.0).abs() < 1e-9);
+            assert!((point.x.det_hypot(point.y) - 3.0).abs() < 1e-9);
         }
         let motion = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [7.0, -4.0, 9.0, 1.0]];
         doc.add_feature(
@@ -2035,7 +2048,7 @@ mod tests {
                     let uv = face.parameters(point, None, 1e-7).unwrap();
                     let jet = face.surface.jet(uv[0], uv[1]).map(solidcraft_geom::tess::SurfaceJet::from_kernel).unwrap();
                     let normal = if (point.x.abs() - 1.0).abs() < 1e-5 { Vec3::X } else { Vec3::Y };
-                    assert!(jet.normal().unwrap().dot(normal).abs().acos().to_degrees() < 0.11);
+                    assert!(jet.normal().unwrap().dot(normal).abs().det_acos().to_degrees() < 0.11);
                     if order == 2 {
                         let along = normal.cross(Vec3::Z);
                         for (a, b) in [(along, along), (along, Vec3::Z), (Vec3::Z, Vec3::Z)] {
@@ -2223,7 +2236,7 @@ mod tests {
         use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
         let sheet = |radius: f64, sweep: f64| {
             let a = Vec2::new(radius, 0.0);
-            let b = Vec2::new(radius * sweep.cos(), radius * sweep.sin());
+            let b = Vec2::new(radius * sweep.det_cos(), radius * sweep.det_sin());
             let outer = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep }, Seg2::Line { a: b, b: a }] };
             crate::kernel::patch_region(&Plane::XY, &Region2 { outer, holes: Vec::new() }).unwrap()
         };
@@ -3575,8 +3588,8 @@ mod tests {
             assert!(report.sampled_deviation_mm <= tolerance, "{segments:?}");
             // The closed form: a 40 mm sphere holds 4/3 * pi * 20^3, and a fit no further than
             // `tolerance` from it changes the volume by at most its surface area times that.
-            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.powi(3);
-            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).powi(2) * tolerance;
+            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.det_powi(3);
+            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).det_powi(2) * tolerance;
             let volume = crate::kernel::measure(&body).unwrap().volume;
             assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
         }

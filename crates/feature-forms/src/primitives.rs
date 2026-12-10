@@ -56,17 +56,18 @@ impl Parameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn dense_cylinder_caps_stay_inside_the_radius_and_perimeter_angles_are_uniform() {
         for sides in [1, 2, 4, 8] {
             let c =
                 Parameters { kind: "cylinder".into(), dimensions: [6.0, 6.0, 5.0], segments: [sides, 3, 1], ..Default::default() }.build().unwrap();
-            assert!(c.points.iter().all(|p| p.x.hypot(p.y) <= 3.0 + 1e-10));
+            assert!(c.points.iter().all(|p| p.x.det_hypot(p.y) <= 3.0 + 1e-10));
             let mut angles: Vec<_> = c
                 .points
                 .iter()
-                .filter(|p| (p.z - 2.5).abs() < 1e-10 && (p.x.hypot(p.y) - 3.0).abs() < 1e-10)
-                .map(|p| p.y.atan2(p.x).rem_euclid(TAU))
+                .filter(|p| (p.z - 2.5).abs() < 1e-10 && (p.x.det_hypot(p.y) - 3.0).abs() < 1e-10)
+                .map(|p| p.y.det_atan2(p.x).rem_euclid(TAU))
                 .collect();
             angles.sort_by(f64::total_cmp);
             assert_eq!(angles.len(), 8 * sides);

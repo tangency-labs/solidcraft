@@ -146,6 +146,7 @@ delete_face
   face points: [0, 0, 0]
 bounding_solid
 pipe
+cable_body
 frame_member
   moves: pairs[0].b.at[0], pairs[0].b.at[1], pairs[0].b.at[2]
 frame_member_sketch

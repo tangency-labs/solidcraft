@@ -17,11 +17,6 @@ use crate::schema::{Direction3, Point3};
 use crate::{EngineError, Result, Session};
 
 #[cfg(test)]
-#[path = "component_drag_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;
-
-#[cfg(test)]
 #[path = "component_drag_perf_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod perf_tests;
@@ -66,11 +61,18 @@ impl Session {
             return Err(refused(format!("{} is held in {group} by a rigid group: drag {group}, or Unlock Contents first", placement.name)));
         }
         // Index once what the sweeps below look up: each placement's (parent, component), each
-        // component's parent, and the components around each placement a joint names.
-        // The first entry of a duplicated id wins, as `find` did.
+        // component's parent, active placement parents, and the components around each placement
+        // a joint names (by creation or placement). The first entry of a duplicated id wins, as
+        // `find` did.
         let mut occ = HashMap::new();
+        let inactive = doc.inactive_pattern_occurrences();
+        let mut placed_parents: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut placed_edges: HashSet<(u64, u64)> = HashSet::new();
         for o in &doc.occurrences {
             occ.entry(o.id).or_insert((o.parent, o.component));
+            if o.parent != 0 && !inactive.contains(&o.id) && placed_edges.insert((o.component, o.parent)) {
+                placed_parents.entry(o.component).or_default().push(o.parent);
+            }
         }
         let mut comp_parent = HashMap::new();
         for c in &doc.components {
@@ -79,30 +81,55 @@ impl Session {
         #[cfg(test)]
         probe(doc.occurrences.len() + doc.components.len());
         let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+        let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut around: HashMap<u64, Vec<u64>> = HashMap::new();
         for id in std::iter::once(dragged).chain(joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence])) {
             let Some(&(parent, _)) = occ.get(&id) else { continue };
             if parent == 0 || around.contains_key(&id) {
                 continue;
             }
-            // The components `component_within(parent, _)` compares with: the same at most 1000
-            // steps up, the last being 0 or one with no component (a loop only repeats them).
-            let mut chain = Vec::new();
-            let mut c = parent;
-            for _ in 0..1000 {
-                chain.push(c);
-                #[cfg(test)]
-                probe(1);
-                match comp_parent.get(&c) {
-                    Some(&up) if c != 0 => c = up,
-                    _ => break,
+            let chain = by_parent.entry(parent).or_insert_with(|| {
+                let mut seen = HashSet::new();
+                let mut chain = Vec::new();
+                // 1. Creation hierarchy (`component_within`), up to 1000 steps.
+                let mut c = parent;
+                for _ in 0..1000 {
+                    if !seen.insert(c) {
+                        break;
+                    }
+                    chain.push(c);
+                    #[cfg(test)]
+                    probe(1);
+                    match comp_parent.get(&c) {
+                        Some(&up) if c != 0 => c = up,
+                        _ => break,
+                    }
                 }
-            }
-            around.insert(id, chain);
+                // 2. Placement hierarchy (`inside_component`) for reparented or nested subassemblies.
+                if let Some(parents) = placed_parents.get(&parent) {
+                    let mut visited_placed = HashSet::from([parent]);
+                    let mut stack = parents.clone();
+                    while let Some(p) = stack.pop() {
+                        if p == 0 || !visited_placed.insert(p) {
+                            continue;
+                        }
+                        if seen.insert(p) {
+                            chain.push(p);
+                        }
+                        #[cfg(test)]
+                        probe(1);
+                        if let Some(up) = placed_parents.get(&p) {
+                            stack.extend_from_slice(up);
+                        }
+                    }
+                }
+                chain
+            });
+            around.insert(id, chain.clone());
         }
-        // Is `o` the placement `top` or inside its component (in every placement of it)? `o` is
-        // always the dragged placement or one a joint names, so `around` has it unless it is no
-        // placement or sits at the root.
+        // Is `o` the placement `top` or inside its component (created or placed inside it)? `o`
+        // is always the dragged placement or one a joint names, so `around` has it unless it is
+        // no placement or sits at the root.
         let within = |o: u64, top: u64| -> bool {
             #[cfg(test)]
             probe(1 + around.get(&o).map_or(0, Vec::len));
@@ -228,13 +255,26 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let moved: Vec<u64> = moves.iter().map(|(id, _)| *id).collect();
     if world_move != solidcraft_doc::IDENTITY {
+        // In Assemble mode a drag is captured where it is made (#26617): the parts keep their
+        // timeline start, and a Capture Position marker records the move, so the features before
+        // it still build with the parts where they stood. A run of drags adds to one marker.
+        // Elsewhere the drag moves the part's timeline start with it, as before.
+        let assembling = s.assembling();
+        let mut moved = Vec::with_capacity(moves.len());
         for (id, next) in moves {
             s.clear_pending_move(id);
             if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
                 let prev = o.transform;
                 o.transform = next;
-                o.adjust_base_for_direct_move(&prev, &next);
+                if assembling {
+                    moved.push((id, prev));
+                } else {
+                    o.adjust_base_for_direct_move(&prev, &next);
+                }
             }
+        }
+        if !moved.is_empty() {
+            super::capture_now(s, &moved, &[], &[])?;
         }
     }
     let continuous = p.get("continuous").and_then(Value::as_bool).unwrap_or(false);

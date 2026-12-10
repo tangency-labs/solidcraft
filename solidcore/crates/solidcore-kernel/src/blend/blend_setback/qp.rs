@@ -165,16 +165,17 @@ fn dual_run(
         *steps = steps.saturating_add(1);
         let mut p = m;
         let mut worst = -tol;
-        for i in 0..m {
-            let s = if rounding {
-                violation(cm, b, y, i, n)?
-            } else {
-                slack(y, i)?
-            };
-            if s < worst {
-                worst = s;
-                p = i;
+        let mut i = 0;
+        while i < m {
+            let lanes = LANES.min(m - i);
+            let values = scan_rows(cm, b, y, i, lanes, n, rounding)?;
+            for (j, &s) in values.iter().take(lanes).enumerate() {
+                if s < worst {
+                    worst = s;
+                    p = i + j;
+                }
             }
+            i += lanes;
         }
         if p == m {
             return Ok(QpOutcome::Solved(y.clone()));
@@ -336,6 +337,71 @@ pub(super) fn dual_qp(
         return Ok(QpOutcome::NotDefinite);
     };
     dual_run(&mut st, cm, b, n, m, tol, rounding, &mut 0)
+}
+
+/// The rows a scan sums side by side ([`scan_rows`]).
+const LANES: usize = 4;
+
+/// The values a scan compares for rows `i .. i + lanes` (`lanes <= LANES`): [`violation`] when
+/// `rounding`, else the slack `C_i y - b_i`, each row summed in the same order with the same
+/// operations as those compute it. Only the rows' sums are interleaved, so the processor
+/// overlaps four dependent chains of additions instead of waiting on one.
+fn scan_rows(
+    cm: &[f64],
+    b: &[f64],
+    y: &[f64],
+    i: usize,
+    lanes: usize,
+    n: usize,
+    rounding: bool,
+) -> Result<[f64; LANES]> {
+    let mut out = [0.0; LANES];
+    if lanes != LANES {
+        for (j, o) in out.iter_mut().enumerate().take(lanes) {
+            *o = if rounding {
+                violation(cm, b, y, i + j, n)?
+            } else {
+                let ci = row_of(cm, i + j, n)?;
+                let mut s = -at(b, i + j)?;
+                for (&c, &yk) in ci.iter().zip(y) {
+                    s += c * yk;
+                }
+                s
+            };
+        }
+        return Ok(out);
+    }
+    let (r0, r1, r2, r3) = (
+        row_of(cm, i, n)?,
+        row_of(cm, i + 1, n)?,
+        row_of(cm, i + 2, n)?,
+        row_of(cm, i + 3, n)?,
+    );
+    let bs = [at(b, i)?, at(b, i + 1)?, at(b, i + 2)?, at(b, i + 3)?];
+    let mut s = bs.map(|v| -v);
+    let rows = r0.iter().zip(r1).zip(r2).zip(r3).zip(y);
+    if rounding {
+        let mut size = bs.map(f64::abs);
+        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
+            let t = [c0 * yk, c1 * yk, c2 * yk, c3 * yk];
+            for ((sj, zj), tj) in s.iter_mut().zip(size.iter_mut()).zip(t) {
+                *sj += tj;
+                *zj += tj.abs();
+            }
+        }
+        for ((o, sj), zj) in out.iter_mut().zip(s).zip(size) {
+            *o = sj + (n + 1) as f64 * f64::EPSILON * zj;
+        }
+    } else {
+        for ((((&c0, &c1), &c2), &c3), &yk) in rows {
+            s[0] += c0 * yk;
+            s[1] += c1 * yk;
+            s[2] += c2 * yk;
+            s[3] += c3 * yk;
+        }
+        out = s;
+    }
+    Ok(out)
 }
 
 /// Row `i`'s slack `C_i y - b_i` past its own rounding bound: the slack plus
