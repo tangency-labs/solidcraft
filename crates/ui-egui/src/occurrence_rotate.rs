@@ -100,7 +100,8 @@ fn face_axis(app: &SolveApp, body: &str, index: usize, point: Vec3) -> Option<(V
     let face = Sel::Face { body: body.to_string(), index, point };
     let found = solidcraft_engine::snap::snap_points_from(&app.session, &face);
     let picked = match crate::assemble_snap::flat_outline(&found) {
-        Some(flat) => flat.centre().zip(flat.normal.normalized()),
+        // The snap points' normal is a unit vector already.
+        Some(flat) => flat.centre().map(|c| (c, flat.normal)),
         None => found
             .into_iter()
             .filter(|(p, _)| p.kind == SnapKind::Centre)
