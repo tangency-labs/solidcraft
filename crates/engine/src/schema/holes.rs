@@ -98,9 +98,10 @@ pub struct Hole {
 /// A tapped hole's thread, as its feature records it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HoleThread {
-    /// The designation as written (`M6`, `1/4-20 UNC`).
+    /// The designation as written (`M6`, `1/4-20 UNC`); one given as a text parameter or
+    /// expression, the size it comes to now.
     pub designation: String,
-    /// `right`, `left` or `both`.
+    /// `right`, `left` or `both`; `left` for a designation that ends in `LH`.
     pub hand: String,
     /// The tolerance class, when one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -69,6 +69,31 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+/// A tapped hole's thread is reported as the hole is cut: a thread given as a text parameter by
+/// the size the parameter comes to now (not its name), and a left-hand designation as left-hand.
+#[test]
+fn a_tapped_holes_thread_is_reported_as_it_is_cut() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "bolt", "depth": 8, "name": "Sized"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let left = at(&r, 15.0, 20.0);
+    assert_eq!(left["thread"]["hand"], "left", "{left}");
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M6", "{sized}");
+    // Two specifications: the right-hand M6 and the left-hand one.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    // The parameter changed, the hole follows it, and so does what is reported.
+    run(&mut s, "parameters.change", json!({"name": "bolt", "expression": "M8"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M8", "{sized}");
+    assert!(close(&sized["diameter"], 6.8), "the M8 tap drill: {sized}");
+    assert!(r["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["thread"] == "M8")), "{r}");
+}
+
 /// #27480: an extruded ring's inward cylinder exchanges the axial and angular
 /// NURBS directions. Its bore and a cut plate bore have the same physical depth.
 #[test]
@@ -219,6 +244,18 @@ fn a_countersink_under_its_head_clearance_is_reported() {
     );
     let bored = at(&run(&mut s, "inspect.holes", json!({})), 15.0, 20.0);
     assert!(bored.get("countersink").is_none(), "{bored}");
+    // A stepped pocket: a 10 mm, 1 mm deep counterbore over an 8 mm countersink's 2 mm head
+    // clearance. The countersink's surface carried on would reach the wider step's floor too, at
+    // 10 mm; it is reported where it starts, 8 mm across.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 8, "head_clearance": 2, "name": "Stepped"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 1, "base": [30, 20, 9], "operation": "cut", "targets": ["Plate"]}));
+    let stepped = at(&run(&mut s, "inspect.holes", json!({})), 30.0, 20.0);
+    assert!(close(&stepped["countersink"]["diameter"], 8.0) && close(&stepped["countersink"]["angle_deg"], 90.0), "{stepped}");
+    assert!(close(&stepped["counterbore"]["diameter"], 10.0) && close(&stepped["counterbore"]["depth"], 1.0), "{stepped}");
 }
 
 #[test]
