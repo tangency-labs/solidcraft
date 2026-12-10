@@ -97,7 +97,7 @@ mod browser {
         pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 
         pub(super) fn capture(session: &Session, params: serde_json::Value) -> Result<Vec<u8>, String> {
-            let spec = solidcraft_engine::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
+            let spec = solidcraft_engine_app::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
             session.check_command(spec, &params).map_err(|error| error.to_string())?;
             if !independent_form(session) || !independent_design(&session.doc) || !session.pending_moves.is_empty() || !session.exploded.is_empty() {
                 return Err(SOURCE_LIMIT.into());
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn browser_worker_combined_preview_matches_exact_native_result() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &json!({"corner":[-0.5,-0.5,-0.5],"length":1,"width":1,"height":1,"body_name":"Base"})).unwrap();
         session.execute("form.prototype.create", &json!({"size":8,"segments":[1,1,1],"levels":2})).unwrap();
         let params = json!({"operation":"join","tolerance":0.05,"targets":["Base"]});
@@ -506,7 +506,7 @@ mod tests {
     }
     #[test]
     fn combined_preview_matches_finish_and_preserves_the_editing_session() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &json!({"corner":[-0.5,-0.5,-0.5],"length":1,"width":1,"height":1,"body_name":"Base"})).unwrap();
         session.execute("form.prototype.create", &json!({"size":8,"segments":[1,1,1],"levels":2})).unwrap();
         let snapshot = session.doc.clone();

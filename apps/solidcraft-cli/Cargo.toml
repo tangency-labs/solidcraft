@@ -31,7 +31,7 @@ path = "src/bundle_stub.rs"
 default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-engine/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
@@ -59,10 +59,13 @@ kernel-stub = []
 solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
@@ -77,6 +80,9 @@ serde_json = { workspace = true }
 signal-hook = { version = "0.4.5", default-features = false }
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Snapshot tests decode the pictures to compare them with a tolerance.
 image = { workspace = true }
 # Tests measure meshes at their own tolerances.

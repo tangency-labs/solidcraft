@@ -18,6 +18,7 @@ pub(crate) mod exchange;
 mod foot_blend;
 mod hatch;
 mod lines;
+mod mesh_fit;
 mod modelling;
 mod nets;
 #[cfg(feature = "backend-occt")]
