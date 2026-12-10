@@ -1498,7 +1498,7 @@ crates/io/src/kicad_in.rs:stroke_region atan2=2,hypot=2
 crates/io/src/kicad_in.rs:trim_around_drills hypot=2
 crates/io/src/kicad_in.rs:weld_micro_edges components=4
 crates/io/src/lib.rs:export_stl_face_solids triangles=3
-crates/io/src/lib.rs:export_with_parts_noted triangles=1
+crates/io/src/lib.rs:export_with_parts_as_noted triangles=1
 crates/io/src/lib.rs:mass_properties triangles=1
 crates/io/src/lib.rs:mesh_import_feature_in_prepared triangles=1
 crates/io/src/lib.rs:mesh_text triangles=3
@@ -1621,12 +1621,10 @@ crates/kernel-solidcore/src/iges_in.rs:Tr::arc atan2=2
 crates/kernel-solidcore/src/iges_in.rs:Tr::curve_parts atan2=2
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
 crates/kernel-solidcore/src/loft_blend.rs:section_frames normalized=1
-crates/kernel-solidcore/src/loft_rails.rs:Affine::apply components=2
 crates/kernel-solidcore/src/loft_rails.rs:line_of dot=1,normalized=1
 crates/kernel-solidcore/src/loft_rails.rs:railed_ending normalized=2
 crates/kernel-solidcore/src/loft_rails.rs:section_normals dot=3
 crates/kernel-solidcore/src/loft_rails.rs:section_planes cross=1,dot=1,normalized=1
-crates/kernel-solidcore/src/loft_rails.rs:station_map dot=3,normalized=2
 crates/kernel-solidcore/src/matchsurf.rs:Patch::normal_near cross=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:angle_deg dot=1
 crates/kernel-solidcore/src/matchsurf.rs:chain_distance dot=1

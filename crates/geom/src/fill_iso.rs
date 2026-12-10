@@ -116,6 +116,7 @@ use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 /// Most spans of the fill's space.
@@ -475,7 +476,7 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
         .map(|k| {
             let (Some(a), Some(b)) = (edges.get((k + n - 1) % n), edges.get(k)) else { return true };
             match (a.tangent(a.domain()[1]), b.tangent(b.domain()[0])) {
-                (Some(x), Some(y)) => x.dot(y) < corner_turn.cos(),
+                (Some(x), Some(y)) => x.dot(y) < corner_turn.det_cos(),
                 _ => true,
             }
         })
@@ -770,7 +771,7 @@ fn along_side(s: usize) -> (usize, usize, f64) {
 /// the regular characteristic map meets there, `2·cos(2π/m)` with the seam's parameter running
 /// towards the vertex (`towards`), its opposite running away (module docs).
 fn characteristic(valence: usize, towards: bool) -> f64 {
-    let a = 2.0 * (std::f64::consts::TAU / valence.max(1) as f64).cos();
+    let a = 2.0 * (std::f64::consts::TAU / valence.max(1) as f64).det_cos();
     if towards { a } else { -a }
 }
 
@@ -1263,7 +1264,7 @@ impl Asked {
 /// across its edge into the patch: the iso-parameter curve, σ growing into the patch.
 fn linkage(patch: &Patch, s: &Station, order: usize) -> SplineResult<Vec<Vec3>> {
     let (uv, (du, dv, sign)) = station_on(s.side, s.t);
-    (1..=order).map(|k| Ok(patch.eval(uv[0], uv[1], k * du, k * dv)? * sign.powi(k as i32))).collect()
+    (1..=order).map(|k| Ok(patch.eval(uv[0], uv[1], k * du, k * dv)? * sign.det_powi(k as i32))).collect()
 }
 
 /// What orders 2 … n ask of `n·c⁽ᵏ⁾` at a station ([`crate::linkage::Jet::targets`]), read
@@ -1317,10 +1318,10 @@ fn corner_orders(
 pub fn corner_agreement(before: &Across, after: &Across, directions: [Vec3; 2], size: f64, angle_tol: f64) -> usize {
     let cos = before.normal.dot(after.normal);
     let tangent = match directions[0].cross(directions[1]).normalized() {
-        Some(corner) if directions[0].dot(directions[1]) < (2.0 * angle_tol).cos() => {
-            [before.normal, after.normal].iter().all(|n| n.dot(corner).abs() >= angle_tol.cos())
+        Some(corner) if directions[0].dot(directions[1]) < (2.0 * angle_tol).det_cos() => {
+            [before.normal, after.normal].iter().all(|n| n.dot(corner).abs() >= angle_tol.det_cos())
         }
-        _ => cos.abs() >= (2.0 * angle_tol).cos(),
+        _ => cos.abs() >= (2.0 * angle_tol).det_cos(),
     };
     if !tangent {
         return 0;
@@ -1532,7 +1533,7 @@ pub fn within_order(jumps: &[f64; MAX_CONTINUITY + 1], order: usize, size: f64, 
 /// ([`within_order`]).
 pub fn turn(jump: f64, k: usize, size: f64) -> f64 {
     let factorial: f64 = (1..k).map(|i| i as f64).product();
-    jump * (0.5 * size).powi(k as i32 - 1) / factorial
+    jump * (0.5 * size).det_powi(k as i32 - 1) / factorial
 }
 
 /// The patches, their sides and the spokes.
@@ -1630,7 +1631,7 @@ fn stations(
             let d = p.eval(uv[0], uv[1], du, dv)? * sign;
             let slide = d.dot(c.normal.cross(c.leave));
             let speed = (d.dot(d) - slide * slide).max(0.0).sqrt();
-            let tilt = edges.get(k).and_then(|e| e.tangent(param)).map_or(0.0, |d| d.dot(c.normal).abs().clamp(0.0, 1.0).asin());
+            let tilt = edges.get(k).and_then(|e| e.tangent(param)).map_or(0.0, |d| d.dot(c.normal).abs().clamp(0.0, 1.0).det_asin());
             out.push(Station {
                 patch,
                 side,
@@ -1759,7 +1760,7 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
                     if !(la > 0.0 && lb > 0.0) {
                         return Ok(None);
                     }
-                    Ok((a.dot(b) / (la * lb) >= angle_tol.cos()).then_some(lb / la))
+                    Ok((a.dot(b) / (la * lb) >= angle_tol.det_cos()).then_some(lb / la))
                 };
                 let ends = [ratio(0.0)?, ratio(1.0)?];
                 let (r0, r1) = match ends {
@@ -1797,7 +1798,7 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
     // The coefficients of c′ … c⁽ⁿ⁾ on the control points.
     let derivative: Vec<Vec<(usize, usize, f64)>> = (1..=order)
         .map(|k| {
-            let sign_k = sign.powi(k as i32);
+            let sign_k = sign.det_powi(k as i32);
             Ok(patch.row(uv[0], uv[1], k * du, k * dv)?.into_iter().map(|(i, j, c)| (i, j, c * sign_k)).collect())
         })
         .collect::<SplineResult<_>>()?;
@@ -1821,7 +1822,7 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
             value -= g[0] * x[0] + g[1] * x[1];
         }
         let fade = if k <= s.full { 1.0 } else { s.fade };
-        rows.push(Row { terms, value, weight: fade * span.powi(k as i32 - 1) });
+        rows.push(Row { terms, value, weight: fade * span.det_powi(k as i32 - 1) });
     }
     Ok(())
 }
@@ -2018,7 +2019,7 @@ fn measure(
         let Some(patch) = quilt.patches.get(s.patch) else { continue };
         let (uv, _) = station_on(s.side, s.t);
         let Some(normal) = patch.normal(uv[0], uv[1]) else { continue };
-        let a = normal.dot(s.across.normal).abs().clamp(0.0, 1.0).acos();
+        let a = normal.dot(s.across.normal).abs().clamp(0.0, 1.0).det_acos();
         r.normal_deviation_all = r.normal_deviation_all.max(a);
         let d = s.side % 2;
         if s.held {
@@ -2038,7 +2039,7 @@ fn measure(
         let foot = (*first - n * first.dot(n)).len().max(1e-300);
         for (k, want) in (2..).zip(targets(s, &c)) {
             let (Some(ck), Some(jump)) = (c.get(k - 1), jumps.get_mut(k)) else { continue };
-            let here = ((n.dot(*ck) - want) / foot.powi(k as i32)).abs();
+            let here = ((n.dot(*ck) - want) / foot.det_powi(k as i32)).abs();
             *jump = jump.max(here);
             if let Some(x) = along.jumps.get_mut(d).and_then(|j| j.get_mut(k)) {
                 *x = x.max(here);
@@ -2052,7 +2053,7 @@ fn measure(
             let t = (i as f64 + 0.5) / spoke_count as f64;
             let (ua, ub) = seam.at(t);
             if let (Some(na), Some(nb)) = (a.normal(ua[0], ua[1]), b.normal(ub[0], ub[1])) {
-                let a = na.dot(nb).clamp(-1.0, 1.0).acos();
+                let a = na.dot(nb).clamp(-1.0, 1.0).det_acos();
                 r.normal_deviation_all = r.normal_deviation_all.max(a);
                 if !seam.near_inner(t, CLASH_SHARE) {
                     r.normal_deviation = r.normal_deviation.max(a);

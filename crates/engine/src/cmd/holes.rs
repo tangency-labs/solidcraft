@@ -16,6 +16,8 @@
 //! choosing which faces and bores to compare, and bucketing. Nothing here meshes a body.
 //! The wall's face name traces the hole to its feature, whose thread it reports.
 
+use cad_geom::det::DetMath;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,6 +25,7 @@ use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
 use solidcraft_feature_holes::hole_stacks_data::Options;
+use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
@@ -98,11 +101,13 @@ struct PlaneFace {
 struct BodyFaces {
     cones: Vec<ConeFace>,
     planes: Vec<PlaneFace>,
+    /// Every face's box from the kernel, read at the first hole that measures a plane face.
+    boxes: OnceCell<Option<Vec<Aabb3>>>,
 }
 
 impl BodyFaces {
     fn of(body: &Body) -> Self {
-        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new() };
+        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new(), boxes: OnceCell::new() };
         for face in 0..body.face_count() {
             match solidcraft_kernel::face_surface(body, face) {
                 Some(FaceSurface::Cone { apex, axis, half_angle }) => out.cones.push(ConeFace { face, apex, axis: axis.vec(), half: half_angle }),
@@ -530,7 +535,7 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
             continue;
         }
         let apex_in = along(entry, into, c.apex);
-        let slope = c.half.tan();
+        let slope = c.half.det_tan();
         if apex_in <= 0.0 || !(slope > 1e-6) {
             continue;
         }
@@ -553,7 +558,15 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
+        #[cfg(test)]
+        EXACT_CALLS.with(|n| n.set(n.get() + 1));
         solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
+    };
+    // A face whose box lies further than `reach * 2` from the entry is further than that itself,
+    // so the filter after the exact distance would drop it: it is not measured (#28826).
+    let near = |p: &&PlaneFace| {
+        let boxes = faces.boxes.get_or_init(|| b.body.face_boxes());
+        boxes.as_ref().and_then(|v| v.get(p.face)).is_none_or(|x| !beyond(x, entry, reach * 2.0))
     };
     // The face must be the hole's own: its plane within the radius, and the face itself (trimmed)
     // not far from the entry, so a plane that merely passes by does not count.
@@ -561,11 +574,22 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
         .planes
         .iter()
         .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
+        .filter(near)
         .map(|p| (p, exact(p)))
         .filter(|(_, d)| *d <= reach * 2.0)
         .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
     let inward = -face.normal;
     Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
+}
+
+// The exact distances `host_deviation` asks the kernel for, to prove its cost in tests.
+#[cfg(test)]
+thread_local!(static EXACT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Whether `p` lies surely further than `r` from the box `x`: never for an empty box, or a box
+/// or point that is not finite.
+fn beyond(x: &Aabb3, p: Vec3, r: f64) -> bool {
+    !x.is_empty() && x.min.is_finite() && x.max.is_finite() && p.is_finite() && x.distance_to(p) > r
 }
 
 /// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
@@ -699,5 +723,171 @@ mod tests {
         );
         // Both ends of each of the 16 holes are open: two points each, where the batch is one call.
         assert_eq!(same_both_ways(&mut s, "Grid"), (64, 1));
+    }
+}
+
+// In the source file, not in tests/unit: they call the private `host_deviation` and count its
+// exact distances, which only a `cfg(test)` build of the library has.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod backing_face_tests {
+    //! #28826: `host_deviation` measures only the plane faces whose box comes within reach of the
+    //! entry, against the old scan (kept here) that measured every plane face near it.
+    use super::*;
+    use serde_json::json;
+
+    /// The old `host_deviation`, which measured every candidate face exactly.
+    fn old_host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+        let reach = radius * 1.001 + 1e-6;
+        let exact = |p: &PlaneFace| {
+            EXACT_CALLS.with(|n| n.set(n.get() + 1));
+            solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
+        };
+        let (face, _) = faces
+            .planes
+            .iter()
+            .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
+            .map(|p| (p, exact(p)))
+            .filter(|(_, d)| *d <= reach * 2.0)
+            .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
+        Some(solidcraft_kernel::angle_between_deg(arr(into), arr(-face.normal)))
+    }
+
+    /// The exact distances asked for since the last call.
+    fn calls() -> u64 {
+        EXACT_CALLS.with(|n| n.replace(0))
+    }
+
+    fn session(commands: &[(&str, Value)]) -> Session {
+        let mut s = Session::default();
+        for (id, p) in commands {
+            s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+
+    /// A plate with an `n` × `n` pattern of Ø4 holes under Ø8 counterbores 2 mm deep: every
+    /// counterbore floor on one plane, within reach of every entry.
+    fn counterbores(n: usize) -> Session {
+        let size = n as f64 * 12.0 + 20.0;
+        session(&[
+            ("solid.box", json!({"length": size, "width": size, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [10, 10, 8], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 2, "name": "Hole"})),
+            (
+                "solid.pattern.rectangular",
+                json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": n, "spacing1": 12, "dir2": [0, 1, 0], "count2": n, "spacing2": 12}),
+            ),
+        ])
+    }
+
+    /// Each hole's entry, way in and widest radius at the entry, as `one_hole` hands them over.
+    fn hole_probes(found: &[Found]) -> Vec<(Vec3, Vec3, f64)> {
+        let half = |d: Option<f64>| d.map_or(0.0, |d| d * 0.5);
+        let widest =
+            |h: &Hole| (h.diameter * 0.5).max(half(h.counterbore.as_ref().map(|c| c.diameter))).max(half(h.countersink.as_ref().map(|c| c.diameter)));
+        found.iter().map(|f| (Vec3::from(f.hole.center), Vec3::from(f.hole.axis), widest(&f.hole))).collect()
+    }
+
+    /// Old and new on every probe of every body, the same answer to the bit; the exact distances
+    /// each asked for, in total.
+    fn compare(s: &Session, probes: impl Fn(&ModelBody, &[Found]) -> Vec<(Vec3, Vec3, f64)>) -> (u64, u64) {
+        let st = s.world_state().unwrap();
+        let (mut old, mut new) = (0, 0);
+        for b in &st.bodies {
+            let found = body_holes(&s.doc, b, DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
+            let faces = BodyFaces::of(&b.body);
+            for (entry, into, r) in probes(b, &found) {
+                calls();
+                let want = old_host_deviation(b, &faces, entry, into, r);
+                old += calls();
+                let got = host_deviation(b, &faces, entry, into, r);
+                new += calls();
+                assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{} {entry:?} {into:?} {r}", b.name);
+            }
+        }
+        (old, new)
+    }
+
+    #[test]
+    fn a_counterbore_pattern_measures_each_holes_own_faces_not_every_floor() {
+        let mut s = counterbores(4);
+        let (old, new) = compare(&s, |_, found| hole_probes(found));
+        eprintln!("16 counterbores: {old} exact distances before, {new} after");
+        // The old scan measured the top face and all 16 floors for each hole: 16 * 17. Now the top
+        // face, the hole's own floor and the floors of its neighbours along x and y, 12 mm away:
+        // a floor's kernel box is grown by a hundredth of its Ø8 rim's length (0.25 mm), which
+        // brings it 7.95 mm from the entry, within reach * 2 = 8.008 mm. The diagonal ones, 11.1
+        // mm away, are skipped. 16 * 2 + 48 neighbours (24 pairs along a row or column, both ways).
+        assert_eq!((old, new), (16 * 17, 16 * 2 + 48));
+        let r = s.execute("inspect.holes", &json!({})).unwrap();
+        assert!(r["holes"].as_array().is_some_and(|h| h.len() == 16 && h.iter().all(|h| h["normal_deviation_deg"] == 0.0)), "{r}");
+    }
+
+    #[test]
+    fn random_and_edge_probes_give_the_old_answer_to_the_bit() {
+        let mixed = session(&[
+            ("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "name": "Through"})),
+            (
+                "solid.hole",
+                json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+            ),
+            (
+                "solid.hole",
+                json!({"position": [48, 20, 10], "diameter": 5, "depth": 10, "type": "countersink", "cs_diameter": 10, "cs_angle": "90 deg"}),
+            ),
+            ("solid.hole", json!({"position": [15, 30, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4})),
+        ]);
+        let mut seed = 28_826_u64;
+        let mut unit = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut random: Vec<(Vec3, f64, f64, f64)> = Vec::new();
+        for _ in 0..24 {
+            random.push((Vec3::new(unit(), unit(), unit()), unit(), unit(), unit()));
+        }
+        let probes = |b: &ModelBody, found: &[Found]| {
+            let mut out = hole_probes(found);
+            // Each hole entered the other way round.
+            out.extend(hole_probes(found).into_iter().map(|(e, i, r)| (e, -i, r)));
+            // Random entries in and around the body, into it or any way, of any radius.
+            let x = b.body.exact_bounds().unwrap().inflated(2.0);
+            for &(t, a, c, r) in &random {
+                let entry = x.min + Vec3::new(t.x * (x.max.x - x.min.x), t.y * (x.max.y - x.min.y), t.z * (x.max.z - x.min.z));
+                let way = if a < 0.5 { Vec3::new(c - 0.5, 0.5 - a, -4.0) } else { Vec3::new(a - 0.75, c - 0.5, r - 0.5) };
+                out.push((entry, way.normalized().unwrap_or(Vec3::new(0.0, 0.0, -1.0)), 0.5 + 9.0 * r));
+            }
+            // A neighbour face's box exactly at `reach * 2` from the first entry, and either side.
+            let first = out.first().copied();
+            if let (Some((entry, into, _)), Some(boxes)) = (first, b.body.face_boxes()) {
+                for x in boxes.iter().filter(|x| !x.contains(entry)) {
+                    let r = (x.distance_to(entry) * 0.5 - 1e-6) / 1.001;
+                    out.extend([r * (1.0 - 1e-12), r, r * (1.0 + 1e-12)].map(|r| (entry, into, r)));
+                }
+            }
+            // Numbers that are not finite, no length and no radius.
+            let (e, i) = out.first().map_or((Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0)), |p| (p.0, p.1));
+            let nan = Vec3::new(f64::NAN, 0.0, 0.0);
+            let inf = Vec3::new(f64::INFINITY, 0.0, 0.0);
+            out.extend([
+                (nan, i, 4.0),
+                (inf, i, 4.0),
+                (e, nan, 4.0),
+                (e, Vec3::ZERO, 4.0),
+                (e, i, 0.0),
+                (e, i, f64::NAN),
+                (e, i, 1e300),
+                (e, i, f64::INFINITY),
+            ]);
+            out
+        };
+        for s in [counterbores(3), mixed] {
+            let (old, new) = compare(&s, probes);
+            eprintln!("random and edge probes: {old} exact distances before, {new} after");
+            assert!(new <= old, "{old} {new}");
+        }
     }
 }

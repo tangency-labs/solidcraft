@@ -5,7 +5,7 @@
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::project::{resolve, resolve_at};
+use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
@@ -252,15 +252,27 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
-        RefForm::Plane(p) => Ok(LinkSource::Plane { name: p.to_string() }),
+        RefForm::Plane(p) => plane_source(s, p, cmd),
         RefForm::Origin => Ok(LinkSource::Origin),
     }
 }
 
-/// A construction point by its name (#12075).
+/// A projected plane: an origin plane by its name, a construction plane by its id, which its id
+/// or its name finds here once (#28953). Anything else as given, for the projection to refuse.
+fn plane_source(s: &Session, p: &str, cmd: &str) -> Result<LinkSource> {
+    if cad_values::Plane::named(p).is_some() {
+        return Ok(LinkSource::Plane { name: p.to_string() });
+    }
+    match super::construct::construction_feature(s, p, "construction plane", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(LinkSource::ConstructionPlane { feature: f.id }),
+        _ => Ok(LinkSource::Plane { name: p.to_string() }),
+    }
+}
+
+/// A construction point by its id or name (#12075), kept by its id (#28953).
 fn point_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { name: f.name.clone() }),
+    match super::construct::construction_feature(s, name, "construction point", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(LinkSource::ConstructionPoint { feature: f.id }),
         _ => Err(bad(cmd, format!("unknown point `{name}`: the name of a construction point"))),
     }
 }
@@ -271,11 +283,10 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
     if ["X", "Y", "Z"].iter().any(|axis| name.eq_ignore_ascii_case(axis)) {
         return Ok(LinkSource::Axis { name: name.to_ascii_uppercase() });
     }
-    if s.origin_axis(name).is_some() {
-        return Ok(LinkSource::Axis { name: name.to_string() });
-    }
-    match s.doc.find_feature(name) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::Axis { name: f.name.clone() }),
+    // A construction axis of that name comes before a component's origin axis of the same key.
+    match super::construct::construction_feature(s, name, "construction axis", cmd)? {
+        Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(LinkSource::ConstructionAxis { feature: f.id }),
+        _ if s.origin_axis(name).is_some() => Ok(LinkSource::Axis { name: name.to_string() }),
         _ => Err(bad(cmd, format!("unknown axis `{name}`: X, Y, Z or the name of a construction axis"))),
     }
 }
@@ -658,29 +669,70 @@ pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_do
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
-    let renames: std::collections::HashMap<String, String> = {
-        let names = solidcraft_doc::WorldNames::new(doc, st);
-        before
-            .iter()
-            .filter(|(world, own, ..)| world != own)
-            .filter_map(|(world, own, component, path, _)| {
-                let source = match renamed {
-                    Some((old, new)) if own == old => new,
-                    _ => own.as_str(),
-                };
-                let now = names.name(source, *component, path);
-                (now != *world).then(|| (world.clone(), now))
-            })
-            .collect()
-    };
-    if renames.is_empty() {
-        return;
+    apply_placed_renames(doc, st, before, |own| match renamed {
+        Some((old, new)) if own == old => Some(new),
+        _ => None,
+    });
+}
+
+/// Batch variant of [`follow_placed_renames`] operating on a [`Session`] after model refresh so
+/// `WorldNames` sees the post-batch body set. Only mutates `s.doc` and returns `true` when at
+/// least one placed reference changed.
+pub(super) fn follow_placed_renames_batch_session(
+    s: &mut Session,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    renamed: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if renamed.is_empty() {
+        return false;
     }
+    let renames = collect_placed_renames(&s.doc, st, before, |own| renamed.get(own).map(String::as_str));
+    if renames.is_empty() {
+        return false;
+    }
+    apply_placed_rename_map(s.doc_mut(), &renames)
+}
+
+fn collect_placed_renames<'r>(
+    doc: &Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) -> std::collections::HashMap<String, String> {
+    let names = solidcraft_doc::WorldNames::new(doc, st);
+    before
+        .iter()
+        .filter(|(world, own, ..)| world != own)
+        .filter_map(|(world, own, component, path, _)| {
+            let source = resolve_source(own.as_str()).unwrap_or(own.as_str());
+            let now = names.name(source, *component, path);
+            (now != *world).then(|| (world.clone(), now))
+        })
+        .collect()
+}
+
+fn apply_placed_renames<'r>(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) {
+    let renames = collect_placed_renames(doc, st, before, resolve_source);
+    if !renames.is_empty() {
+        apply_placed_rename_map(doc, &renames);
+    }
+}
+
+fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
     for f in &mut doc.features {
         match &mut f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 for link in &mut sketch.links {
-                    rename_link_body(&mut link.source, &renames);
+                    if rename_link_body(&mut link.source, renames) {
+                        changed = true;
+                    }
                 }
             }
             // So do a combine's tools (#20040).
@@ -688,15 +740,17 @@ pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::Mod
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
+                        changed = true;
                     }
                 }
             }
             _ => {}
         }
     }
+    changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) {
+fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -707,19 +761,21 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                true
+            } else {
+                false
             }
         }
-        LinkSource::Intersection { a, b } => {
-            rename_link_body(a, renames);
-            rename_link_body(b, renames);
-        }
+        LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
         LinkSource::FaceOffset { body, from, .. } => {
+            let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
+                changed = true;
             }
-            rename_link_body(from, renames);
+            changed | rename_link_body(from, renames)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -827,7 +883,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
-    let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref());
+    let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {
@@ -871,8 +927,10 @@ pub(super) mod refresh_count {
     }
 }
 
-/// Resolve an origin axis as a mirror line: the axis's projection into the sketch plane, kept
-/// linked and fixed. An axis perpendicular to the plane has no line in it and is refused.
+/// Resolve an axis as a mirror line: the axis's projection into the sketch plane, kept linked and
+/// fixed. Any axis a sketch can project is taken (`X`, `Y` or `Z`, a construction axis by name, or
+/// a component's origin axis by its Browser key, #29270), where it stands in the sketch's frame. An
+/// axis perpendicular to the plane projects to a point, not a line, and is refused.
 pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) -> Result<(LinkSource, Vec<solidcraft_sketch::LinkGeom>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let doc = placed_candidate(s, &s.doc);
@@ -880,20 +938,16 @@ pub(super) fn origin_axis_line(s: &Session, p: &Value, line: &Value, cmd: &str) 
     let st = state_for_sketch(s, &doc, id, &st, &[])?;
     let plane = sketch_plane(&doc, id, &st)?;
     let src = source(s, line, cmd)?;
-    let LinkSource::Axis { name } = &src else { return Err(bad(cmd, "the mirror line must be a straight sketch curve or an origin axis")) };
-    let dir = match name.as_str() {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return Err(bad(cmd, "the origin axis must be X, Y or Z")),
-    };
-    // The resolve below projects the axis into the plane: its direction there is the plane's
-    // share of `dir`, and empty means a point, not a mirror line.
-    if Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).len() <= 1e-9 {
-        return Err(bad(cmd, "the origin axis is perpendicular to the sketch plane, so it has no line in it"));
+    if !matches!(src, LinkSource::Axis { .. } | LinkSource::ConstructionAxis { .. }) {
+        return Err(bad(cmd, "the mirror line must be a straight sketch curve or an axis"));
     }
     let (vals, _) = doc.param_values();
-    let r = resolve(&doc, &vals, &st, &plane, LinkKind::Project, &src)?;
+    // In the sketch's frame, as every projection resolves (a sketch of a placed part).
+    let frame = sketch_frame(s, &doc, id);
+    let r = resolve_at(&doc, &vals, &st, &plane, LinkKind::Project, &src, frame.as_ref())?;
+    if !r.geom.iter().any(|g| matches!(g, solidcraft_sketch::LinkGeom::Line(..))) {
+        return Err(bad(cmd, "the axis is perpendicular to the sketch plane, so it has no line in it"));
+    }
     Ok((r.source, r.geom))
 }
 

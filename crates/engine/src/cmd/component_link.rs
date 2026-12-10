@@ -12,6 +12,7 @@
 //! one (a linked subassembly), and each occurrence of it is rigid or flexible
 //! (`component_link_tree`).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ mod extract;
 #[path = "link_parameters.rs"]
 mod link_parameters;
 pub(super) use extract::extract as extract_component;
+pub(super) use extract::extract_for_split;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -1402,6 +1404,9 @@ struct SourceProperties {
     threads: Vec<solidcraft_doc::ThreadInfo>,
     /// The design shows this body hidden: Insert Design places it hidden too (#25107).
     hidden: bool,
+    /// For a link that keeps the design's components: the design's placements (paths of its own
+    /// occurrence ids) at which it shows this body hidden, whatever hides it there (#29358).
+    hidden_at: Vec<Vec<u64>>,
     /// Names of the browser body groups from the top of the body's component folder down to the
     /// group holding it (empty when ungrouped), carried into the linked component (#26207).
     folder: Vec<String>,
@@ -3128,6 +3133,19 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             source.mesh_bodies.push(body_owner(body)?);
         }
     }
+    // A link that keeps the components shows each placement as the design does (#29358): its
+    // hidden placements, and each body's placements where the design shows it hidden.
+    let mut shown_hidden = None;
+    let mut source_paths: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+    if !source.is_empty() {
+        let placed: std::collections::HashSet<u64> = source.occurrences.iter().map(|o| o.id).collect();
+        source.hidden =
+            part.visibility.hidden_occurrences.iter().filter(|path| !path.is_empty() && path.iter().all(|o| placed.contains(o))).cloned().collect();
+        for (component, path, _) in part.doc.placements() {
+            source_paths.entry(component).or_default().push(path);
+        }
+        shown_hidden = Some(part.design_hidden());
+    }
     let mut properties: Vec<SourceProperties> = sources
         .iter()
         .zip(&faces)
@@ -3151,8 +3169,15 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
             let hidden = !part.body_visible(&source.name);
+            let hidden_at = match &shown_hidden {
+                Some(shown_hidden) => {
+                    let component = owners.get(&source.name).map_or(0, |(component, _)| *component);
+                    source_paths.get(&component).into_iter().flatten().filter(|path| shown_hidden.hides(path, key)).cloned().collect()
+                }
+                None => Vec::new(),
+            };
             let folder = part.doc.model_body_group_path(source);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, folder }
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -3672,6 +3697,62 @@ fn hide_hidden_source_slots(s: &mut Session, feature: u64, sources: &[SourceProp
                     s.visibility.hidden_bodies.push(world);
                     hid = true;
                 }
+            }
+        }
+    }
+    if hid {
+        s.refresh_display();
+    }
+}
+
+/// [`hide_hidden_source_slots`] for a link that keeps the design's components, placement by
+/// placement (#29358): each placement of linked component `comp` hides the design's hidden
+/// `placements` inside it, and each linked body is hidden at the placements here that stand for
+/// the ones the design hides it at ([`SourceProperties::hidden_at`]), unless one of `placements`
+/// already hides it. `only_slots` as there.
+fn hide_hidden_source_placements(
+    s: &mut Session,
+    comp: u64,
+    feature: u64,
+    sources: &[SourceProperties],
+    placements: &[Vec<u64>],
+    only_slots: Option<&[bool]>,
+) {
+    let Some(here) = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref()).map(|tree| tree.occurrences.clone()) else { return };
+    // The design's occurrence each occurrence here stands for.
+    let design: std::collections::HashMap<u64, u64> = here.iter().map(|(theirs, ours)| (*ours, *theirs)).collect();
+    let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements() {
+        placements_by_component.entry(component).or_default().push(path);
+    }
+    let mut hid = false;
+    for hidden in placements {
+        let Some(inside) = hidden.iter().map(|o| here.get(o).copied()).collect::<Option<Vec<u64>>>() else { continue };
+        for at in placements_by_component.get(&comp).into_iter().flatten() {
+            let path: Vec<u64> = at.iter().chain(&inside).copied().collect();
+            if !s.visibility.hidden_occurrences.contains(&path) {
+                s.visibility.hidden_occurrences.push(path);
+                hid = true;
+            }
+        }
+    }
+    let st = s.model.state();
+    let world_names = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    for (name, slot) in linked_body_slots(s, feature) {
+        if !only_slots.is_none_or(|flags| flags.get(slot).copied().unwrap_or(true)) {
+            continue;
+        }
+        let Some(hidden_at) = sources.get(slot).map(|source| &source.hidden_at).filter(|at| !at.is_empty()) else { continue };
+        let component = st.body(&name).map_or(0, |b| s.doc.model_body_component(b));
+        for path in placements_by_component.get(&component).into_iter().flatten() {
+            let theirs: Vec<u64> = path.iter().filter_map(|o| design.get(o).copied()).collect();
+            if !hidden_at.contains(&theirs) || placements.iter().any(|hidden| theirs.starts_with(hidden)) {
+                continue;
+            }
+            let world = world_names.name(&name, component, path);
+            if !s.visibility.hidden_bodies.contains(&world) {
+                s.visibility.hidden_bodies.push(world);
+                hid = true;
             }
         }
     }
@@ -4410,7 +4491,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.push("the linked design has no joints to carry: the occurrence is rigid".to_string());
     }
     inherit_properties(s, comp, &properties)?;
-    hide_hidden_sources(s, id, &properties);
+    if source_tree.is_empty() {
+        hide_hidden_sources(s, id, &properties);
+    } else {
+        hide_hidden_source_placements(s, comp, id, &properties, &source_tree.hidden, None);
+    }
     add_design_images(s, comp, &name, images)?;
     s.refresh();
     let st = s.model.state();
@@ -5816,7 +5901,7 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
             let dot = before[2][0] * after[2][0] + before[2][1] * after[2][1] + before[2][2] * after[2][2];
             let shifted = dist > 1e-3;
             let tilted = dot < 1.0 - 1e-4;
-            (shifted || tilted).then(|| (shifted.then_some(dist), tilted.then(|| dot.clamp(-1.0, 1.0).acos().to_degrees())))
+            (shifted || tilted).then(|| (shifted.then_some(dist), tilted.then(|| dot.clamp(-1.0, 1.0).det_acos().to_degrees())))
         });
         match moved {
             Some((Some(dist), Some(deg))) => out.push(format!(
@@ -6287,24 +6372,18 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
         s.model.result(feature).map(|r| r.state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()).unwrap_or_default();
     let slots = s.doc.feature(feature).map(|f| f.body_name_slots(made.len())).unwrap_or_default();
     let alive: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
-    let survivors = made.iter().zip(slots).filter(|(name, _)| alive.contains(name));
-    for (old, slot) in survivors.map(|(n, slot)| (n.clone(), slot)).collect::<Vec<_>>() {
-        let old = &old;
-        let Some(target) = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty()) else { continue };
-        if old == target {
-            continue;
-        }
-        let before = s.doc.clone();
-        // Syncing a linked body's name doesn't move a body local history removed (#28147).
-        match super::browser::rename_one(s, "component.relink", old, target, false) {
-            Ok(_) => s.refresh(),
-            Err(e) => {
-                s.doc = before;
-                s.refresh();
-                warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
-            }
-        }
-    }
+    let candidates: Vec<(String, usize, String)> = made
+        .iter()
+        .zip(slots)
+        .filter(|(name, _)| alive.contains(name))
+        .filter_map(|(old, slot)| {
+            let target = source.get(slot).map(|n| n.trim()).filter(|n| !n.is_empty())?;
+            (old != target).then(|| (old.clone(), slot, target.to_string()))
+        })
+        .collect();
+    // Syncing linked bodies' names doesn't move a body local history removed (#28147); apply
+    // all accepted renames in a single pass and refresh inside rename_import_bodies_batch.
+    super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings);
     let name = source_name.trim();
     let own = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let taken = s.doc.features.iter().any(|f| f.name == name && f.id != feature);
@@ -7183,8 +7262,12 @@ fn take_design(
         sync_names(s, comp, link.feature, &source_name, &source_names, &mut warnings);
     }
     inherit_properties(s, comp, &properties)?;
-    if let Some(slots) = unmatched_slots.as_deref() {
-        hide_hidden_source_slots(s, link.feature, &properties, Some(slots));
+    // Only the bodies new to the link, placement by placement when it keeps the components: the
+    // placements that are already here keep the eyes set here (#25141).
+    match unmatched_slots.as_deref() {
+        Some(slots) if source.is_empty() => hide_hidden_source_slots(s, link.feature, &properties, Some(slots)),
+        Some(slots) => hide_hidden_source_placements(s, comp, link.feature, &properties, &[], Some(slots)),
+        None => {}
     }
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);

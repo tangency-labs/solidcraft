@@ -973,7 +973,7 @@ impl ApiBackend {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
-        std::thread::spawn(move || {
+        let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
                 cfg,
                 mcp,
@@ -994,6 +994,9 @@ impl ApiBackend {
             };
             w.run(cmd_rx);
         });
+        // No thread for the conversation (#26214): the start fails with the system's reason. The
+        // refused work is dropped with the MCP server it was given, which ends that server.
+        conversation.map_err(|e| e.to_string())?;
         Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
     }
 }
@@ -4661,6 +4664,17 @@ mod tests {
         let streamed = crate::worker::refused(|| worker.send_stream(&stream, StreamKind::OpenAiChat, request()));
         assert!(streamed.is_err_and(|e| e.contains("failed to spawn thread")));
         assert!(seen.lock().unwrap().is_empty(), "no request was sent");
+    }
+
+    /// #26214: an endpoint's conversation runs on a thread of its own. When the operating system
+    /// has none, connecting fails with that reason. Started with `std::thread::spawn`, it ended
+    /// the app.
+    #[test]
+    fn a_conversation_without_a_thread_does_not_start_and_says_why() {
+        let cfg = scripted_worker(Vec::new()).0.cfg;
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let started = crate::worker::refused(|| ApiBackend::start(cfg, ctx));
+        assert!(started.is_err_and(|e| e.contains("failed to spawn thread")));
     }
 
     #[test]
