@@ -537,7 +537,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
-pub(crate) mod worker;
+pub mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -783,8 +783,9 @@ pub struct Services {
     /// Ask for several files to open. Insert Mesh uses this so the dialog allows several meshes.
     /// `None`: [`Self::pick_open`] (one file).
     pub pick_open_many: Option<Box<dyn Fn(&[OpenFilter]) -> FilesPickerFuture>>,
-    /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
-    pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
+    /// Open a dialog asking for a program (a slicer or an app), titled as given; `None` when the
+    /// host has no such dialog.
+    pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,
@@ -992,6 +993,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
+    /// Send to App: the program just started, whose early exit is read without blocking the window.
+    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1529,6 +1532,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
+            app_exit: None,
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
@@ -2325,6 +2329,9 @@ impl SolveApp {
         if matches!(id, "file.save_mesh" | "file.send_to_slicer") {
             solidcraft_engine::slicers::set_chosen_programs(&self.preferences.custom_slicers);
         }
+        // Commands may start only the apps the user added in Send to App.
+        // Every command, so a question asked before an agent's send can show what would start.
+        solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
@@ -3701,6 +3708,11 @@ impl SolveApp {
             self.restore_command_tab();
             return;
         }
+        if id == "file.send_to_app" && !dialogs_save_mesh::apps_available(self) {
+            self.set_status(tr!(self, "ui.send_to_app_unavailable").to_string(), true);
+            self.restore_command_tab();
+            return;
+        }
         if id == "view.perspective" {
             let _ = self.run(id, json!({"enabled": !self.ui.perspective}));
             return;
@@ -4237,6 +4249,19 @@ impl SolveApp {
             }
             return;
         }
+        // Installed Slicers only answers with what it found: started from command search or a
+        // key the user bound, it says so in the status line instead of doing nothing visible
+        // (#29524).
+        if id == "file.slicers" {
+            match self.run(id, json!({})) {
+                Ok(found) => {
+                    let text = self.slicers_found_status(&found);
+                    self.set_localized_status(text, false);
+                }
+                Err(_) => self.restore_command_tab(),
+            }
+            return;
+        }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
         if id == "parts.resize" {
             dialogs_part_size::needs_a_part(self);
@@ -4248,6 +4273,16 @@ impl SolveApp {
         // (#10540).
         if self.run(id, json!({})).is_err() {
             self.restore_command_tab();
+        }
+    }
+
+    /// The status line for Installed Slicers' result: the slicers' names, or that none was found.
+    pub(crate) fn slicers_found_status(&self, found: &Value) -> String {
+        let names: Vec<&str> = found["slicers"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
+        if names.is_empty() {
+            tr!(self, "ui.no_slicer_found").to_owned()
+        } else {
+            tr!(self, "ui.slicers_found", slicers = &names.join(", ")).to_owned()
         }
     }
 
@@ -5668,6 +5703,7 @@ impl SolveApp {
         file_picker::tick(self, ctx);
         forms_prototype::background_tick(self, ctx);
         dialogs_save_mesh::tick_wait(self, ctx);
+        dialogs_save_mesh::tick_app_exit(self, ctx);
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
