@@ -3757,8 +3757,12 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 Some(e) => val(vals, e, Kind::Angle)?,
                 None => rule(&target)?.map_or(0.0, |r| r.draft),
             };
+            // A root fillet of 0 is none; any other is a size like the boss's others.
             let rf = match fillet {
-                Some(e) => len(e)?.max(0.0),
+                Some(e) => {
+                    let r = len(e)?;
+                    if r == 0.0 { 0.0 } else { plastic_size("boss", "fillet", r)? }
+                }
                 None => 0.0,
             };
             let r_top = r0 - h * dr.det_tan();

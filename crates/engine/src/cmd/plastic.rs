@@ -674,7 +674,10 @@ mod tests {
             assert!(e.contains(&format!("snap fit's {key} must be at least 0.01 mm")), "{key}={tiny}: {e}");
         }
         let boss = json!({"position": [20, 20, 4], "diameter": 6, "height": 5});
-        for (key, tiny) in [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9)] {
+        // A negative root fillet was dropped without a word, a tiny one left to the kernel.
+        for (key, tiny) in
+            [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9), ("fillet", -2.0), ("fillet", 1e-6)]
+        {
             let mut p = boss.clone();
             p[key] = json!(tiny);
             if key == "rib_thickness" {
@@ -690,6 +693,13 @@ mod tests {
         let mut p = snap.clone();
         p["thickness"] = json!(0.01);
         run(&mut s, "plastic.snap_fit", p);
+        // A root fillet of 0 is none: the plain post, π·3²·5.
+        let mut b = Session::default();
+        run(&mut b, "solid.box", json!({"length": 40, "width": 40, "height": 4}));
+        let mut p = boss;
+        p["fillet"] = json!(0);
+        run(&mut b, "plastic.boss", p);
+        assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
     }
 
     #[test]
