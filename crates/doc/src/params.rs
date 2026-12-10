@@ -4,6 +4,7 @@
 //! parameter can be referenced by name from any expression; the dependency graph and cycles
 //! come from the expression references.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "params_import_order.rs"]
@@ -591,11 +592,11 @@ impl Document {
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
             _ => {
-                let scale = 10f64.powi(places);
+                let scale = 10f64.det_powi(places);
                 return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
             }
         };
-        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
+        let decimals = (f64::from(places) + per_unit.det_log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
@@ -1259,7 +1260,12 @@ impl Document {
     pub fn param_defs(&self) -> Vec<ParamDef> {
         let mut v: Vec<ParamDef> =
             self.params.iter().map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }).collect();
-        let design_unit = expr::unit_info(self.units.trim()).is_some_and(|(k, _)| k == Kind::Length).then(|| self.units.trim());
+        // In a design in mm a length input is in mm whether or not it is a bare number, so its
+        // expression is not read to tell: every command builds this list for every named input.
+        let design_unit = expr::unit_info(self.units.trim())
+            .is_some_and(|(k, _)| k == Kind::Length)
+            .then(|| self.units.trim())
+            .filter(|u| *u != Kind::Length.default_unit());
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;

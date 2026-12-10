@@ -541,7 +541,8 @@ sock.sendall((json.dumps({"id": 1, "method": "ui.inspect", "params": {}, "token"
 
 The channel is untrusted input. A request line may be at most 16 MiB; a longer one is answered
 with `{"ok": false, "error": "request too large"}` and the connection is closed, as are
-connections that send eight lines that are not JSON. At most 16 connections are served at once
+connections that send eight lines that are not JSON. A line that is not UTF-8 is one of those: it
+is answered with `{"ok": false, "error": "bad JSON: the request is not UTF-8"}` and not run. At most 16 connections are served at once
 (further ones get `{"ok": false, "error": "too many connections"}` and are closed, their request
 unrun; the app reads what they sent first, so the refusal is not lost to a reset), at most 64
 queued requests run per frame so a flood cannot starve drawing, and a request that the UI thread has not
@@ -1168,6 +1169,12 @@ rolls the numbering back with the design), so they can go straight into later co
 {"id":8,"method":"engine.execute","params":{"command":"sketch.dimension","params":{"entities":["l1"],"value":50}}}
 ```
 
+The ids of features, components, occurrences, joints and the design's other numbered items work
+the other way. While a design is open, it never gives one of these ids twice, not even after an
+undo. After an undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next
+new item takes a new id. Redo brings an item back with the id it had. A design saved right after
+an undo and opened again can give an undone item's id again.
+
 A bare numeric `value` given to `sketch.dimension` (from the control channel, scripts or MCP) is
 read in the design's units, exactly as if it were typed into the dimension box: in an inch design
 `"value": 2` makes the line 2 in (50.8 mm) long. Point coordinates stay in millimetres. To pin a
@@ -1528,6 +1535,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `sketch_move_classic` (default false: Move/Copy Sketch Entities shows its X/Y/Z triad, and a drawn 3D point drags freely; true: only its X Distance arrow, and a clicked drawn 3D point gets its own arrows, as before)
 - `sketch_open_look_at` (default true: creating or editing a sketch turns the view to face it; false leaves the view as it is, and Look At faces the sketch when asked)
 - `sketch_recent_snap` (default false: while drawing, the cursor snaps where the horizontal guide of one recent circle or arc centre or straight-edge midpoint meets the vertical guide of another; a free coordinate, with no constraint and no construction geometry. Off: those guides stay visual and the cursor does not move. The references come from `sketch_tracking_guides`, #8694)
+- `sketch_snap_to_point_clouds` (default false: while drawing, a sketch point snaps to a shown point-cloud sample near the cursor and lands where the sample projects straight onto the sketch plane; the point keeps plain coordinates; a drawing mode set in the Sketch Palette under Snap, not on a Preferences page, [point clouds](point-clouds.md#tracing-a-scan-in-a-sketch), #14352)
 - `sketch_snap_to_visible_grid` (default true: a point in a sketch snaps to the crossings of the lines the grid draws when the pointer means one, and to the finer lattice between them otherwise; false: the point snaps to the finer lattice only, as before, #7114)
 - `sketch_square_rectangles` (default false: Shift keeps its usual midpoint behavior. True: Shift makes Two-Point, Center, Rounded and 3-Point Rectangles square and adds an Equal constraint between adjacent straight sides. Two-Point and Rounded Rectangles use the larger cursor extent. Center Rectangles use twice the larger center-to-corner offset for their side length. 3-Point Rectangles keep the first edge and use an equal perpendicular side. For Two-Point, Center and Rounded Rectangles, a single width or height entered while Shift is held keeps the square after Shift is released. Two explicit sizes override the square action.)
 - `sketch_state_icons` (default true: a sketch's icon in History and the browser takes the colour of its solve state, `sketch` under constrained, `sketch_fixed` fully constrained, `error` while its constraints conflict, and its tooltip names the state; false: every sketch row's icon and tooltip as before, #7245)

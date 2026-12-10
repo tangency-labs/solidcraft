@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
@@ -524,7 +525,7 @@ fn plate(holes: &[[f64; 2]]) -> (Session, u64, Vec<usize>) {
 
 /// `n` holes evenly round a 30 mm radius about (50, 50), the first at `from` degrees.
 fn bolt_circle(n: usize, from: f64) -> Vec<[f64; 2]> {
-    (0..n).map(|i| (from + 360.0 * i as f64 / n as f64).to_radians()).map(|a| [50.0 + 30.0 * a.cos(), 50.0 + 30.0 * a.sin()]).collect()
+    (0..n).map(|i| (from + 360.0 * i as f64 / n as f64).to_radians()).map(|a| [50.0 + 30.0 * a.det_cos(), 50.0 + 30.0 * a.det_sin()]).collect()
 }
 
 fn circle_params(view: u64, rims: &[usize]) -> Value {
@@ -673,7 +674,7 @@ fn a_pitch_circle_draws_two_chain_half_circles_and_a_radial_line_per_hole() {
     let radial: Vec<_> = paths.iter().flatten().filter_map(|seg| if let Seg2::Line { a, b } = seg { Some((*a, *b)) } else { None }).collect();
     assert_eq!(radial.len(), 4, "{radial:?}");
     let first = (radial[0].0 + radial[0].1) * 0.5 - *center;
-    assert!(same(*start, first.y.atan2(first.x) - FRAC_PI_2), "split a quarter turn before the first hole: {round:?} {first:?}");
+    assert!(same(*start, first.y.det_atan2(first.x) - FRAC_PI_2), "split a quarter turn before the first hole: {round:?} {first:?}");
     for (a, b) in radial {
         // 2 x (hole radius 4 + overshoot 2), along the line from the circle's centre.
         assert!((a.dist(b) - 12.0).abs() < 1e-9, "{a:?} {b:?}");

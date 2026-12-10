@@ -1,12 +1,19 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::f64::consts::{FRAC_PI_4, TAU};
+use std::time::Instant;
+
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, LinkSource, Shape, Sketch};
-use std::cell::Cell;
-use std::time::Instant;
 
-use super::{TOL, copy_through, involved_points};
+use super::{
+    CHAIN_MEETS, CLOSING_TRIES, END_CELL, ENDPOINT_JOIN, TOL, chain, coincident_points, copy_through, find_point, involved_points, offset_leaves_out,
+    offset_pool, union_points,
+};
 use crate::{Result, Session};
 
 #[path = "sketch_pattern_tests.rs"]
@@ -179,6 +186,68 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+/// #29333: `construction: true` makes every offset curve construction, on both sides and in every
+/// instance, so the offsets add no profile. The curves stay construction when the distance
+/// changes and the offset is rebuilt. Without it, the offset curves are normal geometry.
+#[test]
+fn offset_with_construction_makes_construction_curves_that_stay_after_a_distance_change() {
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2, "distance2": 3, "instances": 2, "construction": true}));
+    let made = ids(&r["curves"]);
+    assert_eq!(made.len(), 16, "{r}");
+    let all_construction = |s: &Session| {
+        let sk = sketch(s);
+        made.iter().all(|id| sk.curves[sk.curve_index(id).unwrap()].construction)
+    };
+    assert!(all_construction(&s), "{r}");
+    assert!(sides.iter().all(|id| !sketch(&s).curves[sketch(&s).curve_index(id).unwrap()].construction));
+    assert_eq!(profiles(&s), [400.0]);
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 1}))["errors"], json!([]));
+    assert!(all_construction(&s), "the curves stay construction when the offset is rebuilt");
+    assert_eq!(profiles(&s), [400.0]);
+
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2}));
+    let sk = sketch(&s);
+    assert!(ids(&r["curves"]).iter().all(|id| !sk.curves[sk.curve_index(id).unwrap()].construction), "{r}");
+}
+
+/// #29333: a construction offset of a rounded square 3 mm in has no corner arcs, because the
+/// 2 mm fillets shrink away. At 1 mm the arcs come back, and they are construction too, like the
+/// sides.
+#[test]
+fn construction_offset_corner_arcs_that_come_back_are_construction() {
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    for i in 0..4 {
+        run(&mut s, "sketch.fillet", json!({"a": sides[i], "b": sides[(i + 1) % 4], "radius": 2}));
+    }
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 3, "side": [0, 0], "construction": true}));
+    let live = |s: &Session| {
+        let sk = sketch(s);
+        let topology = sk.offsets.iter().find_map(|o| o.topology.clone()).expect("a topology offset");
+        topology
+            .roles
+            .iter()
+            .filter(|role| !role.retired)
+            .map(|role| {
+                let curve = &sk.curves[sk.curve_index(&role.output).unwrap()];
+                (matches!(curve.kind, CurveKind::Arc { .. }), curve.construction)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = live(&s);
+    assert!(before.iter().all(|(arc, construction)| !arc && *construction), "{r}: {before:?}");
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 1}))["errors"], json!([]));
+    let after = live(&s);
+    assert_eq!(after.iter().filter(|(arc, _)| *arc).count(), 4, "{after:?}");
+    assert!(after.iter().all(|(_, construction)| *construction), "{after:?}");
+}
+
 #[test]
 fn offset_leaves_out_only_a_curve_on_a_corner_of_a_shape_the_picks_close() {
     let (mut s, [arc, top, right, bottom, left]) = arch();
@@ -319,7 +388,7 @@ fn break_and_trim_keep_each_interval_one_curve() {
     assert_eq!(left.len(), 1, "{left:?}");
     let piece = sk.curve_index(&left[0].id).unwrap();
     for q in sk.polyline(piece) {
-        let ellipse = ((q.x - 20.0) / 15.0).powi(2) + (q.y / 6.0).powi(2);
+        let ellipse = ((q.x - 20.0) / 15.0).det_powi(2) + (q.y / 6.0).det_powi(2);
         assert!((ellipse - 1.0).abs() < 1e-9 && q.x < 25.0 + 1e-9, "{q:?} is off the kept part of the ellipse");
     }
 }
@@ -566,7 +635,7 @@ fn an_ellipse_s_own_axes_do_not_cut_it() {
     run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]], "connect": false}));
     // Clicked 10 degrees round from the major end: the cap right of the line goes, from one
     // crossing to the other, past the major end.
-    let at = Vec2::new(20.0 * 10f64.to_radians().cos(), 8.0 * 10f64.to_radians().sin());
+    let at = Vec2::new(20.0 * 10f64.to_radians().det_cos(), 8.0 * 10f64.to_radians().det_sin());
     run(&mut s, "sketch.trim", json!({"curve": e, "at": [at.x, at.y]}));
     let sk = sketch(&s);
     let left: Vec<usize> =
@@ -1212,7 +1281,7 @@ fn arc_extend_grows_a_free_end_in_place_to_the_first_geometry() {
     // A cutter crossing the circle at `deg`, two millimetres either side of it.
     let cut = |s: &mut Session, deg: f64| {
         let a = deg.to_radians();
-        let (ux, uy) = (a.cos(), a.sin());
+        let (ux, uy) = (a.det_cos(), a.det_sin());
         let (x, y) = (10.0 * ux, 10.0 * uy);
         run(s, "sketch.line", json!({"points": [[x - 2.0 * ux, y - 2.0 * uy], [x + 2.0 * ux, y + 2.0 * uy]], "connect": false, "infer": false}));
     };
@@ -1232,7 +1301,9 @@ fn arc_extend_grows_a_free_end_in_place_to_the_first_geometry() {
     assert_eq!((sk.curves.len(), sk.points.len()), (before.curves.len(), before.points.len()), "the arc itself reaches the stop");
     let (start, sweep) = round(&sk, ci);
     assert!(start.abs() < 1e-6 && (sweep - 200.0).abs() < 1e-6, "{start}, {sweep}");
-    assert!(sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().cos(), 10.0 * 200.0_f64.to_radians().sin())) < 1e-6));
+    assert!(
+        sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().det_cos(), 10.0 * 200.0_f64.to_radians().det_sin())) < 1e-6)
+    );
     // The other way round: clockwise from the arc's start to the 300° cutter, again in place.
     cut(&mut s, 300.0);
     let before = sketch(&s);
@@ -2112,7 +2183,7 @@ fn a_fillet_spending_a_side_of_an_obtuse_corner_keeps_the_profile_closed() {
     // 60 degrees, so a radius r puts the tangent points d = r / tan(60) = r / sqrt(3) from it.
     let half = std::f64::consts::FRAC_PI_3;
     let r = 30.0_f64;
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (la, lb) = (d, 50.0);
     let (ux, uy) = (-0.5_f64, 3.0_f64.sqrt() / 2.0);
     let a = [la, 0.0];
@@ -2145,7 +2216,7 @@ fn a_fillet_spending_a_side_of_an_acute_corner_keeps_the_profile_closed() {
     // 30 degrees, so a radius r puts the tangent points d = r / tan(30) = r sqrt(3) from it.
     let half = std::f64::consts::FRAC_PI_6;
     let r = 10.0_f64;
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (la, lb) = (d, 50.0);
     let (ux, uy) = (0.5_f64, 3.0_f64.sqrt() / 2.0);
     let a = [la, 0.0];
@@ -2333,7 +2404,7 @@ fn rotation_turns_a_rounded_square_whole() {
             let out = run(&mut s, command, json!({"entities": source, "angle": angle, "center": [10, 10]}));
             assert_eq!(out["sketch"]["solved"], true, "{at}: {out}");
             let after = sketch(&s);
-            let (sin, cos) = f64::to_radians(angle).sin_cos();
+            let (sin, cos) = f64::to_radians(angle).det_sin_cos();
             let c = Vec2::new(10.0, 10.0);
             for i in shape {
                 let (p, q) = (before.points[i].pos - c, after.points[i].pos);
@@ -2365,7 +2436,7 @@ fn move_rotation_turns_axis_constraints() {
                 let out = run(&mut s, "sketch.move", json!({"entities": source, "angle": angle, "center": [0, 0], "copy": copy}));
                 assert_eq!(out["sketch"]["solved"], true, "{at}: {out}");
                 let after = sketch(&s);
-                let (sin, cos) = f64::to_radians(angle).sin_cos();
+                let (sin, cos) = f64::to_radians(angle).det_sin_cos();
                 for (i, id) in ids(&out["curves"]).iter().enumerate() {
                     let new = after.curve_index(id).unwrap();
                     let old = before.curves[before.curve_index(&source[i]).unwrap()].kind.point_ids();
@@ -2496,7 +2567,7 @@ fn transform_turns_and_scales_a_dimensioned_rectangle() {
         let result = run(&mut s, "sketch.transform", json!({"entities": curves, "factor": 2, "angle": angle, "center": [0, 0]}));
         assert_eq!(result["sketch"]["solved"], true);
         let after = sketch(&s);
-        let (sin, cos) = angle.to_radians().sin_cos();
+        let (sin, cos) = angle.to_radians().det_sin_cos();
         for id in ["p1", "p2", "p3", "p4"] {
             let p = before.point(before.resolve_point(id).unwrap()).unwrap();
             let expected = Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos) * 2.0;
@@ -4224,7 +4295,7 @@ fn periodic_closed_offset_chain_break_drag_reopen_and_material_volume() {
     let perimeter = (0..=n)
         .map(|i| {
             let t = i as f64 * h;
-            (144.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+            (144.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                 * if i == 0 || i == n {
                     1.0
                 } else if i % 2 == 0 {
@@ -4334,8 +4405,8 @@ fn periodic_offset_extrusion_survives_post_extrude_span_changes_and_cold_reopen(
         let u = axis / axis.len();
         let v = Vec2::new(-u.y, u.x);
         let t: f64 = 0.2;
-        let ellipse = centre + u * (major * t.cos()) + v * (5.0 * t.sin());
-        let gradient = u * (t.cos() / major) + v * (t.sin() / 5.0);
+        let ellipse = centre + u * (major * t.det_cos()) + v * (5.0 * t.det_sin());
+        let gradient = u * (t.det_cos() / major) + v * (t.det_sin() / 5.0);
         let normal = gradient / gradient.len();
         eprintln!("major={major} centre={centre:?} axis={axis:?}");
         assert!(ring.region.contains(ellipse + normal * 1.25), "major={major}, ring area={}", ring.area);
@@ -4346,7 +4417,7 @@ fn periodic_offset_extrusion_survives_post_extrude_span_changes_and_cold_reopen(
         let perimeter = (0..=n)
             .map(|i| {
                 let t = i as f64 * h;
-                (major * major * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+                (major * major * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                     * if i == 0 || i == n {
                         1.0
                     } else if i % 2 == 0 {
@@ -6597,6 +6668,91 @@ fn mirror_origin_axis_in_rotated_plane_reuses_projection_and_rejects_invalid_lin
     }
 }
 
+/// #29270: a component's origin axis, by the key the Browser picks it by (`o:<id>/origin/Y`), is a
+/// mirror line: in a sketch of that component, and from another component where it stands. Its
+/// axis square to the sketch is refused, leaving the design as it was.
+#[test]
+fn a_components_origin_axis_is_a_mirror_line() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let part = s.doc.occurrence_of(s.doc.find_component("Part").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [100, 0, 0], "move_grounded": true}));
+    let copy_of = |s: &mut Session, axis: String| {
+        let out = run(s, "sketch.mirror", json!({"entities": ["source"], "line": {"axis": axis}}));
+        let sk = sketch(s);
+        let copy = out["curves"][0].as_str().unwrap().to_string();
+        let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+        (at("source.start"), at("source.end"), at(&format!("{copy}.end")), at(&format!("{copy}.start")))
+    };
+    // In a sketch of the active component, on its own XY: its Y axis is the sketch's y line.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.mirror", &json!({"entities": ["source"], "line": {"axis": format!("o:{part}/origin/Z")}})).unwrap_err().to_string();
+    assert!(err.contains("perpendicular"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.finish", json!({}));
+    // From the design, on XY: the component's Y axis stands at x = 100.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(200.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(200.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let from_root = s.active_sketch.unwrap();
+    // A construction axis, by its name: x = 30 in the design's XY.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": "Guide"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, "Guide".to_string());
+    assert!(ca.dist(Vec2::new(60.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(60.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A construction axis named as the part's X axis, at y = 20, comes before that axis (at
+    // y = 0), as everywhere a name or Browser key is read.
+    let shadowed = format!("o:{part}/origin/X");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 20, 0]}, "b": {"point": [10, 20, 0]}, "name": shadowed}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, shadowed);
+    assert!(ca.dist(Vec2::new(a.x, 40.0 - a.y)) < 1e-6 && cb.dist(Vec2::new(b.x, 40.0 - b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // In a sketch of a part turned a quarter about Z and moved: the part's Y axis is the sketch's
+    // own y line, where the mirror puts its line straight away.
+    run(&mut s, "component.create", json!({"name": "Turned", "parent": 0}));
+    let turned = s.doc.occurrence_of(s.doc.find_component("Turned").unwrap()).unwrap().id;
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": turned, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let key = format!("o:{turned}/origin/Y");
+    let (a, b, ca, cb) = copy_of(&mut s, key.clone());
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let sk = sketch(&s);
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the part's Y axis is a link");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!(a.x.abs() < 1e-6 && b.x.abs() < 1e-6, "the sketch's y line: {a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+    // A construction axis given the part's Y key later in the timeline leaves the earlier
+    // sketch's link on the part's axis: it is not lost, and the copy stays at 200 - x.
+    run(&mut s, "sketch.finish", json!({}));
+    let key = format!("o:{part}/origin/Y");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": key}));
+    let st = s.model.state();
+    let sk = &st.sketch(from_root).unwrap().sketch;
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the earlier sketch's link");
+    assert!(!link.lost, "the earlier sketch keeps the part's axis");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!((a.x - 100.0).abs() < 1e-6 && (b.x - 100.0).abs() < 1e-6, "{a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+}
+
 /// #8201: a sketch on a face or on any other plane that an origin axis does not lie in still
 /// mirrors about that axis, using the axis's projection into the sketch plane.
 #[test]
@@ -8790,6 +8946,7 @@ fn copy_through_reference(
             infinite,
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
+            cut_from: None,
         };
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);
@@ -8936,7 +9093,7 @@ fn line_chain(n: usize) -> Sketch {
     let mut a = batch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     for i in 1..=n {
         let x = i as f64;
-        let b = batch.add_point(Vec2::new(x, (x * 0.7).sin()), None).unwrap();
+        let b = batch.add_point(Vec2::new(x, (x * 0.7).det_sin()), None).unwrap();
         batch.add_curve(CurveKind::Line { a, b }, None).unwrap();
         a = b;
     }
@@ -8955,11 +9112,11 @@ fn random_mirrors_and_copies_match_the_old_code() {
         // A mirror line through a point of the sketch, so that point stays where it is.
         let a = sk.point(rng.below(sk.points.len())).unwrap_or_default();
         let turn = rng.unit() * std::f64::consts::TAU;
-        let u = Vec2::new(turn.cos(), turn.sin());
+        let u = Vec2::new(turn.det_cos(), turn.det_sin());
         assert_same(&sk, &cs, &ps, &reflection(a, u), true, &on_line(a, u), 1.0, &format!("round {round}: mirror"));
         let t = rng.point();
         assert_same(&sk, &cs, &ps, &|q: Vec2| q + t, false, &|_| false, 1.0, &format!("round {round}: copy"));
-        let (s, c) = turn.sin_cos();
+        let (s, c) = turn.det_sin_cos();
         let scale = 0.5 + rng.unit() * 2.0;
         let turned = |q: Vec2| Vec2::new(q.x * c - q.y * s, q.x * s + q.y * c) * scale;
         assert_same(&sk, &cs, &ps, &turned, false, &|q: Vec2| q.x > 0.0, scale, &format!("round {round}: turned, half kept"));
@@ -9107,5 +9264,470 @@ fn bench_copy_through_counts() {
         println!("| mirror {n} lines: whole-sketch id searches | {} | {} | {:.0}x |", before.1, after.1, ratio(before.1, after.1));
         let secs = |b: std::time::Duration, a: std::time::Duration| b.as_secs_f64() / a.as_secs_f64().max(1e-9);
         println!("| mirror {n} lines: time (indicative) | {old_time:?} | {new_time:?} | {:.1}x |", secs(old_time, new_time));
+    }
+}
+
+// Offset's `chain` finds the curves that meet a corner through an index of the pool's ends
+// (#28131) instead of testing every pool curve at every corner, which Offset paid on every hover
+// frame through `offset_leaves_out`. The former walk is kept here as the reference: the
+// chains, closures, strays and answers must be the same, bit for bit.
+
+thread_local! {
+    static BEFORE_MEETS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn before_meets() -> usize {
+    BEFORE_MEETS.with(Cell::get)
+}
+
+fn after_meets() -> usize {
+    CHAIN_MEETS.with(Cell::get)
+}
+
+/// The former [`super::chain`], verbatim but for the counter: every corner tested against the
+/// whole pool.
+fn chain_before(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(usize, bool)>, bool, Vec<usize>) {
+    let groups = coincident_points(sk);
+    let root = |i: usize| groups.get(i).copied().unwrap_or(i);
+    let endpoints: Vec<_> = sk.curves.iter().map(|c| c.kind.ends().map(|(a, b)| (root(a), root(b)))).collect();
+    let ends = |c: usize| endpoints.get(c).copied().flatten();
+    let Some((s0, s1)) = ends(start) else { return (vec![(start, true)], true, Vec::new()) };
+    let mut parent: Vec<usize> = (0..sk.points.len()).collect();
+    for constraint in &sk.constraints {
+        if let ConstraintKind::Coincident { p, q } = constraint.kind {
+            union_points(&mut parent, p, q);
+        }
+    }
+    let group: Vec<usize> = (0..parent.len()).map(|i| find_point(&mut parent, i)).collect();
+    let same = |a: usize, b: usize| -> bool {
+        if a == b {
+            return true;
+        }
+        if group.get(a).zip(group.get(b)).is_some_and(|(x, y)| x == y) {
+            return true;
+        }
+        match (sk.point(a), sk.point(b)) {
+            (Some(p), Some(q)) if p.is_finite() && q.is_finite() => p.dist(q) <= ENDPOINT_JOIN,
+            _ => false,
+        }
+    };
+    let meets = |c: usize, at: usize| {
+        BEFORE_MEETS.with(|n| n.set(n.get() + 1));
+        ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at))
+    };
+    let walk = |picked: &[usize]| -> (Vec<(usize, bool)>, bool) {
+        let next = |from: usize, at: usize, used: &[usize]| -> Option<usize> {
+            let others: Vec<usize> = pool.iter().copied().filter(|c| *c != from && meets(*c, at)).collect();
+            let chosen = match others.as_slice() {
+                [only] => *only,
+                _ => match others.iter().copied().filter(|c| picked.contains(c)).collect::<Vec<_>>().as_slice() {
+                    [only] => *only,
+                    _ => return None,
+                },
+            };
+            (!used.contains(&chosen)).then_some(chosen)
+        };
+        let mut fwd = vec![(start, true)];
+        let mut used = vec![start];
+        let (mut cur, mut at) = (start, s1);
+        while let Some(n) = next(cur, at, &used) {
+            let Some((a, b)) = ends(n) else { break };
+            let forward = same(a, at);
+            fwd.push((n, forward));
+            used.push(n);
+            cur = n;
+            at = if forward { b } else { a };
+            if used.len() > 10_000 {
+                break;
+            }
+        }
+        if fwd.len() > 1 && same(at, s0) {
+            return (fwd, true);
+        }
+        let stopped = at;
+        let (mut cur, mut at) = (start, s0);
+        let mut back = Vec::new();
+        while let Some(n) = next(cur, at, &used) {
+            let Some((a, b)) = ends(n) else { break };
+            let forward = same(b, at);
+            back.push((n, forward));
+            used.push(n);
+            cur = n;
+            at = if forward { a } else { b };
+            if used.len() > 10_000 {
+                break;
+            }
+        }
+        let joined = !back.is_empty() && same(at, stopped);
+        back.reverse();
+        back.extend(fwd);
+        (back, joined)
+    };
+    let branch = |c: usize| ends(c).is_some_and(|(a, b)| [a, b].into_iter().any(|at| pool.iter().filter(|o| meets(**o, at)).count() > 2));
+    let (order, closed) = (1..=picks.len())
+        .filter(|k| *k == 1 || picks.get(k - 1).is_some_and(|c| branch(*c)))
+        .take(CLOSING_TRIES)
+        .find_map(|k| picks.get(..k).map(walk).filter(|w| w.1))
+        .unwrap_or_else(|| walk(picks));
+    let strays = if closed {
+        let corners: Vec<usize> = order.iter().filter_map(|(c, _)| ends(*c)).flat_map(|(a, b)| [a, b]).collect();
+        let stray = |p: &usize| pool.contains(p) && !order.iter().any(|(c, _)| c == p) && corners.iter().any(|at| meets(*p, *at));
+        picks.iter().copied().filter(stray).collect()
+    } else {
+        Vec::new()
+    };
+    (order, closed, strays)
+}
+
+/// The former [`super::offset_leaves_out`], verbatim, on [`chain_before`].
+fn offset_leaves_out_before(sk: &Sketch, picks: &[String], id: &str, use_chain: bool) -> bool {
+    let Some(next) = sk.curve_index(id) else { return false };
+    let mut pending: Vec<usize> = picks.iter().filter_map(|id| sk.curve_index(id)).collect();
+    if pending.contains(&next) {
+        return false;
+    }
+    pending.push(next);
+    let eligible: HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+    while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
+        let pool = offset_pool(sk, first, &pending, &eligible, use_chain);
+        let (order, _, strays) = chain_before(sk, first, &pool, &pending);
+        if strays.contains(&next) {
+            return true;
+        }
+        pending.retain(|c| *c != first && !strays.contains(c) && !order.iter().any(|(o, _)| o == c));
+    }
+    false
+}
+
+/// SplitMix64: a fixed seed gives the same sketches on every run.
+struct OffsetRng(u64);
+
+impl OffsetRng {
+    fn bits(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.bits() % n.max(1) as u64) as usize
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.bits() % 100 < percent
+    }
+}
+
+/// How far a point lies from its anchor: on it, inside the join distance, exactly at it, just
+/// past it, and a cell or more away.
+const NUDGES: [f64; 8] = [0.0, 3e-5, 7e-5, ENDPOINT_JOIN, 1.0001e-4, 2.5e-4, END_CELL, 1.2e-3];
+
+/// Lines, arcs and circles between points that often share a place (a few anchors, nudged),
+/// some construction, some ends tied by coincident constraints.
+fn random_offset_sketch(rng: &mut OffsetRng, curves: usize) -> Sketch {
+    let mut sk = Sketch::new();
+    let anchors: Vec<Vec2> = (0..10).map(|_| Vec2::new(rng.below(5) as f64 - 2.0, rng.below(5) as f64 - 2.0)).collect();
+    let mut points = vec![0];
+    for _ in 0..curves + 4 {
+        let anchor = anchors[rng.below(anchors.len())];
+        let nudge = NUDGES[rng.below(NUDGES.len())];
+        let angle = rng.below(8) as f64 * FRAC_PI_4;
+        if let Ok(p) = sk.add_point(Vec2::new(anchor.x + nudge * angle.det_cos(), anchor.y + nudge * angle.det_sin()), None) {
+            points.push(p);
+        }
+    }
+    for _ in 0..curves {
+        let (a, b) = (points[rng.below(points.len())], points[rng.below(points.len())]);
+        let (pa, pb) = (sk.point(a).unwrap_or_default(), sk.point(b).unwrap_or_default());
+        let made = match rng.below(10) {
+            0..=6 => sk.add_line_pts(a, b, None),
+            7 | 8 => {
+                let c = points[rng.below(points.len())];
+                let pc = sk.point(c).unwrap_or_default();
+                sk.add_arc(pc, pa, pb, [Some(c), Some(a), Some(b)], None)
+            }
+            _ => sk.add_circle(pa, 1.0, Some(a), None),
+        };
+        if let Ok(i) = made
+            && rng.chance(15)
+        {
+            sk.curves[i].construction = true;
+        }
+    }
+    for _ in 0..rng.below(curves / 3 + 1) {
+        let (p, q) = (points[rng.below(points.len())], points[rng.below(points.len())]);
+        let _ = sk.add_constraint(ConstraintKind::Coincident { p, q }, None);
+    }
+    sk
+}
+
+fn assert_chain_parity(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) {
+    assert_eq!(chain(sk, start, pool, picks), chain_before(sk, start, pool, picks), "start {start}, pool {pool:?}, picks {picks:?}");
+}
+
+/// Every start, the picks given, and each one alone, against both pools; and whether Offset
+/// leaves out each curve after those picks, with Chain and without.
+fn assert_parity_everywhere(sk: &Sketch, picks: &[Vec<usize>]) {
+    let ids: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+    let eligible: HashSet<String> = ids.iter().cloned().collect();
+    for picked in picks {
+        for start in picked.first().copied().into_iter().chain(0..sk.curves.len()) {
+            for use_chain in [true, false] {
+                let pool = offset_pool(sk, start, picked, &eligible, use_chain);
+                assert_chain_parity(sk, start, &pool, picked);
+            }
+        }
+        let named: Vec<String> = picked.iter().filter_map(|c| ids.get(*c).cloned()).collect();
+        for id in ids.iter().map(String::as_str).chain(["unknown"]) {
+            for use_chain in [true, false] {
+                let (after, before) = (offset_leaves_out(sk, &named, id, use_chain), offset_leaves_out_before(sk, &named, id, use_chain));
+                assert_eq!(after, before, "picks {named:?}, hover {id}, chain {use_chain}");
+            }
+        }
+    }
+}
+
+#[test]
+fn chain_and_leaves_out_match_the_full_scan_on_random_sketches() {
+    let mut rng = OffsetRng(0x2813_1000);
+    let (mut closed, mut strays, mut left_out) = (0, 0, 0);
+    for round in 0..200 {
+        let size = 4 + rng.below(36);
+        let sk = random_offset_sketch(&mut rng, size);
+        let n = sk.curves.len();
+        if n == 0 {
+            continue;
+        }
+        let ids: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+        let eligible: HashSet<String> = ids.iter().cloned().collect();
+        for _ in 0..4 {
+            // Picks may repeat a curve.
+            let picks: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n)).collect();
+            let start = picks[0];
+            for use_chain in [true, false] {
+                let pool = offset_pool(&sk, start, &picks, &eligible, use_chain);
+                let got = chain(&sk, start, &pool, &picks);
+                assert_eq!(got, chain_before(&sk, start, &pool, &picks), "round {round}, picks {picks:?}, chain {use_chain}");
+                closed += usize::from(got.1);
+                strays += got.2.len();
+            }
+            // A pool in no particular order, with repeats.
+            let pool: Vec<usize> = (0..rng.below(2 * n)).map(|_| rng.below(n)).collect();
+            assert_chain_parity(&sk, rng.below(n), &pool, &picks);
+            let mut named: Vec<String> = picks.iter().map(|c| ids[*c].clone()).collect();
+            if rng.chance(10) {
+                named.insert(rng.below(named.len()), "unknown".into());
+            }
+            for id in ids.iter().map(String::as_str).chain(["unknown"]) {
+                for use_chain in [true, false] {
+                    let after = offset_leaves_out(&sk, &named, id, use_chain);
+                    assert_eq!(after, offset_leaves_out_before(&sk, &named, id, use_chain), "round {round}, picks {named:?}, hover {id}");
+                    left_out += usize::from(after);
+                }
+            }
+        }
+    }
+    // The sketches reach the cases that matter: closed chains, strays, curves left out.
+    assert!(closed > 5 && strays > 5 && left_out > 5, "closed {closed}, strays {strays}, left out {left_out}");
+}
+
+/// A point at `q`, set directly: the sketch refuses points past its bounds.
+fn place(sk: &mut Sketch, q: Vec2) -> usize {
+    let i = sk.add_point(Vec2::ZERO, None).expect("point");
+    sk.points[i].pos = q;
+    i
+}
+
+/// A triangle round `p` whose second side starts at `p` moved by `delta` rather than at `p`, the
+/// first side's end, so the triangle closes only when the two ends join; and a fourth line out of
+/// `p`, so three curves meet there when they do.
+fn pair_at(p: Vec2, delta: Vec2) -> Sketch {
+    let mut sk = Sketch::new();
+    let a = place(&mut sk, Vec2::new(p.x - 1.0, p.y - 1.0));
+    let b = place(&mut sk, p);
+    let c = place(&mut sk, Vec2::new(p.x + 1.0, p.y - 1.0));
+    let e = place(&mut sk, Vec2::new(p.x + delta.x, p.y + delta.y));
+    let top = place(&mut sk, Vec2::new(p.x, p.y + 1.0));
+    for (from, to) in [(a, b), (e, c), (c, a), (b, top)] {
+        sk.add_line_pts(from, to, None).expect("line");
+    }
+    sk
+}
+
+fn all_picks(sk: &Sketch) -> Vec<Vec<usize>> {
+    let n = sk.curves.len();
+    let mut picks: Vec<Vec<usize>> = (0..n).map(|c| vec![c]).collect();
+    picks.extend((0..n).flat_map(|a| (0..n).map(move |b| vec![a, b])));
+    picks.push((0..n).collect());
+    picks.push((0..n).rev().collect());
+    picks
+}
+
+#[test]
+fn chain_matches_at_the_join_distance_across_cells_and_out_of_reach() {
+    let join = ENDPOINT_JOIN;
+    let diagonal = join / 2f64.sqrt();
+    let places = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(3.0, -2.0),
+        // Just below a cell's edge, so a nudge crosses it.
+        Vec2::new(END_CELL * 7.0 - 2e-5, -END_CELL * 3.0 + 1e-5),
+        Vec2::new(-END_CELL * 11.0 + 3e-6, END_CELL * 5.0 - 3e-6),
+        // At the edge of the grid's reach, and past it.
+        Vec2::new(1e9, 0.0),
+        Vec2::new(-1e9, 1e9),
+        Vec2::new(1e9 - 5e-5, 0.0),
+        Vec2::new(2e9, -3e9),
+        Vec2::new(1e300, 0.0),
+    ];
+    let deltas = [
+        Vec2::ZERO,
+        Vec2::new(join, 0.0),
+        Vec2::new(-join, 0.0),
+        Vec2::new(0.0, join),
+        Vec2::new(f64::from_bits(join.to_bits() + 1), 0.0),
+        Vec2::new(diagonal, diagonal),
+        Vec2::new(-diagonal, diagonal),
+        Vec2::new(6e-5, 0.0),
+        Vec2::new(1.5e-4, 0.0),
+        Vec2::new(END_CELL, 0.0),
+        Vec2::new(1e-3 + 1e-5, -1e-3),
+    ];
+    let mut joined = 0;
+    for p in places {
+        for delta in deltas {
+            let sk = pair_at(p, delta);
+            assert_parity_everywhere(&sk, &all_picks(&sk));
+            let pool: Vec<usize> = (0..sk.curves.len()).collect();
+            joined += usize::from(chain(&sk, 0, &pool, &[0]).1);
+        }
+    }
+    // On every place the ends join at least when they are on each other or 6e-5 apart.
+    assert!(joined > 10, "{joined}");
+}
+
+#[test]
+fn chain_matches_with_non_finite_ends_and_ends_that_are_no_point() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX] {
+        for (x, y) in [(bad, 0.0), (0.0, bad), (bad, bad)] {
+            // The second side's start (point 4) is not finite; two more such points on the same
+            // place, joined by a line, and a line from them to the first side's end (point 2).
+            let mut sk = pair_at(Vec2::new(1.0, 1.0), Vec2::ZERO);
+            sk.points[4].pos = Vec2::new(x, y);
+            let e = place(&mut sk, Vec2::new(x, y));
+            let f = place(&mut sk, Vec2::new(x, y));
+            sk.add_line_pts(e, f, None).expect("line");
+            sk.add_line_pts(f, 2, None).expect("line");
+            assert_parity_everywhere(&sk, &all_picks(&sk));
+        }
+    }
+    // Lines whose ends name no sketch point: two of them share one, a third ends on the origin.
+    let mut sk = pair_at(Vec2::new(5.0, 5.0), Vec2::ZERO);
+    // A coincident constraint ties two points of the triangle.
+    sk.add_constraint(ConstraintKind::Coincident { p: 1, q: 3 }, None).expect("coincident");
+    let template = sk.curves[0].clone();
+    for (id, a, b) in [("far-a", 5000, 5001), ("far-b", 5001, 5002), ("far-c", 5002, 0)] {
+        let mut curve = template.clone();
+        curve.id = id.into();
+        curve.kind = CurveKind::Line { a, b };
+        sk.curves.push(curve);
+    }
+    assert_parity_everywhere(&sk, &all_picks(&sk));
+    let pool: Vec<usize> = (0..sk.curves.len()).collect();
+    let far = sk.curves.len() - 3;
+    assert_eq!(chain(&sk, far, &pool, &[far]).0.len(), 3, "the lines with no points chain through the one they share");
+}
+
+/// A closed polygon of `sides` lines sharing their corners, a stray line out of one corner,
+/// and `apart` short lines away from it. Returns the sketch, the sides, the stray and the last
+/// line apart.
+fn polygon_among_lines(sides: usize, apart: usize) -> (Sketch, Vec<String>, String, String) {
+    let mut sk = Sketch::new();
+    let corners: Vec<usize> = (0..sides)
+        .map(|i| {
+            let t = i as f64 * TAU / sides as f64;
+            sk.add_point(Vec2::new(20.0 * t.det_cos(), 20.0 * t.det_sin()), None).expect("corner")
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for (i, a) in corners.iter().enumerate() {
+        let line = sk.add_line_pts(*a, corners[(i + 1) % sides], None).expect("side");
+        ids.push(sk.curves[line].id.clone());
+    }
+    let corner = corners[sides / 2];
+    let at = sk.point(corner).expect("corner");
+    let out = sk.add_point(at * 1.5, None).expect("out");
+    let stray = sk.add_line_pts(corner, out, None).expect("stray");
+    let stray = sk.curves[stray].id.clone();
+    let mut last = String::new();
+    for i in 0..apart {
+        let (x, y) = (100.0 + (i % 50) as f64 * 3.0, (i / 50) as f64 * 3.0);
+        let a = sk.add_point(Vec2::new(x, y), None).expect("apart");
+        let b = sk.add_point(Vec2::new(x + 1.0, y + 1.0), None).expect("apart");
+        let line = sk.add_line_pts(a, b, None).expect("apart");
+        last = sk.curves[line].id.clone();
+    }
+    (sk, ids, stray, last)
+}
+
+/// An open zigzag of `count` lines sharing their ends.
+fn zigzag(count: usize) -> (Sketch, Vec<String>) {
+    let mut sk = Sketch::new();
+    let points: Vec<usize> = (0..=count).map(|i| sk.add_point(Vec2::new(i as f64, (i % 2) as f64), None).expect("point")).collect();
+    let mut ids = Vec::new();
+    for w in points.windows(2) {
+        let line = sk.add_line_pts(w[0], w[1], None).expect("line");
+        ids.push(sk.curves[line].id.clone());
+    }
+    (sk, ids)
+}
+
+/// The answer and the corner tests of both versions: (answer, before, after).
+fn measure(sk: &Sketch, picks: &[String], id: &str, use_chain: bool) -> (bool, usize, usize) {
+    let (b0, a0) = (before_meets(), after_meets());
+    let before = offset_leaves_out_before(sk, picks, id, use_chain);
+    let (b1, a1) = (before_meets(), after_meets());
+    let after = offset_leaves_out(sk, picks, id, use_chain);
+    let (b2, a2) = (before_meets(), after_meets());
+    assert_eq!(after, before, "hover {id}");
+    assert_eq!((a1, b2), (a0, b1), "each version counts only its own tests");
+    (after, b1 - b0, a2 - a1)
+}
+
+#[test]
+fn a_hover_on_a_large_sketch_tests_far_fewer_corners() {
+    let (sk, sides, stray, apart) = polygon_among_lines(120, 1500);
+    let (out, before, after) = measure(&sk, &sides, &stray, true);
+    assert!(out, "the stray on a corner of the closed polygon is left out");
+    assert!(before >= 50 * after, "before {before}, after {after}");
+    let (out, before, after) = measure(&sk, &sides, &apart, true);
+    assert!(!out, "a line apart from the polygon is not left out");
+    assert!(before >= 50 * after, "before {before}, after {after}");
+    let (sk, lines) = zigzag(400);
+    let (out, before, after) = measure(&sk, &lines[..1], &lines[399], true);
+    assert!(!out);
+    assert!(before >= 50 * after, "before {before}, after {after}");
+}
+
+#[test]
+#[ignore = "bench: cargo test -p solidcraft-engine --lib cmd::sketch_modify::tests::bench_offset_leaves_out_corner_tests -- --ignored --nocapture"]
+fn bench_offset_leaves_out_corner_tests() {
+    let (polygon, sides, stray, apart) = polygon_among_lines(120, 1500);
+    let (line, lines) = zigzag(400);
+    let few = sides[..3].to_vec();
+    let scenarios: [(&str, &Sketch, &[String], &str, bool); 5] = [
+        ("120-gon picked among 1500 lines, hover its stray", &polygon, sides.as_slice(), stray.as_str(), true),
+        ("120-gon picked among 1500 lines, hover a line apart", &polygon, sides.as_slice(), apart.as_str(), true),
+        ("3 sides picked, hover the stray", &polygon, few.as_slice(), stray.as_str(), true),
+        ("400-line zigzag, 1 pick, hover the far end", &line, &lines[..1], lines[399].as_str(), true),
+        ("120-gon picked, Chain off, hover the stray", &polygon, sides.as_slice(), stray.as_str(), false),
+    ];
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---:|---:|---:|");
+    for (name, sk, picks, id, use_chain) in scenarios {
+        let (_, before, after) = measure(sk, picks, id, use_chain);
+        println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }

@@ -1032,11 +1032,20 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            // The command takes more than 0 and at most 360 degrees either way: no arrow leaves that
+            // range, and a typed value outside it can still be stepped back.
+            let accepted = |text: &str| {
+                doc.eval(text.trim(), ValueKind::Angle).is_ok_and(|v| {
+                    let degrees = v.to_degrees().abs();
+                    degrees > 1e-9 && degrees <= 360.0 + 1e-9
+                })
+            };
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, None).filter(|next| accepted(next) || !accepted(text));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
@@ -1140,7 +1149,7 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
 /// sketch, or when the axis stands perpendicular to the sketch plane and so has no direction
 /// in it.
 fn sketch_dir(app: &SolveApp, sel: &Sel) -> Option<Vec2> {
-    let dir = crate::dialogs::axis_of(app, sel)?.1;
+    let dir = crate::dialogs::picked_axis(app, sel)?.1;
     let plane = crate::open_meshing::session_world(&app.session).sketch(app.session.active_sketch?)?.plane;
     Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).normalized()
 }
@@ -1601,7 +1610,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             let line = match items(inputs, 1).first() {
                 Some(Sel::SketchCurve { id, .. }) => json!(id),
-                Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
+                Some(sel @ Sel::Axis { name, feature: None }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
                     } else if sketch_dir(app, sel).is_some() {
@@ -1610,6 +1619,16 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                     } else {
                         return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
+                }
+                // A component's origin axis by its Browser key, or a construction axis (#29270):
+                // the command brings its line into the sketch, or says it has none there.
+                // A construction axis goes by its id, so another of the same name is never taken
+                // for it.
+                Some(sel @ Sel::Axis { name, feature }) => {
+                    if crate::dialogs::picked_axis(app, sel).is_some() && sketch_dir(app, sel).is_none() {
+                        return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
+                    }
+                    json!({"axis": Sel::pick_key(name, *feature)})
                 }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
                 None => return Err("Select the mirror line".into()),

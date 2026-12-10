@@ -12,8 +12,8 @@ use solidcraft_geom::Vec3Geom;
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
 use crate::schema::routes::{
-    RouteAnchorBroken, RouteAnchorShown, RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed,
-    RouteShown,
+    RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams,
+    RouteEdited, RouteListed, RouteShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -34,6 +34,9 @@ pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point
      `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
      them) or cut_length? (shared out over the spans as laid at the pose shown) → route (unchanged), name. One undo step";
 
+pub(super) const BODY_DOC: &str = "route: id|name (a route with its od); name?, body_name? → the Cable feature: the route's \
+cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape route.check solves; \
+one without, its anchors with their rounded corners. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 
 /// Why a saved anchor cannot be read.
@@ -458,4 +461,21 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc.cable_routes[index].id;
     s.doc_mut().cable_routes.remove(index);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
+}
+
+/// `route.body`: a Cable feature for a saved route, in the top assembly's timeline.
+pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "route.body";
+    let params: RouteBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let index = route_index(s, &key, cmd)?;
+    let route = &s.doc.cable_routes[index];
+    if s.active_component != 0 {
+        return Err(bad(cmd, "a cable's body is made in the top assembly: activate it first"));
+    }
+    if !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
+        return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
+    }
+    let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id };
+    super::super::features::add_feature(s, p, kind)
 }
