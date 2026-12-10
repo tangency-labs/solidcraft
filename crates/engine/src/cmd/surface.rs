@@ -639,7 +639,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let tolerance = expr(p, "tolerance");
     if let Some(t) = &tolerance {
@@ -662,6 +662,15 @@ fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
+/// A required length or expression under `key`: `missing` when absent or null; a value given that
+/// is not a number or an expression (a number past 1e9, a word) says what is wrong with it.
+fn required_expr(p: &Value, key: &str, cmd: &str, missing: &str) -> Result<Expr> {
+    match p.get(key) {
+        None | Some(Value::Null) => Err(bad(cmd, missing)),
+        given => expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
     }
 }
 
@@ -944,7 +953,7 @@ fn trim_param(p: &Value, cmd: &str) -> Result<FilletTrim> {
 fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.chamfer";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let distance2 = optional_expr(p, "distance2", cmd)?;
     let angle = optional_expr(p, "angle", cmd)?;
@@ -978,7 +987,7 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.fillet";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let radius = expr(p, "radius").ok_or_else(|| bad(cmd, "`radius` is required"))?;
+    let radius = required_expr(p, "radius", cmd, "`radius` is required")?;
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let trim = trim_param(p, cmd)?;
     add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)? })
@@ -994,7 +1003,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
         None | Some("normal") => RuledMode::Normal,
@@ -1005,7 +1014,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = match mode {
         RuledMode::Angle => {
-            let a = expr(p, "angle").ok_or_else(|| bad(cmd, "`angle` is required with mode angle"))?;
+            let a = required_expr(p, "angle", cmd, "`angle` is required with mode angle")?;
             check_expr(s, &a, Kind::Angle, cmd, "angle")?;
             Some(a)
         }
@@ -1092,7 +1101,7 @@ fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
 fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
     let bodies = bodies_param(s, p, cmd)?;
-    let thickness = expr(p, "thickness").ok_or_else(|| bad(cmd, "`thickness` is required"))?;
+    let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1184,7 +1193,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
     }
-    let distance = match (expr(p, "distance"), &up_to) {
+    let distance = match (optional_expr(p, "distance", cmd)?, &up_to) {
         (Some(d), _) => d,
         (None, Some(_)) => "0 mm".into(),
         (None, None) => return Err(bad(cmd, "`distance` is required (or `up_to`)")),
@@ -5699,5 +5708,55 @@ mod tests {
         run(&mut s, "surface.stitch", json!({"bodies": ["SheetA", "SheetB"], "body_name": "SheetA"}));
         assert_eq!(body_names(&s), ["Peer", "SheetA"]);
         assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
+    }
+
+    /// A required length past the 1e9 a number may be, or a value that is no number or expression,
+    /// is refused naming what is wrong with it, as Extrude's distance is, in every surface command
+    /// that requires one; left out, it is still "required". Before, a distance of 1e10 said
+    /// "`distance` is required".
+    #[test]
+    fn a_required_length_out_of_range_is_refused_for_its_value() {
+        let mut s = Session::default();
+        // A in the XY plane (x -10..10, y -10..10); B in the XZ plane (x -10..10, z -10..10).
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        let seam = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]}});
+        let with = |base: &Value, key: &str, v: Value| {
+            let mut p = base.clone();
+            p[key] = v;
+            p
+        };
+        let cases = [
+            ("surface.offset", json!({"faces": [[0, 5, 0]]}), "distance", "`distance` is required"),
+            ("surface.thicken", json!({"bodies": ["A"]}), "thickness", "`thickness` is required"),
+            ("surface.extend", json!({"body": "A", "edges": [[10, 0, 0]]}), "distance", "`distance` is required (or `up_to`)"),
+            ("surface.ruled", json!({"body": "A", "edges": [[10, 0, 0]]}), "distance", "`distance` is required"),
+            (
+                "surface.ruled",
+                json!({"body": "A", "edges": [[10, 0, 0]], "distance": 5, "mode": "angle"}),
+                "angle",
+                "`angle` is required with mode angle",
+            ),
+            ("surface.fillet", seam.clone(), "radius", "`radius` is required"),
+            ("surface.chamfer", seam.clone(), "distance", "`distance` is required"),
+        ];
+        let before = s.doc.features.len();
+        let mut wrong = Vec::new();
+        for (cmd, base, key, missing) in &cases {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number or an expression")),
+                (Value::Null, missing.to_string()),
+            ] {
+                let p = if given.is_null() { base.clone() } else { with(base, key, given.clone()) };
+                match s.execute(cmd, &p) {
+                    Ok(_) => wrong.push(format!("{cmd} {key}={given}: accepted")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{cmd} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(s.doc.features.len(), before);
     }
 }
