@@ -1338,6 +1338,7 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn cancelled_form_command_restores_source_and_edit_history() {
@@ -3086,7 +3087,7 @@ mod tests {
                 points: (0..sides)
                     .map(|i| {
                         let angle = std::f64::consts::TAU * i as f64 / sides as f64;
-                        solidcraft_kernel::api::Vec3::new(4.0 * angle.cos(), 4.0 * angle.sin(), 0.0)
+                        solidcraft_kernel::api::Vec3::new(4.0 * angle.det_cos(), 4.0 * angle.det_sin(), 0.0)
                     })
                     .collect(),
                 faces: vec![(0..sides).collect()],
@@ -6843,7 +6844,7 @@ mod tests {
             .iter()
             .map(|&p| {
                 let q = p - center;
-                let (sn, cs) = 30_f64.to_radians().sin_cos();
+                let (sn, cs) = 30_f64.to_radians().det_sin_cos();
                 let p = center + solidcraft_kernel::api::Vec3::new(q.x * cs - q.y * sn, q.x * sn + q.y * cs, q.z);
                 [p.x, p.y, p.z]
             })
@@ -7044,5 +7045,64 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
         assert_eq!(s.revision, rev);
         assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn a_finished_form_moved_into_a_component_shells_under_its_own_names() {
+        // #24961, as a new design runs it: "Certify geometry" off. A long box has straight seams.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[160,40,40],"segments":[4,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            let form = s.doc.features.iter().find(|f| matches!(f.kind, crate::doc::FeatureKind::Form { .. })).unwrap().id;
+            s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,300],"axis":[0,0.6,0.8],"angle":30})).unwrap();
+            s.execute("component.from_bodies", &json!({"bodies":["Body1"]})).unwrap();
+            let names = |s: &Session| {
+                let body = &s.model.state().bodies[0];
+                assert!((0..body.body.face_count()).all(|face| crate::doc::naming::face_name_exact(body, face)));
+                crate::doc::naming::face_names(body).as_ref().clone()
+            };
+            let made = |s: &Session| s.model.result(form).unwrap().state.bodies[0].body.clone();
+            let (form_names, before) = (names(&s), made(&s));
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+            assert!(made(&s).same(&before), "the Form builds the same with a Shell after it");
+            assert!(form_names.iter().all(|n| names(&s).contains(n)), "{form_names:?} {:?}", names(&s));
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The 18 patches and their offsets, each inner seam one edge.
+            assert_eq!(wall, json!({"faces": 36, "edges": 72, "vertices": 40, "shells": 2}));
+            let unchecked: usize = s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum();
+            assert!(unchecked > 0, "built with the setting off, not again certified");
+        });
+    }
+
+    #[test]
+    fn a_finished_form_with_a_hole_shells_as_it_is() {
+        // #24961: its patches' offsets part at each star point, and an edge spans the gap there.
+        // "Certify geometry" off, as a new design has it.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius":3,"height":60,"base":[0,0,-30],"operation":"cut","targets":["Body1"]})).unwrap();
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.1,"body":"Body1"})).unwrap();
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The six patches and the hole, and their offsets.
+            assert_eq!(wall, json!({"faces": 14, "edges": 30, "vertices": 20, "shells": 2}));
+        });
+    }
+
+    #[test]
+    fn a_finished_open_box_thickens_into_a_closed_wall() {
+        // #24961
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies":["Body1"],"thickness":-0.8})).unwrap();
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
+        // Five patches, their offsets and the four strips round the rim.
+        assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
     }
 }

@@ -5,6 +5,7 @@
 //! two planar faces the band a radius law takes from the faces is checked against the faces
 //! first, which also gives a [`taper`] its room along the edge.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
@@ -38,7 +39,7 @@ fn edge_frame(rec: &Faces, e: usize) -> Result<EdgeFrame> {
         rec.direction_into_face(f, u)
     };
     let (Some(t1), Some(t2)) = (into(i1), into(i2)) else { return Err(KernelError::Failed("blend: edge direction".into())) };
-    let phi = t1.dot(t2).clamp(-1.0, 1.0).acos();
+    let phi = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
     let convex = n1.dot(t2) < -1e-9 && n2.dot(t1) < -1e-9;
     let concave = n1.dot(t2) > 1e-9 && n2.dot(t1) > 1e-9;
     if !(phi > 1e-3 && phi < std::f64::consts::PI - 1e-3) || !(convex || concave) {
@@ -280,7 +281,7 @@ impl EdgeSetup {
 
     /// How far a blend of radius `r` reaches into each face from the edge.
     fn back(&self, r: f64) -> f64 {
-        r / (self.fr.phi / 2.0).tan()
+        r / (self.fr.phi / 2.0).det_tan()
     }
 
     /// Whether the band a blend of radius `r` takes from the faces at position `u` (strictly
@@ -326,7 +327,7 @@ impl EdgeSetup {
                 return None;
             }
             let other = if a == v { b } else { a };
-            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).tan());
+            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).det_tan());
         }
         Some(room)
     }
@@ -527,6 +528,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 mod tests {
     use super::*;
     use crate::{box_solid, measure};
+    use cad_geom::det::DetMath;
 
     /// The number of edge uses of each face of `b`, and its vertex points.
     fn faces_and_vertices(b: &Body) -> (Vec<usize>, Vec<Vec3>) {
@@ -762,7 +764,7 @@ mod tests {
             if rr > 0.0 && disc >= 0.0 { p - disc.sqrt() } else { f64::INFINITY }
         };
         let rho = |x: f64, t: f64| {
-            let (c, sn) = (t.cos(), t.sin());
+            let (c, sn) = (t.det_cos(), t.det_sin());
             let (lo, hi, scan) = (x - 1.5 * big, x + 1.5 * big, 400);
             let step = (hi - lo) / scan as f64;
             let (mut best, mut at) = (f64::INFINITY, x);
@@ -790,10 +792,10 @@ mod tests {
             let q = std::f64::consts::PI;
             simpson(
                 |u: f64| {
-                    let t = q / 4.0 * (1.0 - (q * u).cos());
+                    let t = q / 4.0 * (1.0 - (q * u).det_cos());
                     let p = rho(x, t).min(room(x, t));
                     let p = if p.is_finite() { p } else { 0.0 };
-                    0.5 * p * p * q * q / 4.0 * (q * u).sin()
+                    0.5 * p * p * q * q / 4.0 * (q * u).det_sin()
                 },
                 0.0,
                 1.0,
@@ -814,7 +816,7 @@ mod tests {
     /// The 10 x 20 x 30 box's section about its edge x = 10, z = 30: 10 along the top, 30 down
     /// the side.
     fn slab(_x: f64, t: f64) -> f64 {
-        (10.0 / t.cos().max(1e-300)).min(30.0 / t.sin().max(1e-300))
+        (10.0 / t.det_cos().max(1e-300)).min(30.0 / t.det_sin().max(1e-300))
     }
 
     /// The material a right-angled blend with the radius `law` removes along an edge of length L
@@ -859,7 +861,7 @@ mod tests {
         // of the 16 × 16 square at the edge outside the circle about (16, 16): integrated along x.
         let cut = |w: f64| {
             let (r, s, t) = (16.0f64, 16.0f64.min(w), 15.0);
-            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).asin());
+            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
             let s1 = (r - (r * r - (r - t) * (r - t)).sqrt()).min(s);
             t * s1 + r * (s - s1) - (f(r - s1) - f(r - s))
         };

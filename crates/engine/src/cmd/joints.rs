@@ -3,6 +3,7 @@
 //! joint graph and moves the occurrences it places; the session re-solves after any edit too,
 //! so joints follow the geometry their origins snap to.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1680,7 +1681,7 @@ fn circle_centre(s: &Session, occurrence: u64, pick: Vec3) -> Option<Snap> {
         let rim_tol = (size * 1e-6).max(1e-6);
         for f in 0..b.body.face_count() {
             let Some((c, half_angle)) = solidcraft_doc::kernel::cone_face(&b.body, f) else { continue };
-            let tan_h = half_angle.tan();
+            let tan_h = half_angle.det_tan();
             let v = pick - c.axis_point;
             let along = v.dot(c.axis);
             let radial = (v - c.axis * along).len();
@@ -1992,6 +1993,8 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     let name = j.name.clone();
     // A new joint starts shown, even if a stale visibility entry came from an older design.
     s.visibility.hidden_joints.retain(|h| *h != id);
+    // Where every part stood before the joint, for the capture of the move it makes.
+    let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
     s.doc_mut().assembly.joints.push(j);
     let mut sol = resolve(s);
     if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
@@ -2004,7 +2007,20 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     {
         warnings.push(format!("{name}: {why}; unground one to let the joint place it"));
     }
-    reply("joint.create", JointAddedResult { solved: solve_report(&sol, p), joint: id, name, warnings, param_warnings: Vec::new() })
+    // A joint that moved parts captures the move at once and holds from that point of the
+    // timeline: the features before it keep the parts where they were (#26617).
+    let moved: Vec<(u64, solidcraft_doc::Mat)> = before
+        .into_iter()
+        .filter(|(occ, was)| {
+            s.doc
+                .occurrences
+                .iter()
+                .any(|o| o.id == *occ && o.transform.iter().flatten().zip(was.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9))
+        })
+        .collect();
+    let marker =
+        if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
+    reply("joint.create", JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
 }
 
 /// Sets of angle values a new loop-closing joint tries a half turn round, at most.
@@ -2302,6 +2318,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -2354,6 +2371,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -2748,7 +2766,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((a, z)) = axis {
         // From the sine too: the cosine alone loses small angles to rounding.
         let v = solidcraft_doc::apply_vector(&t, a);
-        let deg = v.cross(z).len().atan2(v.dot(z)).to_degrees();
+        let deg = v.cross(z).len().det_atan2(v.dot(z)).to_degrees();
         error_deg = Some(deg);
         there &= deg <= joints::REACH_TOL;
     }
@@ -3849,7 +3867,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let kept = joints::keep_in_place_params(&s.doc, &st, &candidate, &q_cur, forbids_lateral).map_err(|e| bad(cmd, e))?;
         check_alignment_offsets(&candidate.a, &candidate.b, kept.offset_xy, cmd)?;
         if candidate.constraint.is_some() && kept.offset_xy != [0.0, 0.0] {
-            let lat_err = f64::hypot(kept.offset_xy[0], kept.offset_xy[1]);
+            let lat_err = kept.offset_xy[0].det_hypot(kept.offset_xy[1]);
             return Err(bad(
                 cmd,
                 format!("lateral offsets require a plain joint; assembly constraints keep their reference geometry (lateral offset {lat_err:.4} mm)"),
@@ -4068,6 +4086,24 @@ pub(super) fn suppress_joints(doc: &mut solidcraft_doc::Document, ids: &[u64], s
 
 pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     let ids_set: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+    // The markers the joints held from lose them (#26617). The moves they recorded stay, and so
+    // does each part's timeline start (`base_transform`): the part stays where it is, and the
+    // features before the marker still build with it where it stood. A marker left with nothing
+    // to record goes.
+    let markers: std::collections::BTreeSet<u64> =
+        doc.assembly.joints.iter().filter(|j| ids_set.contains(&j.id)).filter_map(|j| j.starts_at).collect();
+    let mut emptied = Vec::new();
+    for f in doc.features.iter_mut() {
+        if let solidcraft_doc::FeatureKind::CapturePosition { moves, joints } = &mut f.kind {
+            joints.retain(|cj| !ids_set.contains(&cj.joint));
+            if markers.contains(&f.id) && moves.is_empty() && joints.is_empty() {
+                emptied.push(f.id);
+            }
+        }
+    }
+    for id in emptied {
+        let _ = doc.delete_feature(id);
+    }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
     for group in &mut doc.timeline_groups {

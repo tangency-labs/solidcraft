@@ -366,12 +366,12 @@ fn mesh_budget_is_checked_before_welding() {
     let error = reconstruct(&mut k, &[], &triangles, 0.05)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("50000 triangles"), "{error}");
+    assert!(error.contains("200000 triangles"), "{error}");
     let positions = vec![Vec3::ZERO; MAX_TRIANGLES * 3 + 1];
     let error = reconstruct(&mut k, &positions, &[], 0.05)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("150000 vertices"), "{error}");
+    assert!(error.contains("600000 vertices"), "{error}");
 }
 
 #[test]
@@ -2002,6 +2002,56 @@ fn a_web_across_a_bore_between_two_others_keeps_its_facets() {
     assert_eq!(result.kind, ReconstructionKind::Faceted);
     let source = welded.volume();
     assert_volume(&mut k, &mut { result.body }, source, source * 1e-8);
+}
+
+/// #23180: a dense source tessellation must not use up the analytic fitting budget. Splitting
+/// keeps the six planes and the 10 x 20 x 30 box's exact volume.
+#[test]
+fn a_65496_triangle_mesh_converts_with_the_source_facets() {
+    let mut mesh = prism(&[&rectangle(0., 0., 10., 20.)], 30.);
+    for _ in 0..6 {
+        let source = std::mem::take(&mut mesh.triangles);
+        for [a, b, c] in source {
+            let first = mesh.positions.len() as u32;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                mesh.positions
+                    .push((mesh.positions[u as usize] + mesh.positions[v as usize]) * 0.5);
+            }
+            let (ab, bc, ca) = (first, first + 1, first + 2);
+            mesh.triangles
+                .extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+        }
+    }
+    assert_eq!(mesh.triangles.len(), 49152);
+    let source = std::mem::take(&mut mesh.triangles);
+    for (i, [a, b, c]) in source.into_iter().enumerate() {
+        if i < 8172 {
+            let center = mesh.positions.len() as u32;
+            mesh.positions.push(
+                (mesh.positions[a as usize]
+                    + mesh.positions[b as usize]
+                    + mesh.positions[c as usize])
+                    / 3.,
+            );
+            mesh.triangles
+                .extend([[a, b, center], [b, c, center], [c, a, center]]);
+        } else {
+            mesh.triangles.push([a, b, c]);
+        }
+    }
+    assert_eq!(mesh.triangles.len(), 65496);
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+    assert_eq!(result.kind, ReconstructionKind::Faceted);
+    assert_eq!(result.body.face_list().len(), 6);
+    assert_volume(&mut k, &mut { result.body }, 6000., 1e-6);
+
+    // The larger budget still needs a closed source, checked before any facet is built.
+    mesh.triangles.pop();
+    let error = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mesh must be closed"), "{error}");
 }
 
 /// A 10 mm cube whose top holds a thin diamond A B C D, split on its 6 mm diagonal A-C into two

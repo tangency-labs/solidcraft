@@ -6,6 +6,7 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
@@ -422,7 +423,7 @@ const SNAP_REACH: f64 = 7.0;
 fn reach_mm(app: &SolveApp) -> f64 {
     let Some(rect) = app.viewport.rect else { return f64::INFINITY };
     let fov = app.view_fov();
-    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).tan() } else { app.cam.distance * 0.4 };
+    let half = if fov > 0.0 { app.cam.distance * (fov * 0.5).det_tan() } else { app.cam.distance * 0.4 };
     let per_point = 2.0 * half / f64::from(rect.height().max(1.0));
     if per_point.is_finite() && per_point > 0.0 { SNAP_REACH * per_point } else { f64::INFINITY }
 }
@@ -545,7 +546,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             let u = dir_or_x(a - first);
             let d = e - first;
             let y = u.cross(d).abs();
-            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).powi(2);
+            let k = 1.0 - (d.dot(u) / first.dist(a).max(1e-12)).det_powi(2);
             let r = if k > 1e-12 { y / k.sqrt() } else { y };
             vec![(r, e + u.perp() * (sign(u.perp().dot(d)) * 2.5 * off))]
         }
@@ -847,7 +848,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
             return Err("Sweep must be greater than zero and less than 360 degrees".into());
         }
         if let (Some(r), Some(sw)) = (radius, sweep)
-            && (2.0 * r * (sw * 0.5).sin() - chord).abs() > 1e-6 * (1.0 + chord)
+            && (2.0 * r * (sw * 0.5).det_sin() - chord).abs() > 1e-6 * (1.0 + chord)
         {
             return Err("Radius and Sweep do not fit the distance between the arc's ends: type one of them".into());
         }

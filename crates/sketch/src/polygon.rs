@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec2;
@@ -121,7 +122,7 @@ impl SketchPolygon {
     /// the sides of a circumscribed one.
     pub fn corner_radius(radius: f64, sides: usize, mode: PolygonMode) -> f64 {
         match mode {
-            PolygonMode::Circumscribed => radius / (PI / sides as f64).cos(),
+            PolygonMode::Circumscribed => radius / (PI / sides as f64).det_cos(),
             PolygonMode::Inscribed | PolygonMode::Edge => radius,
         }
     }

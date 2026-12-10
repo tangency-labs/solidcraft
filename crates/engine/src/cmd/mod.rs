@@ -283,6 +283,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 mod metadata;
+pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -439,6 +440,7 @@ mod view_navigation;
 mod view_pick;
 mod weld;
 mod weld_export;
+mod weld_import;
 mod where_used;
 
 use serde::Serialize;
@@ -673,7 +675,8 @@ impl CommandSpec {
                 Err("not available on a sheet sketch".into())
             }
             (Part::Drawing, false) => Err("open a drawing first (drawing.open, or drawing.create)".into()),
-            _ => (self.enabled)(s),
+            // A mode open (Assemble) refuses the commands its row blocks (`mode.rs`).
+            _ => mode::gate(s, self).and_then(|()| (self.enabled)(s)),
         }
     }
     /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
@@ -887,6 +890,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
+    v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());

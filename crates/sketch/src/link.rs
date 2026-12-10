@@ -6,6 +6,7 @@
 //! Linked points are fixed and linked circles keep their radius, so the solver treats them as
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -450,7 +451,7 @@ impl LinkGeom {
             LinkGeom::Arc { c, a, b } => {
                 let (a0, sweep) = ((*a - *c).angle(), ((*b - *c).angle() - (*a - *c).angle()).rem_euclid(std::f64::consts::TAU));
                 let t = a0 + sweep * 0.5;
-                *c + Vec2::new(t.cos(), t.sin()) * c.dist(*a)
+                *c + Vec2::new(t.det_cos(), t.det_sin()) * c.dist(*a)
             }
             LinkGeom::Conic { a, apex, b, .. } => (*a + *b) * 0.25 + *apex * 0.5,
             LinkGeom::Ellipse { major, .. } => *major,
@@ -504,7 +505,7 @@ impl LinkGeom {
             Seg2::Line { a, b } => LinkGeom::Line(a, b),
             Seg2::Arc { center, radius, sweep, .. } if sweep.abs() >= TAU - 1e-9 => LinkGeom::Circle(center, radius),
             Seg2::Arc { center, radius, start, sweep } => {
-                let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * radius;
+                let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * radius;
                 let (a, b) = if sweep > 0. { (at(start), at(start + sweep)) } else { (at(start + sweep), at(start)) };
                 LinkGeom::Arc { c: center, a, b }
             }
@@ -2013,6 +2014,51 @@ impl Sketch {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
         Ok(update)
+    }
+
+    /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
+    /// curves: for a reading [`Sketch::update_link_named`] cannot match to the held one, when
+    /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the
+    /// sketch's own ends on them, no text runs along one, none was made construction, and the
+    /// sketch has no pattern, group, offset or 3D constraint that could), so nothing is lost. `names` as there. `Err` when something may hold
+    /// them, or for a face boundary whose loops cross or touch; the sketch is then as it was.
+    pub fn renew_unheld_link(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        let Some(link) = self.link(id) else {
+            return Err(SketchError::Unknown(id.into()));
+        };
+        let closed = closed_boundary(link) && link.omit_edges.is_empty();
+        let kind = link.kind;
+        let points = self.link_points(id);
+        let curves = self.link_curves(id);
+        let held = !self.patterns.is_empty()
+            || !self.groups.is_empty()
+            || !self.offsets.is_empty()
+            || !self.freeform_offsets.is_empty()
+            || !self.freeform_chain_offsets.is_empty()
+            || !self.wire_constraints.is_empty()
+            || self.curves.iter().filter(|c| c.link.as_deref() != Some(id)).any(|c| c.kind.point_ids().iter().any(|p| points.contains(p)))
+            // A curve made construction keeps that choice only through a matched rebuild.
+            || curves.iter().any(|c| self.curves.get(*c).is_some_and(|c| c.construction))
+            // A text laid along one of them would lose its path.
+            || self.links.iter().any(|other| {
+                matches!(&other.source, LinkSource::Text { style, .. }
+                    if style.path.as_ref().is_some_and(|path| curves.iter().any(|c| self.curves.get(*c).is_some_and(|c| &c.id == path))))
+            })
+            || self.constraints.iter().any(|k| {
+                let (ps, cs) = k.kind.indices();
+                ps.iter().any(|p| points.contains(p)) || cs.iter().any(|c| curves.contains(c))
+            });
+        if held {
+            return Err(SketchError::Invalid("the projection's curves are held by the sketch; last geometry retained".into()));
+        }
+        let lay = layout(geom, kind)?;
+        if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
+            return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
+        }
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], None)?;
+        self.set_link_curve_edges(id, geom, names);
+        self.set_link_lost(id, false);
+        Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
     }
 
     /// When a link's `curve_edges` has unique persistent names for some edges and empty names for

@@ -1,5 +1,6 @@
 use super::*;
 use crate::history::BodyHistory;
+use cad_geom::det::DetMath;
 
 /// `p` moved by the column-major affine `matrix`.
 fn moved(matrix: [[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
@@ -236,7 +237,7 @@ fn rounded_bodies() -> Vec<(&'static str, Body)> {
 /// kernel's own move makes. A pattern of 900 rounded cylinders sent each copy through the kernel.
 #[test]
 fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
-    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
     let matrices = [
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [290., 290., 0., 1.]],
         [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [10., -20., 30., 1.]],
@@ -308,7 +309,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
     assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
-    let (c, s) = (0.6f64.cos(), 0.6f64.sin());
+    let (c, s) = (0.6f64.det_cos(), 0.6f64.det_sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
@@ -461,7 +462,7 @@ fn an_offset_face_moves_with_its_definition_proved_when_read() {
     let kinds = blend_kinds(&body);
     assert!(kinds.contains(&"offset"), "{kinds:?}");
     // The issue's motion: 17° about x.
-    let (c, s) = (17f64.to_radians().cos(), 17f64.to_radians().sin());
+    let (c, s) = (17f64.to_radians().det_cos(), 17f64.to_radians().det_sin());
     let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
     let placed = transform_matrix(&body, turn).unwrap();
     assert!(placed.record.pending(), "moved without moving its record or proving a bound");

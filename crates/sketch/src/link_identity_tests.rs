@@ -1956,6 +1956,31 @@ mod first_use {
     }
 }
 
+#[test]
+fn renewing_a_face_link_refuses_curves_made_construction_or_followed_by_a_text() {
+    // A reading the held one cannot be matched to (`ambiguous_face_refresh_preserves_last_geometry_and_marks_link_lost`).
+    let (held, fresh) = (ring(true, 10.0, 9.9), ring(false, 10.0, 2.0));
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+    assert!(sk.renew_unheld_link(&link, &fresh, &[]).unwrap().rebuilt);
+    assert!(!sk.link(&link).unwrap().lost);
+    for hold in ["construction", "text path"] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+        let first = sk.link_curves(&link)[0];
+        if hold == "construction" {
+            sk.curves.get_mut(first).unwrap().construction = true;
+        } else {
+            let style = crate::TextStyle { path: Some(sk.curves[first].id.clone()), ..Default::default() };
+            let text = LinkSource::Text { text: "O".into(), at: Vec2::ZERO, height: 1.0, angle: 0.0, font: None, style, exprs: Default::default() };
+            sk.add_link(LinkKind::Text, text, &[LinkGeom::Circle(Vec2::new(30.0, 0.0), 0.5)]).unwrap();
+        }
+        let before = sk.clone();
+        assert!(sk.renew_unheld_link(&link, &fresh, &[]).is_err(), "{hold}");
+        assert_eq!(sk, before, "{hold}");
+    }
+}
+
 /// #29086: a projected face whose `curve_edges` has unique persistent names for most edges and
 /// empty names for a few unnamed curves (such as small corner fillets) must still match the face
 /// across a parameter resize instead of discarding all names, rebuilding with fresh arc ids, and
@@ -2017,12 +2042,12 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     // Tie 4 user points onto the two big projected arcs via PointOnCurve.
     let mut held_pts = Vec::new();
     for (arc_idx, r, ang) in [
-        (outer_arc, 80.0_f64.hypot(10.0), 0.5_f64),
-        (outer_arc, 80.0_f64.hypot(10.0), 1.0_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 0.5_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 1.0_f64),
         (inner_arc, 60.0_f64, 0.5_f64),
         (inner_arc, 60.0_f64, 1.0_f64),
     ] {
-        let p = sk.add_point(Vec2::new(r * ang.cos(), r * ang.sin()), None).unwrap();
+        let p = sk.add_point(Vec2::new(r * ang.det_cos(), r * ang.det_sin()), None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p, c: arc_idx }, None).unwrap();
         held_pts.push((sk.points[p].id.clone(), arc_idx == outer_arc));
     }
@@ -2043,7 +2068,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert_eq!(sk_resize.link(&link).unwrap().curve_edges, initial_names);
     assert_eq!(sk_resize.constraints.len(), 4);
     assert!(solve(&mut sk_resize).ok());
-    let new_r_out = 45.0_f64.hypot(10.0);
+    let new_r_out = 45.0_f64.det_hypot(10.0);
     for (pid, is_outer) in &held_pts {
         let pos = sk_resize.points[sk_resize.point_index(pid).unwrap()].pos;
         let want = if *is_outer { new_r_out } else { 25.0 };

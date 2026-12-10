@@ -1169,7 +1169,7 @@ fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
             let member = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::FrameMember { .. });
             let f = match o.get("feature") {
                 // A name that several Frame Member features share is refused with their ids (#28953).
-                Some(Value::String(n)) => match s.doc.find_one_feature(n.trim(), member) {
+                Some(Value::String(n)) => match s.doc.find_one_feature_in(n.trim(), Some(s.active_component), member) {
                     Ok(f) => f.or_else(|| s.doc.find_feature(n.trim())),
                     Err(ids) => {
                         let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");

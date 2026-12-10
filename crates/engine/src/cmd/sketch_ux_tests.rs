@@ -1,6 +1,7 @@
 //! Sketch interaction tests: dimension placement, Fix/Unfix, the construction toggle, and
 //! which entity moves when a two-entity constraint is applied.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -141,7 +142,7 @@ fn an_angle_dimension_measures_and_draws_the_sector_its_text_is_in() {
     let (_, sk) = corner([20.0, 5.0], Some("30 deg"));
     let pt = |id: &str| sk.point(sk.resolve_point(id).expect("a point")).expect("its position");
     let (base, slant) = (pt("l1.end") - pt("l1.start"), pt("l2.end") - pt("l2.start"));
-    assert!((base.cross(slant).atan2(base.dot(slant)).to_degrees() - 30.0).abs() < 1e-6, "{base:?} {slant:?}");
+    assert!((base.cross(slant).det_atan2(base.dot(slant)).to_degrees() - 30.0).abs() < 1e-6, "{base:?} {slant:?}");
     let c = sk.constraints.iter().find(|c| c.kind.is_angle()).expect("an angle dimension");
     let Some(DimFrame::Angular { vertex, d0, sweep }) = dim_frame_at(&sk, &c.kind, c.text) else { panic!("an angular frame") };
     assert!(in_sector(d0, sweep, Vec2::new(20.0, 5.0) - vertex), "{d0:?} {sweep}");
@@ -799,7 +800,7 @@ fn dragging_a_circumscribed_polygon_keeps_it_regular() {
             let (corners, c, r) = polygon_shape(&s, &out);
             let what = format!("{sides} sides, dragged by its {}", if drag_corner { "corner" } else { "centre" });
             assert_regular(&corners, c, &what);
-            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).tan());
+            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).det_tan());
             assert!((apothem - r).abs() < 1e-6, "{what}: the sides touch the support circle (apothem {apothem}, radius {r})");
             // A drag may change a free size by a hair (an inscribed polygon's too); the polygon
             // went from radius 10 to 8.02.
@@ -848,12 +849,12 @@ fn assert_polygon_geometry(s: &Session, support: &str, sides: usize, rotation: f
     assert!(center.dist(v(0.0, 0.0)) < 1e-9, "centre: {center:?}");
     assert!((sk.radius(support).unwrap() - 10.0).abs() < 1e-9);
     let step = TAU / sides as f64;
-    let radius = if circumscribed { 10.0 / (step / 2.0).cos() } else { 10.0 };
+    let radius = if circumscribed { 10.0 / (step / 2.0).det_cos() } else { 10.0 };
     let first = if circumscribed { rotation + step / 2.0 } else { rotation };
     let corners: Vec<_> = (0..sides)
         .map(|i| {
             let angle = first + i as f64 * step;
-            center + v(angle.cos(), angle.sin()) * radius
+            center + v(angle.det_cos(), angle.det_sin()) * radius
         })
         .collect();
     let mut lines: Vec<_> = sk
@@ -1022,7 +1023,7 @@ fn polygon_edit_keeps_shared_corners_and_the_relations_on_its_sides() {
     assert_eq!(polygon_corners(&s, &edited), corners, "the corners keep their ids");
     assert_eq!(end(&sk), corners[0], "the line still ends on the first corner");
     let first = sk.point(sk.point_index(&corners[0]).unwrap()).unwrap();
-    assert!(first.dist(v(10.0 * 0.3f64.cos(), 10.0 * 0.3f64.sin())) < 1e-9, "the corner turned with the polygon: {first:?}");
+    assert!(first.dist(v(10.0 * 0.3f64.det_cos(), 10.0 * 0.3f64.det_sin())) < 1e-9, "the corner turned with the polygon: {first:?}");
     let kept = sk.constraints.iter().find(|c| c.id == dim).expect("the length on the first side stays");
     assert_eq!(kept.param.as_deref(), Some(param.as_str()));
     assert!(s.doc.params.iter().any(|p| p.name == param), "its parameter stays");
@@ -1098,7 +1099,7 @@ fn polygon_edit_reduces_a_rotation_of_many_turns() {
     let octagon = [[10.0, 0.0], [h, h], [0.0, 10.0], [-h, h], [-10.0, 0.0], [-h, -h], [0.0, -10.0], [h, -h]];
     let (c72, s72, c144, s144) = (0.30901699437494745, 0.9510565162951535, -0.8090169943749475, 0.5877852522924731);
     let pentagon = [[10.0, 0.0], [10.0 * c72, 10.0 * s72], [10.0 * c144, 10.0 * s144], [10.0 * c144, -10.0 * s144], [10.0 * c72, -10.0 * s72]];
-    for (turns, sides, expected) in [(2f64.powi(60), 8, &octagon[..]), (2f64.powi(47), 5, &pentagon[..])] {
+    for (turns, sides, expected) in [(2f64.det_powi(60), 8, &octagon[..]), (2f64.det_powi(47), 5, &pentagon[..])] {
         let mut s = new_sketch();
         let (_, polygon) = hexagon(&mut s);
         run(&mut s, "sketch.polygon.edit", json!({"polygon": polygon, "rotation": 0.5}));
@@ -1156,7 +1157,7 @@ fn polygon_edit_turns_a_polygon_sharing_a_corner_and_names_what_holds_it() {
     let expected: Vec<[f64; 2]> = (0..6)
         .map(|i| {
             let angle = 0.5 + i as f64 * std::f64::consts::PI / 3.0;
-            [10.0 * angle.cos(), 10.0 * angle.sin()]
+            [10.0 * angle.det_cos(), 10.0 * angle.det_sin()]
         })
         .collect();
     assert_corners(&polygon_corner_points(&s, &first), &expected, "the turned hexagon");
@@ -1203,7 +1204,7 @@ fn twice_signed_area(corners: &[cad_values::Vec2]) -> f64 {
 
 /// `p` turned by `angle` radians round the origin.
 fn turned(p: cad_values::Vec2, angle: f64) -> cad_values::Vec2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     v(c * p.x - s * p.y, s * p.x + c * p.y)
 }
 
@@ -1300,7 +1301,7 @@ fn resize_went_wrong(s: &mut Session, a: &str, b: &str, sides: usize, neighbour:
     let regular = theirs.iter().all(|q| (q.dist(cb) - r).abs() < 1e-6)
         && (0..neighbour).all(|i| (theirs[i].dist(theirs[(i + 1) % neighbour]) - side).abs() < 1e-6);
     let area = twice_signed_area(&theirs) / 2.0;
-    let regular_area = neighbour as f64 / 2.0 * r * r * (TAU / neighbour as f64).sin();
+    let regular_area = neighbour as f64 / 2.0 * r * r * (TAU / neighbour as f64).det_sin();
     let shared = theirs[0].dist(mine[1]) < 1e-6 && theirs[1].dist(mine[0]) < 1e-6;
     if !placed || !regular || !shared || (area - regular_area).abs() > 1e-6 * regular_area {
         bad.push(format!("placed {placed}, regular {regular}, shared {shared}, area {area}"));
@@ -1525,7 +1526,7 @@ fn polygon_edit_keeps_a_polygon_sharing_a_corner_regular() {
                 let mut s = new_sketch();
                 let (out, a) = hexagon(&mut s);
                 let at = polygon_corner_points(&s, &a)[corner];
-                let centre = at + v(phi.cos(), phi.sin()) * radius;
+                let centre = at + v(phi.det_cos(), phi.det_sin()) * radius;
                 let other = run(
                     &mut s,
                     "sketch.polygon.inscribed",
@@ -1544,7 +1545,7 @@ fn polygon_edit_keeps_a_polygon_sharing_a_corner_regular() {
                 let regular = now.iter().all(|q| (q.dist(c) - r).abs() < 1e-6)
                     && (0..sides).all(|i| (now[i].dist(now[(i + 1) % sides]) - now[0].dist(now[1])).abs() < 1e-6);
                 let area = twice_signed_area(&now) / 2.0;
-                let expected = sides as f64 / 2.0 * r * r * (TAU / sides as f64).sin();
+                let expected = sides as f64 / 2.0 * r * r * (TAU / sides as f64).det_sin();
                 if !solved || !regular || r < radius / 10.0 || (area - expected).abs() > 1e-6 * expected || now[0].dist(mine[corner]) > 1e-6 {
                     bad.push((corner, phi, sides, rotation, r, area));
                 }
@@ -1580,7 +1581,7 @@ fn polygon_edit_lets_lines_to_its_corners_turn_over_with_it() {
         let expected: Vec<[f64; 2]> = (0..6)
             .map(|i| {
                 let angle = rotation + i as f64 * std::f64::consts::PI / 3.0;
-                [10.0 * angle.cos(), 10.0 * angle.sin()]
+                [10.0 * angle.det_cos(), 10.0 * angle.det_sin()]
             })
             .collect();
         assert_corners(&now, &expected, "the turned hexagon");
@@ -1600,7 +1601,7 @@ fn polygon_edit_lets_lines_to_its_corners_turn_over_with_it() {
 fn polygon_edit_that_collapses_a_joined_polygon_is_refused() {
     let mut s = new_sketch();
     let (out, a) = hexagon(&mut s);
-    let centre = v(10.0 * 2f64.cos(), 10.0 * 2f64.sin());
+    let centre = v(10.0 * 2f64.det_cos(), 10.0 * 2f64.det_sin());
     // The triangle's first corner on the hexagon's at (10, 0): its radius is that chord, 20 sin 1.
     let first = v(10.0, 0.0) - centre;
     let other = run(
@@ -1862,10 +1863,10 @@ fn arm_drags(links: Links) -> (usize, usize) {
     while kept < 1000 {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
         let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
@@ -1949,10 +1950,10 @@ fn hanging_triangle_flips(n: usize) -> usize {
     while kept < n {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
         let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
@@ -2092,7 +2093,7 @@ fn free_arc(sweep: f64) -> Session {
 
 fn on_arc(deg: f64) -> [f64; 2] {
     let t = deg.to_radians();
-    [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()]
+    [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()]
 }
 
 /// An arc's end dragged through its start never wraps the sweep (15° → 0° → 345°, or
@@ -2166,7 +2167,7 @@ fn a_dragged_fillet_stays_in_its_corner() {
         let corner = o;
         let at = |deg: f64| {
             let t = deg.to_radians();
-            [corner.x + leg * t.cos(), corner.y + leg * t.sin()]
+            [corner.x + leg * t.det_cos(), corner.y + leg * t.det_sin()]
         };
         let mut bad = Vec::new();
         let mut last = at(90.0);
@@ -2379,7 +2380,7 @@ fn arcs_near_a_full_turn_or_nothing_can_still_be_dragged() {
         let sw0 = sweep_deg(&s, "a1");
         // The arc's own end.
         let t = (end - v(50.0, 50.0)).angle() + nudge;
-        let to = [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()];
+        let to = [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()];
         drag(&mut s, "a1.end", [end.x, end.y], to);
         assert!(pt(&s, "a1.end").dist(v(to[0], to[1])) < 1e-9, "sweep {sweep}°: the arc's end did not move");
         // The joined line's far end, which pulls the arc's end along (inwards).
@@ -2932,7 +2933,7 @@ fn hung_elbow_side(s: &Session) -> f64 {
 fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> cad_values::Vec2 {
     let (b, h) = (pt(s, "ab.end"), pt(s, "eh.end"));
     let r = h - b;
-    let (c, si) = (angle.cos(), angle.sin());
+    let (c, si) = (angle.det_cos(), angle.det_sin());
     b + v(r.x * c - r.y * si, r.x * si + r.y * c) * scale
 }
 
