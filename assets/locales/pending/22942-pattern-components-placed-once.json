@@ -22,5 +22,8 @@
   },
   "zh": {
     "pattern.components_placed_once": "这些放置只会放置一次，不会保留在时间轴中。只有组件位于所有子装配体之外的第一个放置，才能生成之后可编辑的阵列。"
+  },
+  "fr": {
+    "pattern.components_placed_once": "Ces placements ne sont effectués qu’une seule fois et ne sont pas conservés dans la chronologie. Seul le premier placement d’un composant, en dehors de tout sous-assemblage, crée un motif que vous pourrez modifier ultérieurement."
   }
 }

@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::rigid;
 
 fn occurrence(id: u64, component: u64, parent: u64, x: f64) -> Occurrence {
     let mut transform = IDENTITY;
@@ -68,6 +69,17 @@ fn a_pose_is_for_one_occurrence_and_evaluation_does_not_see_it() {
 }
 
 #[test]
+fn a_pose_a_hair_from_the_design_is_still_posed_for_picks() {
+    let mut doc = two_of_one();
+    doc.occurrences.iter_mut().find(|o| o.id == 20).unwrap().transform = IDENTITY;
+    doc.assembly.poses = vec![PlacedPose { occurrence: 11, through: Vec::new(), inner: 20, transform: rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 2e-7) }];
+    // The viewport shows this pose, so a frame read from the design would not match the face
+    // under the pointer: it is posed, although the joint writer would treat the step as rounding.
+    assert!(doc.path_is_posed(&[11, 20]));
+    assert!(!doc.path_is_posed(&[10, 20]), "the other copy stands as designed");
+}
+
+#[test]
 fn poses_are_kept_in_order_one_for_each_pair() {
     let mut doc = two_of_one();
     doc.assembly.poses = vec![pose(11, 20, 1.0), pose(10, 20, 2.0), pose(11, 20, 3.0)];
@@ -103,6 +115,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -175,6 +188,7 @@ fn two_flexible() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -356,6 +370,7 @@ fn two_hinges_in_a_unit() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -480,6 +495,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },

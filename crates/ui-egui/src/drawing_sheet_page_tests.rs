@@ -1426,18 +1426,30 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.
 fn rod_dimensioning() -> Harness {
+    side_on_dimensioning(
+        &[("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))],
+        &[(140.0, 177.0), (140.0, 183.0)],
+    )
+}
+
+/// The part `make` builds, seen in a 1:2 front view centred at (140, 180) on A3, with the
+/// Dimension tool on; `outlines` are points in paper mm where an outline line (a silhouette, not an
+/// edge) must be drawn.
+fn side_on_dimensioning(make: &[(&str, Value)], outlines: &[(f64, f64)]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
-    h.app.run("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"})).unwrap();
+    for (command, params) in make {
+        h.app.run(command, params.clone()).unwrap();
+    }
     h.app.run("drawing.create", json!({})).unwrap();
     h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
-    for y in [177.0, 183.0] {
-        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [140.0, y], "band_mm": 0.5})).unwrap();
-        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at y = {y}: {line}");
+    for &(x, y) in outlines {
+        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [x, y], "band_mm": 0.5})).unwrap();
+        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at ({x}, {y}): {line}");
     }
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
@@ -1465,6 +1477,168 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
     assert_eq!(read["text"], "Ø12.00", "{read}");
+}
+
+/// A cone seen side on is dimensioned by its outline too: one of its outline lines, or both, gives
+/// its included angle, never "isn't a cylinder" (#24658). A tapered cone r6 to r3 over 100 is
+/// 2·atan(3/100) = 3.44°, a pointed one r10 over 60 is 2·atan(10/60) = 18.92°.
+#[test]
+fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
+    use crate::drawing_workspace::dimension::refusal;
+    let tapered = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    let pointed = json!({"radius": 10, "top_radius": 0, "height": 60, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    for (cone, outlines, text) in [(tapered, [(140.0, 182.25), (140.0, 177.75)], "3.44°"), (pointed, [(140.0, 182.5), (140.0, 177.5)], "18.92°")] {
+        for picks in [&outlines[..1], &outlines[..]] {
+            let mut h = side_on_dimensioning(&[("solid.cone", cone.clone())], &outlines);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            for &(x, y) in picks {
+                click_paper(&mut h, x as f32, y as f32);
+            }
+            assert_eq!(refusal(&h.app), None, "{} outline(s) of {cone}", picks.len());
+            click_paper(&mut h, 100.0, 180.0);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["cone"].is_object(), "{read}");
+            assert_eq!(read["text"], text, "{read}");
+        }
+    }
+}
+
+/// The first point along `from` + k·`step` (k = 0..`steps`) where the sheet draws a line `is`
+/// accepts, in paper mm.
+fn first_line(h: &mut Harness, from: (f64, f64), step: (f64, f64), steps: usize, is: impl Fn(&Value) -> bool) -> (f32, f32) {
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    (0..=steps)
+        .map(|k| (from.0 + k as f64 * step.0, from.1 + k as f64 * step.1))
+        .find(|&(x, y)| {
+            let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [x, y], "band_mm": 0.1}));
+            line.is_ok_and(|l| is(&l["line"]["source"]))
+        })
+        .map(|(x, y)| (x as f32, y as f32))
+        .unwrap_or_else(|| panic!("no line from {from:?} along {step:?}"))
+}
+
+/// A block with rounded vertical corners left of a torus, seen side on: the block's top edge, the
+/// outline of its left corner (a quarter round) and the torus's top outline, on paper.
+fn block_and_torus() -> (Harness, (f32, f32), (f32, f32), (f32, f32)) {
+    let block = json!({"length": 20, "width": 10, "height": 10, "corner": [-100, -5, -5], "body_name": "Block"});
+    let corners = json!({"edges": [[-100, -5, 0], [-80, -5, 0], [-100, 5, 0], [-80, 5, 0]], "radius": 3});
+    let ring = json!({"major": 30, "minor": 8, "operation": "new", "body_name": "Ring"});
+    let mut h = side_on_dimensioning(&[("solid.box", block), ("solid.fillet", corners), ("solid.torus", ring)], &[]);
+    let silhouette = |s: &Value| s["kind"] == "silhouette";
+    let edge = |s: &Value| s["kind"] == "edge";
+    // The block's middle is x = -90, which the view puts at 140 + (-90 - (-31)) / 2 = 110.5.
+    let top = first_line(&mut h, (110.5, 190.0), (0.0, -0.05), 300, edge);
+    let corner = first_line(&mut h, (95.0, 180.0), (0.05, 0.0), 600, silhouette);
+    let ring_top = first_line(&mut h, (155.5, 195.0), (0.0, -0.05), 400, silhouette);
+    (h, top, corner, ring_top)
+}
+
+/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
+/// with it: a click on it ends there, with the reason in the status bar, rather than refuse it as no
+/// cylinder (#24658), wait for a second line that can never make a dimension, or place what was
+/// picked before. With an edge picked first, the edge stays picked and the next click places its
+/// length; with a rounded corner's outline first, the reason shows, not the wait for a second line.
+#[test]
+fn dimension_tool_refuses_a_torus_outline_saying_why() {
+    use crate::drawing_workspace::dimension::picked_shapes;
+    let no_size = || Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
+    let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    // Alone.
+    let (mut h, _, _, ring_top) = block_and_torus();
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert!(picked_shapes(&h.app).is_empty(), "the outline isn't picked");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    // After an edge.
+    let (mut h, top, _, ring_top) = block_and_torus();
+    let before = dims(&h);
+    click_paper(&mut h, top.0, top.1);
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked");
+    assert_eq!(dims(&h), before, "the torus click places nothing");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, top.0, top.1 + 12.0);
+    let read = added_dimension(&mut h, &ids);
+    assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
+    // After a rounded corner's outline.
+    let (mut h, _, corner, ring_top) = block_and_torus();
+    let before = dims(&h);
+    click_paper(&mut h, corner.0, corner.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the corner's outline is picked");
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1);
+    assert_eq!(dims(&h), before);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+}
+
+/// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
+/// is refused with the reason, and the edge stays picked. Part of a cone (cut along its axis, one
+/// outline left) is refused by the engine as not a whole cone.
+#[test]
+fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_cone() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let cone =
+        ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
+    // The cone's large end is the edge at x = 115, its upper outline at y = 182.25.
+    let mut h = side_on_dimensioning(std::slice::from_ref(&cone), &[(140.0, 182.25)]);
+    click_paper(&mut h, 115.0, 180.0);
+    click_paper(&mut h, 140.0, 182.25);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the cone's outline is refused");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    assert_eq!(refusal(&h.app), None);
+    // A sphere right of a block: the first edge from the left (the block's left end), then the
+    // first outline from the right (the sphere's right side).
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-40, -5, -5], "body_name": "Block"}));
+    let ball = ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    let mut h = side_on_dimensioning(&[block, ball], &[]);
+    let edge = first_line(&mut h, (100.0, 180.0), (0.05, 0.0), 600, |s| s["kind"] == "edge");
+    let outline = first_line(&mut h, (150.0, 180.0), (-0.05, 0.0), 600, |s| s["kind"] == "silhouette");
+    click_paper(&mut h, edge.0, edge.1);
+    click_paper(&mut h, outline.0, outline.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the sphere's outline is refused");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    // Half a cone: cut along its axis, its upper outline left.
+    let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
+    let mut h = side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)]);
+    click_paper(&mut h, 140.0, 180.75);
+    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
+    assert!(why.contains("isn't a whole cone in this view"), "{why}");
+}
+
+/// A sphere seen in a view is dimensioned by its outline: a whole ball's gives SØ20, the dome on the
+/// end of a Ø16 rod (part of a sphere of radius 10) SR10 (#24658). Its text goes where the click
+/// that places it is, wherever that is round the outline.
+#[test]
+fn dimension_tool_dimensions_a_sphere_from_its_outline() {
+    use crate::drawing_workspace::dimension::refusal;
+    let ball = [("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}))];
+    // The rod runs x 0 to 30 and the ball x -10 to 10, so the view centres x = 10 at 140: the dome's
+    // far left is at x = 140 + (-10 - 10) / 2 = 130 on paper.
+    let dome = [
+        ("solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"})),
+        ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
+    ];
+    for (whole_or_part, make, outline, text) in
+        [("a whole ball", &ball[..], (135.0, 180.0), "SØ20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
+    {
+        for place in [(100.0f32, 200.0f32), (110.0, 160.0), (140.0, 215.0)] {
+            let mut h = side_on_dimensioning(make, &[outline]);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            click_paper(&mut h, outline.0 as f32, outline.1 as f32);
+            assert_eq!(refusal(&h.app), None, "{whole_or_part}");
+            click_paper(&mut h, place.0, place.1);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["sphere"].is_object(), "{whole_or_part}: {read}");
+            assert_eq!(read["text"], text, "{whole_or_part}: {read}");
+            // The text's box, on paper, holds the click or lies within a text height of it.
+            let corners: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["text_boxes"][0].clone()).unwrap();
+            let (xs, ys): (Vec<f64>, Vec<f64>) = corners.iter().map(|c| (c[0], c[1])).unzip();
+            let near = |v: f64, lo: f64, hi: f64| v >= lo - 4.0 && v <= hi + 4.0;
+            let (x0, x1) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
+            let (y0, y1) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
+            assert!(near(place.0 as f64, x0, x1) && near(place.1 as f64, y0, y1), "{whole_or_part}, placed at {place:?}: text box {corners:?}");
+        }
+    }
 }
 
 /// Both outline lines of one cylinder, picked one after the other, are its diameter: one Ø12, not a
@@ -4645,4 +4819,233 @@ fn profile_sheet_dimension_drag() {
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(4);
     }
+}
+
+#[test]
+fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view_str =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let view_id = solidcraft_engine::doc::ids::decode(&view_str).unwrap();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view_str, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon_id = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let view_centre = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+    let balloon_at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().at);
+    let balloon_tip = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip.map(Vec2::from);
+
+    let on_screen = |h: &Harness, x: f64, y: f64| {
+        let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+        let p = at.screen(Vec2::new(x, y));
+        [p.x, p.y]
+    };
+
+    // 0. While the balloon is NOT sole-selected, clicking or dragging at its automatic edge tip
+    // keeps existing view selection and view-drag behaviour unchanged.
+    let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let auto_tip_paper =
+        extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
+    h.step(&json!({"click": on_screen(&h, auto_tip_paper.x, auto_tip_paper.y)})).unwrap();
+    h.frames(2);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![view_id], "clicking an unselected balloon's automatic tip selects the view under it");
+    let initial_view_centre = view_centre(&h);
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, auto_tip_paper.x, auto_tip_paper.y),
+            on_screen(&h, auto_tip_paper.x + 15.0, auto_tip_paper.y)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!((view_centre(&h) - initial_view_centre).len() > 5.0, "dragging an unselected balloon's automatic tip still moves the view");
+    assert_eq!(balloon_tip(&h), None, "view drag must not write a manual balloon tip");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    let view_centre = view_centre(&h);
+
+    // 1. Drag the balloon circle itself: `balloon.at` follows the pointer in one undo step.
+    let from_at = balloon_at(&h);
+    let circle_paper = view_centre + from_at;
+    let undo_before_circle = h.app.session.undo.len();
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, circle_paper.x, circle_paper.y),
+            on_screen(&h, circle_paper.x + 18.0, circle_paper.y + 12.0)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::dragged().is_none(), "balloon circle drag ended");
+    let after_at = balloon_at(&h);
+    assert!((after_at - (from_at + Vec2::new(18.0, 12.0))).len() < 1.5, "balloon circle should follow drag: {from_at:?} -> {after_at:?}");
+    assert_eq!(balloon_tip(&h), None, "dragging circle must leave arrow tip attached to edge");
+    assert_eq!(h.app.session.undo.len(), undo_before_circle + 1, "one undo step for balloon circle drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((balloon_at(&h) - from_at).len() < 1e-6, "undo restores balloon circle position");
+    settle(&mut h);
+
+    // 2. Before moving the arrow tip, the balloon's right-click menu does not offer Reset Arrow Tip.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "menu must not offer Reset Arrow Tip before a manual tip is set: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.frames(2);
+
+    // Select the balloon alone, then drag its arrow tip:
+    // `balloon.tip` follows the pointer while `balloon.at` stays put, in one undo step.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y)})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![balloon_id]);
+    let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let tip_paper =
+        extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
+    let undo_before_tip = h.app.session.undo.len();
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, tip_paper.x, tip_paper.y),
+            on_screen(&h, tip_paper.x + 12.0, tip_paper.y - 9.0)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::dragged().is_none(), "balloon tip drag ended");
+    let moved_tip_view = balloon_tip(&h).expect("dragging arrow tip sets manual balloon.tip");
+    let expected_tip_view = (tip_paper - view_centre) + Vec2::new(12.0, -9.0);
+    assert!((moved_tip_view - expected_tip_view).len() < 1.5, "arrow tip should follow drag: got {moved_tip_view:?}, want {expected_tip_view:?}");
+    assert!((balloon_at(&h) - from_at).len() < 1e-6, "dragging arrow tip must not move balloon circle");
+    assert_eq!(h.app.session.undo.len(), undo_before_tip + 1, "one undo step for arrow tip drag");
+
+    // 3. Double-clicking a manually moved arrow tip does NOT reset it (double-click is for editing).
+    settle(&mut h);
+    let moved_tip_paper = drawing_scene::extract(&mut h.app.session, sheet)
+        .unwrap()
+        .balloons
+        .iter()
+        .find(|b| b.balloon == balloon_id)
+        .and_then(|b| b.tip_mm)
+        .expect("moved balloon exposes updated tip");
+    h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "double-clicking manual arrow tip must not reset it");
+
+    // 4. Right-clicking the balloon (or its moved tip) offers "Reset Arrow Tip", which resets
+    // `balloon.tip` back to `None` in one undo step; once reset, the menu item disappears.
+    h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(&rows[..2], ["Reset Arrow Tip", "Delete"], "{rows:?}");
+    let undo_before_reset = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
+    assert_eq!(balloon_tip(&h), None, "Reset Arrow Tip clears manual balloon.tip");
+    assert_eq!(h.app.session.undo.len(), undo_before_reset + 1, "Reset Arrow Tip is one undo step");
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"), "menu hides Reset Arrow Tip after reset: {:?}", menu_labels(&h));
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "Undo restores manual balloon.tip");
+}
+
+#[test]
+fn balloon_tip_respects_drawn_flag_and_group_drag() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"})).unwrap();
+    let view_str =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let view_id = solidcraft_engine::doc::ids::decode(&view_str).unwrap();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view_str, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon_str = added["balloon"].as_str().unwrap().to_string();
+    let balloon_id = solidcraft_engine::doc::ids::decode(&balloon_str).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let view_centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+
+    // 1. Undrawn (budget-excluded) balloons never expose a tip hit target, whereas drawn ones do.
+    let mut states = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons;
+    let tip_mm = states.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).unwrap();
+    let tip_screen = at.screen(tip_mm);
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_some(), "drawn sole-selected balloon hits tip");
+    for b in &mut states {
+        b.drawn = false;
+    }
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_none(), "undrawn balloon must not expose tip hit target");
+
+    // 2. When multiple objects are selected (balloon + view), dragging from the tip does not detach it.
+    let sel_balloon = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: balloon_id };
+    let sel_view = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: view_id };
+    h.app.run("select.set", json!({"items": [sel_balloon.clone(), sel_view.clone()], "add": false})).unwrap();
+    h.frames(2);
+    let end_screen = at.screen(tip_mm + Vec2::new(12.0, 0.0));
+    h.step(&json!({"drag": [[tip_screen.x, tip_screen.y], [end_screen.x, end_screen.y]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "group drag must not detach a balloon's automatic tip"
+    );
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+
+    // 3. Even with a manual tip set, multi-selection omits Reset Arrow Tip, while right-clicking
+    // the balloon alone offers and applies it.
+    h.app.run("drawing.balloon.edit", json!({"balloon": balloon_str, "set": {"tip": [15.0, -10.0]}})).unwrap();
+    h.app.run("select.set", json!({"items": [sel_balloon, sel_view], "add": false})).unwrap();
+    settle(&mut h);
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let circle_screen = at.screen(view_centre + Vec2::new(45.0, 35.0));
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "multi-selection menu must not offer Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "right-clicking an unselected balloon with a manual tip selects it and offers Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "Reset Arrow Tip clears manual tip from balloon circle right-click"
+    );
 }

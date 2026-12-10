@@ -6,7 +6,7 @@ use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
-    doc::drawing::dimension::EdgePick,
+    doc::drawing::dimension::{EdgePick, RoundFace},
     drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
@@ -49,6 +49,12 @@ pub(crate) struct Picked {
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
     pub(super) outline: Option<DrawingOutline>,
+    /// For an outline, the surface its face lies on, read off the face of the model its view draws
+    /// once at the click ([`with_outline`]): what one outline measures (the Dimension tool's
+    /// `outline_kind`). An outline whose face is on another surface (a torus) is not picked. None for
+    /// an edge, a hover, or a face that couldn't be read, which goes on as a cylinder's so the engine
+    /// says why.
+    pub(super) round: Option<RoundFace>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -190,18 +196,28 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
     };
     Ok(Some((
         hit.view,
-        Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, turn: hit.turn, outline: None },
+        Picked {
+            body: hit.body.body,
+            of,
+            path: hit.body.path,
+            shape: shape_of(&hit.path),
+            stroke: hit.path,
+            turn: hit.turn,
+            outline: None,
+            round: None,
+        },
     )))
 }
 
-/// `picked` with its outline read ([`Picked::outline`]): for an outline, the cylinder its face
-/// lies on in `view` and which of its silhouettes the picked stroke is, from a point in the
-/// stroke's middle. Read once at the click, since a hover need not know.
+/// `picked` with its outline read: for an outline, the surface its face lies on ([`Picked::round`])
+/// and, on a cylinder, the cylinder as `view` shows it and which of its silhouettes the picked
+/// stroke is ([`Picked::outline`]), from a point in the stroke's middle; both on the model the view
+/// draws. Read once at the click, since a hover need not know.
 pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
-    let outline = at.and_then(|at| solidcraft_engine::cmd::drawing_outline(&app.session, view, &picked.body, face, &picked.path, at));
-    Picked { outline, ..picked }
+    let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
+    Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ..picked }
 }
 
 /// Paints a picked edge's stroke, so the picks show.

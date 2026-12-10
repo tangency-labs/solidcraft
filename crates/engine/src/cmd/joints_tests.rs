@@ -2612,8 +2612,9 @@ fn loops_sharing_only_a_rigid_joint_are_solved_apart() {
     assert!(near(place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)), Vec3::new(0.0, 10.0, 0.0)), "{:?}", place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)));
 }
 
-/// Two links writing one value: whichever carries a driven dial's turn into the loop, the turn
-/// is followed (here dial A turns gear B, which turns the rocker, before dial D rewrites B).
+/// Two links writing one value (legacy or hand-edited design): whichever carries a driven dial's
+/// turn into the loop, the turn is followed (here dial A turns gear B, which turns the rocker,
+/// before dial D rewrites B).
 #[test]
 fn a_turn_carried_in_by_any_link_is_followed() {
     let (mut s, _, _) = four_bar();
@@ -2623,14 +2624,26 @@ fn a_turn_carried_in_by_any_link_is_followed() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "B", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "B", "b": "Rocker", "ratio": 0.5}));
-    run(&mut s, "joint.motion_link", json!({"a": "D", "b": "B", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto B; inject one directly to cover legacy files.
+    let (d, b) = (joint(&s, "D"), joint(&s, "B"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: d,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
 }
 
-/// Several links writing one value: every value a link chain starts from can move to close the
-/// loop, whichever of them the link order lets through (here dial A's, before dial B rewrites
-/// the gear).
+/// Several links writing one value (legacy or hand-edited design): every value a link chain starts
+/// from can move to close the loop, whichever of them the link order lets through (here dial A's,
+/// before dial B rewrites the gear).
 #[test]
 fn a_loop_value_moves_through_whichever_link_carries_it() {
     let (mut s, _, q0) = four_bar();
@@ -2640,7 +2653,19 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "G", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "G", "b": "Rocker", "ratio": 1}));
-    run(&mut s, "joint.motion_link", json!({"a": "B", "b": "G", "ratio": 1}));
+    // `joint.motion_link` refuses a second link onto G; inject one directly to cover legacy files.
+    let (b, g) = (joint(&s, "B"), joint(&s, "G"));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink {
+        a: b,
+        ia: 0,
+        b: g,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
     assert!(near(place(&s, "Rocker", q0), rocker_pin(0.0, 60.0, q0)), "{:?}", place(&s, "Rocker", q0));
@@ -3335,6 +3360,71 @@ fn a_motion_link_can_replace_another_by_index() {
     let bad = json!({"a": "Car", "b": "Cart", "ratio": 1, "link": -1});
     assert!(s.execute("joint.motion_link", &bad).is_err(), "{bad}");
     assert_eq!(s.doc.assembly.links.len(), 2);
+}
+
+/// #29577: `joint.motion_link` enforces the same single-follower and acyclic-chain rules as
+/// `joint.rack_pinion`, `joint.gear`, `joint.screw`, and `joint.cam`. A second link onto the same
+/// driven value (whether from `joint.motion_link` or a coupling), a cycle, or a replacement that
+/// collides with another link is refused without modifying the assembly; distinct DOFs of one
+/// multi-DOF joint may still follow separate links.
+#[test]
+fn motion_link_refuses_duplicate_followers_and_cycles() {
+    let mut s = Session::default();
+    for (name, x) in [("Ground", 0.0), ("WheelA", 80.0), ("WheelB", 100.0), ("Bar", 120.0), ("Nut", 140.0)] {
+        part(&mut s, name, [x, 0.0, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "TurnA", "Ground", "WheelA", Vec3::new(80.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "TurnB", "Ground", "WheelB", Vec3::new(100.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "slider", "Slide", "Ground", "Bar", Vec3::new(120.0, 0.0, 0.0), Vec3::X);
+    pin(&mut s, "cylindrical", "Cyl", "Ground", "Nut", Vec3::new(140.0, 0.0, 0.0), Vec3::Z);
+
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+
+    // First link onto Slide succeeds; second link onto Slide is refused by both motion_link and rack_pinion.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 0.2}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.rack_pinion", json!({"a": "TurnB", "b": "Slide", "radius": 10}));
+    assert!(err.contains("Slide already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 1);
+
+    // Driving TurnA still moves Slide as the sole link specifies (90 deg * 0.1 = 9 mm).
+    run(&mut s, "joint.drive", json!({"joint": "TurnA", "value": 90}));
+    let l = run(&mut s, "joint.list", json!({}));
+    let slide = l["joints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|j| j["name"] == "Slide")
+        .and_then(|j| j["values"][0]["value"].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((slide - 9.0).abs() < 1e-9, "{l}");
+
+    // Cycle refusal: TurnA -> Slide -> TurnB -> TurnA (and direct 2-cycle Slide -> TurnA).
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnA", "ratio": 10}));
+    assert!(err.contains("TurnA already drives Slide"), "{err}");
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "TurnB", "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "TurnA", "ratio": 1}));
+    assert!(err.contains("TurnA already drives TurnB"), "{err}");
+
+    // Replacing an existing link onto the same follower is allowed, while replacing link 0 so it
+    // duplicates link 1's follower or forms a cycle with link 1 is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Slide", "ratio": 0.2, "link": 0}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "TurnB", "ratio": 1, "link": 0}));
+    assert!(err.contains("TurnB already follows a motion link"), "{err}");
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Slide", "ratio": 1, "link": 0}));
+    assert!(err.contains("Slide already drives TurnB"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 2);
+
+    // Distinct DOFs on a multi-DOF joint (Cyl ib=0 rotation and ib=1 slide) can each follow a link,
+    // while a second link onto the same DOF is refused.
+    run(&mut s, "joint.motion_link", json!({"a": "TurnA", "b": "Cyl", "ib": 0, "ratio": 1}));
+    run(&mut s, "joint.motion_link", json!({"a": "Slide", "b": "Cyl", "ib": 1, "ratio": 1}));
+    let err = refused(&mut s, "joint.motion_link", json!({"a": "TurnB", "b": "Cyl", "ib": 1, "ratio": 2}));
+    assert!(err.contains("Cyl already follows a motion link"), "{err}");
+    assert_eq!(s.doc.assembly.links.len(), 4);
 }
 
 /// A link between an angle and a distance takes its ratio in b's units per a's, like its offset:
@@ -4210,6 +4300,36 @@ fn a_parameter_change_solves_the_joints_once() {
     assert!(near(place(&s, "Bracket", Vec3::new(110.0, 210.0, 0.0)), Vec3::new(180.0, 50.0, 1.0)));
 }
 
+/// #29937: a solve leaves a placement a rounding step from where the design has it (1e-18 mm in
+/// the report, about 1e-7 mm where a loop solver accepts its residual). The refresh between
+/// solves reads that as no move, so it does not evaluate the model again; a step past the
+/// tolerance the solver leaves is still a move.
+#[test]
+fn a_placement_rounding_is_not_a_joint_solve_move() {
+    let s = two_cubes();
+    let before = &s.doc.occurrences;
+    let mut after = (*s.doc).clone();
+    assert!(!crate::joint_solve_moved(before, &after.occurrences), "the design is its own");
+    let step = |after: &mut solidcraft_doc::Document, move_mm: f64, turn_rad: f64| {
+        let o = after.occurrences.iter_mut().find(|o| o.name.starts_with('B')).expect("B");
+        o.transform[3][0] += move_mm;
+        let (s, c) = turn_rad.det_sin_cos();
+        o.transform[0][0] = c;
+        o.transform[0][1] = -s;
+        o.transform[1][0] = s;
+        o.transform[1][1] = c;
+    };
+    step(&mut after, 1.2e-7, 3e-10);
+    assert!(!crate::joint_solve_moved(before, &after.occurrences), "below 2.5e-5 mm and 2.5e-7 rad");
+    step(&mut after, 1e-3, 1e-6);
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "past the solver's tolerance");
+    after = (*s.doc).clone();
+    after.occurrences.iter_mut().find(|o| o.name.starts_with('B')).expect("B").name.push('2');
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "another field stays a change");
+    after.occurrences.pop();
+    assert!(crate::joint_solve_moved(before, &after.occurrences), "an occurrence gone is a change");
+}
+
 #[test]
 fn driving_one_cylindrical_coordinate_preserves_the_other_expression_and_reports_continuous() {
     let mut s = Session::default();
@@ -4336,6 +4456,43 @@ fn center_rule_names_both_faces_on_the_second_placement() {
     let r = run(&mut s, "assembly.constraint.create", json!({"type": "center", "a": "Mid", "b": {"occurrence": "Probe", "plane": "XZ"}}));
     assert_eq!(r["errors"], json!([]), "{r}");
     assert!(near(place(&s, "Probe", Vec3::ZERO), Vec3::new(0.0, 25.0, 0.0)));
+}
+
+/// A design file may turn a placement by a rotation written to five decimals (0.79864 and
+/// 0.60182 for 37 degrees); the design takes each within `ROTATION_TOLERANCE`. Header is turned
+/// so inside Board, which is turned so too: its world placement carries the rounding of both. A
+/// joint to it was refused as "it would place occurrence … outside a rigid placement within
+/// 1e9 mm", and the free Probe stayed where it was. It is placed on Header now, and the design
+/// it leaves opens again.
+#[test]
+fn a_joint_to_a_part_nested_under_two_rounded_rotations_places_the_free_part() {
+    let (c, n) = (0.79864, 0.60182);
+    let turned = |t: [f64; 3]| [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t[0], t[1], t[2], 1.0]];
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Board", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Header", "parent": "Board"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Probe", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (board, header) = (occ(&s, "Board"), occ(&s, "Header"));
+    let mut doc = (*s.doc).clone();
+    doc.occurrences.iter_mut().find(|o| o.id == board).unwrap().transform = turned([50.0, 0.0, 0.0]);
+    doc.occurrences.iter_mut().find(|o| o.id == header).unwrap().transform = turned([0.0, 20.0, 0.0]);
+    let mut s = Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap());
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": header, "path": [board, header], "plane": "XY"}, "b": {"occurrence": "Probe", "plane": "XY"}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    // Probe's frame is Header's: its origin and x axis are where Header's are.
+    for p in [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)] {
+        let want = place(&s, "Header", p);
+        assert!(place(&s, "Probe", p).dist(want) < 1e-3, "{:?} {want:?}", place(&s, "Probe", p));
+    }
+    assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
 }
 
 /// The Probe's centre in the world.
@@ -5441,6 +5598,70 @@ fn joint_origin_on_sketch_circle_follows_parameter_change() {
         "{:?}",
         s.doc.assembly.joints[0].a.snap
     );
+}
+
+/// A sketch's name belongs to the component that holds it (#11258). Post and Beam each hold a
+/// sketch `Hole`: a joint origin on `Hole` with no occurrence is refused with both ids, instead of
+/// taking Post's, the first; with an occurrence each part's own sketch is taken.
+#[test]
+fn a_joint_origin_on_a_sketch_name_two_parts_share_is_refused() {
+    let mut s = Session::default();
+    let mut holes = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        holes.push(run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}))["sketch"].as_u64().unwrap());
+        run(&mut s, "sketch.circle.center", json!({"center": [x + 10.0, 10], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("joint.origin", &json!({"name": "HoleCenter", "sketch": "Hole", "curve": "c1"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{}, {}", holes[0], holes[1])), "{why}");
+    for (name, part) in [("PostHole", "Post:1"), ("BeamHole", "Beam:1")] {
+        run(&mut s, "joint.origin", json!({"name": name, "occurrence": part, "sketch": "Hole", "curve": "c1"}));
+    }
+}
+
+/// Post and Beam each hold a construction plane `Mid` and an axis `Pin`, Post's made first. A
+/// joint origin on `Mid` or `Pin` on Beam takes Beam's own, not Post's; with no occurrence, or as
+/// a bare side name, from the design root that holds neither, the name is refused with both ids.
+#[test]
+fn a_joint_origin_on_a_plane_or_axis_name_two_parts_share_takes_its_parts_own() {
+    let mut s = Session::default();
+    let mut made = Vec::new();
+    for (part, x) in [("Post", 0.0), ("Beam", 40.0)] {
+        run(&mut s, "component.create", json!({"name": part, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+        run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Pin"}));
+        let id = |name: &str| s.doc.features.iter().rfind(|f| f.name == name).unwrap().id;
+        made.push((id("Mid"), id("Pin")));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let feature_of = |s: &Session, name: &str| match &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin.snap {
+        solidcraft_doc::joints::Snap::Plane { plane, .. } => match plane.as_ref() {
+            solidcraft_doc::PlaneRef::Construction { feature, .. } => feature.0,
+            other => panic!("{other:?}"),
+        },
+        solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_ref() {
+            solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Construction { feature }) => feature.0,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "joint.origin", json!({"name": "OnMid", "occurrence": "Beam:1", "plane": "Mid"}));
+    assert_eq!(feature_of(&s, "OnMid"), made[1].0, "Beam's own Mid");
+    run(&mut s, "joint.origin", json!({"name": "OnPin", "occurrence": "Beam:1", "axis": "Pin"}));
+    assert_eq!(feature_of(&s, "OnPin"), made[1].1, "Beam's own Pin");
+    for p in [json!({"name": "Any", "plane": "Mid"}), json!({"name": "Any", "axis": "Pin"})] {
+        let why = s.execute("joint.origin", &p).unwrap_err().to_string();
+        assert!(why.contains("several planes or axes"), "{p}: {why}");
+    }
+    let why = s
+        .execute("joint.create", &json!({"type": "rigid", "a": "Mid", "b": {"occurrence": "Beam:1", "face": [50, 10, 20]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains(&format!("features {}, {}", made[0].0, made[1].0)), "{why}");
 }
 
 #[test]

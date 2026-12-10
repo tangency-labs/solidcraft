@@ -1,9 +1,11 @@
 //! The Drawing workspace's Dimension tool, as the sketch's: pick one edge of a view for its length,
 //! or a circle's or an arc's radius or diameter; pick a second for the distance between the two, or
-//! the angle between two lines that aren't parallel. A cylinder seen side on shows no circle: one of
-//! its two outline lines, or both, gives its diameter. The outline of only part of a cylinder, such
-//! as a rounded corner, has no diameter: picked with another outline it gives the distance between
-//! them. Once the picks say what it measures, the
+//! the angle between two lines that aren't parallel. A curved face seen side on shows no circle: one
+//! of its two outline lines, or both, gives a cylinder's diameter, a cone's included angle or a
+//! sphere's SØ or SR, by the surface the face lies on in the model. The outline of only part of a
+//! cylinder, such as a rounded corner, has no diameter: picked with another outline it gives the
+//! distance between them. An outline of any other surface, such as a torus, has no size of its own
+//! and is not picked, with a reason. Once the picks say what it measures, the
 //! dimension follows the pointer until a click on the sheet, or Enter, places it, horizontal, vertical or
 //! aligned by where the pointer is ([`linear_axis`], the sketch tool's rule) and
 //! an angle in the sector the pointer is in ([`in_sector`]). A click on another
@@ -11,7 +13,7 @@
 //!
 //! A drawing's dimensions are reference dimensions: each measures the view as it shows the model
 //! and never drives it. The preview is `drawing.dimension.add` itself, dry run with the pointer as
-//! its place (`line_through_mm`, or a radius's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
+//! its place (`line_through_mm`, or a radius's or a sphere's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
 use cad_geom::det::DetMath;
@@ -19,7 +21,7 @@ use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
-    doc::ids,
+    doc::{drawing::dimension::RoundFace, ids},
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_theme::Tokens;
@@ -227,16 +229,31 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     })
 }
 
-/// The `kind` outline picks make. A cylinder seen side on is measured by its outline: one of its
-/// outline lines, or both, is its Ø. One outline of only part of a cylinder (a fillet's quarter
-/// round) has no Ø and measures nothing until a second line is picked (#27328). Two outlines of
-/// different cylinders, parallel on paper, are the distance across them, each by the silhouette it
-/// is ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). An outline with an edge measures nothing.
+/// The `kind` outline picks make. A curved face seen side on is measured by its outline, by the
+/// surface the face lies on ([`Picked::round`]): one of its outline lines, or both, is a
+/// cylinder's Ø, a cone's included angle (#24658) or a sphere's SØ or SR. One outline of only part
+/// of a cylinder (a fillet's quarter round) has no Ø and measures nothing until a second line is
+/// picked (#27328); an outline of any other surface (a torus) is never picked (`no_size` in
+/// [`on_sheet`]). Two outlines of different cylinders, parallel on paper, are the distance across
+/// them, each by the silhouette it is
+/// ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). An outline with an
+/// edge measures nothing.
 fn outline_kind(picks: &[Picked]) -> Option<Value> {
-    let cylinder = |p: &Picked| json!({"cylinder": {"face": p.edge()}});
+    // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
+    // engine's own reason shows.
+    let of_face = |p: &Picked, part_waits: bool| {
+        let face = json!({"face": p.edge()});
+        match p.round {
+            Some(RoundFace::Cylinder) | None => (!(part_waits && p.is_part_of_cylinder())).then(|| json!({"cylinder": face})),
+            Some(RoundFace::Cone) => Some(json!({"cone": face})),
+            Some(RoundFace::Sphere) => Some(json!({"sphere": face})),
+            Some(RoundFace::Other) => None,
+        }
+    };
     match picks {
-        [one] => (!one.is_part_of_cylinder()).then(|| cylinder(one)),
-        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => Some(cylinder(a)),
+        [one] => of_face(one, true),
+        // Two outlines of one face: its size, or for part of a cylinder the engine's reason why not.
+        [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => of_face(a, false),
         [a, b] => {
             let (Shape::Straight(on_a), Shape::Straight(on_b)) = (a.shape, b.shape) else { return None };
             // Lines that meet at an angle ([`smaller_angle`]) aren't parallel: no distance across.
@@ -336,9 +353,9 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
     let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
-    // A radius's text goes where the pointer is, its leader turned to it; the others' line or arc
-    // passes through the pointer, their text on it, as a sketch dimension's line does.
-    let drag = if kind.get("radial").is_some() { "text_to_mm" } else { "line_through_mm" };
+    // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
+    // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
+    let drag = if kind.get("radial").is_some() || kind.get("sphere").is_some() { "text_to_mm" } else { "line_through_mm" };
     let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
     params[drag] = json!([at.x, at.y]);
     Some(params)
@@ -425,7 +442,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             hit => hit,
         };
         let hit = hit.map(|(view, picked)| (view, with_outline(app, view, picked)));
+        // An outline of a face on a surface the tool reads no size off (a torus) has none of its own
+        // and pairs with no second line: the click ends there, the picks stay, nothing is placed, and
+        // the status bar says why.
+        let no_size = hit.as_ref().is_some_and(|(_, picked)| picked.is_outline() && picked.round == Some(RoundFace::Other));
+        if no_size {
+            app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
+        }
         match (&mut draft, hit) {
+            _ if no_size => {}
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, preview: None }),
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
@@ -526,6 +551,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
@@ -546,6 +572,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -587,6 +614,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -637,6 +665,7 @@ mod tests {
                 stroke: Vec::new(),
                 turn: Turn::default(),
                 outline: None,
+                round: None,
             },
             Picked {
                 body: "Board".into(),
@@ -646,6 +675,7 @@ mod tests {
                 stroke: Vec::new(),
                 turn: Turn::default(),
                 outline: None,
+                round: None,
             },
         ];
         let _ = occ1;
@@ -687,6 +717,7 @@ mod tests {
             stroke: Vec::new(),
             turn: Turn::default(),
             outline: None,
+            round: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);

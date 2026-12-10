@@ -401,6 +401,7 @@ impl Builder {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
                 to_next: false,
@@ -646,6 +647,7 @@ impl Builder {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);
