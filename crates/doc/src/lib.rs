@@ -296,8 +296,6 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
-#[cfg(feature = "pattern-test-timing")]
-pub use eval::pattern_edge_check_time;
 pub use eval::pattern_edge_solves;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_marker_info;

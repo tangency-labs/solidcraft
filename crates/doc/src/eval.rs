@@ -25659,8 +25659,6 @@ fn record_pattern_output(names: &mut PatternOutputNames, name: &str, slot: usize
 thread_local! {
     /// How many exact single-edge distance solves the copied-edge check of a patterned fillet or
     /// chamfer has made on this thread; a test reads it to bound the work.
-    #[cfg(feature = "pattern-test-timing")]
-    static PATTERN_EDGE_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     static PATTERN_EDGE_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -25668,12 +25666,6 @@ thread_local! {
 /// thread so far.
 pub fn pattern_edge_solves() -> u64 {
     PATTERN_EDGE_SOLVES.with(std::cell::Cell::get)
-}
-
-/// Time spent preflighting patterned blend edges on this thread.
-#[cfg(feature = "pattern-test-timing")]
-pub fn pattern_edge_check_time() -> std::time::Duration {
-    PATTERN_EDGE_TIME.with(std::cell::Cell::get)
 }
 
 /// Add `n` exact single-edge solves to the count.
@@ -26256,8 +26248,6 @@ fn replay_planned(
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
-            #[cfg(feature = "pattern-test-timing")]
-            let preflight_start = std::time::Instant::now();
             let mut seed_ready = false;
             let mut has_seed = false;
             let mut seed_picks = Vec::new();
@@ -26365,8 +26355,6 @@ fn replay_planned(
                 }
                 approved.push((placement, each, moved_all, groups));
             }
-            #[cfg(feature = "pattern-test-timing")]
-            PATTERN_EDGE_TIME.with(|c| c.set(c.get() + preflight_start.elapsed()));
             // No mismatched placement reaches a blend, including its radius fit search.
             for (placement, each, moved_all, groups) in approved {
                 let m = &placement.transform;
