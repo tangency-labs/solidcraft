@@ -165,7 +165,11 @@ mod tests {
         s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","symbol_standard":"iso2553_2019_b"})).unwrap();
         let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
-        assert_eq!(standards, ["aws_a2_4_2020", "aws_a2_4_2020", "iso2553_2019_b"], "setting aws rewrote the first weld's; a weld named its own at creation keeps it");
+        assert_eq!(
+            standards,
+            ["aws_a2_4_2020", "aws_a2_4_2020", "iso2553_2019_b"],
+            "setting aws rewrote the first weld's; a weld named its own at creation keeps it"
+        );
         let undo = s.undo.len();
         s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
         s.execute("weld.standard", &json!({})).unwrap();
