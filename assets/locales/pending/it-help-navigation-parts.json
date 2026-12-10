@@ -1,9 +1,9 @@
 {
   "it": {
     "help.connect_state": "Stato",
-    "help.connect_state_connected": "Collegato",
+    "help.connect_state_connected": "Connesso",
     "help.connect_state_custom": "Voce personale, lasciata com'è",
-    "help.connect_state_not_connected": "Non collegato",
+    "help.connect_state_not_connected": "Non connesso",
     "help.connect_state_outdated": "Vecchio percorso di SolidCraft",
     "help.connect_state_unreadable": "Impossibile leggere il file delle impostazioni",
     "help.drawing.view.break": "Scegli due linee di taglio parallele attraverso una vista per accorciarla. Scegline un'altra coppia per aggiungere un'altra interruzione. Imposta angolo, direzione di accorciamento e spazio sulla carta nelle opzioni. Fine esce dallo strumento.",
