@@ -1471,6 +1471,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             // A cut that keeps what it removes names the bodies of that material (#29393), in a
             // list of their own: the pieces it splits a body into keep theirs.
             f.kept_names = names.clone();
+            f.requested_kept_names = solidcraft_doc::Feature::requests(&names);
         } else {
             f.body_names = names.clone();
             f.requested_body_names = names.clone();

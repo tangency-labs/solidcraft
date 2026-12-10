@@ -4150,28 +4150,37 @@ impl Session {
         Self::doc_configuration_alternatives(&self.doc, first, second)
     }
 
-    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, Vec<String>)> {
+    /// Per feature whose requested names a configuration alternative holds: whether they are the
+    /// names of the material its cut keeps (#29393), and the names with the requests restored.
+    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, bool, Vec<String>)> {
         if doc.configs.rows.is_empty() {
             return Vec::new();
         }
         let mut restored = Vec::new();
         for feature in &doc.features {
-            if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
+            if matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
             }
-            let mut names = feature.body_names.clone();
-            for (index, slot) in names.iter_mut().enumerate() {
-                let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
-                if doc.features.iter().any(|other| {
-                    other.id != feature.id
-                        && other.body_names.iter().any(|name| name == base)
-                        && Self::doc_configuration_alternatives(doc, feature.id, other.id)
-                }) {
-                    *slot = base.to_string();
+            for (kept, current, requested) in
+                [(false, &feature.body_names, &feature.requested_body_names), (true, &feature.kept_names, &feature.requested_kept_names)]
+            {
+                if requested.is_empty() {
+                    continue;
                 }
-            }
-            if names != feature.body_names {
-                restored.push((feature.id, names));
+                let mut names = current.clone();
+                for (index, slot) in names.iter_mut().enumerate() {
+                    let Some(base) = requested.get(index).filter(|name| !name.is_empty()) else { continue };
+                    if doc.features.iter().any(|other| {
+                        other.id != feature.id
+                            && other.body_names.iter().chain(&other.kept_names).any(|name| name == base)
+                            && Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                    }) {
+                        *slot = base.to_string();
+                    }
+                }
+                if names != *current {
+                    restored.push((feature.id, kept, names));
+                }
             }
         }
         restored
@@ -4232,9 +4241,13 @@ impl Session {
         if restored.is_empty() {
             return;
         }
-        for (id, names) in restored {
+        for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                feature.body_names = names;
+                if kept {
+                    feature.kept_names = names;
+                } else {
+                    feature.body_names = names;
+                }
             }
         }
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing

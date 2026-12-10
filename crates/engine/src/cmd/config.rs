@@ -1318,6 +1318,40 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
+    /// #29393: two cuts that keep what they remove, both asked to name it Slug, are configuration
+    /// alternatives. Created while both are active, the second's kept body gets another name;
+    /// with only the second active it is Slug, the 2 × 2 × 10 core it took at x 26..28.
+    #[test]
+    fn a_kept_body_name_request_returns_when_its_configuration_alternative_is_suppressed() {
+        use solidcraft_geom::MeshGeom as _;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Plate", "body_name": "Plate", "length": 40, "width": 10, "height": 10, "operation": "new"}));
+        let core = |s: &mut Session, name: &str, x: f64| {
+            let sketch = format!("{name} hole");
+            run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [x, 4], "p1": [x + 2.0, 6]}));
+            run(s, "sketch.finish", json!({}));
+            run(
+                s,
+                "solid.extrude",
+                json!({"sketch": sketch, "distance": 10, "operation": "cut", "targets": ["Plate"], "name": name, "keep_removed": true, "body_name": "Slug"}),
+            );
+        };
+        core(&mut s, "First", 6.0);
+        core(&mut s, "Second", 26.0);
+        assert!(s.model.state().body("Slug").is_some());
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "First only", "values": {"suppress:First": false, "suppress:Second": true}}));
+        run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+        run(&mut s, "config.activate", json!({"row": "Second only"}));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let world = s.world_state().unwrap();
+        let slug = world.body("Slug").unwrap_or_else(|| panic!("no Slug: {names:?}")).mesh().bounds();
+        assert_eq!([slug.min.x, slug.max.x].map(|x| (x * 1e6).round() / 1e6), [26.0, 28.0]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
     /// Regression (#25969): two features created unsuppressed with the same `body_name` can be
     /// switched by configuration rows even when the auto-created `Default` row keeps both active,
     /// including after saving/reopening, previewing, switching back through `Default`, and driving

@@ -4350,6 +4350,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         touching,
         keep_removed,
         kept_names,
+        requested_kept_names: _,
         profile_frame,
         plate_face_history,
         kind,
@@ -4416,12 +4417,13 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
     let definition;
-    let f = if f.requested_body_names.is_empty() {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
+            feature.requested_kept_names.clear();
             feature
         };
         &definition

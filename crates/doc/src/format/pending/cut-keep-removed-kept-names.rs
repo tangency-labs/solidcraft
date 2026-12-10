@@ -1,14 +1,16 @@
 //! Save the names of the bodies a cut that keeps the material it removes makes (#29393) in the
 //! feature's own `kept_names`, apart from the `body_names` of the pieces the cut splits a body
 //! into, so turning Keep Removed Material on or off never moves a piece's name to another body.
-//! The kept bodies' `kept_removed` mark in a saved model says which list names them. 0.60.1
-//! stored both kinds of name in `body_names`, in the order the cut makes its bodies: such a design
-//! is rewritten as it opens, each name to the list of the body it names, so every body keeps its
-//! name; the cut is built for that even when it is suppressed or rolled back, and one that cannot
-//! be built is read as a cut through one body, the first name the kept body's. Older designs never
-//! keep removed material and are unchanged. The last release warns
-//! about the newer format number, names the kept bodies from `body_names` as it did, so a kept body
-//! and a piece can swap names there, and keeps the field it cannot read.
+//! The names asked for them are saved apart too, in `requested_kept_names`, as
+//! `requested_body_names` keeps them for `body_names`: a configuration that suppresses the feature
+//! holding such a name gives it back. The kept bodies' `kept_removed` mark in a saved model says
+//! which list names them. 0.60.1 stored both kinds of name in `body_names`, in the order the cut
+//! makes its bodies: such a design is rewritten as it opens, each name to the list of the body it
+//! names, so every body keeps its name. The cut is built for that even when it is suppressed or
+//! rolled back, and one that cannot be built is read as a cut through one body, the first name the
+//! kept body's. Older designs never keep removed material and are unchanged. The last release
+//! warns about the newer format number, names the kept bodies from `body_names` as it did, so a
+//! kept body and a piece can swap names there, and keeps the fields it cannot read.
 use serde_json::Value;
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
@@ -75,17 +77,18 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             continue;
         };
         let (kept_names, body_names) = split(&f.body_names);
-        let (_, mut requested) = split(&f.requested_body_names);
-        while requested.last().is_some_and(String::is_empty) {
-            requested.pop();
-        }
+        let (requested_kept, requested) = split(&f.requested_body_names);
+        let (requested_kept, requested) = (crate::Feature::requests(&requested_kept), crate::Feature::requests(&requested));
         f.kept_names.clone_from(&kept_names);
         f.body_names.clone_from(&body_names);
+        f.requested_kept_names.clone_from(&requested_kept);
         f.requested_body_names.clone_from(&requested);
         let Some(saved) = v.get_mut("features").and_then(Value::as_array_mut).and_then(|a| a.get_mut(index)).and_then(Value::as_object_mut) else {
             continue;
         };
-        for (key, names) in [("kept_names", kept_names), ("body_names", body_names), ("requested_body_names", requested)] {
+        for (key, names) in
+            [("kept_names", kept_names), ("body_names", body_names), ("requested_kept_names", requested_kept), ("requested_body_names", requested)]
+        {
             if names.is_empty() {
                 saved.remove(key);
             } else {
