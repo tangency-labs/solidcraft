@@ -4188,7 +4188,8 @@ fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consu
 
     let inspected = s.execute("render.camera.get", &json!({})).unwrap();
     assert_eq!(inspected["explicit_view"], json!(true));
-    assert_eq!(inspected["camera"], json!(custom));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(inspected["camera"], json!(custom.captured()));
 
     let no_settings = s.execute("render.preflight", &json!({})).unwrap();
     assert_eq!(no_settings["request"]["camera"], json!(custom));
