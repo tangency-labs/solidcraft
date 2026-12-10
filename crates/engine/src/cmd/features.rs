@@ -2731,11 +2731,14 @@ pub(super) fn typed_length_unit(s: &Session) -> String {
 /// bare number is read in the design's units of the moment, and changing them would resize the
 /// part (#716). Next to a unit-less expression that is not a bare number (`2 * 5`, a unit-less
 /// parameter), which is read in the design's units itself, they stay bare and are read with it,
-/// as before.
+/// as before. A formula's `=` (`=w`) is left out, as the expression goes inside a larger one.
 pub(super) fn length_operands<const N: usize>(s: &Session, operands: [(&str, &str); N]) -> [String; N] {
-    use solidcraft_doc::expr::is_bare_number;
+    use solidcraft_doc::expr::{is_bare_number, without_formula_marker};
     let follows = operands.iter().any(|(e, _)| !is_bare_number(e) && s.doc.eval(e, Kind::Unitless).is_ok());
-    operands.map(|(e, unit)| if !follows && is_bare_number(e) { format!("{} {unit}", e.trim()) } else { e.to_string() })
+    operands.map(|(e, unit)| {
+        let operand = without_formula_marker(e).trim();
+        if !follows && is_bare_number(e) { format!("{operand} {unit}") } else { operand.to_string() }
+    })
 }
 
 /// A placement point: `[x, y, z]` (or `{x, y, z}`) of numbers (mm) or length expressions;
@@ -6680,10 +6683,11 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
     }
     let mm = |x: f64| format!("{} mm", (x * 1e6).round() / 1e6);
     let plain = solidcraft_doc::expr::references(gap.as_str()).is_empty();
-    let diameter = if plain { Expr::new(mm(dk + 2.0 * g)) } else { Expr::new(format!("{dk} mm + 2 * ({})", gap.as_str())) };
+    let gap = solidcraft_doc::expr::without_formula_marker(gap.as_str());
+    let diameter = if plain { Expr::new(mm(dk + 2.0 * g)) } else { Expr::new(format!("{dk} mm + 2 * ({gap})")) };
     Ok(Some(match countersunk {
         Some(_) => HeadRecess::Countersink(diameter),
-        None => HeadRecess::Counterbore(diameter, if plain { Expr::new(mm(k + g)) } else { Expr::new(format!("{k} mm + ({})", gap.as_str())) }),
+        None => HeadRecess::Counterbore(diameter, if plain { Expr::new(mm(k + g)) } else { Expr::new(format!("{k} mm + ({gap})")) }),
     }))
 }
 

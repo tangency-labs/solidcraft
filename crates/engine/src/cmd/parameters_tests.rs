@@ -727,6 +727,29 @@ fn text_parameter_imports_keep_unknown_units_atomic() {
     }
 }
 
+/// A text parameter built from a name the design does not have, or from a text that is built from
+/// it in turn, is refused by `parameters.import` as `parameters.add` refuses it, and the import
+/// changes nothing. It was imported, and the reply said `"errors": []`.
+#[test]
+fn text_parameter_imports_refuse_a_built_text_that_cannot_be_read() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    let before = s.doc.to_json();
+    let unknown = [json!({"name": "code", "unit": "text", "expression": "'STRIP-' + number(nope, 0)"})];
+    let circle = [json!({"name": "a", "unit": "text", "expression": "'A' + b"}), json!({"name": "b", "unit": "text", "expression": "'B' + a"})];
+    for (rows, said) in [(json!(unknown), "`nope`"), (json!(circle), "in a circle")] {
+        let csv = std::iter::once("name,unit,expression".to_string())
+            .chain(rows.as_array().unwrap().iter().map(|r| format!("{},text,\"{}\"", r["name"].as_str().unwrap(), r["expression"].as_str().unwrap())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [rows.to_string(), csv] {
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains(said), "{text}: {why}");
+            assert_eq!(s.doc.to_json(), before, "{text}");
+        }
+    }
+}
+
 #[test]
 fn text_parameter_commands_accept_mixed_case_units() {
     let mut s = Session::default();
@@ -1943,6 +1966,27 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     let users = run(&mut s, "parameters.users", json!({"name": "hyp"}));
     assert!(!users["users"].as_array().unwrap_or(&Vec::new()).is_empty(), "{users}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
+}
+
+/// A driven dimension named like a generated name (`d1`) keeps it to itself: a feature made
+/// after it names its inputs past it, as a new dimension and the file reader do, so each input
+/// can be changed by its name.
+#[test]
+fn a_new_features_inputs_do_not_take_a_driven_dimensions_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "d1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube"}))["feature"].as_u64().unwrap_or_default();
+    let names = s.doc.feature(made).map(|f| f.param_names.clone()).unwrap_or_default();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(!names.iter().any(|n| n == "d1"), "the box took the driven dimension's name: {names:?}");
+    run(&mut s, "parameters.change", json!({"name": names[0], "expression": "4 mm"}));
+    assert!(rel(volume(&mut s), 16.0) < 1e-9, "the box's length changes by its name");
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).map(|d| d.to_json()).unwrap_or_default();
+    assert_eq!(reopened, saved, "the design opens as it was saved");
 }
 
 /// #14426: self-references, forward-references and attempts to overwrite or delete a read-only
