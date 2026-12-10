@@ -219,8 +219,9 @@ fn an_edit_is_one_undo_step_and_names_its_followers() {
 /// they now leave the sheet's drawing space, as the commands that place a view do; none is moved
 /// back in. An edit that changes no size or place lists nothing.
 /// Standard views: the main view, its top view above and its right view to the right of it in third
-/// angle (below and to the left in first), lined up with it, and an isometric view in the corner
-/// between, at the largest preset at which all of them fit with room for a row of dimensions round them; one
+/// angle (below and to the left in first), lined up with it, and an isometric view projected from the
+/// main view in the corner between (so it follows a later change to the main view's orientation), at
+/// the largest preset at which all of them fit with room for a row of dimensions round them; one
 /// undo step. A scale too large lists the views that leave the sheet; a bad gap is refused.
 #[test]
 fn standard_views_are_laid_out_together_in_the_drawings_projection() {
@@ -242,13 +243,28 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     assert!((boundary(&top).1.x - boundary(&main).1.x).abs() < 1e-6 && (boundary(&right).1.y - boundary(&main).1.y).abs() < 1e-6, "lined up");
     assert!(min(&iso).x > max(&main).x && min(&iso).y > max(&main).y, "the iso view in the corner between: {iso}");
     assert_eq!((top["kind"].clone(), top["side"].clone(), right["side"].clone()), (json!("projected"), json!("above"), json!("right")));
-    assert_eq!(iso["direction"]["named"], "iso_front_right");
+    assert_eq!(
+        (iso["kind"].clone(), iso["side"].clone(), iso["direction"]["named"].clone()),
+        (json!("pictorial"), json!("above_right"), json!("iso_front_right"))
+    );
+    // The corner view is projected from the main view, so it leaves iso front-right when the main view does.
+    run(&mut s, "drawing.view.edit", json!({"view": reply["view"], "set": {"view": "iso_front_left"}}));
+    assert_ne!(view(&mut s, "iso")["direction"]["named"], "iso_front_right", "the isometric view follows the main view");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(view(&mut s, "iso")["direction"]["named"], "iso_front_right");
     // The next larger preset doesn't fit: the scale is the largest that does.
     let at = PRESETS.iter().position(|p| p.to_string() == reply["scale"]["text"].as_str().unwrap()).unwrap();
     assert!(at > 0, "a 100 mm block fits A3 below 50:1");
     // First angle: the top view below, the right view to the left, and no iso view when asked.
     let mut first = block();
     run(&mut first, "drawing.create", json!({"projection": "first"}));
+    let with_iso = run(&mut first, STANDARD, json!({"sheet": "Sheet 1"}));
+    let first_iso = inspect_view(&mut first, ids::decode(with_iso["iso"].as_str().unwrap()).unwrap());
+    assert_eq!(
+        (first_iso["kind"].clone(), first_iso["side"].clone(), first_iso["direction"]["named"].clone()),
+        (json!("pictorial"), json!("below_left"), json!("iso_front_right"))
+    );
+    run(&mut first, "edit.undo", json!({}));
     let reply = run(&mut first, STANDARD, json!({"sheet": "Sheet 1", "iso": false, "gap_mm": 10}));
     assert!(reply.get("iso").is_none(), "{reply}");
     let view = |s: &mut Session, key: &str| inspect_view(s, ids::decode(reply[key].as_str().unwrap()).unwrap());

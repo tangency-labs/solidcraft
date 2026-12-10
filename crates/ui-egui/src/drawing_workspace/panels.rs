@@ -408,6 +408,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
+    let mut orient_apply = false;
+    let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction);
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
@@ -445,7 +447,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         let mut valid = true;
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
-            valid &= super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
+            let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
+            valid &= pick.valid;
+            orient_apply = pick.apply;
         }
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
         let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
@@ -527,6 +531,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if cancel {
         return true;
     }
+    if orient_apply
+        && let Some(named) = edit.orientation
+        && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
+    {
+        let next = ViewDirection::rotated(named, degrees);
+        if current_direction != Some(next) && super::placement::apply_orientation(app, view, named, degrees) {
+            current_direction = Some(next);
+            edit.read.4 = Some(next);
+        }
+    }
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
@@ -536,7 +550,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
-    if let Some(original) = base_direction
+    if let Some(original) = current_direction
         && let Some(named) = edit.orientation
         && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
         && original.named_and_angle() != Some((named, degrees))

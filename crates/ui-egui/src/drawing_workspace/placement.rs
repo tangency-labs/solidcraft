@@ -54,11 +54,18 @@ pub(super) fn format_angle_deg(degrees: f64) -> String {
     formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// Result of [`orientation_picker`]: whether the angle can be used, and whether a chip, quarter-turn
+/// or Enter in the angle field should apply the orientation now.
+pub(super) struct OrientationPick {
+    pub valid: bool,
+    pub apply: bool,
+}
+
 /// Orientation chips (all six principal views and all four isometric corners) and in-plane
 /// rotation controls (`0°`, `90°`, `180°`, `270°` quick buttons plus a custom angle in degrees),
-/// shared between the Base View placement panel and the Edit View panel. Returns whether the
-/// angle field is valid whenever a named orientation is chosen.
-pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut Option<NamedView>, angle: &mut String) -> bool {
+/// shared between the Base View placement panel and the Edit View panel.
+pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut Option<NamedView>, angle: &mut String) -> OrientationPick {
+    let mut apply = false;
     let mut chip_group = |ui: &mut egui::Ui, items: &[(NamedView, &str, &str)]| {
         ui.horizontal_wrapped(|ui| {
             for &(view, slug, label) in items {
@@ -67,6 +74,7 @@ pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut
                 crate::scenario::publish_target(&format!("{prefix}:orientation:{slug}"), response.rect);
                 if response.clicked() {
                     *selected = Some(view);
+                    apply = true;
                 }
             }
         });
@@ -75,7 +83,7 @@ pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut
     chip_group(ui, &ISOMETRIC_ORIENTATIONS);
     if selected.is_none() {
         ui_kit::text(ui, tr!("ui.drawing_panel.custom_orientation"), ui_kit::Text::Note("base_view_custom_orientation"));
-        return true;
+        return OrientationPick { valid: true, apply: false };
     }
     let parsed = parse_angle_deg(angle);
     ui.horizontal_wrapped(|ui| {
@@ -85,16 +93,32 @@ pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut
             crate::scenario::publish_target(&format!("{prefix}:angle:{}", deg as i32), response.rect);
             if response.clicked() {
                 *angle = format_angle_deg(deg);
+                apply = true;
             }
         }
     });
     let angle_row = ui.scope(|ui| ui_kit::text_row(ui, tr!("ui.drawing_panel.angle"), angle, "0°"));
     crate::scenario::publish_handle(&format!("{prefix}:angle"), angle_row.response.rect.right_center() - vec2(12.0, 0.0));
+    let (enter, _) = angle_row.inner;
     let valid = parse_angle_deg(angle).is_some();
     if !valid {
         ui_kit::text(ui, tr!("ui.drawing_panel.angle_invalid"), ui_kit::Text::Error("base_view_angle_invalid"));
     }
-    valid
+    if enter && valid {
+        apply = true;
+    }
+    OrientationPick { valid, apply: apply && valid }
+}
+
+/// Writes a base view's direction through `drawing.view.edit`. One undo step.
+pub(super) fn apply_orientation(app: &mut SolveApp, view: u64, named: NamedView, degrees: f64) -> bool {
+    match app.run("drawing.view.edit", json!({"view": encode(view), "set": {"view": ViewDirection::rotated(named, degrees)}})) {
+        Ok(_) => true,
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
+    }
 }
 
 /// What a base view can draw: the whole design, then every component occurrence nested ones
@@ -211,7 +235,9 @@ impl Placement {
         Some((at, Some(beside), request))
     }
 
-    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document) {
+    /// Draws the Base View fields. When a chip, quarter-turn or committed angle should take effect
+    /// now, returns the placed base view (if any) with that named view and in-plane turn.
+    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document) -> Option<(Option<u64>, NamedView, f64)> {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
         ui_kit::text(
             ui,
@@ -221,12 +247,12 @@ impl Placement {
         if self.parent.is_none() {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
+        let mut selected = Some(self.orientation);
+        let pick = orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle);
+        if let Some(chosen) = selected {
+            self.orientation = chosen;
+        }
         ui.add_enabled_ui(self.parent.is_none(), |ui| {
-            let mut selected = Some(self.orientation);
-            orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle);
-            if let Some(chosen) = selected {
-                self.orientation = chosen;
-            }
             ui.add_enabled_ui(false, |ui| {
                 ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut 0, &[tr!("ui.drawing_panel.none")]);
             });
@@ -252,6 +278,7 @@ impl Placement {
         if self.parent.is_none() {
             super::panels::pending(ui, tr!("ui.drawing_panel.standard_views"));
         }
+        if pick.apply { parse_angle_deg(&self.angle).map(|degrees| (self.parent, self.orientation, degrees)) } else { None }
     }
 
     fn update_preview(&mut self, app: &SolveApp, ctx: &egui::Context, mut params: Value) {

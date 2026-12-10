@@ -1479,13 +1479,22 @@ pub(crate) fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if let Some(placement) = &mut app.drawing_workspace.placement {
+    if let Some(mut placement) = app.drawing_workspace.placement.take() {
+        let mut picked = None;
         let finished = inset(ui, |ui| {
-            placement.fields(ui, &app.session.doc);
+            picked = placement.fields(ui, &app.session.doc);
             panels::finish_placement(ui)
         });
+        if let Some((parent, named, degrees)) = picked {
+            if let Some(parent) = parent {
+                placement::apply_orientation(app, parent, named, degrees);
+            }
+            ui.ctx().request_repaint();
+        }
         if finished {
             close_panel(app);
+        } else {
+            app.drawing_workspace.placement = Some(placement);
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
@@ -3586,16 +3595,23 @@ mod tests {
 
         edit(&mut h.app, base, egui::pos2(400.0, 300.0));
         h.frames(4);
+        click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Top), "Top takes effect on the click");
+        click_target(&mut h, "drawing:edit:orientation:bottom");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Bottom));
         click_target(&mut h, "drawing:edit:orientation:iso_back_left");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft), "isometric takes effect on the click");
         click_target(&mut h, "drawing:edit:angle:90");
-        h.step(&json!({"widget": "Apply"})).unwrap();
-        h.frames(3);
-
         assert_eq!(base_dir(&h, base), ViewDirection::rotated(NamedView::IsoBackLeft, 90.0));
         let after_right_basis = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(right).unwrap().basis;
         assert_ne!(after_right_basis, before_right_basis, "projected view follows the new base orientation");
 
-        // Undo after Apply re-reads the base orientation so OK writes nothing back.
+        // Each chip is its own undo step; OK after undo writes nothing back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft));
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(3);
         assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Front));
@@ -3621,6 +3637,7 @@ mod tests {
         edit(&mut h.app, custom_id, egui::pos2(400.0, 300.0));
         h.frames(4);
         click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top), "a named chip replaces a custom direction on the click");
         h.step(&json!({"widget": "OK"})).unwrap();
         h.frames(2);
         assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top));
