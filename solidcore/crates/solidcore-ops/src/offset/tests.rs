@@ -3037,8 +3037,8 @@ fn a_hole_whose_rim_is_split_into_arcs_moves_the_general_way() {
 /// bit as the move before carried them. Each bound adds the residual of the trim's surface net
 /// against its surface, and for a hole's cylinder that residual is a sweep of its own
 /// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
-/// So the last hole's move bisects as many trims at equal parameters as the second's, and
-/// encloses no more cylinder nets than the first's. The bounds kept change no result: with the kernel's memos
+/// So the last hole's move encloses no more cylinder nets than the first's. No move bisects a
+/// trim at equal parameters: each carried trim's composed bound settles it (#24801). The bounds kept change no result: with the kernel's memos
 /// off, the plate's record is the same.
 #[test]
 fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
@@ -3092,13 +3092,11 @@ fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
         (record, bisections, residuals)
     };
     let (record, bisections, residuals) = holes(true);
+    // (#24801: the trims a move carries and their edge curves are Bézier chains on different
+    // breakpoints, which the composed bound settles at once, so no move bisects, the first
+    // included)
     assert!(
-        bisections.first().is_some_and(|&n| n > 0),
-        "the first move bisects the trims it carries: {bisections:?}"
-    );
-    assert_eq!(
-        bisections.last(),
-        bisections.get(1),
+        bisections.iter().all(|&n| n == 0),
         "bisections at equal parameters per move, hole by hole: {bisections:?}"
     );
     assert!(
