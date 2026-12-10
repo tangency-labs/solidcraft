@@ -12277,7 +12277,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(q) = on_plane(app, *a)
         {
             let on_geometry = matches!(hit, Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-            crate::dim_view::drag_start(app, *a, q, on_geometry);
+            crate::dim_view::drag_start(app, proj.rect, *a, q, on_geometry);
         }
         if sketch_dragging(app) {
             app.viewport.hover = None;
@@ -12481,7 +12481,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let on_geometry =
             matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-        if crate::dim_view::drag_start(app, a, q, on_geometry) {
+        if crate::dim_view::drag_start(app, proj.rect, a, q, on_geometry) {
             crate::dim_view::own_value_drag(ui.ctx().viewport_id());
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
@@ -12500,18 +12500,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
         // (while the view is orbited or panned the value stays: the pointer then moves the
-        // camera, not the value)
+        // camera, not the value; a trackpad pan or zoom moves the camera with neither a
+        // navigation mode nor a pointer motion, so a camera that changed since the drag's last
+        // frame also holds the value, and the drag carries on from the new view)
+        let camera_moved = VALUE_DRAG_CAMERA.with(|c| c.replace(Some(app.cam))).is_some_and(|before| before != app.cam);
         if dimension_tool
             && primary_nav.is_none()
             && mode.is_none()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
         {
-            crate::dim_view::drag_to(app, q);
+            if camera_moved {
+                crate::dim_view::rebase_drag(q);
+            } else {
+                crate::dim_view::drag_to(app, q);
+            }
         }
         // The release ends the drag whatever tool is on by then: a tool picked by key during the
         // drag must not leave it held, to move the value again on a later drag.
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            VALUE_DRAG_CAMERA.with(|c| c.set(None));
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;
@@ -28226,4 +28234,10 @@ mod feature_highlight_tests {
             assert!(!base_parts.contains(f), "base does not light subsequent fillet face: {f:?}");
         }
     }
+}
+
+thread_local! {
+    /// The camera at the last frame of the value drag under way (#29994), to tell a view that
+    /// moved under it.
+    static VALUE_DRAG_CAMERA: std::cell::Cell<Option<Camera>> = const { std::cell::Cell::new(None) };
 }

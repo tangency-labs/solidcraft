@@ -435,7 +435,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
         // Added at once, so where Automatic placement showed it is where it goes (#29994).
-        apply_auto_spot(&param, &mut params);
+        apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
@@ -936,6 +936,10 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
 
 thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// What each view (by its canvas) drew the last time it painted: with Model tiles side by
+    /// side another view paints between a view's press and its own paint, so `DRAWN` then holds
+    /// that view's values, not the pressed one's (#29994).
+    static DRAWN_IN: RefCell<Vec<(Rect, Vec<Drawn>)>> = const { RefCell::new(Vec::new()) };
     /// What a drag moves: each item and where it was, the undo depth at the start and where the
     /// pointer pressed (sketch, or paper for a drawing's).
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
@@ -955,8 +959,9 @@ thread_local! {
     /// session; None follows Preferences › Sketch › Automatic dimension placement.
     static AUTO_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The spot Automatic placement chose for the dimension being placed, as drawn this frame:
-    /// its parameter (or constraint id, when driven) and the sketch point its value goes to.
-    static AUTO_SPOT: RefCell<Option<(String, Vec2, Option<&'static str>)>> = const { RefCell::new(None) };
+    /// its parameter (or constraint id, when driven), the spot in stored (frame-relative) form,
+    /// what the dimension measures, and the orientation it showed.
+    static AUTO_SPOT: RefCell<Option<AutoSpot>> = const { RefCell::new(None) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
@@ -1180,6 +1185,20 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
     p.distance(a + ab * t)
+}
+
+/// Remember what the view on `canvas` drew this frame, for picking (see `DRAWN_IN`).
+fn set_drawn(canvas: Rect, drawn: Vec<Drawn>) {
+    DRAWN_IN.with(|d| {
+        let mut d = d.borrow_mut();
+        d.retain(|(r, _)| *r != canvas);
+        // A handful of views at most; one no longer shown drops out first.
+        if d.len() >= 8 {
+            d.remove(0);
+        }
+        d.push((canvas, drawn.clone()));
+    });
+    DRAWN.with(|d| *d.borrow_mut() = drawn);
 }
 
 /// The dimension whose value text is under a screen position (its id).
@@ -1607,14 +1626,32 @@ pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
 
+/// See `AUTO_SPOT`.
+type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>);
+
+/// The frame `kind` has in the active sketch as the design holds it now, before the dimension
+/// being added is solved: the one `sketch.dimension` reads `text_at` against.
+fn unsolved_frame(app: &SolveApp, kind: &ConstraintKind) -> Option<DimFrame> {
+    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    solidcraft_engine::sketch::dim_frame(sk, kind)
+}
+
 /// Puts the spot Automatic placement chose this frame for the dimension being placed (by its
 /// parameter, `key`) into `params`, the command that adds it; nothing when it is off or kept the
 /// pointer's spot. A linear dimension in Auto orientation also takes the measurement it showed:
 /// the command reads Auto's axis from where the value is, and the chosen spot must not turn a
 /// horizontal distance aligned or the other way round.
-fn apply_auto_spot(key: &str, params: &mut serde_json::Value) {
+///
+/// The spot is kept relative to the dimension (its stored form) and turned into a sketch point
+/// against `frame_now`, the frame before the solve: the command stores the point against that
+/// frame, so a solve that moves the geometry (a typed length) moves the value with it and it
+/// lands where the solved preview showed it.
+fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn(&ConstraintKind) -> Option<DimFrame>) {
     AUTO_SPOT.with(|s| {
-        if let Some((_, at, measured)) = s.borrow().as_ref().filter(|(k, _, _)| k == key) {
+        if let Some((_, stored, kind, measured)) = s.borrow().as_ref().filter(|(k, ..)| k == key)
+            && let Some(frame) = frame_now(kind)
+        {
+            let at = auto_place::decode(&frame, *stored);
             params["text_at"] = json!([at.x, at.y]);
             if let Some(orientation) = measured.filter(|_| params.get("orientation").is_none() && params.get("type").is_none()) {
                 params["orientation"] = json!(orientation);
@@ -1636,11 +1673,16 @@ fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
-pub fn drag_start(app: &SolveApp, press: Pos2, press_sketch: Vec2, on_geometry: bool) -> bool {
-    let Some(d) = DRAWN.with(|d| {
-        let id = hit_text(press).or_else(|| if on_geometry { None } else { hit(press) })?;
-        d.borrow().iter().find(|x| x.id == id).cloned()
-    }) else {
+pub fn drag_start(app: &SolveApp, canvas: Rect, press: Pos2, press_sketch: Vec2, on_geometry: bool) -> bool {
+    // The values of the view pressed in (`canvas`), not of whichever view painted last.
+    let pick = |d: &[Drawn]| {
+        d.iter()
+            .find(|x| x.text.expand(2.0).contains(press))
+            .or_else(|| if on_geometry { None } else { d.iter().find(|x| x.segs.iter().any(|s| seg_dist(press, s[0], s[1]) <= HIT_PX)) })
+            .cloned()
+    };
+    let in_view = DRAWN_IN.with(|d| d.borrow().iter().find(|(r, _)| *r == canvas).map(|(_, list)| pick(list)));
+    let Some(d) = in_view.unwrap_or_else(|| DRAWN.with(|d| pick(&d.borrow()))) else {
         return false;
     };
     begin_drag(app, Dragged::Sketch(d.id), d.at, press_sketch);
@@ -1660,6 +1702,17 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
         return;
     }
     DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+}
+
+/// The view moved under a value drag (a trackpad pan or zoom, which leaves the pointer and the
+/// button as they were): the pointer's new sketch point `at` becomes where the drag carries on
+/// from, so the value stays put now and later follows only the pointer's own motion.
+pub(crate) fn rebase_drag(at: Vec2) {
+    DRAG.with(|g| {
+        if let Some(d) = g.borrow_mut().as_mut() {
+            d.press = at - d.moved;
+        }
+    });
 }
 
 /// Is a dimension text being dragged?
@@ -1911,7 +1964,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let draft = editor_draft.or_else(|| placing.then(|| placement_preview(app)).flatten());
     let st = typed.clone().unwrap_or_else(|| crate::open_meshing::shown_world(app));
     let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else {
-        DRAWN.with(|d| d.borrow_mut().clear());
+        set_drawn(proj.rect, Vec::new());
         // Only a finished sketch's dimension edited from the model view stays open, at its text.
         let model = EDIT.with(|e| {
             let mut e = e.borrow_mut();
@@ -1942,7 +1995,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     });
     let sk = &ss.sketch;
     if sk.view.hide_dimensions {
-        DRAWN.with(|d| d.borrow_mut().clear());
+        set_drawn(proj.rect, Vec::new());
         // The dimension a name was being asked for is no longer shown: its prompt goes with it,
         // or it would wait unseen and keep clicks from the view.
         name_prompt::close_alone();
@@ -2031,7 +2084,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         if is_draft && auto_place(app) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
-            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys };
+            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
             let same = |s: Vec2| shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame);
             let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
@@ -2040,7 +2093,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             }
             let key = draft.as_ref().map(|(param, _)| param.clone());
             let measured = linear_orientation(&c.kind);
-            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot).map(|(k, spot)| (k, auto_place::decode(&frame, spot), measured)));
+            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured)));
         }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
@@ -2138,7 +2191,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
         painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + vec2(3.0, 3.0), g, tk.text);
     }
-    DRAWN.with(|d| *d.borrow_mut() = drawn);
+    set_drawn(proj.rect, drawn);
     window::paint(app, painter, proj);
     edit_box(app, ui.ctx());
 }
@@ -2728,6 +2781,10 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // leaves the keyboard focus to the menu.
                     } else if e.fresh > 0
                         || on_pad
+                        // The click that places a value being typed lands where the value is to
+                        // go, which with Automatic placement is not under its box (#29994): it
+                        // places the value, it does not close it.
+                        || (e.live.is_some() && r.lost_focus() && in_viewport)
                         || (lost_or_outside_press && press_on_reference)
                         || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_control))
                     {
@@ -2847,7 +2904,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
                     let mut params = draft.params(&submitted);
-                    apply_auto_spot(&e.param, &mut params);
+                    apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
                     draft
                         .evaluate(app, &submitted)
                         .and_then(|_| app.run("sketch.dimension", params).map_err(|err| shown_error("sketch.dimension", &err)))
@@ -3019,18 +3076,24 @@ mod tests {
     /// #29994 review: a spot Automatic placement chose goes into the command with the
     /// measurement the draft showed, for the driven dimension added at once as for a typed one;
     /// an orientation or type the user chose stays, and another dimension's spot is not used.
+    /// The spot is turned into a point against the frame before the solve: a line from (0, 0)
+    /// to (20, 0) typed to 40 shows its value over the solved midpoint (20, 0); the command
+    /// reads `text_at` against the unsolved midpoint (10, 0), so it must get (10, 25) for the
+    /// value to land at (20, 25) after the solve, not (20, 25), which would land at (30, 25).
     #[test]
     fn an_automatic_spot_carries_the_shown_measurement() {
-        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(100.0, 200.0), Some("horizontal"))));
+        let kind = ConstraintKind::Length { l: 0, value: 40.0 };
+        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"))));
+        let unsolved = |_: &ConstraintKind| Some(DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(20.0, 0.0), dir: Vec2::new(1.0, 0.0) });
         let mut p = json!({"entities": ["l1"], "driven": true});
-        apply_auto_spot("d1", &mut p);
-        assert_eq!(p["text_at"], json!([100.0, 200.0]));
+        apply_auto_spot("d1", &mut p, unsolved);
+        assert_eq!(p["text_at"], json!([10.0, 25.0]), "against the frame before the solve");
         assert_eq!(p["orientation"], json!("horizontal"));
         let mut chosen = json!({"orientation": "aligned"});
-        apply_auto_spot("d1", &mut chosen);
+        apply_auto_spot("d1", &mut chosen, unsolved);
         assert_eq!(chosen["orientation"], json!("aligned"), "an explicit choice stays");
         let mut other = json!({});
-        apply_auto_spot("d2", &mut other);
+        apply_auto_spot("d2", &mut other, unsolved);
         assert!(other.get("text_at").is_none(), "another dimension's spot is not used");
         AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     }

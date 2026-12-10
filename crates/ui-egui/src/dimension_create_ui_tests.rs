@@ -4692,3 +4692,35 @@ fn automatic_placement_is_always_the_first_row_under_more() {
     h.frames(2);
     first_under_more();
 }
+
+/// #29994: with Automatic placement the value of a dimension being typed sits at the chosen
+/// spot, not under the pointer, so the click that places it lands outside the value's box. That
+/// click places the value; it must not close it. A circle picked for its diameter, then a click
+/// beside it, keeps the value open, and Enter adds the diameter. (Before the fix the box lost
+/// the keyboard on that click and closed: the bracket example's two Ø10 never committed.)
+#[test]
+fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 15], "radius": 5})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 260.0;
+    h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
+    h.settle();
+    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(3);
+    let dims = |h: &Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.iter().filter(|c| c.param.is_some()).count();
+    let before = dims(&h);
+    h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "picking the circle opens its value");
+    h.step(&json!({"click": {"world": [45, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "the placing click keeps the value open");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(dims(&h), before + 1, "Enter adds the diameter");
+    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+}
