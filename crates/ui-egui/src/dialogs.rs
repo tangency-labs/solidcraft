@@ -2195,7 +2195,7 @@ impl Dialog {
         let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
-                || matches!(self.inputs[index].label.as_str(), "joint.side_1_snap" | "joint.side_2_snap")
+                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
