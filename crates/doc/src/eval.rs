@@ -23226,7 +23226,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut seen_full = std::collections::HashSet::new();
         match kind {
             ComponentPatternPlan::Direct { components } => {
-                made.reserve(components.len().saturating_mul(mats.len()));
+                // Each placement past the ones kept from before is a new occurrence, added while the
+                // old ones are still there: past the design's most, the last add is refused for
+                // certain, so it is refused before any is placed.
+                let placements = components.len().saturating_mul(mats.len());
+                if doc.occurrences.len().saturating_add(placements.saturating_sub(previous.len())) > crate::assembly::MAX_OCCURRENCES {
+                    return Err(DocError::Invalid("too many occurrences".into()));
+                }
+                made.reserve(placements);
                 // Occurrences are stored per component, then per matrix. Shrink/grow each
                 // component's block on its own so survivors keep their ids when the count changes.
                 let old_per = match components.len() {

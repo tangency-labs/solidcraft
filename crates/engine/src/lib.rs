@@ -5532,8 +5532,8 @@ impl Session {
             return v; // never fall back to the model after a sheet cancellation
         }
         let named = match params.get("sketch") {
-            Some(Value::Number(n)) => self.doc.find_feature(&n.to_string()).map(|f| f.id),
-            Some(Value::String(x)) => self.doc.find_feature(x).map(|f| f.id),
+            Some(Value::Number(n)) => cmd::find_sketch(self, &n.to_string(), id).ok().flatten().map(|f| f.id),
+            Some(Value::String(x)) => cmd::find_sketch(self, x, id).ok().flatten().map(|f| f.id),
             _ => None,
         };
         let Some(sk) = named.or(self.active_sketch).or(before.active_sketch) else { return v };

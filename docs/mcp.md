@@ -638,8 +638,8 @@ An entry you changed (extra arguments, another program) is left as you have it. 
 
 SolidCraft also does this by itself: when the app starts it adds the `solidcraft` entry to each
 installed client (and refreshes its path after an update), and says once which clients it
-connected. It never touches an entry you changed. **Settings > Assistant > Make SolidCraft
-available to AI apps on this computer** turns it off, which removes the entries it added. Runs
+connected. It never touches an entry you changed. Unticking **Preferences > Assistant >
+Add SolidCraft to AI apps** turns it off, which removes the entries it added. Runs
 with `--control` or `SOLIDCRAFT_CONTROL_PORT` (automation) leave your clients alone.
 
 To configure a client by hand instead, these are the entries. OpenCode (`opencode.json`):
@@ -1191,6 +1191,13 @@ engine's reply directly, without an additional design-inspection request.
 
 ## Troubleshooting
 
+- **`solidcraft-cli` is running although SolidCraft is closed.** An AI app started it: each one
+  with a `solidcraft` MCP server runs `solidcraft-cli mcp` itself, so the process can appear as
+  soon as that app starts, and closing SolidCraft doesn't end it. SolidCraft adds that entry to
+  the AI apps it finds ([client configuration](#client-configuration)). To end the process now,
+  for example before an update, quit those AI apps completely. To stop it coming back, untick
+  **Preferences > Assistant > Add SolidCraft to AI apps**, then restart the AI apps. An entry you
+  added or changed yourself stays; delete it in that app's configuration.
 - **Check whether you are connected to the live app or headless (`version`).** Call `version {}`:
   it returns `{version, commit, mode}` where `mode` is `"app"` when bridged to the desktop window
   and `"headless"` when running in-process. Remember that `solidcraft-cli mcp` without `--connect`
