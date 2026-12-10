@@ -8194,7 +8194,11 @@ fn fillet_radius_default(app: &SolveApp) -> String {
     if let Some(text) = usable_fillet_radius(app, app.last_fillet_radius.trim()) {
         return text;
     }
-    if app.preferences.fillet_legacy_radius { length_default(&app.session, "2") } else { crate::length_input::shown(&app.session.doc, 2.0) }
+    if app.preferences.fillet_legacy_radius {
+        crate::length_input::in_design_unit(&app.session.doc, "2")
+    } else {
+        crate::length_input::shown(&app.session.doc, 2.0)
+    }
 }
 
 /// `text` as a length a new Fillet can start at (finite, greater than zero).
@@ -8235,7 +8239,7 @@ pub(crate) fn stored_length(s: &Session, e: &str) -> String {
 fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     use solidcraft_engine::doc::expr::is_bare_number;
     match crate::length_input::diameter_of(radius) {
-        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::default(&s.doc, diameter)),
+        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::in_design_unit(&s.doc, diameter)),
         Some(diameter) => ("diameter", diameter.to_string()),
         None => ("radius", stored_length(s, radius)),
     }

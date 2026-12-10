@@ -28,6 +28,14 @@ pub(crate) fn default(doc: &Document, number: &str) -> String {
     }
 }
 
+/// A number already meant in the design's unit, with the unit written out, its size unchanged:
+/// a stored bare diameter (kept as the design read it before #779) and the legacy Fillet radius
+/// preference, which deliberately keeps the old design-unit default. New-field defaults go
+/// through [`default`] instead.
+pub(crate) fn in_design_unit(doc: &Document, number: &str) -> String {
+    format!("{} {}", number.trim(), unit(doc))
+}
+
 /// The nearest round number in a design unit: `1`, `2` or `5` times a power of ten, so `0.394`
 /// lands on `0.5` and `0.787` on `1`. Values that are not usable numbers come back unchanged.
 fn round_default(value: f64) -> f64 {
@@ -453,6 +461,8 @@ mod tests {
         for (mm, expected) in [("10", "0.5 in"), ("20", "1 in"), ("2", "0.1 in"), ("1", "0.05 in")] {
             assert_eq!(default(&inches, mm), expected, "{mm} mm");
         }
+        // A number meant in the design's unit keeps its size, label only.
+        assert_eq!(in_design_unit(&inches, "2"), "2 in");
         // Millimetre designs keep the descriptor's own number.
         let mm = Document::default();
         assert_eq!(unit(&mm), "mm");
