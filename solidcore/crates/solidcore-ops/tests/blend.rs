@@ -19180,3 +19180,161 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
         }
     }
 }
+
+#[test]
+fn tab_overhanging_rounded_edge_takes_bottom_front_round() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let make_rounded_part = || {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let top_edge = edge_at(&block, [40.0, 5.0, 10.0]);
+        blend(
+            &block,
+            Blend::Round,
+            &[top_edge],
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        joined
+    };
+
+    for r in [0.2, 1.0, 3.0] {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r={r}: {e:?}"));
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r={r}: invalid {report:?}");
+        let want_removed = 15.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "r={r}: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Chamfer d = 1.0 on the same overhanging edge.
+    {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Chamfer,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "chamfer: invalid {report:?}");
+        let got_removed = before - volume(&joined);
+        let want_removed = 15.0 * 0.5;
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "chamfer: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Both overhanging bottom edges of the tab rounded together.
+    {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        let back_bot = edge_at(&joined, [42.5, 20.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot, back_bot],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "both bottom edges: invalid {report:?}");
+        let want_removed = 30.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "both bottom edges: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Square baseline remains unchanged (stops cleanly at x = 40).
+    {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [45.0, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let want_removed = 10.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "square: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Bevel 5 mm baseline remains unchanged (slanted cap on the extended bevel plane).
+    {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let top_edge = edge_at(&block, [40.0, 5.0, 10.0]);
+        blend(
+            &block,
+            Blend::Chamfer,
+            &[top_edge],
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let want_removed = 15.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+            + (0.5 - (std::f64::consts::FRAC_PI_4 - 1.0 / 3.0));
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "bevel: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+}
