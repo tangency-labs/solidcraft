@@ -2388,6 +2388,39 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
+/// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
+#[test]
+fn fillet_editor_keeps_a_setback_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    // Three edges meeting at the corner shown at (80, 0, 10), a G2 patch there set back 4 mm.
+    let fillet =
+        json!({"edges": [[65, 0, 10], [80, 10, 10], [80, 0, 5]], "radius": 2, "corner": "g2", "setbacks": [{"vertex": [80, 0, 10], "distance": 4}]});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    h.app.edit_feature(id);
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    let vertex = commands.iter().find_map(|(_, p)| p.pointer("/params/setbacks/0/vertex").or_else(|| p.pointer("/setbacks/0/vertex")).cloned());
+    let vertex: Option<Vec<f64>> = vertex.and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()));
+    assert!(
+        vertex.as_ref().is_some_and(|v| v.len() == 3 && (v[0] - 80.0).abs() < 1e-9 && v[1].abs() < 1e-9 && (v[2] - 10.0).abs() < 1e-9),
+        "{commands:?}"
+    );
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
+}
+
 #[test]
 fn face_editor_refills_named_faces_after_sketch_resize() {
     for (command, params) in
