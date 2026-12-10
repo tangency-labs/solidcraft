@@ -1182,6 +1182,73 @@ fn break_points_keep_a_held_point_and_add_one_at_a_plain_crossing() {
     );
 }
 
+/// A point held at a spline's end matched a `points` entry just inside that end, and the break
+/// was refused ("empty spline piece"). The end is no cut place: the entry cuts where it is, as
+/// before #30180.
+#[test]
+fn break_points_just_inside_a_spline_end_with_a_point_held_there_still_break() {
+    let mut s = new_sketch();
+    let spline =
+        ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4]], "connect": false}))["curves"])[0].clone();
+    let sid = s.active_sketch.unwrap();
+    let sk = s.doc_mut().sketch_mut(sid).unwrap();
+    let ci = sk.curve_index(&spline).unwrap();
+    let end = sk.add_point(Vec2::new(30.0, 4.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: end, c: ci }, None).unwrap();
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": spline, "points": [[29.9999995, 3.9999996], [15, 1]]}))["curves"]);
+    assert!(pieces.len() >= 2, "{pieces:?}");
+}
+
+/// When the crossings of a line cannot be found (a free-form curve in the sketch that the search
+/// refuses), Break given `points` still reuses a point held on the line, and a point held at the
+/// line's end, matched by an entry a hair from it, no longer refuses the whole list.
+#[test]
+fn break_points_keep_a_held_point_when_the_crossing_search_fails() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0,0], [10,0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{line}:4,0")}))["point"].as_str().unwrap().to_owned();
+    let at_end = run(&mut s, "sketch.point", json!({"point": [10, 0]}))["point"].as_str().unwrap().to_owned();
+    let spline =
+        ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[2,-5], [4,5], [6,-5], [8,5]], "connect": false}))["curves"])[0].clone();
+    let sid = s.active_sketch.unwrap();
+    let sk = s.doc_mut().sketch_mut(sid).unwrap();
+    let (li, si, end) = (sk.curve_index(&line).unwrap(), sk.curve_index(&spline).unwrap(), sk.resolve_point(&at_end).unwrap());
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: end, c: li }, None).unwrap();
+    // Weights the knots do not fit: the crossing search refuses this spline.
+    if let CurveKind::Spline { nurbs, .. } = &mut sk.curves[si].kind {
+        *nurbs = Some(solidcraft_sketch::Nurbs { knots: vec![0.0, 1.0], weights: vec![1.0, 2.0, 2.0, 1.0] });
+    }
+    let before = sketch(&s).points.len();
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "points": [[4, 0], [9.9999995, 0]]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), before, "no new point: the held one is the joint");
+    let held = sk.resolve_point(&held).unwrap();
+    let ending = pieces.iter().filter_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.ends()).filter(|(a, b)| *a == held || *b == held).count();
+    assert_eq!(ending, 2, "both pieces end on the held point");
+}
+
+/// A point held on a line but a hair off it (within the tolerance that still counts it as on the
+/// line), and a free `points` entry inside the break gap of that point that sorts before it: the
+/// held point is the cut, the free entry gives way.
+#[test]
+fn a_free_break_point_beside_a_held_one_gives_way_to_it() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0,0], [10,0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{line}:5,0")}))["point"].as_str().unwrap().to_owned();
+    let sid = s.active_sketch.unwrap();
+    let sk = s.doc_mut().sketch_mut(sid).unwrap();
+    let p = sk.resolve_point(&held).unwrap();
+    sk.points[p].pos = Vec2::new(5.0, 0.9e-6);
+    let before = sketch(&s).points.len();
+    let pieces = ids(&run(&mut s, "sketch.break", json!({"curve": line, "points": [[4.9999991, 0], [5, 0]]}))["curves"]);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), before, "no new point beside the held one");
+    let ending = pieces.iter().filter_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.ends()).filter(|(a, b)| *a == p || *b == p).count();
+    assert_eq!(ending, 2, "both pieces end on the held point");
+}
+
 #[test]
 fn a_midpoint_boundary_stays_halfway_along_the_broken_line() {
     let mut s = new_sketch();

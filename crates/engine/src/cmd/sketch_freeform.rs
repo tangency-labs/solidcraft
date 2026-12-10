@@ -446,11 +446,12 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let mut removed_interval = None;
     let cs: Vec<Boundary> = if let Some(points) = points {
         // A cut on a point held on the curve (a Divide Curve point) ends both pieces on that
-        // point, as the same cut given `at` does (#30180).
+        // point, as the same cut given `at` does (#30180). A held point the curve cannot place,
+        // or one at an open curve's end, is no cut place: the break goes on without it.
         let mut held = Vec::new();
         for (point, at) in boundary_points(sk, ci) {
-            let (u, on) = geo.project(at, cmd)?;
-            if u.is_finite() && on.dist(at) <= 1e-6 {
+            let Ok((u, on)) = geo.project(at, cmd) else { continue };
+            if u.is_finite() && on.dist(at) <= 1e-6 && (closed || (u > 1e-9 && u < n - 1e-9)) {
                 held.push((point, if closed && u >= n - 1e-9 { 0.0 } else { u }, on));
             }
         }

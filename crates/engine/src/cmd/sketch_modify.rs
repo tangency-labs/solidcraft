@@ -727,7 +727,6 @@ struct TrimCuts {
 
 fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     let Some(sh) = sk.shape(ci) else { return Ok(TrimCuts::default()) };
-    let (t0, t1) = sh.range();
     let full = sh.is_full();
     let mut cuts: Vec<_> = cut_points(sk, ci, cmd)?
         .into_iter()
@@ -738,14 +737,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
             Boundary::add_point(&mut cuts, parameter, position, point);
         }
     }
-    // Near-coincident ends are already split and must not leave a zero-length piece.
-    if !full {
-        let margin = 1e-9 * (t1 - t0);
-        let ends = [sh.point(t0), sh.point(t1)];
-        cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
-    }
+    drop_end_cuts(&sh, &mut cuts);
     cuts.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
     Ok(TrimCuts { cuts, full })
+}
+
+/// Near-coincident ends are already split and must not leave a zero-length piece.
+fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
+    if sh.is_full() {
+        return;
+    }
+    let (t0, t1) = sh.range();
+    let margin = 1e-9 * (t1 - t0);
+    let ends = [sh.point(t0), sh.point(t1)];
+    cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
 }
 
 impl TrimCuts {
@@ -1564,6 +1569,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                             Boundary::add_point(&mut cuts, parameter, position, point);
                         }
                     }
+                    drop_end_cuts(&sh, &mut cuts);
                     cuts
                 }
             };
