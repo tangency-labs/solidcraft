@@ -1267,7 +1267,11 @@ mod tests {
         for z in [0.0, 4.0, 8.0] {
             for i in 0..n {
                 let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
-                positions.push(Vec3::new(1.5 * angle.cos(), 1.5 * angle.sin(), z));
+                positions.push(Vec3::new(
+                    1.5 * crate::det::cos(angle),
+                    1.5 * crate::det::sin(angle),
+                    z,
+                ));
             }
         }
         positions.extend([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 8.0)]);
@@ -1325,7 +1329,7 @@ mod tests {
                 .sum()
         };
         let expected =
-            f64::from(n) * 1.5_f64.powi(2) * (std::f64::consts::TAU / f64::from(n)).sin() * 8.0
+            f64::from(n) * 1.5 * 1.5 * crate::det::sin(std::f64::consts::TAU / f64::from(n)) * 8.0
                 / 2.0;
         assert!((volume(&result.positions, &result.triangles) - expected).abs() < 1e-10);
 
