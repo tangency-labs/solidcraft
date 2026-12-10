@@ -8546,6 +8546,8 @@ fn chamfer_pattern_fractional_pitch_skips_before_fitting() {
     let before = volume(&mut s);
     let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":15.5})).unwrap();
     let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 2);
     for copy in [2, 3] {
         assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
     }

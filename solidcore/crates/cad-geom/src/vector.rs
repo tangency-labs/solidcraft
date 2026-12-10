@@ -330,3 +330,123 @@ pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 
     let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
     Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
 }
+
+/// Reusable conservative spatial index of exact enclosing boxes. Missing or invalid
+/// boxes are always candidates. Indices refer to the original input order.
+#[derive(Debug)]
+pub struct BoxIndex {
+    root: Option<Box<BoxNode>>,
+    unbounded: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct BoxNode {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    children: Option<(Box<BoxNode>, Box<BoxNode>)>,
+    edge: usize,
+}
+
+impl BoxIndex {
+    /// Build once for an immutable set of boxes in O(n log n) work.
+    pub fn new(boxes: &[Option<([f64; 3], [f64; 3])>]) -> Self {
+        let mut finite = Vec::new();
+        let mut unbounded = Vec::new();
+        for (i, bounds) in boxes.iter().enumerate() {
+            match bounds {
+                Some((lo, hi))
+                    if lo
+                        .iter()
+                        .zip(hi)
+                        .all(|(a, b)| a.is_finite() && b.is_finite() && a <= b) =>
+                {
+                    finite.push((i, *lo, *hi))
+                }
+                _ => unbounded.push(i),
+            }
+        }
+        Self {
+            root: BoxNode::build(&mut finite, 0),
+            unbounded,
+        }
+    }
+
+    /// Candidates whose boxes may lie within `allowance` of `point`. Exact
+    /// geometry must decide acceptance; boxes only exclude distant candidates.
+    pub fn candidates(&self, point: [f64; 3], allowance: f64) -> Vec<usize> {
+        let mut out = self.unbounded.clone();
+        if let Some(root) = &self.root {
+            root.query(point, allowance, &mut out);
+        }
+        out
+    }
+}
+
+impl BoxNode {
+    fn build(items: &mut [(usize, [f64; 3], [f64; 3])], depth: usize) -> Option<Box<Self>> {
+        let first = items.first()?;
+        let (mut lo, mut hi) = (first.1, first.2);
+        for (_, a, b) in items.iter() {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(a[axis]);
+                hi[axis] = hi[axis].max(b[axis]);
+            }
+        }
+        let edge = first.0;
+        let children = if items.len() > 1 {
+            let axis = depth % 3;
+            let mid = items.len() / 2;
+            items.select_nth_unstable_by(mid, |a, b| {
+                a.1[axis].total_cmp(&b.1[axis]).then(a.0.cmp(&b.0))
+            });
+            let (left, right) = items.split_at_mut(mid);
+            Some((
+                Self::build(left, depth + 1)?,
+                Self::build(right, depth + 1)?,
+            ))
+        } else {
+            None
+        };
+        Some(Box::new(Self {
+            lo,
+            hi,
+            children,
+            edge,
+        }))
+    }
+
+    fn query(&self, point: [f64; 3], allowance: f64, out: &mut Vec<usize>) {
+        if box_distance_lower_bound(self.lo, self.hi, point, 1e-9) > allowance {
+            return;
+        }
+        match &self.children {
+            Some((left, right)) => {
+                left.query(point, allowance, out);
+                right.query(point, allowance, out);
+            }
+            None => out.push(self.edge),
+        }
+    }
+}
+
+#[cfg(test)]
+mod box_index_tests {
+    use super::BoxIndex;
+
+    #[test]
+    fn pruning_keeps_boundaries_and_unknown_boxes() {
+        let index = BoxIndex::new(&[
+            Some(([0.0; 3], [1.0; 3])),
+            Some(([10.0; 3], [11.0; 3])),
+            None,
+            Some(([f64::NAN; 3], [1.0; 3])),
+        ]);
+        let mut candidates = index.candidates([2.0, 0.5, 0.5], 1.0);
+        candidates.sort_unstable();
+        assert_eq!(candidates, vec![0, 2, 3]);
+        let mut candidates = index.candidates([10.5; 3], 0.0);
+        candidates.sort_unstable();
+        assert_eq!(candidates, vec![1, 2, 3]);
+        assert!(BoxIndex::new(&[]).candidates([0.0; 3], 1.0).is_empty());
+    }
+}

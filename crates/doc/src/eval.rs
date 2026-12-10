@@ -25725,10 +25725,11 @@ fn replay_planned(
             let mut seed_ready = false;
             let mut has_seed = false;
             let mut seed_picks = Vec::new();
-            // The edge boxes of the bodies the check searches, made once per body: a copy that is
-            // blended replaces its body, so that body's boxes are dropped and made again.
+            // Preflight every placement against the input topology before any blend can
+            // mutate it. Each target index is built only once for this source evaluation.
             let mut source_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
-            let mut target_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
+            let mut target_boxes: std::collections::HashMap<usize, cad_geom::vector::BoxIndex> = std::collections::HashMap::new();
+            let mut approved = Vec::new();
             let picks = PickFrames::new(doc, st, own, src);
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
                 let m = &placement.transform;
@@ -25781,9 +25782,18 @@ fn replay_planned(
                             };
                             let boxes = match target_boxes.entry(*ti) {
                                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(e) => e.insert(target.edge_boxes()?),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
                             };
-                            let Some((ce, cd)) = nearest_edge_exact(target, boxes, copy_pick)? else {
+                            let mut nearest: Option<(usize, f64)> = None;
+                            for edge in boxes.candidates(copy_pick.into(), sd + 1e-6) {
+                                count_edge_solves(1);
+                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())? {
+                                    if nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e)) {
+                                        nearest = Some((edge, hit.distance));
+                                    }
+                                }
+                            }
+                            let Some((ce, cd)) = nearest else {
                                 missing = true;
                                 continue;
                             };
@@ -25817,6 +25827,11 @@ fn replay_planned(
                     append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
                     continue;
                 }
+                approved.push((placement, each, moved_all, groups));
+            }
+            // No mismatched placement reaches a blend, including its radius fit search.
+            for (placement, each, moved_all, groups) in approved {
+                let m = &placement.transform;
                 for (ti, idx) in groups {
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);
@@ -25854,7 +25869,6 @@ fn replay_planned(
                     };
                     if let Some(slot) = st.bodies.get_mut(ti) {
                         *slot = mb.remade(nb);
-                        target_boxes.remove(&ti);
                     }
                 }
             }
