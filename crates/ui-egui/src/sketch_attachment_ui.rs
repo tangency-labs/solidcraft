@@ -201,8 +201,10 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
 /// attachment's identity as the model is now, as the sketch finds them
 /// ([`solidcraft_engine::doc::Document::anchored_body`]): on the body it was attached on while
 /// that body has the face, else on the one piece a join split off that took it. The whole model,
-/// not the bodies meshed so far while a design opens. Empty when the face is found only by a
-/// fallback, which lights nothing rather than a guess.
+/// not the bodies meshed so far while a design opens. That lookup includes the cap an edit of
+/// its sketch replaced ([`solidcraft_engine::doc::Document::anchored_face_indices`]'s note),
+/// which the sketch is placed on too, so it is lit. Empty when the sketch keeps only its saved
+/// plane: no face holds it then, and nothing is lit rather than a guess.
 fn anchored_faces(app: &SolveApp, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
     let doc = app.session.placed_document();
     let placement: std::collections::HashSet<String> = doc
