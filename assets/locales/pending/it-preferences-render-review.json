@@ -62,7 +62,7 @@
     "prefs.touch_twist_turns_tip": "Ruota con due dita quando è attiva la navigazione tattile o la modalità Pencil. Lo scatto della rotazione imposta il passo nelle viste piane.",
     "render.penumbra.help": "Genera un EXR in spazio lineare. Le impostazioni non supportate vengono segnalate invece di essere rimosse in silenzio.",
     "render.penumbra.manual": "Usa le impostazioni avanzate di campionamento attuali",
-    "render.penumbra.method": "Scegli Ray tracing GPU per usare luci e materiali dell'inquadratura.",
+    "render.penumbra.method": "Scegli Path tracing su GPU per usare luci e materiali dell'inquadratura.",
     "render.penumbra.render": "Renderizza con Penumbra",
     "render.penumbra.start_device": "Inizializza Penumbra",
     "render.penumbra.title": "Rendering Penumbra (sperimentale)",
