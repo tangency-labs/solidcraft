@@ -637,6 +637,41 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
 }
 
+/// The angle about `n` (from [`axes`]'s x) of the pointer at `p` on the turn ring about `base`, as
+/// the ring reads a drag on its grip: where the view ray meets the ring's plane, or, with the
+/// plane seen edge-on, the ring's nearest point on screen. `current` breaks ties.
+pub(crate) fn ring_angle(proj: &Proj, p: Pos2, base: Vec3, n: Vec3, current: f64) -> Option<f64> {
+    let (x, y) = axes(n);
+    let angle = match on_plane(proj, p, base, n) {
+        Some(q) => angle_of(q - base, n),
+        None => {
+            let radius = ring_radius(proj, base, x, y)?;
+            crate::canvas::projected_rotation_angle(proj, p, base, x, y, radius, current, (-std::f64::consts::PI, std::f64::consts::PI))?
+        }
+    };
+    angle.is_finite().then_some(angle)
+}
+
+/// The turn ring while something turns by hand outside a dialog (a part Alt-dragged in Assemble
+/// mode): the ring a one-place feature turns with, open and solid at the grip, with its compass
+/// and the turn so far beside the grip. It lies across `n` about `base`, the grip at `grip`
+/// (about `n` from [`axes`]'s x); `turned` is the angle the readout shows.
+pub(crate) fn turn_cue(painter: &egui::Painter, proj: &Proj, base: Vec3, n: Vec3, grip: f64, turned: f64) {
+    let t = Tokens::get();
+    let (x, y) = axes(n);
+    let Some(radius) = ring_radius(proj, base, x, y) else { return };
+    let per_px = radius / f64::from(RING_PX);
+    let on = |a: f64, r_px: f32, t_px: f32| {
+        let (rd, td) = (x * a.det_cos() + y * a.det_sin(), y * a.det_cos() - x * a.det_sin());
+        proj.to_screen(base + rd * (radius + f64::from(r_px) * per_px) + td * (f64::from(t_px) * per_px))
+    };
+    let (Some(gs), Some(bs)) = (on(grip, 0.0, 0.0), proj.to_screen(base)) else { return };
+    ring(painter, &on, grip, &RingStyle { hot: 1.0, active: 1.0, fading: false, alpha: 1.0, tint: None });
+    let dirs: Vec<(f64, egui::Color32)> = cardinals(n).into_iter().map(|(name, a)| (a, axis_colour(&name, &t))).collect();
+    compass(painter, &on, &dirs, 1.0);
+    angle_label(painter, gs, bs, turned, None, &t);
+}
+
 /// The world radius of a circle about `base` across the face spanned by `x` and `y` that is
 /// [`RING_PX`] on screen along the face direction the view foreshortens least.
 fn ring_radius(proj: &Proj, base: Vec3, x: Vec3, y: Vec3) -> Option<f64> {
