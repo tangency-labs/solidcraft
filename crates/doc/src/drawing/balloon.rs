@@ -64,6 +64,10 @@ pub struct Balloon {
     /// none, its middle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<f64>,
+    /// Manual override for where its arrow tip sits on paper, in millimetres from its view's centre;
+    /// none places the arrow tip on `edge` (at `along`, or the edge's middle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<[f64; 2]>,
 }
 
 impl Balloon {
@@ -135,6 +139,9 @@ impl Drawing {
             "a balloon points at a part placed as a component of an assembly: an edge with no `path` is on the design's own body, so place the part as a component and give its occurrence in the edge's `path`".into()
         })?;
         require(b.along.is_none_or(|t| (0.0..=1.0).contains(&t)), || "where its arrow ends along its edge is a part of it from 0 to 1".into())?;
+        if let Some([tx, ty]) = b.tip {
+            require(is_paper_coordinate(tx) && is_paper_coordinate(ty), || format!("its arrow tip is at most {MAX_SIDE_MM} mm on paper"))?;
+        }
         let [x, y] = b.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))
     }
