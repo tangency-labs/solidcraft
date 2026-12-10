@@ -249,6 +249,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn line(a: (f64, f64), b: (f64, f64), hidden: bool) -> Line {
         Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), hidden, owner: None, covered: false, depth: 0. }
@@ -320,8 +321,9 @@ mod tests {
     /// An arc sampled apart from the body's arc still goes: chords a tolerance apart lean a little.
     #[test]
     fn a_sketch_arc_under_the_bodys_arc_goes() {
-        let arc =
-            |n: usize, r: f64| (0..=n).map(|i| (i as f64 / n as f64) * std::f64::consts::PI).map(|t| (r * t.cos(), r * t.sin())).collect::<Vec<_>>();
+        let arc = |n: usize, r: f64| {
+            (0..=n).map(|i| (i as f64 / n as f64) * std::f64::consts::PI).map(|t| (r * t.det_cos(), r * t.det_sin())).collect::<Vec<_>>()
+        };
         let body = arc(24, 5.);
         let lines: Vec<Line> = body.windows(2).map(|w| line(w[0], w[1], false)).collect();
         let kept = sketch_off_lines(vec![path(&arc(37, 5.), false)], &lines, 0.02);

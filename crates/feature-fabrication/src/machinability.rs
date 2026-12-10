@@ -41,8 +41,8 @@
 
 use crate::{Refused, Result};
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Face, Loop, Shell, Surface};
 use solidcraft_feature_holes::hole_stacks::{edge_points, frame_axis};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Face, Loop, Shell, Surface};
 use solidcraft_kernel::query::{Query, face_form_turns};
 use solidcraft_math::prelude::*;
 
@@ -625,7 +625,8 @@ fn collect_slabs(record: &Brep, forward: &[Option<bool>], bounds: &[Vec<Vec3>]) 
     slabs
 }
 
-/// The budgets of the thin-wall pass: pairs of planar faces compared, points tested against faces.
+/// The budgets of the thin-wall and gap passes: pairs of planar faces compared, points tested
+/// against faces.
 #[derive(Clone, Copy)]
 struct Limits {
     max_pairs: usize,
@@ -834,8 +835,8 @@ fn cell_of(n: Vec3) -> [i64; 3] {
     [(n.x / NORMAL_CELL).floor() as i64, (n.y / NORMAL_CELL).floor() as i64, (n.z / NORMAL_CELL).floor() as i64]
 }
 
-/// Counts of the thin-wall pass's work, for tests: the pairs [`wall_between`] was asked about,
-/// and whether the index (not the full scan) ran.
+/// Counts of the thin-wall and gap passes' work, for tests: the pairs [`wall_between`] was asked
+/// about, whether the index (not the full scan) ran, and the rays the gap pass cast.
 #[cfg(test)]
 mod probe {
     use std::cell::Cell;
@@ -843,6 +844,7 @@ mod probe {
     thread_local! {
         static PAIRS: Cell<usize> = const { Cell::new(0) };
         static INDEXED: Cell<bool> = const { Cell::new(false) };
+        static RAYS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn pair() {
@@ -853,10 +855,20 @@ mod probe {
         INDEXED.with(|c| c.set(true));
     }
 
+    pub(super) fn ray() {
+        RAYS.with(|c| c.set(c.get() + 1));
+    }
+
     /// Zero the counters.
     pub(super) fn reset() {
         PAIRS.with(|c| c.set(0));
         INDEXED.with(|c| c.set(false));
+        RAYS.with(|c| c.set(0));
+    }
+
+    /// The rays the gap pass cast since [`reset`].
+    pub(super) fn rays() -> usize {
+        RAYS.with(Cell::get)
     }
 
     /// The pairs tested since [`reset`].
@@ -876,16 +888,32 @@ mod probe {
 /// The gaps, and whether the pass ran to the end: past its budgets (pairs compared, points tested
 /// against faces) it gives up and says no gaps were checked.
 fn gaps(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Option<Row>], max_gap: f64) -> (Vec<Gap>, bool) {
+    gaps_with(query, slabs, bounds, setups, reach, max_gap, Limits { max_pairs: MAX_PAIRS, max_checks: MAX_CHECKS })
+}
+
+/// [`gaps`] under the budgets `limits`.
+fn gaps_with(
+    query: &Query,
+    slabs: &[Slab],
+    bounds: &[Vec<Vec3>],
+    setups: &[Vec3],
+    reach: &[Option<Row>],
+    max_gap: f64,
+    limits: Limits,
+) -> (Vec<Gap>, bool) {
     if max_gap <= LEVEL {
         return (Vec::new(), true);
     }
     let mut out = Vec::new();
     let mut checked = true;
     let (mut pairs, mut checks) = (0usize, 0usize);
+    let mut sights = Sights { reach: max_gap, points: std::collections::HashMap::new() };
     for (i, a) in slabs.iter().enumerate() {
+        // What is learned about a point of wall `a` serves only the pairs `a` leads.
+        sights.points.clear();
         for b in slabs.iter().skip(i + 1) {
             pairs += 1;
-            if pairs > MAX_PAIRS {
+            if pairs > limits.max_pairs {
                 return (Vec::new(), false);
             }
             if a.normal.dot(b.normal) > -PARALLEL {
@@ -915,7 +943,7 @@ fn gaps(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], setups: &[Vec3], re
                 continue;
             }
             let grid = Grid { axes: [u, v], lo, hi, thickness: width };
-            let Ok(sample) = gap_overlap(query, a, b, &grid, &mut checks) else {
+            let Ok(sample) = gap_overlap(query, a, b, &grid, &mut checks, limits.max_checks, &mut sights) else {
                 return (Vec::new(), false);
             };
             match sample {
@@ -944,25 +972,54 @@ enum GapSample {
 
 /// A point in the middle of the air gap between walls `a` and `b`, where a grid over the overlap
 /// has a point on both faces with no other face (tested or untested) blocking the line of sight
-/// between them.
-fn gap_overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> std::result::Result<GapSample, ()> {
+/// between them. `checks` counts the points tried over the whole call, and `Err` is returned once
+/// it passes `max_checks`; `sights` holds what was learned about `a`'s points for its other pairs.
+fn gap_overlap(
+    query: &Query,
+    a: &Slab,
+    b: &Slab,
+    grid: &Grid,
+    checks: &mut usize,
+    max_checks: usize,
+    sights: &mut Sights,
+) -> std::result::Result<GapSample, ()> {
     let [u, v] = grid.axes;
+    let reach = sights.reach;
     let mut saw_untested = false;
     for i in CENTER_OUT {
         for j in CENTER_OUT {
             *checks += 1;
-            if *checks > MAX_CHECKS {
+            if *checks > max_checks {
                 return Err(());
             }
             let s = grid.lo[0] + (grid.hi[0] - grid.lo[0]) * ((i as f64 + 0.5) / GRID as f64);
             let t = grid.lo[1] + (grid.hi[1] - grid.lo[1]) * ((j as f64 + 0.5) / GRID as f64);
             let on_a = a.point + u * (s - a.point.dot(u)) + v * (t - a.point.dot(v));
             let on_b = on_a + a.normal * grid.thickness;
-            if !(query.face_contains(a.face, on_a, ACCEPT) && query.face_contains(b.face, on_b, ACCEPT)) {
+            let sight = sights.points.entry([on_a.x.to_bits(), on_a.y.to_bits(), on_a.z.to_bits()]).or_insert_with(|| Sight {
+                on_a: query.face_contains(a.face, on_a, ACCEPT),
+                cast: false,
+                ahead: None,
+            });
+            if !(sight.on_a && query.face_contains(b.face, on_b, ACCEPT)) {
                 continue;
             }
+            // A point a ray already left from: one ray out to the gap limit answers for every
+            // partner (#28852). Without an untested face on it, its answer is the short ray's.
+            if sight.cast {
+                let ahead = sight.ahead.get_or_insert_with(|| Ahead::of(query, a, on_a, reach));
+                if ahead.blocks(b.face, grid.thickness) {
+                    continue;
+                }
+                if !ahead.untested {
+                    return Ok(GapSample::Clear(on_a + a.normal * (grid.thickness * 0.5)));
+                }
+            }
+            sight.cast = true;
             // Reject pairs separated by solid material (e.g. a rib between two grooves), and do
             // not treat an untested surface whose box reaches the segment as clear air.
+            #[cfg(test)]
+            probe::ray();
             let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, grid.thickness);
             let blocked = hits.iter().any(|(dist, face, _)| *face != a.face && *face != b.face && *dist > ACCEPT && *dist < grid.thickness - ACCEPT);
             if blocked {
@@ -976,6 +1033,54 @@ fn gap_overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usiz
         }
     }
     Ok(if saw_untested { GapSample::Uncertain } else { GapSample::Blocked })
+}
+
+/// The points of one wall the gap pass tried, by their bits (#28852). A wall meets many partners
+/// over the same grid points (parallel grooves, fins), and each is asked the same of it.
+struct Sights {
+    /// How far a point's long ray reads: the gap limit, as far as any partner lies.
+    reach: f64,
+    points: std::collections::HashMap<[u64; 3], Sight>,
+}
+
+/// One point of a wall: whether it lies on the wall, whether a ray left it, and its long ray.
+struct Sight {
+    on_a: bool,
+    cast: bool,
+    ahead: Option<Ahead>,
+}
+
+/// What the ray from a point of wall `a` along its normal out to the gap limit meets, `a` left
+/// out: the nearest face, the nearest of any other face, and whether a face went untested. A
+/// meeting or an untested face within a partner's distance is one this ray finds as well.
+#[derive(Clone, Copy)]
+struct Ahead {
+    first: Option<(f64, usize)>,
+    other: f64,
+    untested: bool,
+}
+
+impl Ahead {
+    fn of(query: &Query, a: &Slab, on_a: Vec3, reach: f64) -> Ahead {
+        #[cfg(test)]
+        probe::ray();
+        let (hits, untested) = query.ray_known(on_a, a.normal, ACCEPT, reach);
+        let met = || hits.iter().filter(|(dist, face, _)| *face != a.face && *dist > ACCEPT);
+        let first = met().map(|(dist, face, _)| (*dist, *face)).min_by(|x, y| x.0.total_cmp(&y.0));
+        let other = first.map_or(f64::INFINITY, |(_, f)| met().filter(|h| h.1 != f).map(|h| h.0).fold(f64::INFINITY, f64::min));
+        Ahead { first, other, untested: untested.is_some() }
+    }
+
+    /// Whether a face other than `b` lies on the ray short of `b`, `thickness` away: the blocker
+    /// test of [`gap_overlap`].
+    fn blocks(self, b: usize, thickness: f64) -> bool {
+        let nearest = match self.first {
+            None => return false,
+            Some((dist, face)) if face != b => dist,
+            Some(_) => self.other,
+        };
+        nearest < thickness - ACCEPT
+    }
 }
 
 /// The overlap of two slabs: unit vectors across their normal, the corners of the overlap along

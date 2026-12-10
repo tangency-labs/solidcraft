@@ -20,7 +20,7 @@ fn len(v: &Value, key: &str) -> usize {
 /// a cosmetic-thread socket head cap screw of `size` inserted at the origin, its axis along z.
 /// Returns the session and the world names of the screw and the plate.
 fn plate_and_screw(thread: &str, x: f64, size: &str) -> (Session, String, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [-20, -15, -10], "operation": "new", "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [x, 0, 0], "direction": [0, 0, -1], "thread": thread}));
     run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": size, "length": 20}));
@@ -92,7 +92,7 @@ fn a_screw_off_the_holes_axis_is_still_a_collision() {
 
 #[test]
 fn without_threads_the_reply_is_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [9, 9, 9], "operation": "new", "body_name": "B"}));
     for p in [json!({}), json!({"ignore_thread_engagement": true})] {
@@ -107,7 +107,7 @@ fn without_threads_the_reply_is_as_before() {
 
 #[test]
 fn a_flag_that_is_not_a_boolean_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for id in ["inspect.clearance", "inspect.interference"] {
         let e = s.execute(id, &json!({"ignore_thread_engagement": "yes"})).unwrap_err().to_string();
         assert!(e.contains("ignore_thread_engagement"), "{id}: {e}");
@@ -118,7 +118,7 @@ fn a_flag_that_is_not_a_boolean_is_refused() {
 /// and a 20 mm M4 rod in it on the same axis, each thread cut into its body (`modeled`) or
 /// cosmetic. `rod` is the rod's diameter and thread.
 fn block_and_rod(hole_modeled: bool, rod_modeled: bool, rod: (f64, &str)) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Block", "body_name": "Block"}));
     run(
         &mut s,

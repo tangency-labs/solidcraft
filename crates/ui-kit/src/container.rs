@@ -776,6 +776,29 @@ impl Container {
         });
     }
 
+    /// [`Self::tooltip`] holding what `add` draws (a swatch and rows, say), at the pointer.
+    pub fn pointer_tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+        let ctx = &response.ctx;
+        let parent = response.id;
+        let mut tip = egui::Tooltip::for_enabled(response).at_pointer();
+        tip.popup = tip.popup.frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
+        let slot = tip
+            .popup
+            .is_open()
+            .then(|| BackingSlot::reserve(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::next_tooltip_id(tip.popup.ctx(), parent))))
+            .flatten();
+        tip.show(|ui| {
+            let body = |ui: &mut egui::Ui| {
+                add(ui);
+                solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
+            };
+            match slot {
+                Some(slot) => slot.body(ui, body),
+                None => body(ui),
+            }
+        });
+    }
+
     /// Declare contacts from shell geometry; styling remains entirely in the container.
     pub fn joined(mut self, edges: DockEdges) -> Self {
         self.joined = Some(edges);
