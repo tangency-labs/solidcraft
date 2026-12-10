@@ -15,7 +15,7 @@ fn mirror_columns(controls: &[usize], symmetry: &Symmetry) -> Result<kernel::Mir
             controls.binary_search(partner).map_err(|_| bad("missing Match mirror control"))
         })
         .collect::<Result<Vec<_>>>()?;
-    kernel::MirrorColumns::new(partners, symmetry.axis).map_err(|error| bad(&error.to_string()))
+    kernel::MirrorColumns::new(partners, symmetry.plane()?.normal().into()).map_err(|error| bad(&error.to_string()))
 }
 
 fn component(v: Vec3, i: usize) -> f64 {
