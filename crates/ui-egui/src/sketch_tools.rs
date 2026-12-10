@@ -2545,7 +2545,7 @@ pub(crate) fn keep_on_right_click(app: &mut SolveApp) -> bool {
 }
 
 /// Where on the active sketch the hit for entity `id` is, in sketch coordinates.
-fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
+pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
     let sid = active_sketch(app)?;
     let st = crate::open_meshing::session_world(&app.session);
     let plane = st.sketch(sid)?.plane;

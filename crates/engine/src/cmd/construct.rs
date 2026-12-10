@@ -464,11 +464,7 @@ fn point_edge_plane(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn point_along(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "construct.point.along_path";
-    let path = geo(s, p.get("path"), cmd, "path")?;
-    let t = t_param(s, p, cmd)?;
-    let chain = chain_param(p, cmd)?;
-    point(s, p, PointDef::AlongPath { path, t, chain })
+    point_of_picks(s, p, "construct.point.along_path")
 }
 
 /// The most points a point at their average takes; the same number as the `max` of
@@ -479,8 +475,9 @@ fn point_average(s: &mut Session, p: &Value) -> Result<Value> {
     point_of_picks(s, p, "construct.point.average")
 }
 
-/// The points of a point at their average, read and checked as `construct.point.average` reads them.
-fn average_points(s: &Session, cmd: &str, p: &Value) -> Result<Vec<GeoRef>> {
+/// The points of a point at their average, read and checked as `construct.point.average` reads
+/// them, with their picks named in `st`.
+fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Vec<GeoRef>> {
     let Some(list) = p.get("points").and_then(Value::as_array) else {
         return Err(bad(cmd, format!("`points` is required: a list of two or more of {REF}")));
     };
@@ -490,22 +487,29 @@ fn average_points(s: &Session, cmd: &str, p: &Value) -> Result<Vec<GeoRef>> {
     if list.len() > MAX_AVERAGE_POINTS {
         return Err(bad(cmd, format!("`points` takes at most {MAX_AVERAGE_POINTS} points")));
     }
-    list.iter().map(|v| geo(s, Some(v), cmd, "points")).collect()
+    list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
 }
 
-/// The construction points made of picks alone, read from `cmd`'s parameters as that command
-/// reads them (`None`: `cmd` makes no such point; a point along a path also takes a position).
-/// Shared by the constructors and the world-to-authoring-frame boundary, which maps an edit's
-/// saved references once (`frames`).
+/// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
+/// `cmd` makes no point). Shared by the constructors and the world-to-authoring-frame boundary,
+/// which maps an edit's saved references once (`frames`).
 pub(crate) fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+    picked_point_in(s, cmd, p, &s.model.state())
+}
+
+/// [`picked_point`], with its picked faces and edges named in `st`. The frame boundary reads
+/// world picks with nothing to name them in: named in the component's own model before they are
+/// moved into its frame, a pick would take the name of whatever lies there unmoved.
+pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PointDef>> {
+    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
         "construct.point.vertex" => PointDef::At { point: pick("point")? },
         "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
-        "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p)? },
+        "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
+        "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
     }))
 }
