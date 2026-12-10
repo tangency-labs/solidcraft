@@ -146,9 +146,15 @@ pub(crate) struct Stars {
 
 impl Stars {
     /// The digests of `b`'s entities under `salt` (what else the tests read), for a check at
-    /// `level`. An entity whose neighbourhood has no digest, or that a broken link leaves
-    /// unreadable, has none.
-    pub(crate) fn of(b: &Brep, salt: ContentId, level: u8, may_lack_trims: bool) -> Self {
+    /// `level`. `trims_present` tells whether the validator can use the geometry key alone.
+    /// An entity whose neighbourhood has no digest, or that a broken link leaves unreadable,
+    /// has none.
+    pub(crate) fn of(
+        b: &Brep,
+        salt: ContentId,
+        level: u8,
+        trims_present: impl Fn(FaceId) -> bool,
+    ) -> Self {
         let mut out = Self {
             level,
             ..Self::default()
@@ -157,12 +163,7 @@ impl Stars {
         let parts = Parts::of(b);
         for f in b.face_list().iter().copied() {
             if let Some(mut d) = face_digest(b, f, salt, &parts) {
-                if may_lack_trims
-                    && !matches!(
-                        crate::topology::trimming_tools::face_uv_curves_present(b, f),
-                        Ok(true)
-                    )
-                {
+                if !trims_present(f) {
                     d.geometry = d.tolerances;
                 }
                 out.faces.insert(f, d);
