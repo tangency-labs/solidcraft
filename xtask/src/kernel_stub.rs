@@ -292,9 +292,9 @@ mod tests {
 
     #[test]
     fn the_open_maths_crates_are_kept_like_any_neutral_crate() {
-        // cad-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
+        // solidcore-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
         // name the open maths crates, so a stub build keeps them (kernel-layer.md §3)
-        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1cad-nurbs v1 (/w/solidcore/crates/cad-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
+        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcore-nurbs v1 (/w/solidcore/crates/solidcore-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
         assert!(blockers(&parse_tree(tree), "/w").is_empty());
     }
 }

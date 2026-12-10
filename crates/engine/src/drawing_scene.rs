@@ -92,14 +92,14 @@ use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, V
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
-use solidcraft_feature_drawing::polyline_thin;
+use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
-use solidcraft_geom::paper::{Clip, Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
+use solidcraft_geom::paper::{Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap};
@@ -1537,11 +1537,11 @@ fn draw(
         fonts: Vec::new(),
     };
     let styles = Styles::from(&view.view);
-    if view.breaks.is_some() && (styles.display != VisualStyle::Visible || styles.reference != VisualStyle::Visible) {
-        return none(Status::Failed("not supported yet: broken views draw visible solid edges only".into()));
+    let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+    if view.breaks.is_some() && !(lines_only(styles.display) && lines_only(styles.reference)) {
+        return none(Status::Failed("not supported yet: broken views draw lines only, not shading".into()));
     }
-    let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
-    if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
+    if let Some(why) = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_drawable_apart(view)) {
         return none(Status::Failed(why.into()));
     }
     // Its reference parts draw too, around what the extents measure.
@@ -1609,14 +1609,21 @@ fn draw(
                 drew.push(None);
             }
             // A detail view's lines are cut to its window, each line on its own, so each part keeps
-            // the line's owner.
-            let (group, drew) = match view.detail {
-                Some(region) => match cut_to_window(&group, &drew, &crate::drawing_view::detail_window(&region, &frame)) {
+            // the line's owner. Its pictures carry the window, and each writer cuts their pixels.
+            let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+            let (mut group, mut drew) = match &window {
+                Some(window) => match cut_to_window(&group, &drew, window) {
                     Ok(cut) => cut,
                     Err(e) => return none(Status::Failed(e)),
                 },
                 None => (group, drew),
             };
+            // With its border, it draws its window's outline round itself, thin, as its parent draws it.
+            if let Some(window) = window.filter(|_| view.border) {
+                let width_mm = LineKind::Thin.width_mm(view.line_group.value);
+                group.items.push(Item::Stroke { path: window.path(), closed: true, width_mm, pattern: None });
+                drew.push(None);
+            }
             let mut unbroken = None;
             let (mut group, drew, boundary) = if let Some(definition) = &view.breaks {
                 let map = match definition.map(view.scale.value) {
@@ -1638,7 +1645,7 @@ fn draw(
             };
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
-            let mut under = picture_items(id, &view_parts(&set, styles), rect);
+            let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
             under.extend(hatch_items(&hatched.bodies, view.line_group.value));
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
@@ -1833,7 +1840,7 @@ fn wall_outlines(
 /// `group`'s items cut to `window`, one at a time ([`solidcraft_geom::paper::clip::clipped`]), and
 /// for each part the line of `drew` its item drew.
 fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
-    let clip = Clip::from(*window);
+    let clip = detail_window::to_clip(*window);
     let mut items = Vec::with_capacity(group.items.len());
     let mut owners = Vec::with_capacity(drew.len());
     for (at, item) in group.items.iter().enumerate() {
@@ -1847,7 +1854,8 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
 
 const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a stroke without exact line or circular-arc geometry";
 
-/// Shorten straight strokes and translate wholly retained arcs, preserving source indices.
+/// Shorten straight strokes, solid or dashed, and translate wholly retained arcs, preserving source
+/// indices. The break marks span the solid outline only.
 fn cut_to_breaks(
     group: &Group,
     drew: &[Option<usize>],
@@ -1862,9 +1870,12 @@ fn cut_to_breaks(
     let mut retained = Vec::new();
     let mut source_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
-        let Item::Stroke { path, closed, width_mm, pattern: None } = item else {
-            return Err("not supported yet: a broken view must contain only solid line or circular-arc strokes".into());
+        let Item::Stroke { path, closed, width_mm, pattern } = item else {
+            return Err("not supported yet: a broken view must contain only line or circular-arc strokes".into());
         };
+        // A hidden (dashed) line is cut like any other, but only the outline's solid strokes say
+        // where the break lines cross it.
+        let solid = pattern.is_none();
         source_segments = source_segments.saturating_add(path.len());
         if source_segments > MAX_SEGMENTS {
             return Err("a broken view has more than 20,000 source segments".into());
@@ -1875,7 +1886,9 @@ fn cut_to_breaks(
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .map(|[a, b]| {
-                        retained.push([a, b]);
+                        if solid {
+                            retained.push([a, b]);
+                        }
                         Seg2::Line { a, b }
                     })
                     .collect(),
@@ -1886,7 +1899,7 @@ fn cut_to_breaks(
                     return Err("a broken view has more than 20,000 retained segments".into());
                 }
                 let closed = *closed && path.len() == 1 && matches!(part, Seg2::Arc { .. });
-                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: None });
+                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: pattern.clone() });
                 owners.push(drew.get(at).copied().flatten());
             }
         }
@@ -2511,7 +2524,7 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
 /// that text waits for a font: none for any other view, or one whose letter isn't shown.
 fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
-    let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
+    let ViewKind::Detail { parent, boundary, .. } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
     let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
@@ -2845,7 +2858,13 @@ impl Assembly {
         let out = Vec2::from_angle(MARK_DIRECTION);
         items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
-        let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+        if self.add(&group, &mark.fonts, centre, DrawnFor::View).is_ok() {
+            // The outline is the detail's object too, its box its boundary: a click on it picks the
+            // detail, and the handles that reshape the region sit on it.
+            let b = detail.outline_shape().bounds();
+            let outline = Aabb2 { min: b.min + centre, max: b.max + centre };
+            self.objects.extend(SheetObject::on_paper(view, ObjectKind::ViewLabel, outline, Some(outline)).map(banded(DrawnFor::View)));
+        }
     }
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
@@ -3232,7 +3251,11 @@ pub(crate) fn moved(group: &Group, by: Vec2) -> Group {
             }
             Item::Fill { region } => Item::Fill { region: Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() } },
             Item::Text(run) => Item::Text(TextRun { origin: run.origin + by, ..run.clone() }),
-            Item::Picture(picture) => Item::Picture(Picture { rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by }, ..*picture }),
+            Item::Picture(picture) => Item::Picture(Picture {
+                rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by },
+                clip: picture.clip.map(|clip| detail_window::moved(clip, by)),
+                ..*picture
+            }),
         })
     });
     Group { object: group.object, kind: group.kind, items: items.collect() }
@@ -3881,6 +3904,22 @@ impl Cache {
             }
         }
         self.section_prepared.recount();
+    }
+
+    /// Takes back what a view's job prepared when [`finish_view`] drops its lines (cancelled, or asked
+    /// from what has changed since): the next view's job carries it to its own world state
+    /// ([`PreparedBodies::carry`]) instead of preparing every body again. What another view put back
+    /// meanwhile stays.
+    fn take_back(&mut self, view: u64, prepared: Option<Box<PreparedBodies>>, section: Option<Box<SectionPrepared>>) {
+        if self.prepared.is_none() {
+            self.prepared = prepared;
+        }
+        if let Some(section) = section
+            && !self.section_prepared.recent.iter().any(|(id, _)| *id == view)
+        {
+            self.section_prepared.keep(view, *section);
+        }
+        self.keep_within(SHEET_KEPT_BYTES);
     }
 
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
@@ -4894,7 +4933,8 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
-/// has changed since. Otherwise it is dropped and nothing changes. Says whether it was taken.
+/// has changed since. Otherwise it is dropped and nothing changes, but for the bodies a view's job
+/// prepared, kept for the next view (`Cache::take_back`). Says whether it was taken.
 pub fn finish(s: &mut Session, done: Done) -> bool {
     forget_closed(s);
     let drawing = match &done.0 {
@@ -4927,6 +4967,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
+        s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
         return false;
     }
     s.drawing_scenes.requested = None;
@@ -4936,6 +4977,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && s.drawing(CMD).ok().and_then(|d| drawn_view(s, d, ticket.view).ok()).is_some_and(|view| view == ticket.resolved);
     if !holds {
+        s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
         return false;
     }
     let cache = &mut s.drawing_scenes;

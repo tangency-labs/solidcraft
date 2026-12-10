@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_command_shows_its_own_icon() {
-        let command = solidcraft_engine::find_command("sketch.line").expect("the line command");
+        let command = solidcraft_engine_app::find_command("sketch.line").expect("the line command");
         let page = page_of_short(&jobs(&[("5", ButtonJob::Command(command.id.into()))]), label, String::new());
         assert_eq!(page.tiles[0].command, "sketch.line");
         assert_eq!(page.tiles[0].icon, Some(command.icon).filter(|icon| !icon.is_empty()));
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_long_job_marks_its_key_and_joins_the_catalogue() {
-        let line = solidcraft_engine::find_command("sketch.line").expect("the line command");
+        let line = solidcraft_engine_app::find_command("sketch.line").expect("the line command");
         let page = page_of(
             &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::View("front".into()))]),
             &jobs(&[
@@ -285,6 +285,7 @@ mod tests {
 
     #[test]
     fn what_would_not_run_is_unavailable_once_and_sorted() {
+        solidcraft_engine_app::install();
         let command = |id: &str| ButtonJob::Command(id.into());
         let page = page_of(
             &jobs(&[("1", command("sketch.line")), ("2", command("sketch.arc")), ("3", ButtonJob::Settings), ("4", command("edit.undo"))]),

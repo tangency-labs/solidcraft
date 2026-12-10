@@ -241,11 +241,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
+        .icon("checkpoint")
+        .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteAccepted>)
+        .params(routes::ACCEPT_DOC),
     CommandSpec::new("route.delete", "Delete Cable Route", crate::checked!("route.delete", routes::delete))
         .icon("edit")
         .contract(&TypedContract::<crate::schema::routes::RouteDeleteParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteDeleted>)
         .params(routes::DELETE_DOC),
+    CommandSpec::new("route.body", "Cable Body", crate::checked!("route.body", routes::body))
+        .icon("trace")
+        .begins_edit()
+        .contract(&TypedContract::<crate::schema::routes::RouteBodyParams>::new())
+        .output(output_schema_for::<crate::schema::features::FeatureResult>)
+        .params(routes::BODY_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -370,7 +381,8 @@ pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
 }
 
 /// The colliding pairs of one contact set, in pair order. Each body is tessellated at most once,
-/// the first time a pair needs it, instead of once per pair.
+/// the first time a pair needs it, and not at all when its exact box keeps it apart from every
+/// body it is paired with (#29794).
 fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
     let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let mesh = |i: usize| {
@@ -382,14 +394,20 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
             })
             .as_ref()
     };
+    let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
+    let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
             if oa == ob {
                 continue;
             }
+            let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
+            if apart_by_exact_boxes(exact(i), exact(j), tol) {
+                continue;
+            }
             if let (Some(ma), Some(mb)) = (mesh(i), mesh(j))
-                && let Some(v) = mesh_overlap(ma, mb, 1e-4 * ba.size().max(bb.size()).max(1.0))
+                && let Some(v) = mesh_overlap(ma, mb, tol)
             {
                 out.push((*oa, *ob, v));
             }
@@ -398,20 +416,36 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
     out
 }
 
+/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
+/// vertices lie on its body's faces, so inside its exact box up to rounding: each box is grown by
+/// a quarter of `tol` (far above rounding, and both together still under `tol`, so faces resting
+/// on each other stay apart), and boxes apart here leave the meshes' boxes apart there. A box the
+/// kernel did not give, or not finite, keeps the pair (it is meshed, as before).
+fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool {
+    let finite = |b: &Aabb3| b.min.is_finite() && b.max.is_finite() && !b.is_empty();
+    match (ea.filter(finite), eb.filter(finite)) {
+        (Some(ea), Some(eb)) if tol.is_finite() => boxes_apart(&ea.inflated(tol * 0.25), &eb.inflated(tol * 0.25), tol),
+        _ => false,
+    }
+}
+
+/// [`mesh_overlap`]'s box test: apart or touching, `tol` counting as touching.
+fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
+    ba.max.x < bb.min.x + tol
+        || bb.max.x < ba.min.x + tol
+        || ba.max.y < bb.min.y + tol
+        || bb.max.y < ba.min.y + tol
+        || ba.max.z < bb.min.z + tol
+        || bb.max.z < ba.min.z + tol
+}
+
 /// How deep one body reaches into the other, when more than a touch (`None`: apart or
 /// touching). Points of each tessellation (vertices, edge midpoints, triangle centres) are
 /// tested against the other closed mesh: inside by ray parity, and deeper than the tolerance.
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
-    let (ba, bb) = (ma.bounds(), mb.bounds());
-    if ba.max.x < bb.min.x + tol
-        || bb.max.x < ba.min.x + tol
-        || ba.max.y < bb.min.y + tol
-        || bb.max.y < ba.min.y + tol
-        || ba.max.z < bb.min.z + tol
-        || bb.max.z < ba.min.z + tol
-    {
+    if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {
         return None;
     }
     let depth = deepest(ma, mb, tol).max(deepest(mb, ma, tol));
@@ -1598,10 +1632,15 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         let shown = s.drag_preview.take();
         let world = s.world_state();
         s.drag_preview = shown;
-        s.play_preview = Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false });
+        s.play_preview =
+            Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false, warm: None });
     }
-    // A copy solves from the design's own poses, not the ones the last step showed.
-    let mut sc = s.scratch();
+    // A copy solves from the design's own poses, or from the pose the last step left when that is
+    // the same and nearer (`motion_warm`): a step after another follows the crank a few degrees,
+    // not the whole way from the design again.
+    let study = json!(raw.id);
+    let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
+    let mut sc = super::motion_warm::study_step_copy(s, &study, step, warm);
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
@@ -1651,7 +1690,12 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         }
     }
     let drive = drive_report(cmd, out)?;
-    typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })
+    let reply = typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })?;
+    let warm = super::motion_warm::warm_start_after(s, &study, step, &sc, &reply);
+    if let Some(preview) = s.play_preview.as_mut() {
+        preview.warm = warm;
+    }
+    Ok(reply)
 }
 
 /// End the steps `motion.play` previews: its frame, and the poses it showed, go away.

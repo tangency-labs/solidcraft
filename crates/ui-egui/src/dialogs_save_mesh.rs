@@ -9,6 +9,10 @@
 //! had), and clears a body's when its face is taken out. Each change runs `body.print_face` at
 //! once, so it undoes like any other.
 //!
+//! Send to App (`file.send_to_app`, RFC 0018) shares it too: its list is the apps the user added
+//! (kept in `Preferences::app_targets`), each with its own formats, among them `sc`, a copy of the
+//! design file. "Add app…" asks for a program, a name, an argument template and the formats.
+//!
 //! Every place that saves a mesh opens this dialog: File › Export STL / Export 3MF, the Mesh tab, and the
 //! Save As Mesh item of the body menus. The slicer list (Send to Slicer only) holds the programs the user added (kept
 //! between runs, newest first), then the slicers found on this machine, then "Custom…", which asks
@@ -25,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use egui::Color32;
 use serde_json::{Value, json};
+use solidcraft_engine::apps;
 use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
@@ -69,6 +74,53 @@ pub struct SaveMesh {
     copy_folder: String,
     /// With `copy`: one file replaced each time, not a new version each time.
     copy_overwrite: bool,
+    /// Send to App: what the dialog holds beyond Send to Slicer.
+    app: AppMode,
+}
+
+/// The formats an app can take, as shown and as `file.send_to_app` names them.
+static APP_FORMATS: [(&str, &str); 5] =
+    [("3MF", "3mf"), ("3MF with face tags", "3mf-tagged"), ("STEP", "step"), ("STL", "stl"), ("SolidCraft design (.sc)", "sc")];
+/// How long the window looks for a started app's early exit.
+const EXIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send to App's own state in the dialog. Its chosen app is `SaveMesh::slicer` (an app's id).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppMode {
+    /// Send to App, not Send to Slicer.
+    on: bool,
+    /// The format chosen, one the chosen app takes, as `file.send_to_app` names it.
+    format: String,
+    /// The Add app… form while it is open.
+    adding: Option<AddApp>,
+}
+
+/// The Add app… form.
+#[derive(Clone, Debug, PartialEq)]
+struct AddApp {
+    program: String,
+    name: String,
+    /// One argument per line.
+    args: String,
+    /// Index into [`APP_FORMATS`] of the default format.
+    default: usize,
+    /// Which of [`APP_FORMATS`] it takes; the default always is taken.
+    takes: [bool; 5],
+}
+
+impl Default for AddApp {
+    fn default() -> Self {
+        AddApp { program: String::new(), name: String::new(), args: "{file}".into(), default: 0, takes: [true, false, false, false, false] }
+    }
+}
+
+/// A program just started by Send to App, whose exit is read for a few seconds without waiting.
+pub struct AppExit {
+    pid: u32,
+    name: String,
+    path: String,
+    /// When to stop looking.
+    until: web_time::Instant,
 }
 
 impl SaveMesh {
@@ -88,6 +140,9 @@ impl SaveMesh {
 struct Entry {
     key: String,
     slicer: Slicer,
+    /// What the list shows: the slicer's name, or one that tells it from another of the same name
+    /// (`PrusaSlicer 2.9.7`). The slicer keeps its own name, which says what kind of slicer it is.
+    label: String,
     /// Added by the user (can be deleted).
     user: bool,
 }
@@ -98,6 +153,8 @@ pub struct SlicerMenu {
     detected: Vec<Slicer>,
     custom: Vec<(String, Slicer)>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
+    /// The label an entry is listed under when its name would not tell it apart, by key ([`slicers::tell_apart`]).
+    names: HashMap<String, String>,
     /// A program chosen in the Custom… file dialog, waiting for the open dialog to take it.
     picked: Option<String>,
     /// A folder chosen for the kept file, waiting for the dialog to take it.
@@ -114,6 +171,36 @@ impl SlicerMenu {
     fn set_custom(&mut self, paths: &[String]) {
         // A program that has been uninstalled drops out of the list (it stays in the settings).
         self.custom = paths.iter().filter_map(|p| slicers::custom(p).map(|s| (p.clone(), s))).collect();
+        self.names.clear();
+        // Beside another install of the same slicer, an entry with the plain slicer name (every one
+        // the user added, and a found one detection gave no label) gets its version or its folder
+        // (`PrusaSlicer 2.9.7`). A label detection gave (`(Flatpak)`, `(system)`, a version) stays.
+        // Any two that would still read the same are told apart last.
+        let base = |s: &Slicer| match s.target().name {
+            "" => s.name.clone(),
+            known => known.to_string(),
+        };
+        let entries = self.entries();
+        let mut list: Vec<Slicer> = entries
+            .iter()
+            .map(|e| {
+                let others = entries.iter().any(|o| o.key != e.key && base(&o.slicer) == base(&e.slicer));
+                let plain = e.user || e.slicer.name == base(&e.slicer);
+                let name = if plain && others { slicers::added_name(&e.slicer, &base(&e.slicer)) } else { e.slicer.name.clone() };
+                Slicer { name, ..e.slicer.clone() }
+            })
+            .collect();
+        slicers::tell_apart(&mut list);
+        self.names = entries.into_iter().zip(list).filter(|(e, s)| e.slicer.name != s.name).map(|(e, s)| (e.key, s.name)).collect();
+    }
+
+    /// Take the user's programs to be `paths` after `removed` was deleted from them, and say which
+    /// entry to choose in its place: the same program where it is also found, else the first.
+    fn remove_custom(&mut self, paths: &[String], removed: &str) -> Option<String> {
+        let command = self.custom.iter().find(|(p, _)| p == removed).map(|(_, s)| s.command.clone());
+        let twin = self.detected.iter().find(|s| Some(&s.command) == command.as_ref()).map(|s| s.id.clone());
+        self.set_custom(paths);
+        twin.and_then(|id| self.key_for(&id)).or_else(|| self.entries().first().map(|e| e.key.clone()))
     }
 
     /// The list key for a remembered one: itself; or, for one remembered under another install
@@ -124,20 +211,38 @@ impl SlicerMenu {
         if let Some(e) = entries.iter().find(|e| e.key == key) {
             return Some(e.key.clone());
         }
+        // A found one that is listed as the user's own, because they added the same program.
+        if let Some(found) = self.detected.iter().find(|s| s.id == key)
+            && let Some((path, _)) = self.custom.iter().find(|(_, c)| c.command == found.command)
+        {
+            return Some(path.clone());
+        }
         // `prusa#x` remembered while there were two installs, and one left: the plain `prusa`. Only
         // when it is exactly one: with several, nothing says which was meant, and another is not
         // picked in its place (the choice then starts from the first, as when nothing was remembered).
+        // Every found install counts, the one listed as the user's own included.
         let base = key.split('#').next().unwrap_or(key);
-        let mut same = entries.iter().filter(|e| !e.user && e.slicer.base_id() == base);
+        let mut same = self.detected.iter().filter(|s| s.base_id() == base);
         match (same.next(), same.next()) {
-            (Some(only), None) => Some(only.key.clone()),
+            (Some(only), None) => {
+                let twin = self.custom.iter().find(|(_, c)| c.command == only.command);
+                Some(twin.map_or_else(|| only.id.clone(), |(path, _)| path.clone()))
+            }
             _ => None,
         }
     }
 
     fn entries(&self) -> Vec<Entry> {
-        let user = self.custom.iter().map(|(path, s)| Entry { key: path.clone(), slicer: s.clone(), user: true });
-        let found = self.detected.iter().map(|s| Entry { key: s.id.clone(), slicer: s.clone(), user: false });
+        let entry = |key: &String, slicer: &Slicer, user: bool| Entry {
+            label: self.names.get(key).cloned().unwrap_or_else(|| slicer.name.clone()),
+            key: key.clone(),
+            slicer: slicer.clone(),
+            user,
+        };
+        let user = self.custom.iter().map(|(path, s)| entry(path, s, true));
+        // A program the user added that is also found is listed once, as theirs (it can be deleted).
+        let added = |s: &Slicer| self.custom.iter().any(|(_, c)| c.command == s.command);
+        let found = self.detected.iter().filter(|s| !added(s)).map(|s| entry(&s.id, s, false));
         user.chain(found).collect()
     }
 }
@@ -146,15 +251,17 @@ impl SlicerMenu {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let open = match id {
         "file.save_mesh" => false,
-        "file.send_to_slicer" | "file.open_in_easyprint" => true,
+        "file.send_to_slicer" | "file.open_in_easyprint" | "file.send_to_app" => true,
         _ => return None,
     };
+    let apps_on = id == "file.send_to_app";
     let p = &app.preferences;
     let format = FORMATS.iter().position(|f| f.1 == p.save_mesh_format).unwrap_or(0);
     let slicer = match id {
         // The organization's slicer stays, from Open in EasyPrint too.
         _ if open && app.policy.locks("send_slicer") => p.send_slicer.clone(),
         "file.open_in_easyprint" => EASYPRINT.into(),
+        "file.send_to_app" => p.send_app.clone(),
         _ if open => p.send_slicer.clone(),
         _ => String::new(),
     };
@@ -162,7 +269,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     // The folder this design's file was last kept in, if it was (#18311).
     // Only a saved design remembers one: unsaved designs are not told apart by anything but a counter.
     let copy_folder = app.session.path.as_ref().and_then(|path| p.slicer_copy_folders.get(path)).cloned().unwrap_or_default();
-    let copy = open && id == "file.send_to_slicer" && !copy_folder.is_empty();
+    let copy = open && (id == "file.send_to_slicer" || apps_on) && !copy_folder.is_empty();
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
@@ -174,6 +281,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy,
         copy_folder,
         copy_overwrite: p.slicer_copy_overwrite,
+        app: AppMode { on: apps_on, ..AppMode::default() },
     });
     let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
@@ -193,6 +301,11 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 /// Send to Slicer needs a way to start a program (a browser has none) or a way to reach EasyPrint.
 pub fn available(app: &SolveApp) -> bool {
     app.services.pick_program.is_some() || crate::easyprint_ui::available(app)
+}
+
+/// Send to App needs a way to start a program (a browser has none) and to choose one to add.
+pub fn apps_available(app: &SolveApp) -> bool {
+    app.services.pick_program.is_some()
 }
 
 /// A slicer that was started alone and is being waited for, off the UI thread, until it can take
@@ -562,6 +675,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         }
         return false;
     }
+    if k.app.on {
+        app_rows(app, host, k);
+        return false;
+    }
     prepare_menu(app, k);
     let locked = app.policy.locks("send_slicer");
     slicer_combo(app, host, k, locked);
@@ -602,17 +719,15 @@ fn slicer_combo(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, 
     let mut items = Vec::new();
     for entry in &entries {
         let image_key = format!("slicer:{}", entry.key);
-        let tip = if entry.user {
-            tr!("ui.slicer_delete_tip", program = entry.slicer.command.first().map_or("", String::as_str))
-        } else {
-            entry.slicer.name.clone()
-        };
+        // The whole name and where the program is: a name in the list can be cut short.
+        let name_and_path = format!("{}\n{}", entry.label, entry.slicer.program());
+        let tip = if entry.user { tr!("ui.slicer_delete_tip", program = &name_and_path) } else { name_and_path };
         items.push(CatalogItem {
             key: entry.key.clone(),
-            label: entry.slicer.name.clone(),
+            label: entry.label.clone(),
             tip,
             removable: entry.user,
-            target: format!("dialog:Slicer:{}", entry.slicer.name),
+            target: format!("dialog:Slicer:{}", entry.label),
             color: None,
             image: Some(image_key),
         });
@@ -667,15 +782,15 @@ fn slicer_combo(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, 
     }
     if let Some(key) = delete {
         app.preferences.custom_slicers.retain(|p| *p != key);
-        app.slicer_menu.set_custom(&app.preferences.custom_slicers);
+        let next = app.slicer_menu.remove_custom(&app.preferences.custom_slicers, &key);
         if k.slicer == key {
-            k.slicer = app.slicer_menu.entries().first().map(|e| e.key.clone()).unwrap_or_default();
+            k.slicer = next.unwrap_or_default();
             preselect(app, k);
         }
     }
     if pick_custom {
         // Closing the file dialog without a program leaves the choice as it was.
-        app.pick_program(|app, path| app.slicer_menu.picked = path);
+        app.pick_program("Choose your slicer", |app, path| app.slicer_menu.picked = path);
     }
 }
 
@@ -702,8 +817,36 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         p["quality"] = json!(quality);
     }
     let names = crate::selection::items(inputs, 0).body_names();
-    if names.is_empty() {
+    // A copy of the design file takes the whole design, so it needs no bodies.
+    let design_copy = k.app.on && k.app.format == "sc";
+    if names.is_empty() && !design_copy {
         return Err(tr!("ui.save_mesh_pick_bodies").into());
+    }
+    if k.app.on {
+        // The Add app… form is open: Send would start the app chosen before it and drop the form.
+        if k.app.adding.is_some() {
+            return Err(tr!("ui.send_app_adding").into());
+        }
+        if k.slicer.is_empty() {
+            return Err(tr!("ui.send_app_none").into());
+        }
+        let mut p = json!({ "target": k.slicer });
+        if !k.app.format.is_empty() {
+            p["format"] = json!(k.app.format);
+        }
+        if !design_copy {
+            p["bodies"] = json!(names);
+        }
+        if k.copy {
+            if k.copy_folder.trim().is_empty() {
+                return Err(tr!("ui.send_copy_no_folder").into());
+            }
+            p["copy_to"] = json!(k.copy_folder);
+            if k.copy_overwrite {
+                p["copy_overwrite"] = json!(true);
+            }
+        }
+        return Ok(vec![("file.send_to_app".into(), p)]);
     }
     p["bodies"] = json!(names);
     if k.open {
@@ -735,9 +878,23 @@ pub fn ready(inputs: &[SelInput]) -> bool {
     !crate::selection::items(inputs, 0).body_names().is_empty()
 }
 
+/// [`ready`] for the dialog as it is: a copy of the design file sent to an app needs no body.
+pub fn ready_for(k: &SaveMesh, inputs: &[SelInput]) -> bool {
+    if k.app.on && k.app.adding.is_some() {
+        return false;
+    }
+    (k.app.on && k.app.format == "sc") || ready(inputs)
+}
+
 /// The command the dialog is for: its name is the dialog's title.
 pub fn command_id(k: &SaveMesh) -> &'static str {
-    if k.open { "file.send_to_slicer" } else { "file.save_mesh" }
+    if k.app.on {
+        "file.send_to_app"
+    } else if k.open {
+        "file.send_to_slicer"
+    } else {
+        "file.save_mesh"
+    }
 }
 
 /// The button's label: Save, or Send when the file goes to a slicer.
@@ -750,17 +907,21 @@ pub fn button(k: &SaveMesh) -> &'static str {
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
     let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
-        if !app.policy.locks("send_slicer") {
-            app.preferences.send_slicer = k.slicer.clone();
+        if k.app.on {
+            app.preferences.send_app = k.slicer.clone();
+        } else {
+            if !app.policy.locks("send_slicer") {
+                app.preferences.send_slicer = k.slicer.clone();
+            }
+            // A format the organization set is not the user's pick, so it is not remembered as one.
+            if k.slicer != EASYPRINT
+                && !k.send_format.is_empty()
+                && policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries()).is_none()
+            {
+                app.preferences.send_formats.insert(k.slicer.clone(), k.send_format.clone());
+            }
         }
-        // A format the organization set is not the user's pick, so it is not remembered as one.
-        if k.slicer != EASYPRINT
-            && !k.send_format.is_empty()
-            && policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries()).is_none()
-        {
-            app.preferences.send_formats.insert(k.slicer.clone(), k.send_format.clone());
-        }
-        if k.slicer == EASYPRINT {
+        if !k.app.on && k.slicer == EASYPRINT {
             crate::easyprint_ui::request(app, params);
         } else {
             // The folder is remembered for a saved design; turned off, it is forgotten.
@@ -774,7 +935,11 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
             if k.copy {
                 app.preferences.slicer_copy_overwrite = k.copy_overwrite;
             }
-            send_to_slicer(app, params);
+            if k.app.on {
+                send_to_app(app, params);
+            } else {
+                send_to_slicer(app, params);
+            }
         }
         return Ok(());
     }
@@ -853,6 +1018,257 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
     }
 }
 
+/// The rows of Send to App: the apps the user added, Add app… and Remove, the format, the folder to
+/// keep a copy in. Or, while Add app… is open, its form.
+fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
+    if k.stale {
+        k.stale = false;
+        app.slicer_menu.picked = None;
+        app.slicer_menu.picked_folder = None;
+        // Settle on an app that exists.
+        if !app.preferences.app_targets.iter().any(|t| t.id == k.slicer) {
+            k.slicer = app.preferences.app_targets.first().map(|t| t.id.clone()).unwrap_or_default();
+        }
+        preselect_app_format(app, k);
+    }
+    if k.app.adding.is_some() {
+        add_app_rows(app, host, k);
+        return;
+    }
+    let targets = app.preferences.app_targets.clone();
+    let label = tr!("ui.send_app_label");
+    if targets.is_empty() {
+        host.show([Field::value("sm_app", label, ""), Field::hint("send_app_note", tr!("ui.send_app_none"))]);
+    } else {
+        let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        let mut at = targets.iter().position(|t| t.id == k.slicer).unwrap_or(0);
+        host.show([Field::choice("sm_app", label, &mut at, &names)]);
+        if let Some(chosen) = targets.get(at).filter(|t| t.id != k.slicer) {
+            k.slicer = chosen.id.clone();
+            preselect_app_format(app, k);
+        }
+    }
+    let chosen = targets.iter().find(|t| t.id == k.slicer);
+    let mut add = false;
+    host.show([Field::action("sm_app_add", tr!("ui.send_app_add"), !app.file_picker_busy(), &mut add)]);
+    if add {
+        k.app.adding = Some(AddApp::default());
+    }
+    // Remove on a row of its own: beside Add app… it is cut off in a long language.
+    if let Some(t) = chosen {
+        let mut remove = false;
+        let tip = tr!("ui.send_app_remove_tip", app = &t.name);
+        host.show([Field::action("sm_app_remove", tr!("ui.send_app_remove"), true, &mut remove).with_help(&tip)]);
+        if remove {
+            app.preferences.app_targets.retain(|a| a.id != t.id);
+            k.slicer = app.preferences.app_targets.first().map(|a| a.id.clone()).unwrap_or_default();
+            preselect_app_format(app, k);
+        }
+    }
+    let Some(t) = chosen.filter(|t| app.preferences.app_targets.iter().any(|a| a.id == t.id)) else { return };
+    if apps::resolved(t).is_none() {
+        host.show([Field::hint("send_app_note", &tr!("ui.send_app_missing", program = &t.program))]);
+    }
+    let offered: Vec<&(&str, &str)> = APP_FORMATS.iter().filter(|f| t.accepts(f.1)).collect();
+    let labels: Vec<&str> = offered.iter().map(|f| f.0).collect();
+    let mut at = offered.iter().position(|f| f.1 == k.app.format).unwrap_or(0);
+    host.show([Field::choice("sm_app_format", "Format", &mut at, &labels)]);
+    if let Some(f) = offered.get(at) {
+        k.app.format = f.1.to_string();
+    }
+    if k.app.format == "sc" {
+        host.show([Field::hint("send_app_note", tr!("ui.send_app_sc_note"))]);
+    }
+    // A browser has no folder dialog.
+    if app.services.pick_folder.is_some() {
+        copy_rows(app, host, k);
+    }
+}
+
+/// The chosen app's own default format becomes the choice.
+fn preselect_app_format(app: &SolveApp, k: &mut SaveMesh) {
+    if let Some(t) = app.preferences.app_targets.iter().find(|t| t.id == k.slicer) {
+        k.app.format = t.default_format.clone();
+    }
+}
+
+/// The Add app… form: the program, its name, the arguments (one per line) and the formats.
+fn add_app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
+    let Some(mut form) = k.app.adding.take() else { return };
+    if let Some(path) = app.slicer_menu.picked.take() {
+        if form.name.trim().is_empty() {
+            form.name = slicers::custom(&path).map(|s| s.name).unwrap_or_default();
+        }
+        form.program = path;
+    }
+    let mut choose = false;
+    host.show([Field::labeled_action("sm_app_program", tr!("ui.send_app_program"), tr!("ui.send_app_choose"), !app.file_picker_busy(), &mut choose)]);
+    if choose {
+        app.pick_program(tr!("ui.send_app_pick_title"), |app, path| app.slicer_menu.picked = path);
+    }
+    // The path on a line of its own: the row beside the button is too narrow for it.
+    if !form.program.is_empty() {
+        host.show([Field::value("send_app_program", "", &form.program)]);
+    }
+    let mut changed = false;
+    host.show([
+        Field::text("sm_app_name", tr!("ui.send_app_name"), &mut form.name, ""),
+        Field::content(
+            "sm_app_args",
+            crate::tool_form::Content::Multiline {
+                label: tr!("ui.send_app_args"),
+                value: &mut form.args,
+                rows: 3,
+                limit: usize::MAX,
+                changed: &mut changed,
+            },
+        ),
+        Field::hint("send_app_note", template!("ui.send_app_args_hint")),
+    ]);
+    let labels: Vec<&str> = APP_FORMATS.iter().map(|f| f.0).collect();
+    // The command this makes, with sample values, before it is added.
+    let args: Vec<String> = form.args.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let sample = apps::preview(&form.program, &args, APP_FORMATS.get(form.default).map_or("3mf", |f| f.1))
+        .unwrap_or_else(|why| tr!("ui.send_app_refused", why = &why));
+    host.show([
+        Field::value("send_app_sample", "", &format!("{}: {sample}", tr!("ui.send_app_command"))),
+        Field::choice("sm_app_default", tr!("ui.send_app_default_format"), &mut form.default, &labels),
+    ]);
+    let default = form.default;
+    for (i, (label, _)) in APP_FORMATS.iter().enumerate() {
+        if let Some(takes) = form.takes.get_mut(i) {
+            // The default format is always one it takes.
+            if i == default {
+                *takes = true;
+            }
+            let id = format!("sm_app_takes_{i}");
+            let heading = if i == 0 { tr!("ui.send_app_takes") } else { "" };
+            host.show([Field::accessory(&id, Accessory::CheckRow { label: heading, items: vec![(label, takes)] }).enabled(i != default)]);
+        }
+    }
+    let (mut add, mut cancel) = (false, false);
+    host.show([
+        Field::action("sm_app_ok", tr!("ui.send_app_ok"), true, &mut add),
+        Field::action("sm_app_cancel", tr!("ui.send_app_cancel"), true, &mut cancel),
+    ]);
+    if cancel {
+        return;
+    }
+    if add {
+        match add_app(app, k, &form) {
+            Ok(()) => return,
+            Err(e) => app.set_status(e, true),
+        }
+    }
+    k.app.adding = Some(form);
+}
+
+/// Keep the program the user filled in as a new app, first in the list, and choose it.
+fn add_app(app: &mut SolveApp, k: &mut SaveMesh, form: &AddApp) -> Result<(), String> {
+    if form.program.trim().is_empty() {
+        return Err(tr!("ui.send_app_no_program").into());
+    }
+    if slicers::custom(&form.program).is_none() {
+        return Err(tr!("ui.not_a_program", path = &form.program));
+    }
+    let refused = |why: &str| tr!("ui.send_app_refused", why = why);
+    if app.preferences.app_targets.len() >= apps::MAX_TARGETS {
+        return Err(refused(&format!("at most {} apps", apps::MAX_TARGETS)));
+    }
+    // The program as it is on disk now: the path is made absolute once, when the user adds it.
+    let program = if cfg!(windows) {
+        form.program.clone()
+    } else {
+        std::fs::canonicalize(&form.program).map_or_else(|_| form.program.clone(), |p| p.to_string_lossy().into_owned())
+    };
+    let formats: Vec<String> = APP_FORMATS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i == form.default || form.takes.get(*i).copied().unwrap_or(false))
+        .map(|(_, f)| f.1.to_string())
+        .collect();
+    let args: Vec<String> = form.args.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let name = form.name.trim().to_string();
+    let target = apps::AppTarget {
+        id: apps::new_id(&name, &app.preferences.app_targets),
+        name,
+        program,
+        args: if args.is_empty() { vec!["{file}".into()] } else { args },
+        formats,
+        default_format: APP_FORMATS.get(form.default).map_or("3mf", |f| f.1).to_string(),
+    };
+    target.check().map_err(|why| refused(&why))?;
+    k.slicer = target.id.clone();
+    k.app.format = target.default_format.clone();
+    app.preferences.app_targets.insert(0, target);
+    Ok(())
+}
+
+/// Run `file.send_to_app` and report what happened. The program is not waited for here, so the
+/// window keeps drawing: an exit that comes within a few seconds is read by [`tick_app_exit`].
+fn send_to_app(app: &mut SolveApp, params: Value) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let Ok(result) = app.run("file.send_to_app", params) else { return };
+    report_app(app, &result);
+    let started = result.get("app_error").is_none().then(|| result.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok())).flatten();
+    if let Some(pid) = started {
+        let name = result.get("app").and_then(Value::as_str).unwrap_or_default().to_string();
+        let path = result.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        app.app_exit = Some(AppExit { pid, name, path, until: web_time::Instant::now() + EXIT_WINDOW });
+    }
+}
+
+/// The status line after a send to an app.
+fn report_app(app: &mut SolveApp, result: &Value) {
+    let path = result.get("path").and_then(Value::as_str).unwrap_or_default();
+    if let Some(e) = result.get("app_error").and_then(Value::as_str) {
+        return app.set_status(e.to_string(), true);
+    }
+    let Some(name) = result.get("app").and_then(Value::as_str) else { return };
+    // What was started, with its real values.
+    let command = result
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|a| apps::command_text(&a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()))
+        .unwrap_or_default();
+    let kept = result.get("copy").and_then(Value::as_bool) == Some(true) || result.get("format").and_then(Value::as_str) == Some("sc");
+    let mut line = if kept {
+        tr!("ui.sent_to_app_saved", app = name, path = path, command = &command)
+    } else {
+        tr!("ui.sent_to_app", app = name, command = &command)
+    };
+    if result.get("stl_fallback").and_then(Value::as_bool) == Some(true) {
+        line = format!("{line}. {}", tr!("ui.slicer_stl_fallback"));
+    }
+    // Bodies the exporter left out are named, in a warning that stays until it is dismissed.
+    let warnings: Vec<&str> =
+        result.get("warnings").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if warnings.is_empty() {
+        app.set_status(line, false);
+    } else {
+        app.set_status_sticky(format!("{line}\n{}", warnings.join("\n")));
+    }
+}
+
+/// Per frame: look for the exit of the app just started. One that ended with an error is said in
+/// the status line; one still running after a few seconds is left alone.
+pub fn tick_app_exit(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(pid) = app.app_exit.as_ref().map(|w| w.pid) else { return };
+    if let Some(exit) = apps::take_exit(pid) {
+        if let Some(w) = app.app_exit.take()
+            && let Some(problem) = exit.problem(&w.name, &w.path)
+        {
+            app.set_status(problem, true);
+        }
+        return;
+    }
+    if app.app_exit.as_ref().is_some_and(|w| web_time::Instant::now() >= w.until) {
+        app.app_exit = None;
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,7 +1341,7 @@ mod tests {
         app.start("file.send_to_slicer");
         assert!(app.dialog.is_none(), "no dialog to choose a slicer in");
         assert!(matches!(&app.status, Some((_, _, true))));
-        app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         assert!(available(&app));
     }
 
@@ -962,7 +1378,7 @@ mod tests {
     #[test]
     fn the_menu_entries_always_ask_and_a_script_with_a_slicer_does_not() {
         let (mut app, seen, mut params) = app_with_fake_slicer("ask");
-        app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         app.run("select.set", json!({"items": [{"type": "body", "name": "Part"}]})).unwrap();
         // Last time's slicer is remembered and bodies are selected: still the picker, with it pre-selected.
         let key = params["slicer"].as_str().unwrap().to_string();
@@ -1249,6 +1665,151 @@ mod tests {
         assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
     }
 
+    /// A program added by hand beside found installs that detection labelled (Linux and Windows
+    /// style): the added one gets its folder, the found ones keep their labels, every slicer keeps
+    /// its own name (which says what kind of slicer it is, whatever folder the label shows), and a
+    /// remembered install that is gone is not taken for another while two remain.
+    #[cfg(unix)]
+    #[test]
+    fn an_added_program_beside_labelled_installs_gets_its_folder_and_they_keep_theirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-linux-{}", std::process::id()));
+        let program = |dir: &str| {
+            let path = root.join(dir).join("prusa-slicer");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let found = |id: &str, name: &str, command: &[&str]| slicers::Slicer {
+            id: id.into(),
+            name: name.into(),
+            command: command.iter().map(|c| c.to_string()).collect(),
+            icon: None,
+            prusa_major: None,
+        };
+        let flatpak = found("prusa#comprusa3dprusaslicer", "PrusaSlicer (Flatpak)", &["flatpak", "run", "com.prusa3d.PrusaSlicer"]);
+        let appimage = found("prusa#appimage-1f", "PrusaSlicer (AppImage)", &["/home/me/Apps/PrusaSlicer.AppImage"]);
+        let added = program("Gcode tools");
+        let mut menu = SlicerMenu { detected: vec![flatpak, appimage.clone()], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&added));
+        let entries = menu.entries();
+        let listed: Vec<(&str, &str)> = entries.iter().map(|e| (e.key.as_str(), e.label.as_str())).collect();
+        assert_eq!(
+            listed,
+            [
+                (added.as_str(), "PrusaSlicer (Gcode tools)"),
+                ("prusa#comprusa3dprusaslicer", "PrusaSlicer (Flatpak)"),
+                ("prusa#appimage-1f", "PrusaSlicer (AppImage)")
+            ]
+        );
+        // The label is only shown: the added program is still PrusaSlicer, with its formats and flags.
+        assert_eq!((entries[0].slicer.name.as_str(), entries[0].slicer.target().id), ("PrusaSlicer", "prusa"));
+        // Two found installs, one of them listed as the user's: a remembered third that is gone is neither.
+        let twin = program("bin");
+        let twin_found = found("prusa#prusaslicer", "PrusaSlicer (system)", &[&twin]);
+        let mut menu = SlicerMenu { detected: vec![appimage, twin_found.clone()], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&twin));
+        assert_eq!(menu.key_for("prusa#gone"), None);
+        // With only the twin left, it is the one, under the user's key.
+        let mut menu = SlicerMenu { detected: vec![twin_found], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&twin));
+        assert_eq!(menu.key_for("prusa#gone"), Some(twin.clone()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #29522 as on a real Mac: PrusaSlicer 3.0 found in /Applications, and 2.9.7 from the Original Prusa
+    /// Drivers both found and added by hand. Detection has already named the found ones by version,
+    /// so the added one, listed in place of its found twin, must get its version too.
+    #[test]
+    fn a_slicer_both_found_and_added_shows_its_version_beside_another_found_install() {
+        let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-real-{}", std::process::id()));
+        let bundle = |dir: &str, version: &str| {
+            let app = root.join(dir).join("PrusaSlicer.app");
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            let plist = format!(
+                "<plist><dict><key>CFBundleShortVersionString</key><string>PrusaSlicer PrusaSlicer-{version}</string><key>CFBundleVersion</key><string>PrusaSlicer-{version}</string></dict></plist>"
+            );
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app.to_str().unwrap().to_string()
+        };
+        let (drivers, alpha) = (bundle("Original Prusa Drivers", "2.9.7"), bundle("Applications", "3.0.0-alpha11"));
+        let found = |id: &str, name: &str, app: &str| slicers::Slicer {
+            id: id.into(),
+            name: name.into(),
+            command: vec!["open".into(), "-a".into(), app.into()],
+            icon: None,
+            prusa_major: None,
+        };
+        // As detection names them when it finds both.
+        let detected =
+            vec![found("prusa#prusaslicer", "PrusaSlicer 2.9.7", &drivers), found("prusa#prusaslicer2", "PrusaSlicer 3.0.0-alpha11", &alpha)];
+        let mut menu = SlicerMenu { detected, ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&drivers));
+        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.label, e.user)).collect();
+        assert_eq!(
+            listed,
+            [
+                (drivers.clone(), "PrusaSlicer 2.9.7".to_string(), true),
+                ("prusa#prusaslicer2".to_string(), "PrusaSlicer 3.0.0-alpha11".to_string(), false)
+            ]
+        );
+        // The added one alone, with only a plainly named found install of another slicer: names as they are.
+        let orca = found("orca", "OrcaSlicer", "/Applications/OrcaSlicer.app");
+        let mut menu = SlicerMenu { detected: vec![orca], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&drivers));
+        let names: Vec<String> = menu.entries().into_iter().map(|e| e.label).collect();
+        assert_eq!(names, ["PrusaSlicer", "OrcaSlicer"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #29522: a PrusaSlicer added by hand and another found one both read by their versions, a found
+    /// one the user also added is listed once, as theirs, and deleting it chooses that install again.
+    #[test]
+    fn slicers_with_the_same_name_are_told_apart_and_one_added_and_found_is_listed_once() {
+        let root = std::env::temp_dir().join(format!("solidcraft-slicer-menu-{}", std::process::id()));
+        let bundle = |dir: &str, version: &str| {
+            let app = root.join(dir).join("PrusaSlicer.app");
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            let plist =
+                format!("<plist><dict><key>CFBundleShortVersionString</key><string>PrusaSlicer PrusaSlicer-{version}</string></dict></plist>");
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app.to_str().unwrap().to_string()
+        };
+        let (added, other) = (bundle("drivers", "2.9.7"), bundle("alpha", "3.0.0-alpha11"));
+        let found = |id: &str, app: &str| slicers::Slicer {
+            id: id.into(),
+            name: "PrusaSlicer".into(),
+            command: vec!["open".into(), "-a".into(), app.into()],
+            icon: None,
+            prusa_major: None,
+        };
+        let mut menu = SlicerMenu { detected: vec![found("prusa#a", &other), found("prusa#b", &added)], ..Default::default() };
+        menu.set_custom(std::slice::from_ref(&added));
+        let listed: Vec<(String, String, bool)> = menu.entries().into_iter().map(|e| (e.key, e.label, e.user)).collect();
+        // Both read by their versions: the found one had no label from detection to keep.
+        assert_eq!(
+            listed,
+            [(added.clone(), "PrusaSlicer 2.9.7".to_string(), true), ("prusa#a".to_string(), "PrusaSlicer 3.0.0-alpha11".to_string(), false)]
+        );
+        // The found one, remembered from before it was added, is the user's entry now.
+        assert_eq!(menu.key_for("prusa#b"), Some(added.clone()));
+        // Deleting the user's entry chooses the same program, listed as found again, not the first row.
+        let mut deleted = SlicerMenu { detected: menu.detected.clone(), ..Default::default() };
+        deleted.set_custom(std::slice::from_ref(&added));
+        assert_eq!(deleted.remove_custom(&[], &added).as_deref(), Some("prusa#b"));
+        // A program that is not found: the first row.
+        let mut alone = SlicerMenu { detected: vec![found("prusa#a", &other)], ..Default::default() };
+        alone.set_custom(std::slice::from_ref(&added));
+        assert_eq!(alone.remove_custom(&[], &added).as_deref(), Some("prusa#a"));
+        // Deleted again, with the other install gone: the found one is back under its plain name.
+        menu.detected.remove(0);
+        menu.set_custom(&[]);
+        let listed: Vec<(String, String)> = menu.entries().into_iter().map(|e| (e.key, e.label)).collect();
+        assert_eq!(listed, [("prusa#b".to_string(), "PrusaSlicer".to_string())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn send_to_slicer_asks_for_bodies_and_a_slicer_and_uses_chosen_format() {
         let k = SaveMesh {
@@ -1262,6 +1823,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            app: AppMode::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         assert!(commands(&k, std::slice::from_ref(&input)).is_err());
@@ -1295,7 +1857,7 @@ mod tests {
 
     fn entries(ids: &[&str]) -> Vec<Entry> {
         let slicer = |id: &str| slicers::Slicer { id: id.into(), name: id.into(), command: vec![id.into()], icon: None, prusa_major: None };
-        ids.iter().map(|id| Entry { key: (*id).into(), slicer: slicer(id), user: false }).collect()
+        ids.iter().map(|id| Entry { key: (*id).into(), slicer: slicer(id), label: (*id).into(), user: false }).collect()
     }
 
     fn sending(slicer: &str) -> SaveMesh {
@@ -1310,6 +1872,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            app: AppMode::default(),
         }
     }
 
@@ -1405,6 +1968,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            app: AppMode::default(),
         };
         let (_, sent) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
         assert_eq!(sent.get("quality"), None, "sending has no quality row: the default applies");
@@ -1439,6 +2003,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            app: AppMode::default(),
         };
         let offer = |h: &mut crate::scenario::Harness| {
             // One file picker at a time: the STEP export finishes before the mesh asks.
@@ -1545,7 +2110,7 @@ mod tests {
         for (name, x) in [("One", 0), ("Two", 20)] {
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
         }
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.start("file.send_to_slicer");
         let all = body_picks(&h.app, false);
         h.app.dialog.as_mut().unwrap().inputs[0].items = all;
@@ -1603,7 +2168,7 @@ mod tests {
             h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap_or_default()
         };
         let mut h = crate::scenario::Harness::new();
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
         let one = vec![Sel::Body { name: "One".into() }];
         assert!(h.app.preferences.export_selects_only_body, "on by default");
@@ -1622,6 +2187,7 @@ mod tests {
                 copy: false,
                 copy_folder: String::new(),
                 copy_overwrite: false,
+                app: AppMode::default(),
             },
             &h.app.dialog.as_ref().unwrap().inputs,
         )
@@ -1678,6 +2244,114 @@ mod tests {
         h.app.status_sticky_at = Some(old);
         h.frames(3);
         assert!(h.app.status.as_ref().is_some_and(|s| s.0 == text), "a minute later the warning is still shown");
+    }
+
+    fn app_dialog(slicer: &str, format: &str) -> SaveMesh {
+        SaveMesh {
+            format: 0,
+            quality: 0,
+            open: true,
+            slicer: slicer.into(),
+            send_format: String::new(),
+            stale: false,
+            shown: None,
+            copy: false,
+            copy_folder: String::new(),
+            copy_overwrite: false,
+            app: AppMode { on: true, format: format.into(), adding: None },
+        }
+    }
+
+    #[test]
+    fn send_to_app_asks_for_an_app_and_a_format_and_a_design_copy_needs_no_bodies() {
+        let mut k = app_dialog("viewer", "step");
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        assert!(commands(&k, std::slice::from_ref(&input)).is_err(), "a mesh or STEP needs bodies");
+        input.items = vec![Sel::Body { name: "Part".into() }];
+        let sent = commands(&k, std::slice::from_ref(&input)).unwrap();
+        assert_eq!(sent, [("file.send_to_app".to_string(), json!({"target": "viewer", "format": "step", "bodies": ["Part"]}))]);
+        assert_eq!(command_id(&k), "file.send_to_app");
+        k.app.format = "sc".into();
+        let none = SelInput::new("Bodies", BODIES, true);
+        assert!(ready_for(&k, std::slice::from_ref(&none)) && !ready(std::slice::from_ref(&none)));
+        assert_eq!(commands(&k, std::slice::from_ref(&none)).unwrap()[0].1, json!({"target": "viewer", "format": "sc"}));
+        k.slicer = String::new();
+        assert!(commands(&k, std::slice::from_ref(&input)).is_err(), "an app has to be chosen");
+        // While the Add app… form is open, Send is off and sends nothing.
+        let mut adding = app_dialog("viewer", "sc");
+        adding.app.adding = Some(AddApp::default());
+        assert!(!ready_for(&adding, std::slice::from_ref(&none)) && !ready_for(&adding, std::slice::from_ref(&input)));
+        assert!(commands(&adding, std::slice::from_ref(&input)).is_err());
+        adding.app.adding = None;
+        assert!(ready_for(&adding, std::slice::from_ref(&none)));
+    }
+
+    #[test]
+    fn the_status_of_an_app_send_names_what_the_export_left_out() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        report_app(&mut app, &json!({"path": "/t/x.3mf", "app": "Viewer", "command": ["/v", "/t/x.3mf"], "format": "3mf"}));
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains("Viewer") && !s.0.contains("Pin")));
+        report_app(&mut app, &json!({"path": "/t/x.3mf", "app": "Viewer", "format": "3mf", "warnings": ["Pin: could not be meshed, left out"]}));
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains("Viewer") && s.0.contains("Pin: could not be meshed")), "{:?}", app.status);
+    }
+
+    #[cfg(unix)]
+    fn script(tag: &str) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("solidcraft-add-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("viewer");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, program.to_string_lossy().into_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_app_keeps_a_program_and_refuses_a_shell_and_a_leading_name() {
+        let (dir, program) = script("add");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut k = app_dialog("", "");
+        let refused = |app: &mut SolveApp, k: &mut SaveMesh, form: AddApp| add_app(app, k, &form).is_err();
+        assert!(refused(&mut app, &mut k, AddApp { program: "/bin/sh".into(), name: "Shell".into(), ..AddApp::default() }));
+        assert!(refused(&mut app, &mut k, AddApp { name: "No program".into(), ..AddApp::default() }));
+        let leading = AddApp { program: program.clone(), name: "Leading".into(), args: "{name}\n{file}".into(), ..AddApp::default() };
+        assert!(refused(&mut app, &mut k, leading), "a name at the start of an argument could become an option");
+        assert!(app.preferences.app_targets.is_empty());
+        let form = AddApp {
+            program: program.clone(),
+            name: "My Viewer".into(),
+            args: "--title={name}\n\n{file}".into(),
+            default: 2,
+            takes: [true, false, false, false, true],
+        };
+        add_app(&mut app, &mut k, &form).unwrap();
+        let t = &app.preferences.app_targets[0];
+        assert_eq!((t.id.as_str(), t.name.as_str(), t.default_format.as_str()), ("myviewer", "My Viewer", "step"));
+        assert_eq!(t.args, ["--title={name}", "{file}"].map(String::from));
+        assert_eq!(t.formats, ["3mf", "step", "sc"].map(String::from));
+        assert_eq!((k.slicer.as_str(), k.app.format.as_str()), ("myviewer", "step"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Running the command from the app starts what the user added in the preferences, and nothing
+    /// else; the reply names the command that was started.
+    #[cfg(unix)]
+    #[test]
+    fn the_app_runs_send_to_app_only_for_what_the_user_added() {
+        let (dir, program) = script("run");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
+        let params = json!({"target": "viewer", "bodies": ["Part"], "wait": 3000});
+        assert!(app.run("file.send_to_app", params.clone()).is_err(), "nothing was added");
+        app.preferences.app_targets =
+            vec![solidcraft_engine::apps::AppTarget { id: "viewer".into(), name: "Viewer".into(), program, ..Default::default() }];
+        // The list of apps is process-wide and every command sets it: another test may reset it first.
+        let sent = (0..200).find_map(|_| app.run("file.send_to_app", params.clone()).ok()).expect("the added app is started");
+        assert_eq!((sent["app"].as_str(), sent["exit_code"].as_i64()), (Some("Viewer"), Some(0)), "{sent}");
+        assert_eq!(sent["command"].as_array().and_then(|c| c.last()), Some(&sent["path"]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The status after a save or a send names the file. A file named like an English engine

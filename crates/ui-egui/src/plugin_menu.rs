@@ -2896,8 +2896,12 @@ pub(crate) fn poll(app: &mut SolveApp) {
             },
         };
         if value.get("ok") != Some(&Value::Bool(true)) {
-            let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
-            app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            if let Some(reason) = panel_refusal_reason(&value) {
+                app.set_localized_status(reason, false);
+            } else {
+                let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
+                app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            }
             continue;
         }
         // A requested form can hold picks from the action's own design: it opens once that design
@@ -2928,6 +2932,39 @@ pub(crate) fn poll(app: &mut SolveApp) {
         }
         poll_dialog(app, id);
     }
+}
+
+/// A normal refusal (`invalid-input` or `unsupported`) from a plugin panel action's entry:
+/// its reason is shown as a plain message, not as a failure offering a bug report (#29069).
+/// Host-internal wire and package fields stay real failures.
+fn panel_refusal_reason(reply: &Value) -> Option<String> {
+    let plugin_error = reply.get("plugin_error")?;
+    let kind = plugin_error.get("kind").and_then(Value::as_str)?;
+    match kind {
+        "invalid_input" => {
+            if plugin_error.get("field").and_then(Value::as_str).is_some_and(is_host_wire_field) {
+                return None;
+            }
+        }
+        "unsupported" => {}
+        _ => return None,
+    }
+    let reason = plugin_error
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| reply.get("error").and_then(Value::as_str).map(str::trim).filter(|reason| !reason.is_empty()))
+        .unwrap_or_else(|| tr!("ui.plugin_no_result"));
+    Some(reason.to_owned())
+}
+
+/// Host-detected package and wire fields whose `invalid-input` errors indicate a broken plugin
+/// protocol exchange rather than a normal user-facing refusal.
+fn is_host_wire_field(field: &str) -> bool {
+    matches!(field, "component" | "stack_bytes" | "approval" | "result" | "ui" | "ui_event" | "form" | "progress")
+        || field.starts_with("ui.")
+        || field.starts_with("user-storage")
 }
 
 fn poll_dialog(app: &mut SolveApp, id: u64) {
@@ -3044,9 +3081,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_picks(app);
     poll_hooks(app, ctx);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
+    // The first dialog takes the docked feature card, like a built-in tool, unless a built-in
+    // tool's dialog holds it; any other open dialog floats.
+    // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
+    let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         let id = dialog.id;
-        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog);
+        let docked = std::mem::take(&mut dock_free);
+        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked);
         if !stays {
             continue;
         }
@@ -3079,9 +3121,39 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
     if remember_position { id.with((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.session)) } else { id.with(dialog.id) }
 }
 
+/// The docked feature card a dialog is drawn in, where built-in tools draw theirs: the card, its
+/// drag key, how far it was dragged and where it docks. None when the view has no room for one.
+/// The drag belongs to the window: with "remember position" a reopened entry keeps it.
+fn docked_card<'a>(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    window_id: egui::Id,
+    title: &'a str,
+) -> Option<(ui_kit::Panel<'a>, String, egui::Vec2, egui::Pos2)> {
+    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    if !vp.is_finite() || !vp.is_positive() {
+        return None;
+    }
+    let placement = crate::shell::editor_space(app, vp);
+    let side = crate::frame::Side::Right;
+    let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
+    let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
+    let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
+    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let t = solidcraft_theme::Tokens::get();
+    let grow_key = window_id.with("label_grow");
+    let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
+    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
+        .width((t.form_card_width + label_grow).min(max_width))
+        .grow_label(grow_key);
+    Some((panel, drag_key, moved, docked))
+}
+
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
 /// that asks for the viewport's picks.
-fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog) -> (bool, bool, Claim) {
+fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog, docked: bool) -> (bool, bool, Claim) {
     if dialog.session != app.session.uid
         && let Ok(mut validation) = dialog.validation.lock()
     {
@@ -3138,7 +3210,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         valid: ready.is_ok(),
         applying: running,
     };
-    let (closed, action) = ToolHost::window(ctx, dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position), header, actions, |ui| {
+    let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
+    let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
+    let mut draw = |ui: &mut egui::Ui| {
         if let Some(source) = &dialog.source {
             let name = dialog
                 .file
@@ -3182,7 +3256,26 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                 restore_defaults(dialog);
             }
         }
-    });
+    };
+    let (closed, action) = match docked_card {
+        Some((panel, drag_key, moved, docked)) => {
+            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
+            let mut shown = (false, ui_kit::Action::None);
+            let mut open = true;
+            let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
+                shown = host.show(ui, None, |ui| {
+                    draw(ui);
+                    ui_kit::ComputeStatus { text: None, busy: false, applying: running }
+                });
+            });
+            // Under the name a built-in tool's docked card goes by.
+            if let Some(card) = card {
+                crate::scenario::publish_rect("dialog:outer", card.response.rect);
+            }
+            (shown.0 || !open, shown.1)
+        }
+        None => ToolHost::window(ctx, window_id, header, actions, draw),
+    };
     if let Some(mut picker) = picker {
         take_picks(dialog, &picker, &app.session.doc.clone());
         if dialog.picker_fields != dialog.selection_keys() {

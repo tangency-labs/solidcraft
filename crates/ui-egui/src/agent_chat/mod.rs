@@ -222,7 +222,7 @@ fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
     limits.max_image_height = Some(20_000);
     limits.max_alloc = Some(1 << 30);
     reader.limits(limits);
-    let rgba = solidcraft_engine::upright_image::decode_upright(reader).ok()?.0.to_rgba8();
+    let rgba = solidcraft_engine::render::image_orientation::decode_upright(reader).ok()?.0.to_rgba8();
     let size = [usize::try_from(rgba.width()).ok()?, usize::try_from(rgba.height()).ok()?];
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
@@ -3981,11 +3981,13 @@ pub(crate) fn merge_undo(
         return 0;
     }
     let steps = undo.len() - first;
+    let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
     undo.truncate(first + 1);
     if let Some(s) = undo.get_mut(first) {
         s.label = label.to_string();
+        s.steps = grouped.max(1);
         s.section = s.section.take().or(section);
     }
     steps
@@ -4814,11 +4816,14 @@ pub fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    let looking = crate::worker::spawn("agent discovery", move || {
         let _ = tx.send(discover::detect());
         ctx.request_repaint();
     });
-    app.agent_chat.detecting = Some(rx);
+    // No thread to look on (#26214): nothing is being looked for, so it can be asked for again.
+    if looking.is_ok() {
+        app.agent_chat.detecting = Some(rx);
+    }
 }
 
 /// Choose the model for this chat (the header's model picker): the agent switches to it, and it is
