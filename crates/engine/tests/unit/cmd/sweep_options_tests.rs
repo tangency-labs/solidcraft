@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use serde_json::Value;
@@ -17,7 +18,7 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// A circle `C` (radius 10, curve `c`), a square `Q` (side 10, curves `a`…`d`) on XY, and a
 /// path `P`: a line 40 up the Z axis (`up`).
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
     run(&mut s, "sketch.finish", json!({}));
@@ -72,7 +73,7 @@ fn scaled_sweep_is_a_frustum() {
     assert!((a - lateral).abs() < 2e-3 * lateral, "sheet {a} vs {lateral}");
     // The options are saved with the feature and evaluate the same when reopened.
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     let again = measure(&reopened, "Frustum");
     assert!((again.volume - m.volume).abs() < 1e-9 * volume);
 }
@@ -93,7 +94,7 @@ fn sweep_path_across_sketches() {
     let m = measure(&s, "Across");
     assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     let again = measure(&reopened, "Across");
     assert!((again.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", again.volume);
 }
@@ -189,7 +190,7 @@ fn hostile_sweep_options_are_refused() {
 /// path: a 10 mm square face swept up a 40 mm line is a 10 x 10 x 40 column standing on it.
 #[test]
 fn a_sweep_from_a_body_face_sweeps_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
     // The XZ sketch's y runs down world Z: the line starts at the top face's centre.
@@ -219,7 +220,7 @@ fn a_sweep_from_a_body_face_sweeps_the_face() {
 /// design is left as it was.
 #[test]
 fn a_sweep_refuses_a_face_it_cannot_sweep() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
     run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, -50]], "ids": ["up"]}));
@@ -245,7 +246,7 @@ fn a_sweep_refuses_a_face_it_cannot_sweep() {
 /// projects references as construction, or the sketch would have no profile to sweep.
 #[test]
 fn a_sweep_from_a_body_face_works_with_construction_projections() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.project_construction = true;
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
@@ -266,7 +267,7 @@ fn a_sweep_from_a_body_face_works_with_construction_projections() {
 /// sideways, instead of standing off it by the half line the path's start lies away.
 #[test]
 fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.line", json!({"points": [[-22, -20], [22, -20]], "infer": false, "ids": ["l1"]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [22, -12], "start": [22, -20], "end": [30, -12], "id": "a1"}));
@@ -298,7 +299,7 @@ fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
 /// 4 x 3 profile at the middle of one of them, square to it, swept round the whole loop.
 #[test]
 fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // A rounded rectangle 60 x 40, corners r8, extruded 10: its top face is a closed loop of
     // eight edges, smooth all round.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
@@ -364,12 +365,12 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
 #[test]
 fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
     for scale in [1.0f64, 10.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60.0 * scale}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 30.0 * scale, "operation": "new", "body_name": "Can"}));
-        let want = 2.0 * PI * 54.0 * 288.0 * scale.powi(3);
+        let want = 2.0 * PI * 54.0 * 288.0 * scale.det_powi(3);
         let near = 2.0 * PI * 60.0 * scale * 1e-6;
         // The issue's profile on YZ (at 90°, its side as the issue draws it), then the same
         // rectangle at 180° and 270°: the plane's direction from the axis, and whether its side
@@ -421,7 +422,7 @@ fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
 /// (20, 0), (10, 0), (0, 0) and on along the line to (-15, 0): a 35 long bar.
 #[test]
 fn a_path_turns_a_spline_of_several_pieces_round_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 0], [20, 0]], "ids": ["s1"]}));
     run(&mut s, "sketch.line", json!({"points": [[-15, 0], [0, 0]], "infer": false, "ids": ["l1"]}));
@@ -441,7 +442,7 @@ fn a_path_turns_a_spline_of_several_pieces_round_whole() {
 /// sweep and what follows it keep working.
 #[test]
 fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [30, 20]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -467,7 +468,7 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
 /// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
 /// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
 fn holed_block(radius: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
     run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [12, 0], "minor_radius": 5, "axes": false}));
@@ -530,7 +531,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
     let fit: Vec<[f64; 3]> = (0..=8)
         .map(|i| {
             let t = PI + std::f64::consts::TAU * f64::from(i % 8) / 8.0;
-            [25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
+            [25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
         })
         .collect();
     let on_plane = json!({"feature": 1, "type": "construction"});
@@ -553,7 +554,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
                 "faces": [[-9.29397203630335, -26.191947234484033, 8.372395833333334]], "param_names": ["d2"]}
         ]
     });
-    let mut s = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
+    let mut s = crate::session_new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
     let check = |s: &Session| {
         let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
         assert!(errors.is_empty(), "{errors:?}");
@@ -564,7 +565,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
         assert!(strip < measure(s, "Body1").area / 100.0, "offset {strip}");
     };
     check(&s);
-    check(&Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
+    check(&crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
     // A new sweep along the spline follows it: one face.
     run(&mut s, "surface.sweep", json!({"sketch": "Sketch2", "curves": ["l1"], "path_sketch": "Sketch1", "path": ["w1"], "body_name": "New"}));
     assert_eq!(s.model.state().body("New").unwrap().body.face_count(), 1);
@@ -589,15 +590,15 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
 #[test]
 fn a_sweep_along_each_edge_of_a_coil_is_its_closed_form_or_refused() {
     let (r, big_r, p, n) = (0.5, 22.0, 8.0, 3.0);
-    let length = n * ((2.0 * PI * big_r).powi(2) + p * p).sqrt();
-    let mut s = Session::default();
+    let length = n * ((2.0 * PI * big_r).det_powi(2) + p * p).sqrt();
+    let mut s = crate::session();
     run(&mut s, "solid.coil", json!({"diameter": 40, "section_size": 4, "revolutions": 3, "pitch": 8, "body_name": "Spring"}));
     // A profile drawn on XZ.
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OnXZ"}));
     run(&mut s, "sketch.circle.center", json!({"center": [22, 0], "radius": r}));
     run(&mut s, "sketch.finish", json!({}));
     // Square to the helix where it starts: its direction there is (0, 2 pi R, p).
-    let t = (2.0 * PI * big_r).hypot(p);
+    let t = (2.0 * PI * big_r).det_hypot(p);
     run(
         &mut s,
         "sketch.create",
@@ -666,7 +667,7 @@ fn only_volume(s: &Session) -> f64 {
 /// `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)` = 466.26548 mm³.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     rounded_rectangle_and_profile(&mut s, 2.0);
     sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S").unwrap();
     let want = 4.0 * (2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI);
@@ -680,7 +681,7 @@ fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 /// centreline, `(2 w) (104 + 4 pi)`.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_1e_6_inside_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let w = 2.0 - 1e-6;
     rounded_rectangle_and_profile(&mut s, w);
     let built = sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S");
@@ -697,7 +698,7 @@ fn a_closed_sweep_whose_inner_edge_lies_1e_6_inside_the_corner_centres_builds() 
 fn a_closed_sweep_whose_inner_edge_lies_8e_6_to_1_2e_5_inside_the_corner_centres_builds() {
     let mut failed = String::new();
     for delta in [6e-6, 8e-6, 9e-6, 1e-5, 1.2e-5, 1.5e-5] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let w = 2.0 - delta;
         rounded_rectangle_and_profile(&mut s, w);
         match sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S") {
@@ -718,7 +719,7 @@ fn a_closed_sweep_whose_inner_edge_lies_8e_6_to_1_2e_5_inside_the_corner_centres
 /// too) is still the exact piecewise sweep: `4 (36 + 16 + 36 + 2 pi)`.
 #[test]
 fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     rounded_rectangle_and_profile(&mut s, 2.0);
     sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3"], "S").unwrap();
     let want = 4.0 * (36.0 + 16.0 + 36.0 + 2.0 * PI);
@@ -758,14 +759,14 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 #[test]
 fn hole_touches_the_floor_of_a_swept_groove() {
     let (big_r, radius, straight, height) = (4.0_f64, 3.1_f64, 6.0_f64, 20.0_f64);
-    let b = (radius / big_r).sqrt().asin();
-    let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
-    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
-        + (32.0 / 3.0) * big_r.powi(3) * k;
+    let b = (radius / big_r).sqrt().det_asin();
+    let k = b / 8.0 - (4.0 * b).det_sin() / 32.0 - (2.0 * b).det_sin().det_powi(3) / 24.0;
+    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.det_powi(3) - PI * radius * radius * (height - straight)
+        + (32.0 / 3.0) * big_r.det_powi(3) * k;
     // The expression above, not a measured volume.
     assert!((want - 31_236.592_990_994).abs() < 1e-9, "closed form {want}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20.0, 0.0], "p1": [20.0, 40.0]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -808,7 +809,7 @@ fn hole_touches_the_floor_of_a_swept_groove() {
     assert!((m.volume - want).abs() < 1e-3, "volume {} vs {want}", m.volume);
     assert_eq!(m.shells, 1, "shells {}", m.shells);
     assert!(m.area.is_finite(), "area {}", m.area);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let again = measure(&reopened, "B");
     assert!((again.volume - m.volume).abs() < 1e-9 * m.volume, "reopened volume {} vs {}", again.volume, m.volume);
     assert!(again.area.is_finite(), "reopened area {}", again.area);
@@ -820,7 +821,7 @@ fn hole_touches_the_floor_of_a_swept_groove() {
 /// projected sketch) so later pocket extrudes and fillets stay fast.
 #[test]
 fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = 4.0_f64;
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
     run(&mut s, "sketch.line", json!({"points": [[r, 0.0], [40.0 - r, 0.0]]}));
@@ -924,7 +925,7 @@ fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
             feature.as_object_mut().unwrap().remove("whole_curves");
         }
     }
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "a sweep saved before keeps its walls");
     run(
         &mut reopened,
@@ -932,7 +933,7 @@ fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
         json!({"feature": "WholeSweep", "command": "solid.sweep", "params": {"sketch": "SP", "path_sketch": "P", "path": ["up"], "operation": "new", "body_name": "Whole"}}),
     );
     assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "Edit Feature keeps the walls the sweep has");
-    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(faces(&cold, "Whole"), 1 + 3 + 2);
 }
 

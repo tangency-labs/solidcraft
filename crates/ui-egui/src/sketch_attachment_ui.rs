@@ -5,8 +5,9 @@ use crate::tool_form::{Control, Field};
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::doc::face_anchor::plane_face_anchor;
-use solidcraft_engine::doc::{EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
+use solidcraft_engine::doc::{Document, EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -57,8 +58,12 @@ pub struct Draft {
     pub author_path: Option<Vec<u64>>,
     pub flip: Flip,
     /// `sketch.redefine`'s `offset` as typed: a length or expression along the new plane's
-    /// normal; empty puts the sketch on the plane itself (#28821).
+    /// normal; empty puts the sketch on the plane itself (#28821). It opens at zero in the
+    /// design's unit, as the other dialogs' offset fields do (#30098).
     pub offset: String,
+    /// The zero the Offset field opened with. Left as it is, it sends no offset, as an empty
+    /// field does, even when the design's unit changes while the panel is open.
+    zero: String,
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
@@ -73,6 +78,7 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
+        let zero = crate::length_input::default(&app.session.doc, "0");
         Self {
             sketch,
             candidate: None,
@@ -80,7 +86,8 @@ impl Draft {
             error: None,
             author_path,
             flip: Flip::Auto,
-            offset: String::new(),
+            offset: zero.clone(),
+            zero,
             taken: picked_plane(app),
         }
     }
@@ -91,7 +98,7 @@ impl Draft {
         self.error = None;
     }
 
-    pub fn commands(&self) -> Option<Vec<(String, Value)>> {
+    pub fn commands(&self, doc: &Document) -> Option<Vec<(String, Value)>> {
         let plane = self.candidate.as_ref()?;
         let mut params = json!({"sketch":self.sketch,"plane":plane});
         if let Some(path) = &self.author_path {
@@ -103,8 +110,11 @@ impl Draft {
             params["flip"] = flip;
         }
         let offset = self.offset.trim();
-        if !offset.is_empty() {
-            params["offset"] = json!(offset);
+        // The untouched zero is no offset, as an empty field is: the sketch goes on the plane
+        // itself, with no offset input to name.
+        if !offset.is_empty() && offset != self.zero {
+            // A bare number is in the design's unit; the command reads bare lengths as mm.
+            params["offset"] = json!(crate::length_input::expression(doc, offset, Kind::Length));
         }
         Some(vec![("sketch.redefine".into(), params)])
     }
@@ -141,7 +151,7 @@ pub fn clear(app: &mut SolveApp) {
 
 pub fn commands(app: &SolveApp) -> Option<Vec<(String, Value)>> {
     let draft = app.tree.redefine_draft.as_ref()?;
-    (app.tree.redefine == Some(draft.sketch)).then(|| draft.commands()).flatten()
+    (app.tree.redefine == Some(draft.sketch)).then(|| draft.commands(&app.session.doc)).flatten()
 }
 
 fn attachment(app: &SolveApp, sketch: u64) -> FaceAttachmentStatus {
@@ -174,10 +184,12 @@ fn picked_plane(app: &SolveApp) -> Option<Sel> {
 fn pick(app: &SolveApp, selection: &Sel) -> Option<(Value, String)> {
     match selection {
         Sel::Face { .. } => Some((face_plane(app, selection)?, face_label(app, selection))),
-        Sel::Plane { name } => {
-            let known = Plane::named(name).is_some()
-                || app.session.doc.find_feature(name).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
-            known.then(|| (json!(name), app.preferences.origin_plane_names.label(name).to_owned()))
+        Sel::Plane { name, feature } => {
+            // A construction plane by its id when the pick carries one: another can share its name (#28984).
+            let key = Sel::pick_key(name, *feature);
+            let known = (feature.is_none() && Plane::named(name).is_some())
+                || app.session.doc.find_feature(&key).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
+            known.then(|| (json!(key), app.preferences.origin_plane_names.label(name).to_owned()))
         }
         _ => None,
     }
@@ -203,6 +215,10 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
             PlaneRef::Origin { name } => tr!("sketch_panel.plane_origin", plane = name),
             PlaneRef::Construction { feature, .. } => {
                 doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
+            }
+            // A sketch's plane: the sketch, by name, as a construction plane is.
+            PlaneRef::Sketch { sketch } => {
+                doc.feature(sketch.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
             }
             PlaneRef::Offset { base: b, distance } => tr!("sketch_panel.plane_offset", plane = &base(b), distance = distance),
             PlaneRef::AtAngle { base: b, angle, .. } => tr!("sketch_panel.plane_angle", plane = &base(b), angle = angle),
@@ -302,7 +318,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         cancel = true;
         app.esc_handled = true;
     }
-    if apply && let Some(commands) = draft.commands() {
+    if apply && let Some(commands) = draft.commands(&app.session.doc) {
         for (command, params) in commands {
             match app.run(&command, params) {
                 Ok(_) => cancel = true,

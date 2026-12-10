@@ -253,3 +253,50 @@ jobs:
           cargo test --profile goldens -p goldens --lib -- --ignored --exact
           solidcraft::tests::every_case_reaches_a_verdict_without_a_harness_error
           solidcraft::tests::deferrals_name_a_registered_unit
+
+  # A red night is easy to miss: the slow checks and the goldens crate's tests fail silently,
+  # and the results job only reports moved rows. After a scheduled run, one open issue labelled
+  # `nightly-red` names the jobs that failed (a comment on each later red night), and the first
+  # green night closes it. Runs no tests itself.
+  alert:
+    name: SolidCore nightly alert
+    needs: [results, goldens-tests, slow]
+    if: always() && github.event_name == 'schedule'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the nightly-red issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULTS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          title="SolidCore nightly is failing"
+          label="nightly-red"
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | .key' <<<"$RESULTS")
+          unfinished=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "failure") | "\(.key) (\(.value.result))"' <<<"$RESULTS")
+          issue=$(gh issue list --state open --label "$label" --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")] | first | .number // empty")
+          if [ -n "$failed" ]; then
+            body="The SolidCore nightly on ${SHA:0:9} failed: $RUN_URL
+
+          Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --title "$title" --label "$label" --label ci --body "$body
+
+          This issue is opened and updated by the SolidCore nightly (the alert job in .github/workflows/solidcore-nightly.yml) and closed by the first scheduled run that passes."
+            fi
+          elif [ -z "$unfinished" ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --comment "The SolidCore nightly on ${SHA:0:9} passed: $RUN_URL"
+            fi
+            echo "The nightly passed."
+          else
+            echo "Nothing failed, but not every job finished: $unfinished. The issue is left as it is."
+          fi

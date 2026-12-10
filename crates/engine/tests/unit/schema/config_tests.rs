@@ -51,6 +51,9 @@ fn strict_keeps_todays_errors() {
         ("config.configure", json!({"params": ["W", 1]})),
         ("config.configure", json!({"params": "Nope"})),
         ("config.configure", json!({"features": {"Block": true}})),
+        ("config.configure", json!({"features": [true]})),
+        ("config.configure", json!({"features": [-1]})),
+        ("config.configure", json!({"features": 99_999})),
         ("config.configure", json!({"materials": ["Nope"]})),
         ("config.configure", json!({"component_appearances": null})),
         ("config.configure", json!({"component_appearances": [true]})),
@@ -74,6 +77,9 @@ fn strict_keeps_todays_errors() {
         ("config.column", json!({"material": 5})),
         ("config.column", json!({"param": "Nope"})),
         ("config.column", json!({"feature": "Nope"})),
+        ("config.column", json!({"feature": true})),
+        ("config.column", json!({"feature": -1})),
+        ("config.column", json!({"feature": 99_999})),
         ("config.column", json!({"joint": null})),
         ("config.column", json!({"joint": true})),
         ("config.column", json!({"joint": -1})),
@@ -127,7 +133,7 @@ fn always(id: &str, parameter: &str, expression: &str) -> Value {
 fn strict_keeps_the_rule_moves_errors() {
     for p in [json!({"id": "r1"}), json!({"id": "r1", "index": -1}), json!({"id": "r1", "index": "0"}), json!({"id": "r1", "index": 5})] {
         let error = |level: ParamCheck| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             configured(&mut s);
             run(&mut s, "config.rule", json!({"rule": always("r1", "W", "15 mm")}));
             s.param_check = level;
@@ -166,6 +172,11 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
     check(input_schema_for::<ConfigColumnParams>(), json!({"folder": 3}), true);
     check(input_schema_for::<ConfigColumnParams>(), json!({"folder": ""}), false);
     check(input_schema_for::<ConfigColumnParams>(), json!({"param": null}), false);
+    // A feature by id too: two features may share a name.
+    check(input_schema_for::<ConfigColumnParams>(), json!({"feature": 3}), true);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"feature": -3}), false);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"features": ["Block", 3]}), true);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"features": [true]}), false);
     check(input_schema_for::<ConfigRowEditParams>(), json!({"name": "R", "values": {"param:W": "20 mm", "suppress:Block": true}}), true);
     check(input_schema_for::<ConfigRowEditParams>(), json!({"values": {}}), false);
     check(input_schema_for::<ConfigRuleParams>(), json!({"rule": always("r1", "W", "1")}), true);
@@ -187,7 +198,7 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
 /// key it did not recognise.
 #[test]
 fn a_column_without_a_target_names_the_targets_and_the_unknown_key() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "a", "expression": "5 mm"}));
     let refused = |s: &mut Session, p: Value| s.execute("config.column", &p).unwrap_err().to_string();
     let message = refused(&mut s, json!({"parameter": "a"}));

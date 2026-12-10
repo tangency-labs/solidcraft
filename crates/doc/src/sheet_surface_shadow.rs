@@ -22,6 +22,7 @@
 //! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
@@ -97,22 +98,22 @@ impl Fibers for Slab<'_> {
     fn depth(&self, p: Vec3) -> Option<Depth> {
         let q = self.from.point(p);
         let side = |inward: bool| if inward { -1.0 } else { 1.0 };
-        let rho = q.x.hypot(q.y);
+        let rho = q.x.det_hypot(q.y);
         let radial = Vec3::new(q.x / rho, q.y / rho, 0.0);
         let (w, deeper, at) = match *self.surface {
             Surface::Plane => (q.z, Vec3::Z, Vec2::new(q.x, q.y)),
             Surface::Cylinder { radius, material_inward } => {
                 let s = side(material_inward);
-                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.atan2(q.x), material_inward)))
+                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.det_atan2(q.x), material_inward)))
             }
             Surface::Cone { half_angle, material_inward } => {
                 // In the half plane through the axis: along the ruling, and off it.
-                let (sin, cos) = half_angle.sin_cos();
+                let (sin, cos) = half_angle.det_sin_cos();
                 let s = side(material_inward);
                 (
                     (rho * cos - q.z * sin) * s,
                     (radial * cos - Vec3::Z * sin) * s,
-                    Vec2::new(rho * sin + q.z * cos, turned(q.y.atan2(q.x), material_inward)),
+                    Vec2::new(rho * sin + q.z * cos, turned(q.y.det_atan2(q.x), material_inward)),
                 )
             }
         };
@@ -246,7 +247,7 @@ fn exact(curve: &RecordCurve, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) ->
     if !pts.iter().all(|x| (x.dist(center) - radius).abs() <= on) {
         return Vec::new();
     }
-    let angle = |x: Vec2| (x - center).y.atan2((x - center).x);
+    let angle = |x: Vec2| (x - center).y.det_atan2((x - center).x);
     let sweep: f64 = pts.iter().zip(pts.iter().skip(1)).map(|(a, b)| (angle(*b) - angle(*a) + PI).rem_euclid(TAU) - PI).sum();
     // Past a half turn, in halves: an arc's ends stay well apart.
     let n = if sweep.abs() > PI { 2 } else { 1 };
@@ -634,7 +635,7 @@ impl Reader<'_> {
             }
             let next = self.onto(f, p + dir * step, step * 4.0).and_then(|(g, _)| self.settle(f, g));
             let turned = next.and_then(|x| way(x, Some(dir)).map(|w| (x, w)));
-            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).cos()) else {
+            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).det_cos()) else {
                 if step <= self.tol * 10.0 {
                     return Err(lost());
                 }
@@ -659,7 +660,7 @@ impl Reader<'_> {
                 }
             }
             path.push(x);
-            if w.dot(dir) > (TAU / 160.0).cos() {
+            if w.dot(dir) > (TAU / 160.0).det_cos() {
                 step = (step * 1.5).min(self.step);
             }
             (p, dir) = (x, w);

@@ -1,6 +1,7 @@
 //! World-axis component dimensions use the same endpoints as the displayed measurement.
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -203,7 +204,8 @@ fn a_datum_plane_and_a_point_measure_their_distance() {
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
-    h.app.session.selection = vec![Sel::Plane { name: "XY".into() }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
+    h.app.session.selection =
+        vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
     h.app.start("inspect.measure");
     h.settle();
     let d = result(&h)["distance_mm"].as_f64().unwrap();
@@ -745,7 +747,7 @@ fn panel_with_a_row_of_holes() -> Harness {
 fn hole_wall(h: &Harness, x: f64) -> Sel {
     let st = crate::open_meshing::session_world(&h.app.session);
     let mesh = st.body("Panel").unwrap().mesh();
-    let on_wall = |p: &cad_values::Vec3| ((p.x - x).hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
+    let on_wall = |p: &cad_values::Vec3| ((p.x - x).det_hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
     let index =
         mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(tri, face)| mesh.tri(tri)?.iter().all(on_wall).then_some(*face as usize)).unwrap();
     Sel::Face { body: "Panel".into(), index, point: cad_values::Vec3::new(x + 1.5, 20.0, 2.5) }

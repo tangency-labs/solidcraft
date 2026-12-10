@@ -2610,6 +2610,35 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#29960): the domain [`Surface::evaluate`] clamps `uv` into, kind by kind
+    /// as it dispatches: past it the point and partials are those on its boundary. `None`
+    /// where the evaluation takes `uv` as given (out-of-bounds evaluation enabled, a
+    /// power-basis B-spline) or where the kind does not say (an offset surface, a STEP
+    /// surface, a surface in a volume).
+    ///
+    /// # Errors
+    ///
+    /// Those of making a lazy kind's NURB.
+    pub fn evaluation_domain(&self, k: &Kernel) -> Result<Option<Extent2d>> {
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::BSpline(s) => s.evaluation_domain(),
+            SurfaceKind::BallPatch(s) => s.net().evaluation_domain(),
+            SurfaceKind::ProceduralBlend(s) => s.evaluation_domain(k),
+            SurfaceKind::CurveBounded(s) => s.basis().evaluation_domain(k)?,
+            SurfaceKind::Plane(s) => s.evaluation_domain(),
+            SurfaceKind::Cone(s) => s.rev().base().evaluation_domain(),
+            SurfaceKind::SurfOfRevolution(s) => s.base().evaluation_domain(),
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluation_domain()
+            }
+            SurfaceKind::Sphere(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Torus(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Step(_) | SurfaceKind::SrfInVolume(_) | SurfaceKind::OffsetSurface(_) => {
+                None
+            }
+        })
+    }
+
     /// [`Surface::evaluate`] for a caller that ignores its status: the derivative array
     /// the evaluation leaves, `None` when it fails before writing it (the caller's
     /// array is unchanged).
