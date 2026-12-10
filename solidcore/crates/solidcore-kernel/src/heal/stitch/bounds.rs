@@ -249,10 +249,10 @@ fn validate(n: &Nurbs, range: Ivl) -> Result<()> {
     Ok(())
 }
 
-/// The exact rational polynomial on one nonempty knot span, restricted to `t` by interval
-/// blossoming. When `shift` is `Some(origin)`, returns an enclosure of `C(t) - origin`; when
-/// `None`, shifts internally around a point of the span so far-from-origin cancellation does not
-/// widen the box and adds that point back.
+/// Exact rational B-spline polynomial on one nonempty knot span `[a, b]`, evaluated in intervals
+/// over `t` after subtracting an `anchor` (either `shift` when supplied, or the first active
+/// control point when `shift` is `None`) via Boehm/de Boor blossoming (`t.lo` then `t.hi`
+/// inserted `p` times) so origin-distance rounding never bloats small spans.
 fn piece_blossom(n: &Nurbs, span: usize, t: Ivl, shift: Option<Point3>) -> Result<Box3> {
     let p = n.degree();
     let first = span
@@ -317,6 +317,8 @@ fn piece_blossom(n: &Nurbs, span: usize, t: Ivl, shift: Option<Point3>) -> Resul
                 return Err(invalid("unproved knot denominator"));
             }
             let alpha = (u - Ivl::from(at(n.knots(), i)?)) / denominator;
+            // On the selected span, the exact alpha is in [0, 1]. Intersecting
+            // with that proved range removes rounding spill, not geometric error.
             let alpha = Ivl::new(alpha.lo.max(0.0), alpha.hi.min(1.0));
             if !finite(alpha) {
                 return Err(invalid("invalid spline parameter enclosure"));
@@ -2763,7 +2765,6 @@ mod tests {
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING).is_err());
         assert!(curve_rate(&c, t, MAX_GEOMETRY_NESTING).is_err());
     }
-
     #[test]
     fn tight_bounds_for_tiny_far_rational_subspans_and_spline_vs_line() {
         use crate::curve::line::Line;
@@ -2822,6 +2823,45 @@ mod tests {
         assert!(
             gap < 1.0e-9,
             "expected tight spline-vs-line bound, got {gap}"
+        );
+    }
+
+    #[test]
+    fn tiny_arc_far_from_origin_stays_tight_to_chord_midpoint() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::eval::vec::VecExt;
+        let k = Kernel::default();
+        let circle: Curve = Ellipse::new_circle(
+            &k,
+            Point3::new(125.0, 110.0, 125.0),
+            Vec3::new(0.77, 0.0, -0.63).normalized().unwrap(),
+            Vec3::new(-0.63, 0.0, -0.77).normalized().unwrap(),
+            Extent1d::from_min_max(0.0, 360.0),
+            25.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .into();
+        let ivl = Extent1d::from_min_max(0.99953, 0.999543);
+        let p0 = circle.evaluate_point(&k, ivl.min()).unwrap();
+        let p1 = circle.evaluate_point(&k, ivl.max()).unwrap();
+        let mid = Point3::new(
+            0.5 * (p0.x + p1.x),
+            0.5 * (p0.y + p1.y),
+            0.5 * (p0.z + p1.z),
+        );
+        let chord = p0.distance(p1);
+        let bound = curve_to_point(&circle, &ivl, mid).unwrap();
+        assert!(
+            bound.is_finite() && bound <= 0.75 * chord,
+            "bound {bound:e} vs chord {chord:e}"
+        );
+        // the arc reaches both ends of the interval, so an enclosure covers the farther one; the
+        // allowance is a few rounding steps of coordinates near 125 mm
+        let reach = p0.distance(mid).max(p1.distance(mid));
+        assert!(
+            bound >= reach - 1e-12,
+            "bound {bound:e} does not reach the arc's ends, {reach:e} from the chord's midpoint"
         );
     }
 }

@@ -55,6 +55,7 @@ use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{FoldFor, FoldRefusal, FoldSide, auxiliary_side};
+use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -1097,9 +1098,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
 
-/// The notes and balloons on view `id` of `d`, turned `degrees` anticlockwise about its centre with it:
-/// their places are paper offsets from that centre, so they stay where they were on its picture. A
-/// note on the sheet stays.
+/// The notes, balloons, feature control frames and datum features on view `id` of `d`, turned
+/// `degrees` anticlockwise about its centre with it: their places (and a face's leader end) are paper
+/// offsets from that centre, so they stay where they were on its picture. A note on the sheet stays.
 fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     if degrees == 0.0 {
         return;
@@ -1113,6 +1114,25 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     for balloon in d.balloons.iter_mut().filter(|balloon| balloon.view == id) {
         let balloon = Arc::make_mut(balloon);
         balloon.at = turned(balloon.at);
+        if let Some(tip) = balloon.tip {
+            balloon.tip = Some(turned(tip));
+        }
+    }
+    // A face's leader ends at a place on paper from the view's centre too.
+    let turned_end = |controls: &mut Controls| {
+        if let Controls::Face { end, .. } = controls {
+            *end = turned(*end);
+        }
+    };
+    for frame in d.feature_frames.iter_mut().filter(|frame| frame.view == id) {
+        let frame = Arc::make_mut(frame);
+        frame.at = turned(frame.at);
+        turned_end(&mut frame.controls);
+    }
+    for datum in d.datum_features.iter_mut().filter(|datum| datum.view == id) {
+        let datum = Arc::make_mut(datum);
+        datum.at = turned(datum.at);
+        turned_end(&mut datum.controls);
     }
 }
 
@@ -1264,13 +1284,16 @@ fn configuration_of(s: &Session, chosen: &ConfigurationParam, cmd: &str) -> Resu
 }
 
 /// `chosen` as a view saves it, for `cmd`: assembled, or an exploded view of the design found by its
-/// id or name, as `explode.show` finds one.
+/// id or name, as `explode.show` finds one: a name several views share is refused with their ids.
 fn exploded_of(s: &Session, chosen: &ExplodedParam, cmd: &str) -> Result<Exploded> {
     let views = &s.doc.assembly.exploded;
     let found = match chosen {
         ExplodedParam::Assembled => return Ok(Exploded::Assembled),
         ExplodedParam::Id(id) => views.iter().find(|v| v.id == *id).ok_or_else(|| id.to_string()),
-        ExplodedParam::Name(name) => views.iter().find(|v| v.name == *name || v.id.to_string() == *name).ok_or_else(|| name.clone()),
+        ExplodedParam::Name(name) => {
+            let named = views.iter().filter(|v| v.name == *name || v.id.to_string() == *name).map(|v| (v.id, v));
+            crate::params::unique_reference(cmd, "exploded view", name, named)?.ok_or_else(|| name.clone())
+        }
     };
     found.map(|v| Exploded::View(v.id)).map_err(|key| bad(cmd, format!("no exploded view `{key}` in the design")))
 }
