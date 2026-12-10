@@ -100,8 +100,11 @@ impl PlaneGeom for Plane {
 /// on the rim). A disc or a ring has no points, only circles.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlatOutline {
+    /// The face's outward normal.
     pub normal: Vec3,
+    /// Its corners and the middles of its straight edges.
     pub points: Vec<Vec3>,
+    /// Its round edges: each circle's centre and a point on its rim.
     pub circles: Vec<(Vec3, Vec3)>,
 }
 
