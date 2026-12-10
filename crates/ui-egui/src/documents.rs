@@ -1889,6 +1889,8 @@ pub(crate) fn link_visible_cameras(app: &mut SolveApp, source: u64, camera: Came
         return;
     }
     let active = app.docs.views.active().id;
+    // The height the source shows, at the angle it is drawn with: each view has its own projection.
+    let shown = Camera { fov: drawn_fov(app, source, camera), ..camera }.half_height();
     for id in visible_view_ids(app).into_iter().filter(|id| *id != source) {
         let Some(view) = app.docs.views.get(id).filter(|view| view.kind == ViewKind::Model) else { continue };
         let mut to = if id == active { app.cam } else { view.spec.map_or(app.cam, |spec| spec.camera) };
@@ -1896,9 +1898,13 @@ pub(crate) fn link_visible_cameras(app: &mut SolveApp, source: u64, camera: Came
             (to.yaw, to.pitch, to.roll) = (camera.yaw, camera.pitch, camera.roll);
         }
         if zoom {
-            let scale = to.half_height() / to.distance;
-            if scale.is_finite() && scale > 0.0 {
-                to.distance = (camera.half_height() / scale).clamp(1e-3, 1e7);
+            let drawn = Camera { fov: drawn_fov(app, id, to), ..to };
+            let scale = drawn.half_height() / drawn.distance;
+            // No distance bound of its own: the source's distance already keeps the zoom's
+            // (`Camera::zoom_at`), and a Fit can leave it past 1e7 on a model kilometres across.
+            let distance = shown / scale;
+            if distance.is_finite() && distance > 0.0 {
+                to.distance = distance;
             }
         }
         if id == active {
@@ -1911,6 +1917,17 @@ pub(crate) fn link_visible_cameras(app: &mut SolveApp, source: u64, camera: Came
         }
         app.docs.views.set_spec(id, solidcraft_viewport::ViewSpec::new(to));
     }
+}
+
+/// The angle view `id` draws `camera` with: its own projection options, not the camera's stored
+/// angle (0 unless a saved view set one).
+fn drawn_fov(app: &mut SolveApp, id: u64, camera: Camera) -> f64 {
+    with_view_look(app, id, |app| {
+        let own = std::mem::replace(&mut app.cam, camera);
+        let fov = app.view_fov();
+        app.cam = own;
+        fov
+    })
 }
 
 pub(crate) fn align_linked_cameras(app: &mut SolveApp) {
@@ -5412,9 +5429,33 @@ mod tests {
         let zoomed = app.docs.views.get(other).unwrap().spec.unwrap().camera;
         assert_eq!(zoomed.yaw, changed.yaw);
         assert_eq!(zoomed.fov, perspective.fov);
-        assert!((zoomed.half_height() - app.cam.half_height()).abs() < 1e-9);
+        // Both views are drawn parallel: the other's stored angle is not what it shows, so the
+        // same distance shows the same height.
+        assert_eq!(zoomed.distance, app.cam.distance);
         assert_eq!(app.run("tab.view.equal_sizes", json!({"window":0})).unwrap()["shown"], 2);
         assert_eq!(app.run("tab.view.reset_cameras", json!({"window":0})).unwrap()["shown"], 2);
+    }
+
+    /// Linked zoom gives the views the size each one shows: a perspective view beside a parallel
+    /// one draws the model at the same height. A view framed past the zoom's 1e7 distance bound
+    /// (a model kilometres across) passes its height on as it is, not pulled to the bound.
+    #[test]
+    fn linked_zoom_matches_the_drawn_height_in_each_views_projection() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.run("tab.view.layout", json!({"layout":"side_by_side","window":0})).unwrap();
+        let active = app.docs.views.active().id;
+        let other = visible_view_ids(&app).into_iter().find(|id| *id != active).unwrap();
+        app.ui.perspective = true;
+        with_view_look(&mut app, other, |app| app.ui.perspective = false);
+        app.run("tab.view.link", json!({"window":0,"mode":"zoom"})).unwrap();
+        let drawn = |app: &mut SolveApp, id: u64| with_view_look(app, id, |app| crate::viewport::drawn_camera(app).half_height());
+        for distance in [80.0, 2e7] {
+            app.cam.distance = distance;
+            sync_linked_active(&mut app);
+            let (shown, linked) = (drawn(&mut app, active), drawn(&mut app, other));
+            assert!(shown < distance * 0.4, "distance {distance}: the shown view is drawn in perspective ({shown})");
+            assert!((linked - shown).abs() < 1e-9 * shown, "distance {distance}: the linked view shows {linked} beside {shown}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
