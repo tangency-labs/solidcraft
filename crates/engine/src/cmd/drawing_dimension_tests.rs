@@ -5273,6 +5273,28 @@ fn a_dimension_snaps_to_spacings_and_fractions_of_its_parallel_neighbours() {
     assert!(spacings <= 12, "{snaps}");
 }
 
+/// Only dimensions on its own sheet are its neighbours, and in a turned view they still count: a
+/// view turned a quarter turn snaps the same spacing along the sheet's other axis.
+#[test]
+fn its_neighbours_are_on_its_sheet_and_turn_with_its_view() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    top_edge(&mut s, view, 30.0);
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    let there = run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    run(&mut s, ADD, json!({"view": there, "kind": kind, "offset_mm": 16.0}));
+    // One neighbour on its sheet: spacings, but no gap to divide.
+    let snaps = snaps_of(&mut s, &id);
+    assert!(snaps["across"].as_array().unwrap().iter().all(|s| s["kind"] != "fraction"), "another sheet leaked in: {snaps}");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90.0}}));
+    let turned = snaps_of(&mut s, &id);
+    let unit = xy(&turned["unit"]);
+    assert!(unit.x.abs() < 1e-9 && (unit.y.abs() - 1.0).abs() < 1e-9, "{turned}");
+    let spaced = snap_point(&turned, "spacing", Some(json!(1)));
+    assert!((offset_dragged_to(&mut s, &id, spaced) - 23.0).abs() < 1e-9, "30 less 7, turned: {turned}");
+}
+
 /// A dimension whose text isn't dragged (a chain's members) has no snaps, and an id that isn't a
 /// dimension, or a request that isn't one, is refused in words.
 #[test]
