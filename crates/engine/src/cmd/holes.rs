@@ -18,7 +18,7 @@
 
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -243,8 +243,8 @@ fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Res
     let faces = BodyFaces::of(&b.body);
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
-    let mut names = None;
-    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, tolerance, &mut names)).collect();
+    let mut sources = Sources::default();
+    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, tolerance, &mut sources)).collect();
     found.sort_by(|a, c| {
         let (p, q) = (a.hole.center, c.hole.center);
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
@@ -388,7 +388,7 @@ fn one_hole(
     laid: &Run,
     classes: &EndClasses,
     tolerance: f64,
-    names: &mut Option<Arc<Vec<String>>>,
+    sources: &mut Sources,
 ) -> Option<Found> {
     let Run { first, narrowest, ref segments, lo, hi, r_lo, r_hi } = *laid;
     let axis = first.axis;
@@ -418,7 +418,7 @@ fn one_hole(
         .into_iter()
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
-    let (source_feature, thread) = match source_of(doc, b, narrowest, names) {
+    let (source_feature, thread) = match source_of(doc, b, narrowest, sources) {
         Some((f, t)) => (Some(f), t),
         None => (None, None),
     };
@@ -592,27 +592,38 @@ fn beyond(x: &Aabb3, p: Vec3, r: f64) -> bool {
     !x.is_empty() && x.min.is_finite() && x.max.is_finite() && p.is_finite() && x.distance_to(p) > r
 }
 
+/// What [`source_of`] reads once for a body's holes, when the first needs it: the body's face
+/// names, and the design's parameter values a thread given as a parameter comes to.
+#[derive(Default)]
+struct Sources {
+    names: Option<Arc<Vec<String>>>,
+    values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
+}
+
 /// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
 /// a hole feature that taps it.
-fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, names: &mut Option<Arc<Vec<String>>>) -> Option<(SourceFeature, Option<HoleThread>)> {
+fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>)> {
     let probe = bore.at + bore.axis * (bore.depth * 0.5) + bore.axis.any_perp() * (bore.d * 0.5);
     let (_, face) = b.body.face_and_dist_at(probe, ON_FACE_MM)?;
-    let names = names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
+    let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     let name = FaceName::parse(names.get(face)?).ok()?;
     let id = name.made_by().or_else(|| name.feature())?.0;
     let feature = doc.feature(id)?;
     let thread = match &feature.kind {
-        FeatureKind::Hole { thread: Some(designation), hand, thread_class, modeled, .. } => Some(HoleThread {
-            designation: designation.clone(),
-            hand: match hand {
+        FeatureKind::Hole { thread: Some(source), hand, thread_class, modeled, .. } => {
+            // The thread the hole is cut with: a text parameter or expression by the size it comes
+            // to now, and left-hand where its designation ends in `LH`, whatever hand is saved.
+            let values = sources.values.get_or_insert_with(|| doc.param_values().0);
+            let designation = doc.eval_thread_designation(source, values);
+            let left = solidcraft_doc::read_thread(&designation).is_ok_and(|t| t.left_hand);
+            let hand = match hand {
+                _ if left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Right => "right",
                 solidcraft_doc::thread_forms::ThreadHand::Left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Both => "both",
-            }
-            .into(),
-            class: thread_class.clone(),
-            modeled: *modeled,
-        }),
+            };
+            Some(HoleThread { designation, hand: hand.into(), class: thread_class.clone(), modeled: *modeled })
+        }
         _ => None,
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
