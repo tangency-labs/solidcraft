@@ -5188,21 +5188,16 @@ fn pick_text(
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
-    } else if custom_axis {
-        if let Some(axis) = stored_revolve_axis(&d.kind) {
-            match axis.get("at") {
-                // A kept edge or face of the model (one no longer found).
-                Some(at) => format!("Custom axis\nThe edge or face at {at}\nClick to select a replacement axis"),
-                None => format!(
-                    "Custom axis\nOrigin: {}\nDirection: {}\nClick to select a replacement axis",
-                    axis.get("origin").map(ToString::to_string).unwrap_or_default(),
-                    axis.get("dir").map(ToString::to_string).unwrap_or_default()
-                ),
-            }
+        if alignment.is_some() && !selected_text.is_empty() {
+            format!("{selected_text}\n{}", input_hint())
+        } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
+            // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
+            custom_axis_help(s, reference)
         } else {
-            hint(inp).to_string()
+            reference.to_string()
         }
+    } else if custom_axis {
+        stored_revolve_axis(&d.kind).map_or_else(|| hint(inp).to_string(), |axis| custom_axis_help(s, axis))
     } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
         format!("{selected_text}\n{}", input_hint())
     } else {
@@ -5211,6 +5206,35 @@ fn pick_text(
     // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
     let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
+}
+
+/// The tooltip of an Axis row that holds a saved axis no pick stands for: a line by its origin and
+/// direction, or a kept edge or face of the model (one no longer found) by where it was.
+fn custom_axis_help(s: &Session, axis: &Value) -> String {
+    let coordinates = |v: Option<&Value>, length: bool| -> String {
+        let shown = |c: &Value| match (c.as_f64(), c.as_str()) {
+            (Some(n), _) if length => crate::length_input::shown(&s.doc, n),
+            (Some(n), _) => {
+                let text = format!("{n:.6}");
+                let text = text.trim_end_matches('0').trim_end_matches('.');
+                if text == "-0" { "0".to_owned() } else { text.to_owned() }
+            }
+            // A coordinate saved as an expression, shown as its value when it has one.
+            (None, Some(expr)) => s.doc.eval(expr, ValueKind::Length).map_or_else(|_| expr.to_owned(), |mm| crate::length_input::shown(&s.doc, mm)),
+            (None, None) => c.to_string(),
+        };
+        let text = v
+            .and_then(Value::as_array)
+            .map_or_else(|| v.map(ToString::to_string).unwrap_or_default(), |c| c.iter().map(shown).collect::<Vec<_>>().join(", "));
+        format!("({text})")
+    };
+    if let Some(at) = axis.get("at") {
+        tr!("dialog.custom_axis_help_at", point = &coordinates(Some(at), true))
+    } else if axis.get("origin").is_some() || axis.get("dir").is_some() {
+        tr!("dialog.custom_axis_help_line", origin = &coordinates(axis.get("origin"), true), direction = &coordinates(axis.get("dir"), false))
+    } else {
+        tr!("dialog.custom_axis_help").into()
+    }
 }
 
 /// An input named by where it was when its row was drawn and by its label: a control may add or

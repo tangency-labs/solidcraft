@@ -1629,7 +1629,10 @@ fn coil_rows(
         extra.get("axis").or(placed_axis.as_ref()).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_default()
     };
     let before = axis.clone();
-    let axis_enter = !picked_axis && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
+    // A saved line, or a model edge no longer found, is no direction: the Axis row holds it and
+    // describes it, as it does a pick, and the saved axis stays as it is until replaced (#29824).
+    let held_by_axis_row = picked_axis || (!unresolved_axis && extra.get("axis").is_some_and(Value::is_object));
+    let axis_enter = !held_by_axis_row && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
     if axis != before {
         if axis.trim().is_empty() {
             extra.remove("axis");
