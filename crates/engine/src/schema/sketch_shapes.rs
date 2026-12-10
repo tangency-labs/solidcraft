@@ -467,11 +467,13 @@ pub struct CircleTwoPointParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// One end of the diameter, as [x, y] or {x, y} in mm. An expression, a point's id or a
-    /// snap is not taken.
-    pub p0: PlainPoint,
-    /// The other end of the diameter. Not the same point as `p0`.
-    pub p1: PlainPoint,
+    /// One end of the diameter, as [x, y] or {x, y} in mm. A coordinate typed as an expression
+    /// over the design's parameters makes the ends points of their own on a construction
+    /// diameter, fixed where the parameters put them, so the circle follows them. A point's id or
+    /// a snap is not taken.
+    pub p0: CornerPoint,
+    /// The other end of the diameter, given as `p0` is. Not the same point as `p0`.
+    pub p1: CornerPoint,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,

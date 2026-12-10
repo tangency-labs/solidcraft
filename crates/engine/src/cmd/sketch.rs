@@ -210,7 +210,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CIRCLE_TWO_POINT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("p0, p1: diameter ends; construction?: bool", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: diameter ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the ends are then points of their own on a construction diameter, fixed where the parameters put them, and the circle follows them); construction?: bool", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.circle.three_point", "3-Point Circle", crate::checked!("sketch.circle.three_point", circle_three))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -3034,17 +3034,41 @@ fn circle_center(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// A circle through `p0` and `p1`, the ends of a diameter. A coordinate typed as an expression
+/// over the design's parameters fixes its end there (#29886): the ends are then points of their
+/// own, `p0` on the circle, with the centre held at the middle of a construction diameter between
+/// them, so the circle follows the parameters. Ends given as numbers draw the circle alone.
 fn circle_two(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.circle.two_point";
-    let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
+    let ((a, ea), (b, eb)) = (placed_arg(s, p, "p0", cmd)?, placed_arg(s, p, "p1", cmd)?);
     let r = a.dist(b) / 2.0;
     if r < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
-    let (out, info) = draw(s, p, cmd, |sk, _| {
+    let placed = places(&ea) || places(&eb);
+    let (out, info) = draw_leaving(s, p, cmd, |sk, _| {
         let ci = sk.add_circle((a + b) * 0.5, r, None, None)?;
         mark_construction(sk, &[ci], p);
-        Ok((ids_of(sk, &[ci]), Vec::new()))
+        let mut cons = Vec::new();
+        let mut held = Vec::new();
+        if placed {
+            let centre = curve_centre(sk, ci).ok_or_else(|| bad(cmd, "the circle lost its centre"))?;
+            let (q0, q1) = (sk.add_point(a, None)?, sk.add_point(b, None)?);
+            let diameter = sk.add_line_pts(q0, q1, None)?;
+            if let Some(c) = sk.curves.get_mut(diameter) {
+                c.construction = true;
+            }
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: centre, l: diameter })?);
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: q0, c: ci })?);
+            // A fixed end is held already: joined to a point it lands on, it would only repeat it.
+            for (q, e) in [(q0, ea), (q1, eb)] {
+                if places(&e) {
+                    held.push(q);
+                }
+                place_point(sk, Some(&q), e);
+            }
+        }
+        Ok((ids_of(sk, &[ci]), cons, held))
     })?;
     draw_reply(out, info)
 }

@@ -817,9 +817,9 @@ fn an_arc_takes_a_typed_diameter_as_its_size() {
     assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
 }
 
-/// A straight slot's ends and a polygon's centre take a coordinate typed as an expression, as a
-/// line's ends and a rectangle's corners do: the slot or polygon is drawn there and follows the
-/// parameter when it changes (#29886).
+/// A straight slot's ends, a polygon's centre and a two-point circle's ends take a coordinate typed
+/// as an expression, as a line's ends and a rectangle's corners do: the shape is drawn there and
+/// follows the parameter when it changes (#29886).
 #[test]
 fn slots_and_polygons_follow_points_typed_as_expressions() {
     use solidcraft_kernel::api::record::Vec2;
@@ -886,6 +886,24 @@ fn slots_and_polygons_follow_points_typed_as_expressions() {
             assert_eq!(run(&mut s, "parameters.change", json!({"name":"L","expression":format!("{l} mm")}))["errors"], json!([]), "{command}");
             near(centre(&s), Vec2::new(l / 4.0, l / 8.0), &format!("{command} at L = {l}: the centre"));
         }
+    }
+    // A two-point circle's diameter ends: the circle is fully placed, and its centre and radius
+    // follow the parameter.
+    let mut s = session_with_l();
+    let out = run(&mut s, "sketch.circle.two_point", json!({"p0":["-L/4",0],"p1":["L/4","L/8"]}));
+    assert_eq!(clean_solve(&s).dof, 0, "sketch.circle.two_point: {out}");
+    let circle = out["curves"][0].as_str().unwrap().to_string();
+    for l in [40.0, 80.0] {
+        assert_eq!(
+            run(&mut s, "parameters.change", json!({"name":"L","expression":format!("{l} mm")}))["errors"],
+            json!([]),
+            "sketch.circle.two_point"
+        );
+        let sk = sketch(&s);
+        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[sk.curve_index(&circle).unwrap()].kind else { panic!("{out}: a circle") };
+        let (a, b) = (Vec2::new(-l / 4.0, 0.0), Vec2::new(l / 4.0, l / 8.0));
+        near(sk.point(c).unwrap(), (a + b) * 0.5, &format!("sketch.circle.two_point at L = {l}: the centre"));
+        assert!((r - a.dist(b) / 2.0).abs() < 1e-6, "sketch.circle.two_point at L = {l}: radius {r}");
     }
     // A point typed with plain numbers ("10" names no parameter) is drawn as before: nothing is
     // placed by expressions.
