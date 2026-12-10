@@ -1473,9 +1473,7 @@ fn revolve_wrong_typed_keys_are_reported() {
         ("direction", json!(true)),
         ("symmetric", json!("yes")),
         ("exact_regions", json!(1)),
-        ("angle", json!(true)),
         ("angle", json!("  ")),
-        ("angle2", json!([])),
         ("face", json!("x")),
         ("face", json!([1, 2])),
         ("face_body", json!(5)),
@@ -1494,6 +1492,14 @@ fn revolve_wrong_typed_keys_are_reported() {
         assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{p}: {r}");
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
+    }
+    // An angle of the wrong kind is refused by the handler too, never read as left out.
+    for (key, value) in [("angle", json!(true)), ("angle2", json!([]))] {
+        let p = json!({"axis": "y", "angle": 30, key: value});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let e = revolve_rig(level).execute("solid.revolve", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")), "{p}: {e}");
+        }
     }
 }
 
@@ -1831,12 +1837,17 @@ fn path_pattern_contract_keeps_the_handlers_errors() {
     for p in [
         with(along(), json!({"orientation": 5})),
         with(along(), json!({"flip": "yes"})),
-        with(along(), json!({"distance": true})),
         with(along(), json!({"sketch": true})),
         with(along(), json!({"cuont": 3})),
     ] {
         assert!(grid_rig(ParamCheck::Off).execute("solid.pattern.path", &p).is_ok(), "{p} works today");
         assert!(grid_rig(ParamCheck::Strict).execute("solid.pattern.path", &p).is_err(), "{p}");
+    }
+    // A distance of the wrong kind is refused by the handler too, never read as left out.
+    let p = with(along(), json!({"distance": true}));
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let e = grid_rig(level).execute("solid.pattern.path", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`distance`"), "{p}: {e}");
     }
 }
 
