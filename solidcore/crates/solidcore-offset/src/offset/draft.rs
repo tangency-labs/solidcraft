@@ -207,7 +207,7 @@ fn smooth_joint(
         return false;
     };
     let columns = rows.get(first).map_or(0, Vec::len);
-    let mut residuals = Vec::with_capacity(columns);
+    let mut residuals = Vec::new();
     for c in 0..columns {
         let point = |i: usize| rows.get(i).and_then(|r| r.get(c)).copied();
         let (Some(p0), Some(p1), Some(p2)) = (point(before), point(first), point(after)) else {
@@ -337,7 +337,7 @@ fn drafted_extrusion(
     // the rows made tangent continuous at their joints, each point moved no more than
     // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
     let mut smooth = rows.clone();
-    let mut candidates = Vec::with_capacity(2);
+    let mut candidates = Vec::new();
     if smooth_joints(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
         candidates.push(smooth);
     }
