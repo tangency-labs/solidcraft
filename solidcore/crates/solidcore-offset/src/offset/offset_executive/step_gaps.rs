@@ -334,7 +334,7 @@ impl OffsetExecutive {
         let r = self.close_loop_gaps_in(kernel, original, &mut b, notifications);
         self.set_offset_brep(b);
         let segments = r?;
-        self.cap_vertex_gaps(kernel, &segments, notifications)?;
+        self.cap_vertex_gaps(kernel, original, &segments, notifications)?;
         Ok(segments.iter().flat_map(|s| [s.from, s.to]).collect())
     }
 
@@ -1177,6 +1177,17 @@ impl OffsetExecutive {
             ));
         }
         output.vertex.ok_or_else(|| null("split without vertex"))?;
+        // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
+        // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
+        // the offset edge a sheet's side wall is built on
+        let [kept, rest] = output.edges.ok_or_else(|| null("split without edges"))?;
+        let mut kept_is_segment = false;
+        for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
+            kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
+        }
+        if kept_is_segment {
+            self.move_edgeuse_sources(b, kept, rest)?;
+        }
         // the segment as the face's loop runs: from the vertex to the gap where the gap is
         // at the edge use's start, else from the gap to the vertex
         Ok(Some(if at_start {
@@ -1184,6 +1195,40 @@ impl OffsetExecutive {
         } else {
             (gap_end, vertex_point, reversed(bridge)?)
         }))
+    }
+
+    /// (#29124) The original edge uses related to the uses of offset edge `from`, related
+    /// instead to the use of edge `to` on the same face with the same orientation (`from`
+    /// and `to` the two parts of one split edge). A use with no such match keeps its
+    /// relation.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the relation.
+    fn move_edgeuse_sources(&mut self, b: &Brep, from: EdgeId, to: EdgeId) -> Result<()> {
+        let to_uses = b.edge(to)?.edgeuses.clone();
+        for old in b.edge(from)?.edgeuses.clone() {
+            let sources = self.edgeuse_to_edgeuses.firsts(old);
+            if sources.is_empty() {
+                continue;
+            }
+            let face = eu::face(b, old)?;
+            let orient = eu::orientation(b, old)?;
+            let mut matched = None;
+            for &new in &to_uses {
+                if eu::face(b, new)? == face && eu::orientation(b, new)? == orient {
+                    matched = Some(new);
+                }
+            }
+            let Some(new) = matched else {
+                continue;
+            };
+            for source in sources {
+                self.edgeuse_to_edgeuses.remove_pair(source, old)?;
+                self.edgeuse_to_edgeuses.relate_pair(source, new)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether offset face `f`'s upward loops run against the loops of the input's face use
@@ -2270,7 +2315,12 @@ impl OffsetExecutive {
     /// one other within the larger of the two segments' tolerances. A chain that does not
     /// close is closed by the straight stretch from its last end to its first only where an
     /// offset edge runs along all of it: a straight edge with both its ends within the
-    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A polygon of three or more corners on one plane within the
+    /// chain's tolerance, the largest of its segments' (`along_an_edge`). A chain at a corner
+    /// of a sheet's rim, where a thickened sheet's side walls are built (`create_offset_solid`,
+    /// the vertex of two lamina edges), is closed through the corner instead: the two walls
+    /// end there on the straight lines from the corner to the ends of their offset edges,
+    /// which the chain joins (a loft from a circle to a rectangle, whose faces' offsets meet
+    /// the top edges' offsets at two points of their crease). A polygon of three or more corners on one plane within the
     /// chain's tolerance, twice its area more than that tolerance times its perimeter, is
     /// filled; any other chain is left as it is (the result is then judged as before). The
     /// face is kept out of the face extensions: it closes the gap exactly.
@@ -2281,10 +2331,11 @@ impl OffsetExecutive {
     fn cap_vertex_gaps(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         segments: &[GapSegment],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        if segments.len() < 2 {
+        if segments.is_empty() {
             return Ok(());
         }
         let mut polygons: Vec<CapPolygon> = Vec::new();
@@ -2350,7 +2401,22 @@ impl OffsetExecutive {
                     sides.push(reversed(c.bridge.clone())?);
                 }
                 let mut along = None;
-                if !closed {
+                // (#29124) at a corner of a sheet's rim the side walls of its two edges end
+                // on the original vertex: their ends close the chain through it
+                let rim = match s
+                    .vertex
+                    .filter(|_| !closed && self.create_offset_solid())
+                    .filter(|_| chain.iter().all(|c| c.vertex == s.vertex))
+                {
+                    Some(v) => rim_corner(original, v)?,
+                    None => None,
+                };
+                if let Some(corner) = rim {
+                    corners.push(end);
+                    sides.push(None);
+                    corners.push(corner);
+                    sides.push(None);
+                } else if !closed {
                     if chain.len() < 2 {
                         continue;
                     }
@@ -2906,6 +2972,25 @@ fn bordered_elsewhere(b: &Brep, s: &GapSegment) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// (#29124) The point of original vertex `v` where it is a corner of a sheet's rim: the
+/// vertex of two lamina edges, the two side walls of a thickened sheet ending on it there.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn rim_corner(original: &Brep, v: VertexId) -> Result<Option<Point3>> {
+    let mut lamina = 0_usize;
+    for e in crate::topology::vertex::edges(original, v, None)? {
+        if eu::edge_is_lamina(original, e)? {
+            lamina += 1;
+        }
+    }
+    if lamina != 2 {
+        return Ok(None);
+    }
+    Ok(Some(original.vertex(v)?.point))
 }
 
 /// Whether the curve of edge `e` over its interval and `bridge` over its own are proved
