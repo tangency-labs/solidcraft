@@ -2945,11 +2945,11 @@ impl Dialog {
         (from_active || object_target(s, &reference, &sel)).then_some(sel)
     }
 
-    /// A Hole's To Object takes an origin or construction plane, or a construction point, as
-    /// Extrude's does, and the hole follows it (#8527). The command refuses a plane the hole runs
-    /// along.
+    /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
+    /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
+    /// hole runs along, or one that does not hold the revolve's axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
-        if !matches!(self.kind, Kind::Hole { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
+        if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
         }
         match h {
@@ -8151,6 +8151,8 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
     match &r.0 {
         GeoRef::Plane { plane: PlaneRef::Origin { name } } => Some(Sel::Plane { name: name.clone(), feature: None }),
+        // A part's origin plane, by the key the view picks it by (`o:2/origin/XY`).
+        GeoRef::Plane { plane: PlaneRef::Datum { datum } } => Some(Sel::Plane { name: datum.key(), feature: None }),
         GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
             s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
         }
@@ -12731,6 +12733,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             join_profile_arcs,
             join_profile_curves,
             to,
+            to_ref,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -12754,7 +12757,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(point) = to {
                 set_to_object(&mut d.inputs, &mut d.active, true);
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
-                    input.items = vec![Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) }];
+                    // A plane or construction point To Object shows as itself (#8527).
+                    let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();

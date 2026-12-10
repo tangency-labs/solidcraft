@@ -2218,3 +2218,24 @@ fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
     let (min, max) = world_bbox(&s, &body);
     assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
 }
+
+/// A revolve in a moved component turns to a plane through its axis given as a plane object
+/// (#8527): read where the view shows it, the plane holds the axis.
+#[test]
+fn a_revolve_to_a_plane_object_turns_to_it_in_a_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The axis is the part's Z, at world x 50; the world plane x = 50 holds it, a quarter turn
+    // from the profile either way.
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Ring", "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "to": {"plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}, "operation": "new", "name": "Turn"}),
+    );
+    let state = s.model.state();
+    let volume = solidcraft_doc::kernel::measure(&state.bodies.last().unwrap().body).unwrap().volume;
+    let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
+    assert!((volume - quarter).abs() < 1e-3 * quarter, "{volume} against {quarter}");
+}
