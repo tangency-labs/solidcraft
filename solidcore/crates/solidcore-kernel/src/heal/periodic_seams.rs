@@ -66,7 +66,7 @@ use crate::topology::face::p4::{
 };
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{
-    vertexuse as tvu, Brep, EdgeId, FaceId, NamingScheme, VertexId, VertexuseId,
+    vertexuse as tvu, Brep, EdgeId, EdgeuseId, FaceId, NamingScheme, VertexId, VertexuseId,
 };
 
 const OP: &str = "heal::periodic_seams";
@@ -1326,19 +1326,20 @@ fn can_reframe_in_dir(surface: &Surface, dir: SurfParamType) -> Result<bool> {
 
 /// Returns the single UV trim curve of non-seam edge `e` on face `f`, if available.
 fn edge_uv_trim_on_face(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<&Curve>> {
-    let mut found = None;
+    let mut found: Option<(&Curve, EdgeuseId)> = None;
     for &eu in &b.edge(e)?.edgeuses {
         if eu1::face(b, eu)? != Some(f) {
             continue;
         }
-        if let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 {
-            if found.is_some() {
-                return Ok(None);
+        if let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? {
+            match found {
+                Some((_, first)) if first != holder => return Ok(None),
+                Some(_) => {}
+                None => found = Some((trim, holder)),
             }
-            found = Some(trim);
         }
     }
-    Ok(found)
+    Ok(found.map(|(trim, _)| trim))
 }
 
 fn seam_edge_param(
