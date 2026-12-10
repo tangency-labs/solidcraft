@@ -1314,6 +1314,17 @@ solid.fillet .setbacks[]<SetbackParam>.vertex Point3
 solid.fillet .start Point3
 solid.finger_joint .clearance LengthExpr
 solid.finger_joint .edge_offset LengthExpr
+solid.hole_series .faces[]<FaceParam> Point3
+solid.hole_series .faces[]<FaceParam>.point Point3
+solid.hole_series .stages[]<HoleSeriesStageParam>.bridge LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cb_depth LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cb_diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cs_diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.depth LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.ease_out<ThreadRunout> LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.head_gap LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.thread_depth LengthExpr
 solid.mirror .plane<PlaneOrFace>.face Point3
 solid.mirror .plane<PlaneOrFace><Plane>.origin PointExpr3
 solid.mirror .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr

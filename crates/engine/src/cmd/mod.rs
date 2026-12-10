@@ -83,6 +83,7 @@ mod face;
 mod fastener_rationalize;
 mod features;
 mod features_more;
+mod hole_series;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
@@ -877,6 +878,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
+    v.extend(hole_series::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());

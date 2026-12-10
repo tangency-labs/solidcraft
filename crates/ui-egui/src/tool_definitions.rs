@@ -204,6 +204,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::TextMove { .. }
         | Kind::SketchModify { .. }
         | Kind::SketchIntersect { .. }
-        | Kind::SketchProject { .. } => return None,
+        | Kind::SketchProject { .. }
+        | Kind::HoleSeries(_) => return None,
     })
 }

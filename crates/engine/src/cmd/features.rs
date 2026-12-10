@@ -6643,7 +6643,7 @@ const MAX_SPLIT_TOOL_FACES: usize = 1024;
 const MAX_SPLIT_TOOL_BODIES: usize = 256;
 
 /// The fits [`clearance_diameter`] knows (close, normal, loose, and their older names).
-const CLEARANCE_FITS: [&str; 6] = ["close", "fine", "normal", "medium", "loose", "coarse"];
+pub(super) const CLEARANCE_FITS: [&str; 6] = ["close", "fine", "normal", "medium", "loose", "coarse"];
 
 /// A value typed by the user, cut short for a message.
 pub(super) fn brief(text: &str) -> String {
@@ -6735,7 +6735,7 @@ pub fn head_countersink(standard: &str, size: &str) -> Option<f64> {
 }
 
 /// The recess a screw's head sits in (`head` with `clearance`).
-enum HeadRecess {
+pub(super) enum HeadRecess {
     /// A cap screw's (ISO 4762 socket head, ISO 7380-1 button head): diameter and depth.
     Counterbore(Expr, Expr),
     /// A countersunk screw's (ISO 10642): the 90° countersink's diameter at the face.
@@ -6748,7 +6748,7 @@ enum HeadRecess {
 /// 90° countersink `head_gap` wider than its dk each side, so the head sits that far below the
 /// face. A gap that names parameters is kept as an expression, so the recess follows them.
 /// `None` without `head`.
-fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> {
+pub(super) fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> {
     let head = match p.get("head") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(h)) => h.trim(),
@@ -7378,7 +7378,7 @@ fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleK
 
 /// A thread's runout parameter: a length, `standard` (ISO 3508's 2.5 P) or `short` (1.25 P);
 /// none or 0: no runout.
-fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::ThreadRunout>> {
+pub(super) fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::ThreadRunout>> {
     Ok(match p.get(key) {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) if t == "standard" => Some(solidcraft_doc::ThreadRunout::Standard),
@@ -7560,7 +7560,7 @@ pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolera
 mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub(super) fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();
